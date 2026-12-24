@@ -1,8 +1,9 @@
 /// 3D models: glTF 2.0, as a `.glb` file or as a `.gltf` file with the files that belong to it.
 namespace systole_view
 
-/// How one part of a model looks. `picture` and `glow_picture` are places in the model's `pictures`.
-pub struct Material { name: str, picture: Option<u64>, glow_picture: Option<u64>, glow: [f32; 3], lit: bool, clear: bool, cut: f32, two_sided: bool }
+/// How one part of a model looks. `picture` and `glow_picture` are places in the model's `pictures`, and `relief` is one in its
+/// `reliefs`. `surface` says how much of a metal it is, how rough, how strong its bumps are, and how much light goes through it.
+pub struct Material { name: str, picture: Option<u64>, glow_picture: Option<u64>, relief: Option<u64>, relief_repeats: bool, glow: [f32; 3], surface: [f32; 4], lit: bool, clear: bool, cut: f32, two_sided: bool }
 /// A picture, and whether it is repeated outside of its edges.
 pub struct ModelPicture { image: u64, repeats: bool }
 /// Triangles with the same material. `corners` is like that of other shapes. If the model can move, `bones` has 20 bytes for
@@ -23,7 +24,10 @@ pub struct ModelFile {
     parts: Vec<ModelPart>
     materials: Vec<Material>
     pictures: Vec<ModelPicture>
+    /// Only those that are used have any pixels.
     images: Vec<Image>
+    /// For each the picture and its smaller copies.
+    reliefs: Vec<Vec<Image>>
     clips: Vec<Clip>
     nodes: Vec<Node>
     /// What the nodes are called.
@@ -56,13 +60,14 @@ pub const MAX_JOINTS: u64 = 256
     @std.Json(rename: "JOINTS_0") joints: Option<u64> = .None, @std.Json(rename: "WEIGHTS_0") weights: Option<u64> = .None
 }
 @derive(std.Json) @std.Json(rename_all: "camelCase") struct GMaterial {
-    name: str = "", pbr_metallic_roughness: Option<GSurface> = .None, emissive_factor: Vec<f64> = [], emissive_texture: Option<GUse> = .None
+    name: str = "", pbr_metallic_roughness: Option<GSurface> = .None, emissive_factor: Vec<f64> = [], emissive_texture: Option<GUse> = .None, normal_texture: Option<GUse> = .None
     alpha_mode: str = "OPAQUE", alpha_cutoff: f64 = 0.5, double_sided: bool = false, extensions: Option<GMaterialMore> = .None
 }
-@derive(std.Json) struct GMaterialMore { @std.Json(rename: "KHR_materials_unlit") unlit: Option<std.json.Value> = .None, @std.Json(rename: "KHR_materials_emissive_strength") glow: Option<GGlow> = .None }
+@derive(std.Json) struct GMaterialMore { @std.Json(rename: "KHR_materials_unlit") unlit: Option<std.json.Value> = .None, @std.Json(rename: "KHR_materials_emissive_strength") glow: Option<GGlow> = .None, @std.Json(rename: "KHR_materials_transmission") through: Option<GThrough> = .None }
+@derive(std.Json) @std.Json(rename_all: "camelCase") struct GThrough { transmission_factor: f64 = 0.0 }
 @derive(std.Json) @std.Json(rename_all: "camelCase") struct GGlow { emissive_strength: f64 = 1.0 }
-@derive(std.Json) @std.Json(rename_all: "camelCase") struct GSurface { base_color_factor: Vec<f64> = [], base_color_texture: Option<GUse> = .None }
-@derive(std.Json) @std.Json(rename_all: "camelCase") struct GUse { index: u64, tex_coord: u64 = 0, extensions: Option<GUseMore> = .None }
+@derive(std.Json) @std.Json(rename_all: "camelCase") struct GSurface { base_color_factor: Vec<f64> = [], base_color_texture: Option<GUse> = .None, metallic_factor: f64 = 1.0, roughness_factor: f64 = 1.0, metallic_roughness_texture: Option<GUse> = .None }
+@derive(std.Json) @std.Json(rename_all: "camelCase") struct GUse { index: u64, tex_coord: u64 = 0, scale: f64 = 1.0, extensions: Option<GUseMore> = .None }
 @derive(std.Json) struct GUseMore { @std.Json(rename: "KHR_texture_transform") transform: Option<GShift> = .None }
 @derive(std.Json) struct GShift { offset: Vec<f64> = [], rotation: f64 = 0.0, scale: Vec<f64> = [] }
 @derive(std.Json) struct GTexture { sampler: Option<u64> = .None, source: Option<u64> = .None }
@@ -81,7 +86,7 @@ pub const MAX_JOINTS: u64 = 256
 @derive(std.Json) struct GBuffer { uri: str = "" }
 
 /// Extensions that a file may insist on.
-const EXTENSIONS: [str; 4] = ["KHR_texture_transform", "KHR_materials_unlit", "KHR_materials_emissive_strength", "KHR_mesh_quantization"]
+const EXTENSIONS: [str; 5] = ["KHR_materials_transmission", "KHR_texture_transform", "KHR_materials_unlit", "KHR_materials_emissive_strength", "KHR_mesh_quantization"]
 
 struct Reading { file: GFile, buffers: Vec<Vec<u8>> }
 
@@ -224,8 +229,81 @@ fn spot_of(spots: Vec<f32>, n: u32) -> systole.Vec3 { let j = n.to_u64() * 3; sy
 
 fn push_number(mut out: Vec<u8>, x: f32) { out.push_u32_le(x.to_bits()) }
 
-/// Reads a model with everything that belongs to it, except for its pictures if they aren't needed.
+/// How rough things are that say nothing about it.
+const PLAIN_ROUGHNESS: f64 = 0.8
+/// How many pictures are read at the same time.
+const AT_ONCE: u64 = 6
+
+/// Which images hold the bumps of a surface, and its roughness and metal.
+@derive(Copy, Eq) struct Relief { bumps: Option<u64>, metal: Option<u64> }
+/// A picture that has to be read, or several that become one.
+@derive(Copy) struct Job { color: Option<u64>, relief: Relief }
+/// The files for that, empty if there is none.
+struct Files { color: Vec<u8>, bumps: Vec<u8>, metal: Vec<u8> }
+/// What came of it, or what is wrong with it.
+struct Read { images: Vec<Image>, wrong: str }
+
+fn Files.read(f: Files) -> Read {
+    match try f.read_all() { .Ok(m) => Read { images: m.clone(), wrong: "" }, .Err(why) => Read { images: [], wrong: "one of its pictures can't be used: ${why.message}" } }
+}
+fn Files.read_all(f: Files) -> Vec<Image> fails { Trouble } {
+    if f.color.len() > 0 { return [read_png(f.color)?] }
+    let bumps: Option<Image> = if f.bumps.len() > 0 { .Some(read_png(f.bumps)?.at_most(RELIEF_SIDE)) } else { .None }
+    let metal: Option<Image> = if f.metal.len() > 0 { .Some(read_png(f.metal)?.at_most(RELIEF_SIDE)) } else { .None }
+    relief_of(bumps, metal).with_smaller()
+}
+
+/// The file of one of the pictures.
+fn Reading.picture(r: Reading, image: Option<u64>, path: str) -> Vec<u8> needs { std.sys.Fs } fails { Trouble } {
+    let .Some(i) = image else { return [] }
+    let g = r.file.images[i].clone()
+    let data: Vec<u8> = []
+    if g.buffer_view is .Some(v) {
+        if v >= r.file.buffer_views.len() || r.file.buffer_views[v].buffer >= r.buffers.len() { fail missing("buffer view", v) }
+        let w = r.file.buffer_views[v].clone()
+        if w.byte_offset + w.byte_length > r.buffers[w.buffer].len() { fail bad("it is cut off") }
+        for b in r.buffers[w.buffer].view_of()[w.byte_offset..w.byte_offset + w.byte_length] { data.push(b) }
+    } else { data = from_uri(g.uri, std.path.parent(path) ?? ".")? }
+    if data.len() > 2 && data[0] == 0xff && data[1] == 0xd8 { fail bad("one of its pictures is a JPEG, and only PNG can be read; export it with PNG pictures") }
+    if data.len() == 0 { fail bad("one of its pictures is empty") }
+    data
+}
+
+/// A model of which the pictures still have to be read.
+struct Bare { model: ModelFile, reading: Reading, jobs: Vec<Job> }
+
+/// Reads a model without its pictures. With `with_pictures` it is checked whether those can be used.
 pub fn read_model(path: str, with_pictures: bool = true) -> ModelFile needs { std.sys.Fs } fails { Trouble } {
+    let b = read_shapes(path)?
+    if with_pictures { for j in b.jobs { for i in [j.color, j.relief.bumps, j.relief.metal] {
+        if i is .Some(_) { if (try check_png(b.reading.picture(i, path)?)) is .Err(why) { fail bad("one of its pictures can't be used: ${why.message}") } }
+    } } }
+    b.model.clone()
+}
+
+/// Reads a model with everything that belongs to it, to draw it.
+pub fn load_model(path: str) -> ModelFile needs { std.sys.Fs, std.tasks.Tasks } fails { Trouble } {
+    let b = read_shapes(path)?
+    let out = b.model.clone()
+    // Large pictures take much room while they are read, so only a few are read at once.
+    let next: u64 = 0
+    while next < b.jobs.len() {
+        let files: Vec<Files> = []
+        for k in next..std.num.min(next + AT_ONCE, b.jobs.len()) {
+            let j = b.jobs[k]
+            files.push(Files { color: b.reading.picture(j.color, path)?, bumps: b.reading.picture(j.relief.bumps, path)?, metal: b.reading.picture(j.relief.metal, path)? })
+        }
+        let done = std.tasks.par_map_dynamic(files, 1, { x => x.read() })
+        for k in 0..done.len() {
+            if done[k].wrong != "" { fail bad(done[k].wrong) }
+            if b.jobs[next + k].color is .Some(i) { out.images[i] = done[k].images[0].clone() } else { out.reliefs.push(done[k].images.clone()) }
+        }
+        next += done.len()
+    }
+    out
+}
+
+fn read_shapes(path: str) -> Bare needs { std.sys.Fs } fails { Trouble } {
     let r = open_model(path)?
     let f = r.file.clone()
     let nodes = [node_of(n) for n in f.nodes]
@@ -271,22 +349,37 @@ pub fn read_model(path: str, with_pictures: bool = true) -> ModelFile needs { st
     let colors: Vec<[f64; 4]> = []
     let shifts: Vec<[f64; 6]> = []
     let layers: Vec<u64> = []
-    let plain = GMaterial {}
+    // Without a material, shapes look like those that are built in.
+    let plain = GMaterial { pbr_metallic_roughness: .Some(GSurface { metallic_factor: 0.0, roughness_factor: PLAIN_ROUGHNESS }) }
+    let reliefs: Vec<Relief> = []
     for i in 0..f.materials.len() + 1 {
         // The last one is for shapes that have none.
         let m = if i < f.materials.len() { f.materials[i].clone() } else { plain.clone() }
         let s = m.pbr_metallic_roughness.clone() ?? GSurface {}
-        let used: Option<GUse> = if s.base_color_texture is .Some(u) { .Some(u.clone()) } else { m.emissive_texture.clone() }
+        // All pictures on a surface lie the same way, as everything that writes such files has them.
+        let used: Option<GUse> = s.base_color_texture.clone()
+        for u in [m.emissive_texture.clone(), s.metallic_roughness_texture.clone(), m.normal_texture.clone()] { if used is .None { used = u.clone() } }
         let more = m.extensions.clone() ?? GMaterialMore {}
         let by = if more.glow is .Some(g) { g.emissive_strength } else { 1.0 }
         let g = m.emissive_factor.clone()
         let picture: Option<u64> = if s.base_color_texture is .Some(u) { .Some(u.index) } else { .None }
         let glow_picture: Option<u64> = if m.emissive_texture is .Some(u) { .Some(u.index) } else { .None }
-        for p in [picture, glow_picture] { if p is .Some(n) { if n >= pictures.len() { fail missing("texture", n) } } }
+        let bumps: Option<u64> = if m.normal_texture is .Some(u) { .Some(u.index) } else { .None }
+        let metal: Option<u64> = if s.metallic_roughness_texture is .Some(u) { .Some(u.index) } else { .None }
+        for p in [picture, glow_picture, bumps, metal] { if p is .Some(n) { if n >= pictures.len() { fail missing("texture", n) } } }
+        let (relief, relief_repeats): (Option<u64>, bool) = if bumps is .None && metal is .None { (.None, true) } else {
+            let own = Relief { bumps: if bumps is .Some(n) { .Some(pictures[n].image) } else { .None }, metal: if metal is .Some(n) { .Some(pictures[n].image) } else { .None } }
+            let at = reliefs.len()
+            for k in 0..reliefs.len() { if reliefs[k] == own { at = k } }
+            if at == reliefs.len() { reliefs.push(own) }
+            (.Some(at), pictures[bumps ?? (metal ?? 0)].repeats)
+        }
+        let through = if more.through is .Some(t) { std.f64.clamp(t.transmission_factor, 0.0, 1.0) } else { 0.0 }
         materials.push(Material {
-            name: m.name.clone()
+            name: m.name.clone(), relief, relief_repeats
+            surface: [std.f64.clamp(s.metallic_factor, 0.0, 1.0).to_f32(), std.f64.clamp(s.roughness_factor, 0.0, 1.0).to_f32(), if m.normal_texture is .Some(u) { u.scale.to_f32() } else { 0.0 }, through.to_f32()]
             picture, glow_picture, glow: if g.len() == 3 { [(g[0] * by).to_f32(), (g[1] * by).to_f32(), (g[2] * by).to_f32()] } else { [0.0, 0.0, 0.0] }
-            lit: more.unlit is .None, clear: m.alpha_mode == "BLEND", cut: if m.alpha_mode == "MASK" { m.alpha_cutoff.to_f32() } else { 0.0 }, two_sided: m.double_sided
+            lit: more.unlit is .None, clear: m.alpha_mode == "BLEND" || through > 0.0, cut: if m.alpha_mode == "MASK" { m.alpha_cutoff.to_f32() } else { 0.0 }, two_sided: m.double_sided
         })
         let c = s.base_color_factor.clone()
         colors.push(if c.len() == 4 { [c[0], c[1], c[2], c[3]] } else { [1.0, 1.0, 1.0, 1.0] })
@@ -395,22 +488,17 @@ pub fn read_model(path: str, with_pictures: bool = true) -> ModelFile needs { st
     parts.retain { p => p.count > 0 }
     if parts.len() == 0 { fail bad("there are no triangles in it") }
 
-    let images: Vec<Image> = []
-    if with_pictures {
-        for i in 0..f.images.len() {
-            let g = f.images[i].clone()
-            let data: Vec<u8> = []
-            if g.buffer_view is .Some(v) {
-                if v >= f.buffer_views.len() || f.buffer_views[v].buffer >= r.buffers.len() { fail missing("buffer view", v) }
-                let w = f.buffer_views[v].clone()
-                if w.byte_offset + w.byte_length > r.buffers[w.buffer].len() { fail bad("it is cut off") }
-                for b in r.buffers[w.buffer].view_of()[w.byte_offset..w.byte_offset + w.byte_length] { data.push(b) }
-            } else { data = from_uri(g.uri, std.path.parent(path) ?? ".")? }
-            if data.len() > 2 && data[0] == 0xff && data[1] == 0xd8 { fail bad("one of its pictures is a JPEG, and only PNG can be read; export it with PNG pictures") }
-            images.push(match try read_png(data) { .Ok(m) => m.clone(), .Err(why) => fail bad("one of its pictures can't be used: ${why.message}") })
-        }
+    let images: Vec<Image> = [Image { width: 0, height: 0, pixels: [] } for _ in f.images]
+    // Colors are needed as they are. Bumps, roughness and metal are put into one picture for each surface.
+    let jobs: Vec<Job> = []
+    for i in 0..f.images.len() {
+        let shows = false
+        for m in materials { for p in [m.picture, m.glow_picture] { if p is .Some(n) { if pictures[n].image == i { shows = true } } } }
+        if shows { jobs.push(Job { color: .Some(i), relief: Relief { bumps: .None, metal: .None } }) }
     }
-    ModelFile { parts, materials, pictures, images, clips, nodes, names: [n.name.clone() for n in f.nodes], downward, joints, low, high }
+    for x in reliefs { jobs.push(Job { color: .None, relief: x }) }
+    let model = ModelFile { parts, materials, pictures, images, reliefs: [], clips, nodes, names: [n.name.clone() for n in f.nodes], downward, joints, low, high }
+    Bare { model, reading: r, jobs }
 }
 
 /// What the engine has to know about a model.
@@ -524,8 +612,8 @@ pub fn missing_model() -> ModelFile {
     for i in 0..count { order.push_u32_le(i.to_u32()) }
     ModelFile {
         parts: [ModelPart { corners: [b for b in corners], bones: [], order, count, material: 0 }]
-        materials: [Material { name: "", picture: .Some(0), glow_picture: .None, glow: [0.0, 0.0, 0.0], lit: false, clear: false, cut: 0.0, two_sided: true }]
-        pictures: [ModelPicture { image: 0, repeats: false }], images: [missing_picture()], clips: [], nodes: [], names: [], downward: [], joints: []
+        materials: [Material { name: "", picture: .Some(0), glow_picture: .None, relief: .None, relief_repeats: true, glow: [0.0, 0.0, 0.0], surface: [0.0, 0.8, 0.0, 0.0], lit: false, clear: false, cut: 0.0, two_sided: true }]
+        pictures: [ModelPicture { image: 0, repeats: false }], images: [missing_picture()], reliefs: [], clips: [], nodes: [], names: [], downward: [], joints: []
         low: systole.vec3(-0.5, -0.5, -0.5), high: systole.vec3(0.5, 0.5, 0.5)
     }
 }

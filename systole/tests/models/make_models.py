@@ -41,7 +41,7 @@ s = len(P)
 for x, z in ((-1, 1), (1, 1), (1, -1), (-1, -1)): P.append((x * .25, 2, z * .25)); N.append((0, 1, 0)); U.append((x * .5 + .5, z * .5 + .5)); J.append((1, 0, 0, 0)); W.append((1, 0, 0, 0))
 I += [s, s + 1, s + 2, s, s + 2, s + 3]
 stripes = png(16, 16, lambda x, y: (240, 180, 60, 255) if (x // 4 + y // 4) % 2 else (40, 90, 160, 255))
-f.j.update(images=[{'bufferView': f.view(stripes), 'mimeType': 'image/png'}], textures=[{'source': 0}], materials=[{'name': 'post', 'pbrMetallicRoughness': {'baseColorTexture': {'index': 0}}}],
+f.j.update(images=[{'bufferView': f.view(stripes), 'mimeType': 'image/png'}], textures=[{'source': 0}], materials=[{'name': 'post', 'pbrMetallicRoughness': {'metallicFactor': 0, 'baseColorTexture': {'index': 0}}}],
     meshes=[{'primitives': [{'attributes': {'POSITION': f.numbers(P, 'VEC3'), 'NORMAL': f.numbers(N, 'VEC3'), 'TEXCOORD_0': f.numbers(U, 'VEC2'), 'JOINTS_0': f.numbers(J, 'VEC4', 'B'), 'WEIGHTS_0': f.numbers(W, 'VEC4')}, 'indices': f.numbers(I, 'SCALAR', 'H'), 'material': 0}]}])
 one = [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1]; down = one[:13] + [-1] + one[14:]
 f.j.update(skins=[{'joints': [1, 2], 'inverseBindMatrices': f.numbers([one, down], 'MAT4')}], scene=0, scenes=[{'nodes': [0, 1]}],
@@ -71,9 +71,9 @@ gem = f.numbers([(0, 1, 0), (.5, 0, .5), (.5, 0, -.5), (0, 1, 0), (.5, 0, -.5), 
 strip = f.numbers([(-.5, 0, 0), (.5, 0, 0), (-.5, 1, 0), (.5, 1, 0)], 'VEC3')
 def box(m): return {'primitives': [{'attributes': {'POSITION': at, 'NORMAL': nr, 'TEXCOORD_0': uv}, 'indices': ix, 'material': m}]}
 f.j.update(extensionsUsed=['KHR_texture_transform', 'KHR_materials_unlit'], extensionsRequired=['KHR_texture_transform'], images=[{'uri': 'half%20tiles.png'}], samplers=[{'wrapS': 10497, 'wrapT': 10497}], textures=[{'source': 0, 'sampler': 0}],
-    materials=[{'pbrMetallicRoughness': {'baseColorTexture': {'index': 0, 'extensions': {'KHR_texture_transform': {'scale': [3, 3]}}}}},
-        {'pbrMetallicRoughness': {'baseColorFactor': [.7, .1, .1, 1]}}, {'pbrMetallicRoughness': {'baseColorFactor': [0, 0, 0, 1]}, 'emissiveFactor': [.1, .9, .3]},
-        {'pbrMetallicRoughness': {'baseColorFactor': [.3, .6, 1, .4]}, 'alphaMode': 'BLEND'}, {'pbrMetallicRoughness': {'baseColorFactor': [1, .8, 0, 1]}, 'extensions': {'KHR_materials_unlit': {}}}],
+    materials=[{'pbrMetallicRoughness': {'metallicFactor': 0, 'baseColorTexture': {'index': 0, 'extensions': {'KHR_texture_transform': {'scale': [3, 3]}}}}},
+        {'pbrMetallicRoughness': {'metallicFactor': 0, 'baseColorFactor': [.7, .1, .1, 1]}}, {'pbrMetallicRoughness': {'metallicFactor': 0, 'baseColorFactor': [0, 0, 0, 1]}, 'emissiveFactor': [.1, .9, .3]},
+        {'pbrMetallicRoughness': {'metallicFactor': 0, 'baseColorFactor': [.3, .6, 1, .4]}, 'alphaMode': 'BLEND'}, {'pbrMetallicRoughness': {'metallicFactor': 0, 'baseColorFactor': [1, .8, 0, 1]}, 'extensions': {'KHR_materials_unlit': {}}}],
     meshes=[box(0), {'primitives': [{'attributes': {'POSITION': gem}, 'material': 1}]}, box(2), box(3), {'primitives': [{'attributes': {'POSITION': strip}, 'mode': 5, 'material': 4}]}],
     scene=0, scenes=[{'nodes': [0]}], nodes=[{'name': 'all', 'children': [1, 2, 3, 4, 5, 6]}, {'mesh': 0, 'translation': [0, .25, 0], 'scale': [2, .5, 1]},
         {'mesh': 1, 'translation': [-.6, .5, 0], 'scale': [-.7, .7, .7]}, {'mesh': 2, 'matrix': [.3, 0, 0, 0, 0, .3, 0, 0, 0, 0, .3, 0, .1, .65, 0, 1]},
@@ -81,3 +81,15 @@ f.j.update(extensionsUsed=['KHR_texture_transform', 'KHR_materials_unlit'], exte
 open('assets/half tiles.png', 'wb').write(png(16, 16, lambda x, y: (220, 220, 210, 255) if y < 8 else (90, 110, 90, 255)))
 open('assets/table.bin', 'wb').write(f.bin); f.j['buffers'] = [{'uri': 'table.bin', 'byteLength': len(f.bin)}]
 json.dump(f.j, open('assets/table.gltf', 'w'), indent=1)
+
+# Three boxes that show what surfaces are like: one with bumps, one that is metal on the right and rougher towards the bottom, and one of glass.
+f = File(); at, nr, uv, ix = f.numbers(cube, 'VEC3'), f.numbers(normals, 'VEC3'), f.numbers(uvs, 'VEC2'), f.numbers(order, 'SCALAR', 'I')
+def bump(x, y):
+    a, b = (math.cos(v * math.pi / 8) * .7 for v in (x, y)); high = math.sqrt(1 + a * a + b * b)
+    return tuple(round(v / high * 127 + 128) for v in (a, b, 1)) + (255,)
+f.j.update(extensionsUsed=['KHR_materials_transmission'], images=[{'bufferView': f.view(png(64, 64, p)), 'mimeType': 'image/png'} for p in (bump, lambda x, y: (0, 30 + y * 3, 255 if x > 31 else 0, 255))], textures=[{'source': 0}, {'source': 1}],
+    materials=[{'pbrMetallicRoughness': {'baseColorFactor': [.6, .5, .4, 1], 'metallicFactor': 0, 'roughnessFactor': .5}, 'normalTexture': {'index': 0}},
+        {'pbrMetallicRoughness': {'baseColorFactor': [.9, .7, .3, 1], 'metallicRoughnessTexture': {'index': 1}}},
+        {'pbrMetallicRoughness': {'baseColorFactor': [.8, 1, .9, 1], 'metallicFactor': 0, 'roughnessFactor': .05}, 'extensions': {'KHR_materials_transmission': {'transmissionFactor': .9}}}],
+    meshes=[box(0), box(1), box(2)], scene=0, scenes=[{'nodes': [0, 1, 2]}], nodes=[{'mesh': i, 'translation': [i * 1.4 - 1.4, .5, 0]} for i in range(3)])
+f.glb('surfaces.glb')

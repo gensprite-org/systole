@@ -214,7 +214,7 @@ fn show_pictures(sessions: str, name: str, project: Project, proof: str, deck: s
         if a.picture is .Some(s) { scene = .Some(s.clone()) }
         seen = a.stamp
         if fresh || a.playing != was_playing { was_playing = a.playing; let now = if scene is .Some(s) { heard_in(s, a.playing) } else { [] }; deck.with { mut x => x.mixer.hear(now) } }
-        if !fresh && !g.resized { std.sys.Clock.sleep(std.time.millis(if a.playing { 2 } else { 30 })); continue }
+        if !fresh && !g.resized && !painter.is_settling() { std.sys.Clock.sleep(std.time.millis(if a.playing { 2 } else { 30 })); continue }
         g.resized = false
         let .Some(s) = scene else { continue }
         for file in painter.wanted(s) { painter.add_picture(d, file, systole_view.picture_file(assets, file)) }

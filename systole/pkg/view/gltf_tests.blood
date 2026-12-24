@@ -81,7 +81,7 @@ fn seen_by(rows: Vec<f32>, p: systole.Vec3) -> systole.Vec3 {
 
 test "a spot's shadow map sees its cone and nothing else" {
     // Five meters up, looking straight down, 90 degrees wide.
-    let (rows, _) = spot_map([0.0, 5.0, 0.0, 2.0, 1.0, 1.0, 1.0, 10.0, 0.0, -1.0, 0.0, 0.70710678, 1.0, 0.2, 1.0, 0.0])
+    let (rows, _) = spot_map([0.0, 5.0, 0.0, 2.0, 1.0, 1.0, 1.0, 10.0, 0.0, -1.0, 0.0, 0.70710678, 1.0, 0.2, 1.0, 0.0], 0.0)
     let middle = seen_by(rows, systole.Vec3 {})
     assert std.f64.abs(middle.x) < 0.0001 && std.f64.abs(middle.y) < 0.0001 && middle.z > 0.0 && middle.z < 1.0
     let edge = seen_by(rows, systole.vec3(5.0, 0.0, 0.0))
@@ -95,4 +95,69 @@ test "a named bone can be hidden" {
     let s = shown("Swing", 0.5, "", 1.0)
     s.hide = ["wing"]
     for x in m.pose(s) { assert x == 0.0f32 }
+}
+
+test "a triangle stays in its box, and none gets lost" {
+    // Many small triangles along x, in an order that has nothing to do with where they are.
+    let (corners, order): (Vec<u8>, Vec<u8>) = ([], [])
+    let number = 600u64
+    for i in 0..number {
+        let x = (i * 37 % number).to_f32() * 0.1f32
+        for (a, b) in [(0.0f32, 0.0f32), (0.05, 0.0), (0.0, 0.05)] {
+            order.push_u32_le((corners.len() / CORNER_SIZE).to_u32())
+            for v in [x + a, b, 0.0f32] { corners.push_u32_le(v.to_bits()) }
+            for _ in 12..CORNER_SIZE { corners.push(0) }
+        }
+    }
+    let runs: Vec<Run> = []
+    let part = ModelPart { corners, bones: [], order, count: number * 3, material: 0 }
+    let sorted = in_runs(part, systole.Vec3 {}, systole.vec3(60.0, 0.05, 0.0), mut runs)
+    assert sorted.len() == part.order.len() && runs.len() > 5
+    let (sum, all): (u64, Vec<bool>) = (0, [false for _ in 0..number])
+    for r in runs {
+        assert r.first == sum
+        sum += r.count
+        for k in r.first..r.first + r.count {
+            let corner = std.bytes.load_u32_le(sorted, k * 4).to_u64()
+            all[corner / 3] = true
+            let x = float_in(part.corners, corner * CORNER_SIZE / 4)
+            assert x >= r.low.x && x <= r.high.x
+        }
+        assert r.high.x - r.low.x < 6.0
+    }
+    assert sum == number * 3 && !all.contains(false)
+}
+
+test "what a map or a camera sees is told from what it doesn't" {
+    let (rows, _) = spot_map([0.0, 5.0, 0.0, 2.0, 1.0, 1.0, 1.0, 10.0, 0.0, -1.0, 0.0, 0.70710678, 1.0, 0.2, 1.0, 0.0], 0.0)
+    assert is_in_sight(rows, Ball { at: systole.Vec3 {}, radius: 0.1 })
+    assert is_in_sight(rows, Ball { at: systole.vec3(5.5, 0.0, 0.0), radius: 1.0 })
+    assert !is_in_sight(rows, Ball { at: systole.vec3(9.0, 0.0, 0.0), radius: 1.0 })
+    assert !is_in_sight(rows, Ball { at: systole.vec3(0.0, 8.0, 0.0), radius: 1.0 })
+    assert !is_in_sight(rows, Ball { at: systole.vec3(0.0, -8.0, 0.0), radius: 1.0 })
+}
+
+test "the maps of the sky look from all sides and see everything" {
+    let ball = Ball { at: systole.vec3(3.0, 1.0, -2.0), radius: 4.0 }
+    let casters: Vec<Caster> = [Caster { ball, group: .None, shown: 0, at: 0, pose: .None }]
+    let sum = systole.Vec3 {}
+    for i in 0..SKY_WAYS {
+        let (way, rows, _) = sky_map(i, ball, casters)
+        assert way.y > 0.0 && std.f64.abs(way.length() - 1.0) < 0.0001
+        sum = sum.add(way)
+        let middle = seen_by(rows, ball.at)
+        assert std.f64.abs(middle.x) < 0.0001 && std.f64.abs(middle.y) < 0.0001
+        // What is closer to the sky is closer to the map.
+        assert seen_by(rows, ball.at.add(way.times(3.9))).z >= 0.0 && seen_by(rows, ball.at.add(way.times(-3.9))).z <= 1.0
+        assert seen_by(rows, ball.at.add(way)).z < middle.z
+        assert is_in_sight([rows[k] for k in 0..12u64], ball)
+    }
+    // They are spread evenly, so together they point straight up.
+    assert std.f64.abs(sum.x) < 1.0 && std.f64.abs(sum.z) < 1.0 && sum.y > 11.0
+}
+
+test "glass lets light through, and a material without a word about metal is metal" {
+    let m = read_bytes("a.glb", square(5, ",\"materials\":[{\"extensions\":{\"KHR_materials_transmission\":{\"transmissionFactor\":0.75}}},{\"pbrMetallicRoughness\":{\"metallicFactor\":0,\"roughnessFactor\":0.25}}]"))?
+    assert m.materials[0].clear && m.materials[0].surface[3] == 0.75f32 && m.materials[0].surface[0] == 1.0f32
+    assert !m.materials[1].clear && m.materials[1].surface[0] == 0.0f32 && m.materials[1].surface[1] == 0.25f32
 }

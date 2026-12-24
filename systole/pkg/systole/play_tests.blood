@@ -138,3 +138,26 @@ test "a saved world keeps its own count of numbers" {
     w.entities[0].id = "a-50"
     assert load<TParts>(save(w)?)?.next_id == w.next_id
 }
+
+test "a scene only has the effects that it adds" {
+    let w = load<TParts>(scene("{\"id\":\"eye\",\"camera\":{}},{\"id\":\"air\"},{\"id\":\"lamp\",\"light\":{\"kind\":\"point\",\"shadows\":true}}"))?
+    let s = w.scenery(200, 100, [], { _, _ => })?
+    // The exposure, what is all white, the light inside, sky shadows, how strong corners are and how far they reach, the sky.
+    assert s.look.len() == 16 && s.look[0] == 1.0f32 && s.look[1] == 0.0f32 && s.look[3] == 0.0f32 && s.look[4] == 0.0f32 && s.look[6] == 0.0f32
+    assert s.lights[14] == 1.0f32
+    let _ = w.patch("air", std.json.decode<std.json.Value>("{\"tones\":{\"exposure\":2,\"curve\":\"none\"}}")?)?
+    let t = w.scenery(200, 100, [], { _, _ => })?
+    assert t.look[0] == 2.0f32 && t.look[1] == 0.0f32 && t.look[3] == 0.0f32 && t.look[4] == 0.0f32
+    let _ = w.patch("air", std.json.decode<std.json.Value>("{\"tones\":{\"curve\":\"film\",\"white\":4},\"corners\":{\"reach\":0.5}}")?)?
+    let u = w.scenery(200, 100, [], { _, _ => })?
+    assert u.look[1] == 4.0f32 && u.look[3] == 0.0f32 && u.look[4] == 1.0f32 && u.look[5] == 0.5f32
+    let _ = w.patch("lamp", std.json.decode<std.json.Value>("{\"sky\":{\"top\":\"white\",\"sun\":false}}")?)?
+    let v = w.scenery(200, 100, [], { _, _ => })?
+    assert v.look[6] == 1.0f32 && v.look[7] == 1.0f32
+    // Without surroundings, light comes from the sky, and with them too, if they have no colors of their own.
+    assert v.surroundings[0] != s.surroundings[0]
+    let _ = w.patch("air", std.json.decode<std.json.Value>("{\"surroundings\":{\"strength\":2,\"sky_shadows\":true}}")?)?
+    let x = w.scenery(200, 100, [], { _, _ => })?
+    assert x.look[3] == 1.0f32 && x.surroundings[0] == v.surroundings[0] * 2.0f32 && x.surroundings[5] == v.surroundings[5] * 2.0f32
+    assert fingerprint(load<TParts>(save(w)?)?) == fingerprint(w)
+}

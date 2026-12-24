@@ -34,6 +34,10 @@ pub fn Vec3.is_finite(a: Vec3) -> bool { std.f64.is_finite(a.x) && std.f64.is_fi
 @derive(Copy, Eq, std.Json, Part) @std.Json(rename_all: "snake_case") pub enum ColliderShape { Box, Sphere }
 @derive(Copy, Eq, std.Json, Part) @std.Json(rename_all: "snake_case") pub enum CameraKind { Perspective, Orthographic }
 @derive(Copy, Eq, std.Json, Part) @std.Json(rename_all: "snake_case") pub enum LightKind { Sun, Point, Spot }
+/// What is used of a material: only its colors (`simple`), or its bumps, roughness, metal and glass too (`full`).
+@derive(Copy, Eq, std.Json, Part) @std.Json(rename_all: "snake_case") pub enum Surface { Simple, Full }
+/// What happens to light that is brighter than a screen can show: it fades to white, as on film, or it is cut off.
+@derive(Copy, Eq, std.Json, Part) @std.Json(rename_all: "snake_case") pub enum Curve { Film, None }
 /// What something has to do with shadows: it throws them and gets them (`full`), does one of the two, or neither (`off`).
 @derive(Copy, Eq, std.Json, Part) @std.Json(rename_all: "snake_case") pub enum Shadows { Full, Cast, Receive, Off }
 
@@ -45,14 +49,16 @@ pub struct Transform { pos: Vec3 = Vec3 {}, rot: Vec3 = Vec3 {}, scale: Vec3 = O
 pub struct Transform2d { pos: Vec2 = Vec2 {}, rot: f64 = 0.0, scale: Vec2 = Vec2 { x: 1.0, y: 1.0 }, layer: f64 = 0.0 }
 
 /// A 3D shape. `tiles` is how many times its texture is repeated across it. One that can `glow` adds its light to what is
-/// behind it, like a beam in the air, instead of hiding that. The fog doesn't hide one that is `fogless`.
+/// behind it, like a beam in the air, instead of hiding that. The fog doesn't hide one that is `fogless`. With a
+/// `full` surface it has a dull shine, like stone or paint.
 @derive(std.Json, Part) @std.Json(deny_unknown_fields)
-pub struct Mesh { shape: MeshShape, size: Vec3 = ONE, color: str = "white", texture: str = "", tiles: Vec2 = Vec2 { x: 1.0, y: 1.0 }, unlit: bool = false, glow: bool = false, fogless: bool = false, shadows: Shadows = .Full }
+pub struct Mesh { shape: MeshShape, size: Vec3 = ONE, color: str = "white", texture: str = "", tiles: Vec2 = Vec2 { x: 1.0, y: 1.0 }, unlit: bool = false, glow: bool = false, fogless: bool = false, shadows: Shadows = .Full, surface: Surface = .Simple }
 /// A 3D model from a `.glb` or `.gltf` file in `assets/`, with its own materials. `color` is multiplied with
 /// theirs, and light doesn't fall on it if it is `unlit`. The parts named in `hide` aren't shown: bones with all that hangs
-/// on them, and materials. `glow` and `fogless` do the same as for a [[Mesh]].
+/// on them, and materials. `glow` and `fogless` do the same as for a [[Mesh]]. With a `full` surface it has the bumps,
+/// roughness, metal and glass of its materials; else only their colors.
 @derive(std.Json, Part) @std.Json(deny_unknown_fields)
-pub struct Model { file: str, color: str = "white", unlit: bool = false, glow: bool = false, fogless: bool = false, shadows: Shadows = .Full, @std.Json(omit_empty) hide: Vec<str> = [] }
+pub struct Model { file: str, color: str = "white", unlit: bool = false, glow: bool = false, fogless: bool = false, shadows: Shadows = .Full, surface: Surface = .Simple, @std.Json(omit_empty) hide: Vec<str> = [] }
 /// Which of its model's clips something plays, and how many seconds into it it is. It starts over at the end, or stays there
 /// if it plays only `once`. For `fading` more seconds of `fade`, what it did `before` is still mixed in; [[Entity.play]]
 /// takes care of that.
@@ -64,17 +70,32 @@ pub struct Sprite { image: str, width: f64 = 1.0, height: f64 = 1.0, color: str 
 /// Words in the world.
 @derive(std.Json, Part) @std.Json(deny_unknown_fields)
 pub struct Text { value: str, size: f64 = 0.5, color: str = "white" }
+/// What is seen, and how.
 @derive(std.Json, Part) @std.Json(deny_unknown_fields)
 pub struct Camera { kind: CameraKind = .Perspective, fov: f64 = 60.0, height: f64 = 10.0, near: f64 = 0.1, far: f64 = 1000.0, look_at: str = "", background: str = "#a9c1d6" }
 /// A light. A sun shines everywhere along its -z axis, a point shines to all sides, and a spot shines along its -z axis in a
 /// cone that is `angle` degrees wide, of which the part `edge` (0 to 1) is soft. Point and spot reach `range` meters. With
-/// `falloff` 0 they fade evenly on the way; 1 to 2 weakens them with the distance, as real lamps do. A sun or a spot can
+/// `falloff` 0 they fade evenly on the way; 1 to 2 weakens them with the distance, as real lamps do. Each kind can
 /// throw `shadows`.
 @derive(std.Json, Part) @std.Json(deny_unknown_fields)
 pub struct Light { kind: LightKind = .Sun, color: str = "white", strength: f64 = 1.0, range: f64 = 10.0, falloff: f64 = 0.0, angle: f64 = 60.0, edge: f64 = 0.2, shadows: bool = false }
-/// The light that comes from everywhere, one color from `top` and one from `bottom`. One entity has it for the whole scene.
+/// The light that comes from everywhere, one color from `top` and one from `bottom`. A color that is left out comes from the
+/// scene's `sky`, or is a gray if there is none. With `sky_shadows` there is less of this light under a roof, and where nothing
+/// of the sky can be seen, the part `inside` (0 to 1) is left. One entity has it for the whole scene.
 @derive(std.Json, Part) @std.Json(deny_unknown_fields)
-pub struct Surroundings { top: str = "#95979e", bottom: str = "#6f6f79", strength: f64 = 1.0 }
+pub struct Surroundings { top: str = "", bottom: str = "", strength: f64 = 1.0, sky_shadows: bool = false, inside: f64 = 0.3 }
+/// Darkens corners and places where things meet, up to `reach` meters from each other. One entity has it for the whole scene.
+@derive(std.Json, Part) @std.Json(deny_unknown_fields)
+pub struct Corners { strength: f64 = 1.0, reach: f64 = 0.6 }
+/// How bright the light on things looks in the picture. `exposure` makes all of it brighter or darker, as on a real camera. With
+/// the `film` curve, very bright places fade to white, and what is `white` times as bright as a white page is as bright as the
+/// picture gets. It changes no sprites, text, interfaces or anything `unlit`. One entity has it for the whole scene.
+@derive(std.Json, Part) @std.Json(deny_unknown_fields)
+pub struct Tones { exposure: f64 = 1.0, curve: Curve = .Film, white: f64 = 16.0 }
+/// A sky behind everything, instead of the camera's `background`. It shows in shiny things. Without `surroundings` it also gives
+/// the light from everywhere, `strength` times as much as its colors. With `sun`, every sun can be seen in it.
+@derive(std.Json, Part) @std.Json(deny_unknown_fields)
+pub struct Sky { top: str = "#4f86bf", horizon: str = "#c9d8e4", ground: str = "#6b665e", strength: f64 = 1.0, sun: bool = true }
 /// Fog: nothing nearer than `near` meters is in it, and nothing can be seen beyond `far`. One entity has it for the whole
 /// scene.
 @derive(std.Json, Part) @std.Json(deny_unknown_fields)
@@ -113,6 +134,9 @@ pub struct Entity<G> {
     ui: Option<Ui> = .None
     light: Option<Light> = .None
     surroundings: Option<Surroundings> = .None
+    sky: Option<Sky> = .None
+    corners: Option<Corners> = .None
+    tones: Option<Tones> = .None
     fog: Option<Fog> = .None
     sound: Option<Sound> = .None
     collider: Option<Collider> = .None
@@ -228,6 +252,9 @@ pub fn Entity.has<G: Part>(e: Entity<G>, component: str) -> bool {
         "ui" => e.ui is .Some(_)
         "light" => e.light is .Some(_)
         "surroundings" => e.surroundings is .Some(_)
+        "sky" => e.sky is .Some(_)
+        "corners" => e.corners is .Some(_)
+        "tones" => e.tones is .Some(_)
         "fog" => e.fog is .Some(_)
         "sound" => e.sound is .Some(_)
         "collider" => e.collider is .Some(_)
