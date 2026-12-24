@@ -26,12 +26,14 @@ fn is_built_in(name: str) -> bool { for b in BUILT_IN { if b == name { return tr
 struct Shape { corners: bgpu.Buffer, count: u64, clear: bool }
 /// A picture that ends at its edges, and the same one repeated.
 /// `clear` if light gets through some of its dots.
-@derive(Copy) struct Dressed { once: bgpu.BindGroup, repeated: bgpu.BindGroup, clear: bool }
+@derive(Copy) struct Dressed { view: bgpu.TextureView, once: bgpu.BindGroup, repeated: bgpu.BindGroup, clear: bool }
 
 /// Part of a model on the GPU.
 @derive(Copy) struct Piece { corners: bgpu.Buffer, bones: Option<bgpu.Buffer>, order: bgpu.Buffer, count: u64, stuff: bgpu.BindGroup, material: u64, lit: bool, clear: bool, holes: bool, two_sided: bool }
 /// A model on the GPU. `file` still knows how it moves.
-struct Built { name: str, pieces: Vec<Piece>, file: ModelFile }
+struct Built { name: str, pieces: Vec<Piece>, file: ModelFile, coats: Vec<Coat> }
+/// What a material of a model needs to get another picture. `glow` is empty if it glows with the same picture.
+@derive(Copy) struct Coat { glow: Option<bgpu.TextureView>, repeats: bool, more: bgpu.Buffer }
 
 /// Everything that the shadow maps and the lights need. It is made anew when the number of maps changes.
 struct Lit { maps: u32, texture: bgpu.Texture, views: Vec<bgpu.TextureView>, group: bgpu.BindGroup }
@@ -40,8 +42,8 @@ struct Lit { maps: u32, texture: bgpu.Texture, views: Vec<bgpu.TextureView>, gro
 /// `Solid` hides everything behind it, and `Hide` too, but its edges and its clear dots are mixed with what is already there.
 @derive(Copy, Eq) enum Mix { Solid, Hide, Through, Add, Over }
 @derive(Copy, Eq) enum Hidden { Nothing, Back, Front }
-struct Kind { vertex: str, fragment: str, mix: Mix, hidden: Hidden = .Nothing, holes: bool = false, fogless: bool = false }
-fn Kind.name(k: Kind) -> str { "${k.vertex} ${k.fragment} ${match k.mix { .Solid => "solid", .Hide => "hide", .Through => "through", .Add => "add", .Over => "over" }}${match k.hidden { .Nothing => "", .Back => " no back", .Front => " no front" }}${if k.holes { " holes" } else { "" }}${if k.fogless { " fogless" } else { "" }}" }
+struct Kind { vertex: str, fragment: str, mix: Mix, hidden: Hidden = .Nothing, holes: bool = false, fogless: bool = false, tags: u64 = 0 }
+fn Kind.name(k: Kind) -> str { "${k.vertex} ${k.fragment} ${match k.mix { .Solid => "solid", .Hide => "hide", .Through => "through", .Add => "add", .Over => "over" }}${match k.hidden { .Nothing => "", .Back => " no back", .Front => " no front" }}${if k.holes { " holes" } else { "" }}${if k.fogless { " fogless" } else { "" }}${if k.tags > 0 { " ${k.tags}" } else { "" }}" }
 
 pub struct Painter {
     format: bgpu_types.TextureFormat
@@ -68,6 +70,8 @@ pub struct Painter {
     looker_groups: Vec<bgpu.BindGroup>
     shapes: Map<str, Shape>
     pictures: Map<str, Dressed>
+    /// Materials with other pictures, by the file of the model, the place of the material in it, and the picture.
+    painted: Map<str, bgpu.BindGroup>
     models: Vec<Built>
     /// Fonts by the names of their files, and the letters that were needed so far.
     font_names: Vec<str>
@@ -109,7 +113,7 @@ fn Painter.pipeline(mut p: Painter, d: bgpu.Device, k: Kind) -> bgpu.RenderPipel
     } else {
         // What is already there counts for as much as the new color lets through. The result is always solid.
         let mixed: Option<bgpu_types.BlendState> = match k.mix { .Solid => .None, .Add => .Some(blend(.SrcAlpha, .One)), _ => .Some(blend(.SrcAlpha, .OneMinusSrcAlpha)) }
-        let switches: Vec<bnaga.PipelineConstant> = if k.fragment == "flat_thing" { [] } else { [bnaga.PipelineConstant { key: "HAS_HOLES", value: if k.holes { 1.0 } else { 0.0 } }, bnaga.PipelineConstant { key: "IS_SOLID", value: if k.mix is .Solid { 1.0 } else { 0.0 } }, bnaga.PipelineConstant { key: "HAS_FOG", value: if k.fogless { 0.0 } else { 1.0 } }] }
+        let switches: Vec<bnaga.PipelineConstant> = if k.fragment == "flat_thing" { [] } else { [bnaga.PipelineConstant { key: "HAS_HOLES", value: if k.holes { 1.0 } else { 0.0 } }, bnaga.PipelineConstant { key: "IS_SOLID", value: if k.mix is .Solid { 1.0 } else { 0.0 } }, bnaga.PipelineConstant { key: "HAS_FOG", value: if k.fogless { 0.0 } else { 1.0 } }, bnaga.PipelineConstant { key: "TAGS", value: k.tags.to_f64() }] }
         d.create_render_pipeline(
             label: name.clone(), layout: .Some(if has_bones { p.bones_layout } else { p.layout }),
             vertex: .{ module: p.module, entry_point: k.vertex.clone(), buffers: if has_bones { [.Some(.{ array_stride: CORNER_SIZE, attributes: corner }), .Some(.{ array_stride: THING_SIZE, step_mode: .Instance, attributes: thing }), .Some(.{ array_stride: BONES_SIZE, attributes: bones })] } else { [.Some(.{ array_stride: CORNER_SIZE, attributes: corner }), .Some(.{ array_stride: THING_SIZE, step_mode: .Instance, attributes: thing })] } },
@@ -165,7 +169,7 @@ pub fn Painter.new(d: bgpu.Device, format: bgpu_types.TextureFormat) -> Painter 
         no_glow: d.create_buffer_init(contents: bgpu.bytes_of([0.0f32, 0.0, 0.0, 0.0]), usage: bgpu_types.BufferUsages.UNIFORM)
         scene, lit: shadow_maps(d, scene_layout, scene, shadow_sampler, 0)
         lookers: [b for b in lookers], looker_groups: [d.create_bind_group(layout: looker_layout, entries: [.{ binding: 3, resource: b.as_entire_binding() }]) for b in lookers]
-        shapes: Map.new(), pictures: Map.new(), models: [], font_names: [], fonts: [], sheet: new_sheet(d)
+        shapes: Map.new(), pictures: Map.new(), painted: Map.new(), models: [], font_names: [], fonts: [], sheet: new_sheet(d)
         things: things_buffer(d, room), room
         poses, pose_group: pose_group(d, pose_layout, poses), pose_room: POSE_SIZE
         size: (1, 1), samples, flat_samples, depth
@@ -175,7 +179,7 @@ pub fn Painter.new(d: bgpu.Device, format: bgpu_types.TextureFormat) -> Painter 
     p.add_picture(d, systole.LETTER_PICTURE, letter_sheet())
     let sheet = d.create_view(p.sheet.texture)
     let letters = p.stuff(d, sheet, p.white, false, p.no_glow)
-    p.pictures.insert(systole.FONT_PICTURE.clone(), Dressed { once: letters, repeated: letters, clear: true })
+    p.pictures.insert(systole.FONT_PICTURE.clone(), Dressed { view: sheet, once: letters, repeated: letters, clear: true })
     p
 }
 
@@ -244,7 +248,7 @@ pub fn Painter.add_picture(mut p: Painter, d: bgpu.Device, name: str, move image
     let clear = false
     for i in 0..image.pixels.len() / 4 { if image.pixels[i * 4 + 3] < 255 { clear = true; break } }
     let view_ = texture_of(d, move image)
-    p.pictures.insert(name.clone(), Dressed { once: p.stuff(d, view_, p.white, false, p.no_glow), repeated: p.stuff(d, view_, p.white, true, p.no_glow), clear })
+    p.pictures.insert(name.clone(), Dressed { view: view_, once: p.stuff(d, view_, p.white, false, p.no_glow), repeated: p.stuff(d, view_, p.white, true, p.no_glow), clear })
 }
 
 /// Adds a model under the name of its file.
@@ -252,12 +256,14 @@ pub fn Painter.add_model(mut p: Painter, d: bgpu.Device, name: str, move m: Mode
     let pictures = [texture_of(d, i.clone()) for i in m.images]
     m.images = []
     let stuffs: Vec<bgpu.BindGroup> = []
+    let coats: Vec<Coat> = []
     for x in m.materials {
         let (picture, glow, repeats) = (p.white, p.white, true)
         if x.glow_picture is .Some(n) { glow = pictures[m.pictures[n].image]; repeats = m.pictures[n].repeats }
         if x.picture is .Some(n) { picture = pictures[m.pictures[n].image]; repeats = m.pictures[n].repeats }
         let more = d.create_buffer_init(contents: bgpu.bytes_of([x.glow[0], x.glow[1], x.glow[2], x.cut]), usage: bgpu_types.BufferUsages.UNIFORM)
         stuffs.push(p.stuff(d, picture, glow, repeats, more))
+        coats.push(Coat { glow: if x.glow_picture == x.picture && x.picture is .Some(_) { .None } else { .Some(glow) }, repeats, more })
     }
     let corners = bgpu_types.BufferUsages.VERTEX
     let pieces: Vec<Piece> = []
@@ -269,13 +275,14 @@ pub fn Painter.add_model(mut p: Painter, d: bgpu.Device, name: str, move m: Mode
         })
     }
     m.parts = []
-    p.models.push(Built { name: name.clone(), pieces, file: m })
+    p.models.push(Built { name: name.clone(), pieces, file: m, coats })
 }
 
 /// The pictures that a description uses and that aren't here yet.
 pub fn Painter.wanted(p: Painter, s: systole.Scenery) -> Vec<str> {
     let out: Vec<str> = []
     for g in s.groups { if !g.look.picture.starts_with(systole.FONT_PICTURE) && !p.pictures.contains(g.look.picture) && !out.contains(g.look.picture) { out.push(g.look.picture.clone()) } }
+    for m in s.shown { for x in m.paint { if !p.pictures.contains(x.picture) && !out.contains(x.picture) { out.push(x.picture.clone()) } } }
     out
 }
 
@@ -299,6 +306,7 @@ pub fn Painter.forget(mut p: Painter, d: bgpu.Device) needs { Gpu } {
     for k in made { if (try p.shapes.get_str(k)).ok() is .Some(old) { d.drop(old.corners) }; let _gone = p.shapes.remove(k) }
     for m in p.models { for x in m.pieces { d.drop(x.corners); d.drop(x.order); if x.bones is .Some(b) { d.drop(b) } } }
     p.models = []
+    p.painted = Map.new()
     p.font_names = []
     p.fonts = []
     p.sheet.empty()
@@ -354,7 +362,7 @@ pub fn Painter.paint(mut p: Painter, d: bgpu.Device, s: systole.Scenery, target:
         let m = s.shown[turn].clone()
         let .Some(built) = p.built(m.file) else { continue }
         if m.place.len() != 12 || m.color.len() != 4 { continue }
-        let x = Stands { shown: turn, built, thing: data.len(), many: 1, pose: poses.len(), lit: m.lit, glows: m.glows, fogless: m.fogless, shadows: if m.glows { .Off } else { m.shadows }, clear: m.color[3] < 1.0 || m.glows, mirrored: is_mirrored(m.place) }
+        let x = Stands { shown: turn, built, thing: data.len(), many: 1, pose: poses.len(), lit: m.lit, glows: m.glows, fogless: m.fogless, shadows: if m.glows { .Off } else { m.shadows }, clear: m.color[3] < 1.0 || m.glows, mirrored: is_mirrored(m.place), tags: if m.lit && !m.glows { m.tags } else { 0 } }
         for v in m.place { data.push_u32_le(v.to_f32().to_bits()) }
         for v in m.color { data.push_u32_le(v.to_bits()) }
         for v in [0.0f32, 0.0, 1.0, 1.0] { data.push_u32_le(v.to_bits()) }
@@ -364,7 +372,7 @@ pub fn Painter.paint(mut p: Painter, d: bgpu.Device, s: systole.Scenery, target:
             while poses.len() % 256 != 0 { poses.push_u32_le(0) }
         }
         let last = stands.len()
-        if last > 0 && p.models[built].file.joints.len() == 0 { if stands[last - 1].is_like(x) && s.shown[stands[last - 1].shown].hide == m.hide { stands[last - 1].many += 1; continue } }
+        if last > 0 && p.models[built].file.joints.len() == 0 { if stands[last - 1].is_like(x) && s.shown[stands[last - 1].shown].hide == m.hide && s.shown[stands[last - 1].shown].paint == m.paint { stands[last - 1].many += 1; continue } }
         stands.push(x)
     }
     if data.len() > p.room {
@@ -394,7 +402,7 @@ pub fn Painter.paint(mut p: Painter, d: bgpu.Device, s: systole.Scenery, target:
         let wants = own[14] > 0.5
         own[14] = 0.0
         if wants && maps.len() < MAX_SHADOWS {
-            let (rows, dot_size) = if own[3] < 0.5 { p.sun_map(s, own, data.view_of(), starts, stands) } else { spot_map(own) }
+            let (rows, dot_size) = if own[3].to_u32() % 4 == 0 { p.sun_map(s, own, data.view_of(), starts, stands) } else { spot_map(own) }
             maps.push(rows)
             own[14] = maps.len().to_f32()
             own[15] = dot_size
@@ -457,8 +465,8 @@ pub fn Painter.paint(mut p: Painter, d: bgpu.Device, s: systole.Scenery, target:
         if number == 0 { continue }
         let light = if !g.lit { "plain" } else if gets(g.shadows) { "lit" } else { "lit_open" }
         pass.set_pipeline(p.pipeline(d, match s.groups[i].layer {
-            .Clear => Kind { vertex: "in_world", fragment: if g.glows { "glowing" } else { light }, mix: if g.glows { .Add } else { .Through }, fogless: g.fogless }
-            _ => Kind { vertex: "in_world", fragment: light, mix: if picture.clear || shape.clear { .Hide } else { .Solid }, fogless: g.fogless }
+            .Clear => Kind { vertex: "in_world", fragment: if g.glows { "glowing" } else { light }, mix: if g.glows { .Add } else { .Through }, fogless: g.fogless, tags: if g.lit { g.tags } else { 0 } }
+            _ => Kind { vertex: "in_world", fragment: light, mix: if picture.clear || shape.clear { .Hide } else { .Solid }, fogless: g.fogless, tags: if g.lit { g.tags } else { 0 } }
         }))
         pass.set_bind_group(1, if g.repeats { picture.repeated } else { picture.once })
         pass.set_vertex_buffer(0, shape.corners)
@@ -490,10 +498,25 @@ pub fn Painter.paint(mut p: Painter, d: bgpu.Device, s: systole.Scenery, target:
 }
 
 /// A model in the picture, or `many` of the same: which one, where its row and its joints are in their buffers, and how it is drawn.
-@derive(Copy) struct Stands { shown: u64, built: u64, thing: u64, many: u64, pose: u64, lit: bool, glows: bool, fogless: bool, shadows: systole.Shadows, clear: bool, mirrored: bool }
-fn Stands.is_like(a: Stands, b: Stands) -> bool { a.built == b.built && a.lit == b.lit && a.glows == b.glows && a.fogless == b.fogless && a.shadows == b.shadows && a.clear == b.clear && a.mirrored == b.mirrored }
+@derive(Copy) struct Stands { shown: u64, built: u64, thing: u64, many: u64, pose: u64, lit: bool, glows: bool, fogless: bool, shadows: systole.Shadows, clear: bool, mirrored: bool, tags: u64 }
+fn Stands.is_like(a: Stands, b: Stands) -> bool { a.built == b.built && a.lit == b.lit && a.glows == b.glows && a.fogless == b.fogless && a.shadows == b.shadows && a.clear == b.clear && a.mirrored == b.mirrored && a.tags == b.tags }
 
 fn Painter.is_hidden(p: Painter, s: systole.Scenery, x: Stands, piece: Piece) -> bool { s.shown[x.shown].hide.len() > 0 && s.shown[x.shown].hide.contains(p.models[x.built].file.materials[piece.material].name) }
+
+/// The pictures of a part of a model, with those that it was painted with instead of its own.
+fn Painter.stuff_of(mut p: Painter, d: bgpu.Device, s: systole.Scenery, x: Stands, piece: Piece) -> bgpu.BindGroup needs { Gpu } {
+    for c in s.shown[x.shown].paint {
+        if c.material != p.models[x.built].file.materials[piece.material].name { continue }
+        let key = "${p.models[x.built].name}|${piece.material}|${c.picture}"
+        if (try p.painted.get_str(key)).ok() is .Some(known) { return known }
+        let .Some(picture) = (try p.pictures.get_str(c.picture)).ok() else { break }
+        let coat = p.models[x.built].coats[piece.material]
+        let made = p.stuff(d, picture.view, coat.glow ?? picture.view, coat.repeats, coat.more)
+        p.painted.insert(key, made)
+        return made
+    }
+    piece.stuff
+}
 
 fn throws(s: systole.Shadows) -> bool { s is .Full | .Cast }
 fn gets(s: systole.Shadows) -> bool { s is .Full | .Receive }
@@ -515,9 +538,9 @@ fn Painter.draw_models(mut p: Painter, mut pass: bgpu.RenderPass, d: bgpu.Device
         if (piece.clear || x.clear) != clear || p.is_hidden(s, x, piece) { continue }
         pass.set_pipeline(p.pipeline(d, Kind {
             vertex: if piece.bones is .Some(_) { "with_bones" } else { "in_world" }, fragment: if x.glows { "glowing" } else if !piece.lit || !x.lit { "plain" } else if gets(x.shadows) { "lit" } else { "lit_open" }
-            mix: if x.glows { .Add } else if clear { .Through } else { .Solid }, holes: piece.holes, fogless: x.fogless, hidden: if piece.two_sided { .Nothing } else if x.mirrored { .Front } else { .Back }
+            mix: if x.glows { .Add } else if clear { .Through } else { .Solid }, holes: piece.holes, fogless: x.fogless, hidden: if piece.two_sided { .Nothing } else if x.mirrored { .Front } else { .Back }, tags: x.tags
         }))
-        pass.set_bind_group(1, piece.stuff)
+        pass.set_bind_group(1, p.stuff_of(d, s, x, piece))
         p.draw_piece(mut pass, piece, x)
     } } }
 }

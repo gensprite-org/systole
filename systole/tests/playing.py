@@ -101,6 +101,18 @@ try:
     check("a recording of playing is short", len(json.load(open(file))["commands"]) < 45, len(json.load(open(file))["commands"]))
     check("going back", run("restore", "begin")[0] == 0 and run("get", "match.run.presses")[1] == 0)
 
+    # What a game wants of its window is said once. F11 is a key like others.
+    beat(); run("play"); keep_going(0.1)
+    beat(pressed=["f11"], released=["f11"]); wishes = []
+    for _ in range(20):
+        time.sleep(0.01); wishes.append(beat()["data"]["wish"])
+    check("full screen is asked for once", [w for w in wishes if w] == ["full-screen"], wishes)
+    run("input", "quit"); wishes = [beat()["data"]["wish"]]
+    for _ in range(20):
+        time.sleep(0.01); wishes.append(beat()["data"]["wish"])
+    check("closing is asked for once", [w for w in wishes if w] == ["close"], wishes)
+    run("pause"); run("restore", "begin")
+
     # Trouble while playing pauses the game on the last good moment.
     beat(); run("play")
     keep_going(0.2)

@@ -89,6 +89,15 @@ test "a spot's shadow map sees its cone and nothing else" {
     assert seen_by(rows, systole.vec3(0.0, 3.0, 0.0)).z < middle.z
 }
 
+test "a named bone can be turned on top of the clip" {
+    let m = read_bytes("a.glb", swing())?
+    let s = shown("Swing", 0.5, "", 1.0)
+    s.turns = [systole.BoneTurn { bone: "wing", rot: systole.vec3(0.0, 0.0, 20.0) }]
+    assert std.f64.abs(angle(m, s) - 65.0) < 0.01
+    s.turns = [systole.BoneTurn { bone: "foot", rot: systole.vec3(0.0, 0.0, 20.0) }]
+    assert std.f64.abs(angle(m, s) - 45.0) < 0.01
+}
+
 test "a named bone can be hidden" {
     let m = read_bytes("a.glb", swing())?
     assert m.info("a.glb").parts == ["wing"]

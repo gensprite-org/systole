@@ -153,6 +153,8 @@ override HAS_FOG: bool = true;
 // Leaving out dots and mixing colors both keep the GPU from skipping what is hidden, so only things that need it do it.
 override HAS_HOLES: bool = false;
 override IS_SOLID: bool = false;
+// A bit for each tag that a light asks for and this thing has.
+override TAGS: u32 = 0u;
 
 // How much of the fog is between the camera and a place.
 fn fog_at(world: vec3<f32>) -> f32 {
@@ -232,9 +234,16 @@ fn lit_by(p: Point, gets_shadows: bool) -> vec4<f32> {
         let shine = scene.lights[i * 4u + 1u];
         let cone = scene.lights[i * 4u + 2u];
         let more = scene.lights[i * 4u + 3u];
+        // The kind, the tag it shines on and the tag it leaves out are one number.
+        let asks = u32(from_.w);
+        let only_on = (asks >> 2u) & 15u;
+        let not_on = asks >> 6u;
+        if (only_on > 0u && ((TAGS >> (only_on - 1u)) & 1u) == 0u) { continue; }
+        if (not_on > 0u && ((TAGS >> (not_on - 1u)) & 1u) == 1u) { continue; }
+        let kind = asks & 3u;
         var strength = 0.0;
         var away = 1.0;
-        if (from_.w < 0.5) {
+        if (kind == 0u) {
             strength = max(dot(n, from_.xyz), 0.0) * 0.75;
         } else {
             let to_light = from_.xyz - p.world;
@@ -248,7 +257,7 @@ fn lit_by(p: Point, gets_shadows: bool) -> vec4<f32> {
                 reach = end * end * pow(away, -more.x);
             }
             strength = max(dot(n, way), 0.0) * reach;
-            if (from_.w > 1.5) {
+            if (kind == 2u) {
                 let inside = dot(-way, cone.xyz);
                 if (inside <= cone.w) { continue; }
                 strength *= 1.0 - pow(max((1.0 - inside) / (1.0 - cone.w), 0.0001), 1.0 / more.y);

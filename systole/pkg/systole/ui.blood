@@ -102,9 +102,9 @@ pub struct UiState {
 pub struct Scrolled { id: str, by: f64 }
 
 /// Reads values for the interface. The world is turned into JSON at most once for each entity.
-struct Reader { seen: Map<str, std.json.Value> }
+struct Reader { seen: Map<str, std.json.Value>, kinds: Shapes }
 
-fn World.reader<G>(w: World<G>) -> Reader { Reader { seen: Map.new() } }
+fn World.reader<G: Part>(w: World<G>) -> Reader { Reader { seen: Map.new(), kinds: shapes<G>(false) } }
 
 fn Reader.find<G: std.Json>(mut r: Reader, w: World<G>, path: str) -> std.json.Value {
     let parts = path.split(".")
@@ -115,6 +115,19 @@ fn Reader.find<G: std.Json>(mut r: Reader, w: World<G>, path: str) -> std.json.V
     let whole: std.json.Value = r.seen.get_str(parts[0]) ?? .Null
     if whole is .Null { return .Null }
     if walk_value(whole, parts, 1) is .Here { value } { value.clone() } else { .Null }
+}
+
+/// Whether a condition holds. It doesn't if it makes no sense.
+fn Reader.holds<G: std.Json>(mut r: Reader, w: World<G>, text: str) -> bool {
+    let .Some(c) = (try parse_condition(text, r.kinds)).ok() else { return false }
+    match c {
+        .Exists { id } => w.index_of(id) is .Some(_)
+        .Missing { id } => w.index_of(id) is .None
+        .Compare { path, op, value } => {
+            let v = r.find(w, path)
+            verdict_of(op, value, if v is .Null { .Absent { why: "", hint: "" } } else { .Here { value: v } }).met
+        }
+    }
 }
 
 /// What `item` and `index` stand for inside of an `each`.
@@ -196,11 +209,9 @@ fn Laid.name(l: Laid) -> str { if l.ui.id != "" { l.ui.id.clone() } else { l.pat
 
 fn World.lay<G: std.Json + Part>(w: World<G>, mut r: Reader, u: Ui, key: str, c: Inside, state: UiState, mut out: Vec<Laid>) {
     if u.show != "" {
-        let met = false
         let text = r.fill(w, c, u.show)
         if c.deep && text.starts_with("item") { text = c.path(text) }
-        if (try condition<G>(text)).ok() is .Some(q) { if (try w.judge(q)).ok() is .Some(v) { met = v.met } }
-        if !met { return }
+        if !r.holds(w, text) { return }
     }
     let style = style_of(u.kind, r.fill(w, c, u.class), Moment { active: state.grab == key || state.open == key, focus: state.focus == key, real: w.fonts.len() > 0 })
     if style.hidden { return }

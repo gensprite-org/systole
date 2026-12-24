@@ -30,7 +30,9 @@ long = n / rate; times = [i / 20 for i in range(int(long * 20) - 1)]
 hum = [t for t in times if strength(left, t, 440) > 0.1]; beep = [t for t in times if strength(left, t, 2000) > 0.02]
 check("the recording is about as long as the window was open", 2 < long < 8, long)
 check("the hum goes on for longer than its file lasts", len(hum) * 0.05 > 1.7 and max(hum) - min(hum) < len(hum) * 0.05 + 0.1, hum)
-check("each side has its own tone", all(strength(left, t, 660) < 0.03 and strength(right, t, 660) > 0.1 for t in hum[2:-2]))
+# The program that made hum.ogg lets the tone on the right waver, so only the whole of it counts.
+sides = [(strength(left, t, 660), strength(right, t, 440), strength(right, t, 660)) for t in hum[2:-2]]
+check("each side has its own tone", all(a < 0.03 and b < 0.03 for a, b, _ in sides) and sum(c for _, _, c in sides) / len(sides) > 0.15, sides)
 check("the beep is short, and twice as high as its file", 2 <= len(beep) <= 5, beep)
 check("nothing is heard before and after", max(hum) < long - 0.3 and max(map(abs, left[-rate // 10:])) < 20)
 print(f"hearing: {checks} checks, {wrong} wrong"); sys.exit(1 if wrong else 0)
