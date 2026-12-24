@@ -1,0 +1,149 @@
+/// Fly, aim with the mouse and shoot meteors. A flat game: everything has a `transform_2d`.
+namespace meteors
+
+/// What the player flies, by this many meters per second. It shoots again when `wait` is 0, and nothing hurts it while it is `safe`.
+@derive(Copy, std.Json, systole.Part) @std.Json(deny_unknown_fields)
+pub struct Ship { speed: f64, wait: u64 = 0, safe: u64 = 0 }
+
+/// Hurts the ship. When it is shot, it breaks into this many `pieces`.
+@derive(Copy, std.Json, systole.Part) @std.Json(deny_unknown_fields)
+pub struct Meteor { pieces: u64 = 0 }
+
+/// Is gone after this many ticks, or when it hits something.
+@derive(Copy, std.Json, systole.Part) @std.Json(deny_unknown_fields)
+pub struct Shot { left: u64 = 90 }
+
+/// How the game is going. One entity has it. The next meteor comes in `next` ticks.
+@derive(Copy, std.Json, systole.Part) @std.Json(deny_unknown_fields)
+pub struct Round { lives: u64, points: u64 = 0, next: u64 = 30 }
+
+/// The components this game adds. In a scene they are next to the built-in ones.
+@derive(std.Json, systole.Part) @std.Json(deny_unknown_fields)
+pub struct Parts {
+    @std.Json(omit_empty) ship: Option<Ship> = .None
+    @std.Json(omit_empty) meteor: Option<Meteor> = .None
+    @std.Json(omit_empty) shot: Option<Shot> = .None
+    @std.Json(omit_empty) round: Option<Round> = .None
+}
+
+/// The picture's size, as in `project.json`. The mouse is measured in these pixels.
+const WIDTH: u64 = 1280
+const HEIGHT: u64 = 720
+/// How far to the sides and up the ship can fly, and how far away meteors come from.
+const WIDE: f64 = 10.0
+const HIGH: f64 = 5.4
+const FAR: f64 = 13.0
+const DEGREES: f64 = 57.29577951308232
+
+pub fn tick(mut w: systole.World<Parts>, input: systole.Input, mut cmd: systole.Commands) {
+    if input.did("again") { cmd.load_scene("scenes/main.json"); return }
+    let match_ = w.only("round")
+    let .Some(r) = w.entities[match_].game.round else { return }
+    if r.lives == 0 { return }
+    fly(mut w, input, mut cmd)
+    send_meteors(mut w, mut cmd, mut r)
+    hits(mut w, mut cmd, mut r)
+    w.entities[match_].game.round = .Some(r)
+}
+
+/// The place in the world that the mouse points at, whatever the camera shows.
+fn aim(w: systole.World<Parts>, input: systole.Input) -> systole.Vec3 {
+    match try w.sight(WIDTH, HEIGHT) { .Ok(s) => s.ray(input.pointer.x, input.pointer.y).from_, .Err(_) => systole.vec3(0.0, 0.0, 0.0) }
+}
+
+/// Adds a copy of a prefab that is already moving, and answers where it is in `w.entities`. `cmd.spawn` only takes a place;
+/// `w.spawn` answers the new ID, so that everything else can be set at once.
+fn launch(mut w: systole.World<Parts>, mut cmd: systole.Commands, prefab: str, at: systole.Vec3, vel: systole.Vec3) -> Option<u64> {
+    match try w.spawn(prefab, .Some(at)) {
+        .Ok(id) => {
+            let i = w.index_of(id)
+            if i is .Some(new) { w.entities[new].set_vel(vel) }
+            i
+        }
+        .Err(why) => { cmd.log(why.message); .None }
+    }
+}
+
+/// The same for a meteor, which looks a little different every time and turns.
+fn launch_meteor(mut w: systole.World<Parts>, mut cmd: systole.Commands, prefab: str, at: systole.Vec3, vel: systole.Vec3) {
+    let (look, spin) = (w.random.below(3), w.random.between(-90.0, 90.0))
+    if launch(mut w, mut cmd, prefab, at, vel) is .Some(i) {
+        systole.change(mut w.entities[i].sprite) { s => s.frame = look }
+        systole.change(mut w.entities[i].body) { b => b.spin.z = spin }
+    }
+}
+
+fn toward(angle: f64, long: f64) -> systole.Vec3 { systole.vec3(std.f64.cos(angle) * long, std.f64.sin(angle) * long, 0.0) }
+
+fn fly(mut w: systole.World<Parts>, input: systole.Input, mut cmd: systole.Commands) {
+    let i = w.only("ship")
+    let .Some(ship) = w.entities[i].game.ship else { return }
+    let way = systole.vec3(0.0, 0.0, 0.0)
+    if input.is_held("right") { way.x += 1.0 }
+    if input.is_held("left") { way.x -= 1.0 }
+    if input.is_held("up") { way.y += 1.0 }
+    if input.is_held("down") { way.y -= 1.0 }
+    w.entities[i].set_vel(way.unit().times(ship.speed))
+    let pos = w.entities[i].pos()
+    pos = systole.vec3(std.f64.clamp(pos.x, 0.0 - WIDE, WIDE), std.f64.clamp(pos.y, 0.0 - HIGH, HIGH), 0.0)
+    w.entities[i].set_pos(pos)
+
+    // The picture of the ship points up, and an angle of 0 points right.
+    let goal = aim(w, input)
+    let angle = std.f64.atan2(goal.y - pos.y, goal.x - pos.x)
+    w.entities[i].set_rot(systole.vec3(0.0, 0.0, angle * DEGREES - 90.0))
+    if ship.safe > 0 { ship.safe -= 1 }
+    // It blinks while nothing can hurt it.
+    w.entities[i].visible = ship.safe / 6 % 2 == 0
+    if ship.wait > 0 { ship.wait -= 1 }
+    else if (input.pointer.down && !input.on_ui) || input.is_held("shoot") {
+        ship.wait = 12
+        let _shot = launch(mut w, mut cmd, "shot", pos.add(toward(angle, 0.6)), toward(angle, 14.0))
+    }
+    w.entities[i].game.ship = .Some(ship)
+}
+
+/// Meteors come from all around, toward somewhere near the middle, and more often the more points there are.
+fn send_meteors(mut w: systole.World<Parts>, mut cmd: systole.Commands, mut r: Round) {
+    if r.next > 0 { r.next -= 1; return }
+    r.next = 100 - std.num.min(r.points, 70)
+    let from_ = toward(w.random.between(0.0, 6.283185307179586), FAR)
+    let to = systole.vec3(w.random.between(-4.0, 4.0), w.random.between(-3.0, 3.0), 0.0)
+    launch_meteor(mut w, mut cmd, "meteor", from_, to.sub(from_).unit().times(w.random.between(1.5, 3.5)))
+}
+
+fn hits(mut w: systole.World<Parts>, mut cmd: systole.Commands, mut r: Round) {
+    // Each thing counts once, also if it touches two others in the same tick.
+    let gone: Vec<str> = []
+    for hit in systole.physics_2d(mut w) {
+        let (Option.Some(a), Option.Some(b)) = (w.index_of(hit.id), w.index_of(hit.other)) else { continue }
+        let .Some(m) = w.entities[b].game.meteor else { continue }
+        if gone.contains(hit.id) || gone.contains(hit.other) { continue }
+        if w.entities[a].game.shot is .Some(_) {
+            gone.push(hit.id.clone())
+            gone.push(hit.other.clone())
+            r.points += 1
+            let (at, vel) = (w.entities[b].pos(), w.entities[b].vel())
+            let turn = w.random.between(0.0, 6.283185307179586)
+            for n in 0..m.pieces {
+                let out = turn + 6.283185307179586 * n.to_f64() / m.pieces.to_f64()
+                launch_meteor(mut w, mut cmd, "pebble", at.add(toward(out, 0.5)), vel.add(toward(out, 2.0)))
+            }
+        }
+        if w.entities[a].game.ship is .Some(ship) && ship.safe == 0 {
+            gone.push(hit.other.clone())
+            r.lives -= 1
+            systole.change(mut w.entities[a].game.ship) { s => s.safe = 120 }
+            if r.lives == 0 { w.entities[a].visible = false; break }
+        }
+    }
+    for i in 0..w.entities.len() {
+        if w.entities[i].game.shot is .Some(s) {
+            if s.left == 0 { gone.push(w.entities[i].id.clone()) } else { w.entities[i].game.shot = .Some(Shot { left: s.left - 1 }) }
+        }
+        if w.entities[i].game.meteor is .Some(_) && w.entities[i].pos().length() > FAR + 2.0 { gone.push(w.entities[i].id.clone()) }
+    }
+    for id in gone { cmd.delete(id) }
+}
+
+pub fn main() -> u8 needs { std.sys.Stdio } { systole.run<Parts>(tick) }

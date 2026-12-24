@@ -4,13 +4,13 @@ A small 2D and 3D game engine in [Blood](https://blood-lang.org), built for codi
 
 > **Experimental, and only for Macs with Apple silicon.** Systole has only been tested on one Mac, with an M2 Pro. Linux, Windows and browsers don't work yet. Blood itself is pre-alpha, and scenes, commands and game code may change from one version of Systole to the next.
 
-[DESIGN.md](DESIGN.md) explains how it works, what is built and what comes next.
+[API.md](API.md) lists the functions that games need. [DESIGN.md](DESIGN.md) explains how it all works, what is built and what comes next.
 
 | Folder | What is in it |
 |---|---|
 | `systole/pkg` | The engine: `systole` (scenes, ticks, interfaces), `box` and `bbox3d` (physics), `view` (pictures), `type` (fonts), `sound`, `cli` (the command) |
 | `systole/bgpu` | A fixed copy of [bgpu](https://github.com/Joseluk/bgpu), which draws |
-| `systole/demos` | The coin game, a small level editor, a courtyard with every effect on to start from, and Intel's Sponza |
+| `systole/demos` | The coin game, a flat game with meteors to shoot, a small level editor, a courtyard with every effect on to start from, and Intel's Sponza |
 | `systole/tests` | Tests that use the real command, and `frames.py`, which measures how fast a game is drawn |
 
 ## Getting started
@@ -132,7 +132,7 @@ systole shot moved.png
 systole stop
 ```
 
-`systole schema` lists every component and field. Sections 4 to 6 of the [design](DESIGN.md) explain scenes, components and game code, and `systole/demos/coins` is a slightly larger game with physics.
+`systole schema` lists every component and field. The [API](API.md) lists the functions, and sections 4 to 6 of the [design](DESIGN.md) explain scenes, components and game code. Two slightly larger games to copy from are `systole/demos/coins`, in 3D with physics, and `systole/demos/meteors`, which is flat and uses the mouse.
 
 ## Licenses
 

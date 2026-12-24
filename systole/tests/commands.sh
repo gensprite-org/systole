@@ -6,13 +6,13 @@ cd "$(dirname "$0")/.." || exit 1
 S="$PWD/bin/systole"; HOME_DIR="$PWD"
 if [ -z "$1" ]; then
   mkdir -p bin && blood build systole_cli.main -o bin/systole || exit 1
-  pids=""; for part in coins pictures models trouble files reload parts menu words sounds editor busy; do "$0" $part & pids="$pids $!"; done
+  pids=""; for part in coins meteors pictures models trouble files reload parts menu words sounds editor busy; do "$0" $part & pids="$pids $!"; done
   wrong=0; for p in $pids; do wait $p || wrong=1; done
   exit $wrong
 fi
 # Each part keeps its sessions in a folder of its own.
 T=$(mktemp -d); export TMPDIR="$T"; unset XDG_RUNTIME_DIR; bad=0; n=0
-trap 'for s in coins trouble models looks menu mouse words sounds; do "$S" stop --session $s >/dev/null 2>&1; done; rm -rf "$T"' EXIT
+trap 'for s in coins meteors trouble models looks menu mouse words sounds; do "$S" stop --session $s >/dev/null 2>&1; done; rm -rf "$T"' EXIT
 # want EXIT TEXT ARGUMENTS...: the command must exit with EXIT and its reply must contain TEXT.
 want() {
   code=$1; text=$2; shift 2; n=$((n+1)); out=$("$S" "$@" 2>&1); got=$?
@@ -208,6 +208,32 @@ want 0 '"met":true' shot demos/coins/checks/start.png --compare
 want 0 '' input right --ticks 120
 want 0 '"tick":113' step 113
 want 0 '"met":true' shot demos/coins/checks/three-coins.png --compare
+want 0 '' stop
+}
+
+meteors() {
+# The flat game: aim with the mouse, hit a meteor, which breaks into three, and lose without doing anything.
+want 0 '"warnings":[]' start demos/meteors
+want 0 '"tick":150' step 150
+want 0 '' point 940,519 --press
+want 0 '"met":true' until 'match.round.points == 1' --max 60
+want 0 '"count":4' list --has meteor
+want 0 '' point 940,519 --release
+want 0 '"tick":' step 10
+want 1 'there is no entity `meteor-1`' expect 'exists meteor-1'
+want 0 '"points":2' get match.round
+want 0 '"met":true' shot demos/meteors/checks/first-meteor.png --compare
+want 0 '"same":true' replay demos/meteors/checks/first-meteor.json
+want 0 '"met":true' until 'match.round.lives == 0' --max 5000
+want 0 '"id":"again"' frame
+want 0 '' act again
+want 0 '' step
+want 0 '"met":true' expect 'match.round.lives == 3'
+want 0 '"messages":[]' log
+want 0 '' stop
+# The example of its help works in the coin game.
+want 0 '"warnings":[]' start demos/coins
+want 0 '"transform.pos":{"x":4.0' list --tag coin --where 'transform.pos.x > 3' --fields transform.pos,spin
 want 0 '' stop
 }
 
@@ -562,6 +588,6 @@ want 2 'did you mean `beep.wav`' step
 want 0 '' stop
 }
 
-case "$1" in coins|pictures|models|trouble|files|reload|parts|menu|words|sounds|editor) "$1";; busy) exec tests/busy.sh;; *) echo "parts: coins, pictures, models, trouble, files, reload, parts, menu, words, sounds, editor, busy"; exit 2;; esac
+case "$1" in coins|meteors|pictures|models|trouble|files|reload|parts|menu|words|sounds|editor) "$1";; busy) exec tests/busy.sh;; *) echo "parts: coins, meteors, pictures, models, trouble, files, reload, parts, menu, words, sounds, editor, busy"; exit 2;; esac
 echo "$1: $n commands, $bad wrong"
 [ $bad = 0 ]

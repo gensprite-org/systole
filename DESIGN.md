@@ -438,6 +438,8 @@ Tile maps and particles. Better light and effects have their own plan in section
 
 ## 6. Game code
 
+This section explains the ideas. [API.md](API.md) lists the functions with their arguments.
+
 Your components and one function:
 
 ```blood
@@ -500,7 +502,7 @@ If a tick fails, for example because it spawns a prefab that doesn't exist or a 
 
 `hit.is_between(a, b)` accepts IDs or tags, and `hit.other` is the entity that matched `b`.
 
-Spawning and deleting wait until step 3 so that the list doesn't change while your loop is going through it.
+`cmd.spawn` and `cmd.delete` wait until step 3 so that the list doesn't change while your loop is going through it. `w.spawn` adds something at once, at the end of the list, and answers its ID. It is for things that need more than a place, such as the speed of a shot.
 
 ### Drawing
 
@@ -527,7 +529,7 @@ pub fn main() -> u8 needs { std.sys.Stdio } { systole.run_drawn<Parts>(tick, dra
   "actions": { "left": ["left", "a"], "right": ["right", "d"], "jump": ["space"] } }
 ```
 
-`input` offers `is_held` and `was_pressed` for actions, `pointer` for the mouse, `typed` for letters, and `did(id)` and `act(id)` for controls. A click on the interface doesn't also count as a click in the world. Each `systole input` counts as a new press. People press keys and agents send actions, and the game can't tell the difference.
+`input` offers `is_held` and `was_pressed` for actions, `pointer` for the mouse, `typed` for letters, and `did(id)` and `act(id)` for controls. `w.sight(width, height)` turns a pixel into a place in the world, see [API.md](API.md#from-the-mouse-to-the-world). A click on the interface doesn't also count as a click in the world. Each `systole input` counts as a new press. People press keys and agents send actions, and the game can't tell the difference.
 
 ## 7. Same input, same result
 
@@ -590,7 +592,7 @@ Use `--session NAME` when more than one game is running. `systole help COMMAND` 
 |---|---|
 | `systole get PATH` | One entity, component or value: `player`, `player.transform.pos.x`, `match.score` |
 | `systole list [filters]` | Entities matching all filters: `--has mesh`, `--tag coin`, `--near player 5`, `--where "health.hp < 5"`. Each comes with its position, tags and component names; `--fields health.hp,tags` picks others. |
-| `systole frame` | What would be drawn, as text: each object, its color, distance and box on the screen, nearest first, and every element of the interface |
+| `systole frame` | What would be drawn, as text: each object, its color, distance and box on the screen, nearest first, and every element of the interface. What the game's `draw` function adds is only in `systole shot`. |
 | `systole shot FILE` | Saves a PNG. `--compare` compares with that file instead, and exits with 1 if more than one pixel in a thousand differs. |
 | `systole log` | Messages from the game since the last call |
 | `systole schema` | Every component and field, including the game's own |
@@ -850,11 +852,12 @@ With Blood 0.0.22 on an M2 Pro:
 - The player of the coin game falls, lands, walks and reaches a score of 3 at tick 113, using commands only. Replaying it, and going back to a snapshot and playing on, both give the same fingerprint. The recording is `systole/demos/coins/checks/three-coins.json`.
 - 88 tests of the libraries cover fonts, also damaged ones, sound files, mixing, sounds in the world, glTF files, clips, shadow maps, surfaces, what can be seen from where, scenes, transforms in 2D and 3D, data that exists once and is kept, messages about the old form, checking, saving, random numbers, the camera math, physics, pictures, Tailwind classes, layout, controls, undo and editing scenes.
 - 38 physics scenes have to go exactly as recorded, to the last bit after every one of 600 to 900 ticks: 24 flat ones and 14 in 3D. They fall, tip, slide over tiles, roll, bounce, stand as a tower and a pyramid, pass triggers, hit thin walls with up to 3,000 meters per second, touch 70 to 80 others at once, and pile up in heaps of 150 mixed things. The flat ones gave the same numbers in the C code of Box2D before it was taken out.
-- `systole/tests/commands.sh` runs 482 commands through the real program, in parts that run at the same time: playing, comparing pictures with saved ones, misspellings, broken scenes, code that doesn't compile, crashes, endless loops, changing code while the game runs, an interface, models with their clips and shadows, each effect alone and all together, and the level editor.
+- `systole/tests/commands.sh` runs 503 commands through the real program, in parts that run at the same time: playing in 3D and flat, comparing pictures with saved ones, misspellings, broken scenes, code that doesn't compile, crashes, endless loops, changing code while the game runs, an interface, models with their clips and shadows, each effect alone and all together, and the level editor.
 - In the level editor, a coin is moved once with the mouse and once with commands. Both save the same file, with one line changed. Undoing everything gives the first file again, letter for letter. Scenes with mistakes and files outside the game's folder are refused.
 - `systole/tests/busy.sh`, which `commands.sh` also runs, sends 40 commands at once, reloads twice at the same moment while more commands arrive, kills a caller in the middle of a request, starts one session twice at the same moment, and kills a session.
 - Two commands may build the same game at the same moment. The new program replaces the old one in a single step, so a game that starts just then always finds one.
 - `systole/tests/playing.py` makes 21 checks of playing in real time.
+- `systole/tests/api.py` compares every signature in `API.md` with the engine's code.
 - `systole/tests/hearing.py` opens a window for three seconds and listens to a recording of what it plays: a loop, a different tone on each side, and a short beep. Reading Ogg Vorbis was compared with ffmpeg on 12 pieces of music, and no number was off by more than 2 of 32,768. `hum.ogg` was made with `oggenc`: ffmpeg's own Vorbis encoder lets tones falter, and its fast decoder can differ from the format's description, which `-cpuflags 0` avoids.
 - The font of the tests is our own: `systole/tests/make-font.py` makes it.
 
@@ -946,7 +949,7 @@ Typical time for one tick with 1,000 bodies, in milliseconds. At 60 ticks per se
 
 Not tested: anything on Linux, Windows or the web, and other Macs than this one.
 
-To run the tests, with `blood` on the PATH and from the `systole/` folder: `tests/commands.sh`, then `blood test pkg/box pkg/bbox3d pkg/systole pkg/view pkg/type pkg/sound`, `python3 tests/playing.py` and `python3 tests/hearing.py`. Together they take about a minute and a half, building included.
+To run the tests, with `blood` on the PATH and from the `systole/` folder: `tests/commands.sh`, then `blood test pkg/box pkg/bbox3d pkg/systole pkg/view pkg/type pkg/sound`, `python3 tests/playing.py`, `python3 tests/hearing.py` and `python3 tests/api.py`. Together they take about a minute and a half, building included.
 
 ## 15. Open questions
 
