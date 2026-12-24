@@ -1,9 +1,9 @@
-/// The way to the speakers. So far there is only one for macOS, through its AudioToolbox framework.
+/// The way to the speakers: on macOS through its AudioToolbox framework, and on Linux as [[Alsa]] does. Other systems are silent so far.
 namespace systole_sound
 
 pub shareable extern service Speakers {
-    @target(os: "macos") priv fn dlopen(name: std.ffi.CStr, flags: i32) -> u64 = "dlopen"
-    @target(os: "macos") priv fn dlsym(library: i64, name: std.ffi.CStr) -> u64 = "dlsym"
+    @target(os: "linux", os: "macos") priv fn dlopen(name: std.ffi.CStr, flags: i32) -> u64 = "dlopen"
+    @target(os: "linux", os: "macos") priv fn dlsym(library: i64, name: std.ffi.CStr) -> u64 = "dlsym"
     priv fn malloc(size: u64) -> u64 = "malloc"
     priv fn put_f32(to: u64, @ptr xs: [f32], bytes: u64) -> u64 = "memcpy"
     priv fn put_u32(to: u64, @ptr xs: [u32], bytes: u64) -> u64 = "memcpy"
@@ -14,6 +14,12 @@ pub shareable extern service Speakers {
     @indirect priv fn enqueue(fp: u64, queue: u64, buffer: u64, count: u32, packets: u64) -> i32
     @indirect priv fn start(fp: u64, queue: u64, time: u64) -> i32
     @indirect priv fn dispose(fp: u64, queue: u64, now: u8) -> i32
+    // Those of ALSA.
+    @indirect priv fn open_device(fp: u64, @ptr mut device: [u64], name: std.ffi.CStr, stream: i32, mode: i32) -> i32
+    @indirect priv fn set_device(fp: u64, device: u64, format: i32, access: i32, channels: u32, rate: u32, resample: i32, latency: u32) -> i32
+    @indirect priv fn ask_device(fp: u64, device: u64) -> i64
+    @indirect priv fn write_device(fp: u64, device: u64, @ptr frames: [f32], count: u64) -> i64
+    @indirect priv fn recover_device(fp: u64, device: u64, error: i32, silent: i32) -> i32
 }
 
 /// Frames in one buffer, and how many buffers wait for their turn. All of them together last 60 milliseconds.
@@ -21,10 +27,12 @@ const PART: u64 = 480
 const BUFFERS: u64 = 6
 
 /// An open way to the speakers. `count` is an address where the system counts the buffers that it has played.
-pub struct Speaker { queue: u64, put: u64, stop: u64, buffers: Vec<u64>, data: Vec<u64>, count: u64, sent: u32 }
+/// On Linux there is only `alsa`.
+pub struct Speaker { queue: u64 = 0, put: u64 = 0, stop: u64 = 0, buffers: Vec<u64> = [], data: Vec<u64> = [], count: u64 = 0, sent: u32 = 0, alsa: Alsa = Alsa {} }
 
 /// Finds the speakers. There is no answer if there are none, or if this system isn't supported.
 pub fn Speaker.open() -> Option<Speaker> needs { Speakers } {
+    if Alsa.open() is .Some(alsa) { return .Some(Speaker { alsa }) }
     if !(std.os.target() is std.os.Os.MacOs) { return .None }
     if Speakers.dlopen(c"/System/Library/Frameworks/AudioToolbox.framework/AudioToolbox", 2) == 0 { return .None }
     let (make, buffer, put, begin, stop) = (Speakers.dlsym(-2, c"AudioQueueNewOutput"), Speakers.dlsym(-2, c"AudioQueueAllocateBuffer"), Speakers.dlsym(-2, c"AudioQueueEnqueueBuffer"), Speakers.dlsym(-2, c"AudioQueueStart"), Speakers.dlsym(-2, c"AudioQueueDispose"))
@@ -66,11 +74,15 @@ fn Speaker.send(mut s: Speaker, part: Vec<f32>) needs { Speakers } {
 pub fn Speaker.played(s: Speaker) -> u32 needs { Speakers } { let n: [u32; 1] = [0]; let _ = Speakers.get_u32(mut n, s.count, 4); n[0] }
 
 /// How many frames are needed now, so that it doesn't run dry.
-pub fn Speaker.room(s: Speaker) -> u64 needs { Speakers } { (BUFFERS - std.num.min(s.sent.wrapping_sub(s.played()).to_u64(), BUFFERS)) * PART }
+pub fn Speaker.room(s: Speaker) -> u64 needs { Speakers } {
+    if s.alsa.device != 0 { return s.alsa.room() }
+    (BUFFERS - std.num.min(s.sent.wrapping_sub(s.played()).to_u64(), BUFFERS)) * PART
+}
 
 /// Sends what [[Mixer.next]] made. It has to be for as many frames as [[Speaker.room]] said.
 pub fn Speaker.say(mut s: Speaker, frames: Vec<f32>) needs { Speakers } {
+    if s.alsa.device != 0 { s.alsa.say(frames); return }
     for i in 0..frames.len() / (PART * 2) { s.send([frames[i * PART * 2 + k] for k in 0..PART * 2]) }
 }
 
-pub fn Speaker.close(s: Speaker) needs { Speakers } { let _ = Speakers.dispose(s.stop, s.queue, 1) }
+pub fn Speaker.close(s: Speaker) needs { Speakers } { if s.alsa.device != 0 { s.alsa.end() } else { let _ = Speakers.dispose(s.stop, s.queue, 1) } }

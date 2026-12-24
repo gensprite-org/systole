@@ -1,0 +1,43 @@
+/// The way to the speakers on Linux: ALSA, which PipeWire and PulseAudio answer too. The library is loaded at run time, so that
+/// programs link and run without it.
+namespace systole_sound
+
+/// An open device and the functions for it, or zeros.
+@derive(Copy) struct Alsa { device: u64 = 0, available: u64 = 0, write: u64 = 0, recover: u64 = 0, close: u64 = 0 }
+
+/// How long what waits to be played lasts, in microseconds, as on macOS.
+const WAITING: u64 = PART * BUFFERS * 1000000 / RATE
+
+fn Alsa.open() -> Option<Alsa> needs { Speakers } {
+    if std.os.target() is std.os.Os.Linux {
+        let library = Speakers.dlopen(c"libasound.so.2", 2)
+        if library == 0 { return .None }
+        let find = library.to_i64()
+        let (open, set) = (Speakers.dlsym(find, c"snd_pcm_open"), Speakers.dlsym(find, c"snd_pcm_set_params"))
+        let a = Alsa { available: Speakers.dlsym(find, c"snd_pcm_avail_update"), write: Speakers.dlsym(find, c"snd_pcm_writei"), recover: Speakers.dlsym(find, c"snd_pcm_recover"), close: Speakers.dlsym(find, c"snd_pcm_close") }
+        if open == 0 || set == 0 || a.available == 0 || a.write == 0 || a.recover == 0 || a.close == 0 { return .None }
+        let device: [u64; 1] = [0]
+        // To play, and without waiting if another program has the device for itself.
+        if Speakers.open_device(open, mut device, c"default", 0, 1) < 0 { return .None }
+        a.device = device[0]
+        // `SND_PCM_FORMAT_FLOAT_LE`, `SND_PCM_ACCESS_RW_INTERLEAVED`, and it may change the rate. It starts to play when it is full.
+        if Speakers.set_device(set, a.device, 14, 3, 2, RATE.to_u32(), 1, WAITING.to_u32()) < 0 { a.end(); return .None }
+        return .Some(a)
+    }
+    .None
+}
+
+/// How many frames fit in now.
+fn Alsa.room(a: Alsa) -> u64 needs { Speakers } {
+    let n = Speakers.ask_device(a.available, a.device)
+    // After it has run dry, or the computer has slept, it has to be made ready again.
+    if n < 0 && Speakers.recover_device(a.recover, a.device, n.to_i32(), 1) >= 0 { n = Speakers.ask_device(a.available, a.device) }
+    std.num.max(n, 0).to_u64()
+}
+
+fn Alsa.say(a: Alsa, frames: Vec<f32>) needs { Speakers } {
+    let n = Speakers.write_device(a.write, a.device, frames, frames.len() / 2)
+    if n < 0 && Speakers.recover_device(a.recover, a.device, n.to_i32(), 1) >= 0 { let _ = Speakers.write_device(a.write, a.device, frames, frames.len() / 2) }
+}
+
+fn Alsa.end(a: Alsa) needs { Speakers } { let _ = Speakers.ask_device(a.close, a.device) }

@@ -732,11 +732,11 @@ Light doesn't really bounce yet: `inside` is one number for the whole scene.
 | System | Route | State today |
 |---|---|---|
 | macOS | bgpu, Metal | Built and tested |
-| Linux | bgpu, Vulkan | Not tried by us |
+| Linux | bgpu, Vulkan | Works on the one PC where we tried it, built from source |
 | Windows | bgpu, Direct3D 12 or Vulkan | Not tried by us; Blood on Windows is experimental |
 | Browser | WebGPU | bgpu doesn't support it, so we write a small drawing layer for the browser |
 
-bgpu handles windows, keyboard and mouse. It has no text drawing, gamepads or sound. Letters are drawn from TrueType files by our own `pkg/type`, once in each size that is needed. Sound files are read and mixed by our own `pkg/sound`, and go to the speakers through the sound queues of macOS. Other systems are silent so far.
+bgpu handles windows, keyboard and mouse. It has no text drawing, gamepads or sound. Letters are drawn from TrueType files by our own `pkg/type`, once in each size that is needed. Sound files are read and mixed by our own `pkg/sound`, and go to the speakers through the sound queues of macOS, or on Linux through ALSA, which PipeWire and PulseAudio answer too. Other systems are silent so far.
 
 The interface is drawn after the world, in a step of its own, because its colors are mixed differently.
 
@@ -976,11 +976,11 @@ Typical time for one tick with 1,000 bodies, in milliseconds. At 60 ticks per se
 | A heap, 10 by 10 | 4.6 | 4.1 | 9.2 | 59 |
 | A deep heap, 6 by 6 | 4.1 | 3.8 | 8.5 | 52 |
 
-Not tested: anything on Linux, Windows or the web, and other Macs than this one.
+Not tested: anything on Windows or the web, and other Macs than this one. On Linux the tests ran on one PC. There, 20 checks of `models` find slightly more different pixels than are allowed, because their pictures were made on a Mac.
 
 To run the tests, with `blood` on the PATH and from the `systole/` folder: `tests/commands.sh`, then `blood test pkg/box pkg/bbox3d pkg/systole pkg/view pkg/type pkg/sound`, `python3 tests/playing.py`, `python3 tests/hearing.py`, `python3 tests/api.py` and `tests/installing.sh`. Together they take about two minutes, building included.
 
-**Making a release.** Set `VERSION` in `systole/pkg/cli/new.blood`, commit, and run `tools/release.sh`. It builds `systole` from that commit, packs it with all licenses into `dist/`, and prints the command that publishes it on GitHub, but doesn't run it. The tag has to be `v` and the version, because `systole new` writes it into the `package.blood` of new games. A new version of Blood has to be set in `workspace.blood`, `new.blood` and `install.sh`; the script refuses if they differ.
+**Making a release.** Set `VERSION` in `systole/pkg/cli/new.blood`, commit, and run `tools/release.sh` on a Mac with Apple silicon. It builds `systole` from that commit, packs it with all licenses into `dist/`, and prints the command that publishes it on GitHub, but doesn't run it. The tag has to be `v` and the version, because `systole new` writes it into the `package.blood` of new games. A new version of Blood has to be set in `workspace.blood`, `new.blood` and `install.sh`; the script refuses if they differ.
 
 ## 15. Open questions
 
