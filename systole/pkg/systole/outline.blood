@@ -28,25 +28,28 @@ pub struct OutlineField { name: str, required: bool, outline: Outline }
 pub fn Outline.open(o: Outline) -> Outline { if o is .Element { element_outline() } else { o.clone() } }
 
 /// A type that can be part of a scene.
-@deriver(systole.derive_part, uses: [systole.outline_add, systole.outline_object, systole.choice_add, systole.wire_name])
+@deriver(systole.derive_part, uses: [systole.outline_add, systole.outline_object, systole.choice_add, systole.wire_name, std.dbg, std.dbg_site])
 pub trait Part {
     fn outline() -> Outline from {};
     /// Whether the field called `name` is there, for a struct.
     fn has(x: Self, name: str) -> bool;
     /// Whether this is anything at all, which only an `Option` may not be.
     fn is_there(x: Self) -> bool;
+    /// Prints what the engine has to say before it stops a game, and answers it. Blood doesn't let the code of another
+    /// repository print, so this is made for the struct with all components of a game: the one in which all are optional.
+    fn say(words: str) -> str;
 }
 
-impl Part for bool { fn outline() -> Outline { .Bool } fn has(x: bool, name: str) -> bool { false } fn is_there(x: bool) -> bool { true } }
-impl Part for f64 { fn outline() -> Outline { .Number } fn has(x: f64, name: str) -> bool { false } fn is_there(x: f64) -> bool { true } }
-impl Part for i64 { fn outline() -> Outline { .Integer { signed: true } } fn has(x: i64, name: str) -> bool { false } fn is_there(x: i64) -> bool { true } }
-impl Part for u64 { fn outline() -> Outline { .Integer { signed: false } } fn has(x: u64, name: str) -> bool { false } fn is_there(x: u64) -> bool { true } }
-impl Part for i32 { fn outline() -> Outline { .Integer { signed: true } } fn has(x: i32, name: str) -> bool { false } fn is_there(x: i32) -> bool { true } }
-impl Part for u32 { fn outline() -> Outline { .Integer { signed: false } } fn has(x: u32, name: str) -> bool { false } fn is_there(x: u32) -> bool { true } }
-impl Part for str { fn outline() -> Outline { .Text } fn has(x: str, name: str) -> bool { false } fn is_there(x: str) -> bool { true } }
-impl Part for std.json.Value { fn outline() -> Outline { .Any } fn has(x: std.json.Value, name: str) -> bool { false } fn is_there(x: std.json.Value) -> bool { true } }
-impl<T: Part> Part for Option<T> { fn outline() -> Outline { .Maybe { inner: [T.outline()] } } fn has(x: Option<T>, name: str) -> bool { if x is .Some(v) { v.has(name) } else { false } } fn is_there(x: Option<T>) -> bool { x is .Some(_) } }
-impl<T: Part> Part for Vec<T> { fn outline() -> Outline { .List { item: [T.outline()] } } fn has(x: Vec<T>, name: str) -> bool { false } fn is_there(x: Vec<T>) -> bool { true } }
+impl Part for bool { fn outline() -> Outline { .Bool } fn has(x: bool, name: str) -> bool { false } fn is_there(x: bool) -> bool { true } fn say(words: str) -> str { words.clone() } }
+impl Part for f64 { fn outline() -> Outline { .Number } fn has(x: f64, name: str) -> bool { false } fn is_there(x: f64) -> bool { true } fn say(words: str) -> str { words.clone() } }
+impl Part for i64 { fn outline() -> Outline { .Integer { signed: true } } fn has(x: i64, name: str) -> bool { false } fn is_there(x: i64) -> bool { true } fn say(words: str) -> str { words.clone() } }
+impl Part for u64 { fn outline() -> Outline { .Integer { signed: false } } fn has(x: u64, name: str) -> bool { false } fn is_there(x: u64) -> bool { true } fn say(words: str) -> str { words.clone() } }
+impl Part for i32 { fn outline() -> Outline { .Integer { signed: true } } fn has(x: i32, name: str) -> bool { false } fn is_there(x: i32) -> bool { true } fn say(words: str) -> str { words.clone() } }
+impl Part for u32 { fn outline() -> Outline { .Integer { signed: false } } fn has(x: u32, name: str) -> bool { false } fn is_there(x: u32) -> bool { true } fn say(words: str) -> str { words.clone() } }
+impl Part for str { fn outline() -> Outline { .Text } fn has(x: str, name: str) -> bool { false } fn is_there(x: str) -> bool { true } fn say(words: str) -> str { words.clone() } }
+impl Part for std.json.Value { fn outline() -> Outline { .Any } fn has(x: std.json.Value, name: str) -> bool { false } fn is_there(x: std.json.Value) -> bool { true } fn say(words: str) -> str { words.clone() } }
+impl<T: Part> Part for Option<T> { fn outline() -> Outline { .Maybe { inner: [T.outline()] } } fn has(x: Option<T>, name: str) -> bool { if x is .Some(v) { v.has(name) } else { false } } fn is_there(x: Option<T>) -> bool { x is .Some(_) } fn say(words: str) -> str { words.clone() } }
+impl<T: Part> Part for Vec<T> { fn outline() -> Outline { .List { item: [T.outline()] } } fn has(x: Vec<T>, name: str) -> bool { false } fn is_there(x: Vec<T>) -> bool { true } fn say(words: str) -> str { words.clone() } }
 
 pub fn outline_object(name: str) -> Outline { .Object { name: name.clone(), fields: [] } }
 
@@ -117,10 +120,23 @@ pub fn derive_part(s: std.meta.Schema) -> std.meta.DerivePlan {
             }
         }
         let yes = std.meta.bool_lit(mut b, true)
+        let words = std.meta.param(mut b, 0)
+        let is_game = false
+        if info.shape is .Struct { fields, .. } {
+            is_game = true
+            for f in fields {
+                let optional = if std.meta.ty_node(s, f.ty) is .Named { def, .. } { std.meta.def_info(s, def).name.ends_with("Option") } else { false }
+                if !optional { is_game = false }
+            }
+        }
+        let print = std.meta.declared_use(s, "std.dbg")?
+        let site = std.meta.declared_use(s, "std.dbg_site")?
+        let say: std.meta.Expr = if is_game { quote { $(print)($words.clone(), $(site)()) } } else { quote { $words.clone() } }
         std.meta.emit(b, [
             std.meta.ImplFn { name: "outline", overflow: .Default, body }
             std.meta.ImplFn { name: "has", overflow: .Default, body: has }
             std.meta.ImplFn { name: "is_there", overflow: .Default, body: yes }
+            std.meta.ImplFn { name: "say", overflow: .Default, body: say }
         ])
     } catch { std.meta.Refused { field, reason } => .Refuse { field, reason } }
 }

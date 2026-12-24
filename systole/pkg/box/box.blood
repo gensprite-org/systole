@@ -67,8 +67,11 @@ fn find(old: Vec<Touch>, a: u32, b: u32, points: u32) -> Option<Touch> {
     if low < old.len() && old[low].a == a && old[low].b == b && old[low].count > 0 && old[low].count <= points { .Some(old[low]) } else { .None }
 }
 
+/// There are more things than physics in 3D can take.
+pub struct TooMany {}
+
 /// Moves `things` on by one tick and answers what touches. `old` is the last answer, sorted by `a` and then `b`. All numbers
 /// have to be finite.
-pub fn step(mut things: Vec<Thing>, old: Vec<Touch>, flat: bool, dt: f32, gravity: f32) -> Vec<Touch> {
-    if flat { flat_step(mut things, old, dt, gravity) } else { solid_step(mut things, old, dt, gravity) }
+pub fn step(mut things: Vec<Thing>, old: Vec<Touch>, flat: bool, dt: f32, gravity: f32) -> Vec<Touch> fails { TooMany } {
+    if flat { flat_step(mut things, old, dt, gravity) } else { solid_step(mut things, old, dt, gravity)? }
 }

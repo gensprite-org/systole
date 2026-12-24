@@ -130,15 +130,8 @@ fn look_at_trigger(before: Vec<Thing>, after: Vec<Thing>, trigger: u64, solid: u
 }
 
 /// The same as `flat_step`, for 3D.
-fn solid_step(mut things: Vec<Thing>, old: Vec<Touch>, dt: f32, gravity: f32) -> Vec<Touch> {
-    match try solid_steps(mut things, old, dt, gravity) {
-        .Ok(found) => found
-        .Err(_) => {
-            dbg("systole stopped the tick: there are too many things for physics in 3D; use fewer colliders")
-            assert false
-            old.clone()
-        }
-    }
+fn solid_step(mut things: Vec<Thing>, old: Vec<Touch>, dt: f32, gravity: f32) -> Vec<Touch> fails { TooMany } {
+    match try solid_steps(mut things, old, dt, gravity) { .Ok(found) => found, .Err(_) => fail TooMany {} }
 }
 
 fn solid_steps(mut things: Vec<Thing>, old: Vec<Touch>, dt: f32, gravity: f32) -> Vec<Touch> fails { bbox3d.WorldError } {

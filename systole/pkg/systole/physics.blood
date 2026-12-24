@@ -41,13 +41,13 @@ pub fn Entity.set_vel<G>(mut e: Entity<G>, vel: Vec3) {
 /// Moves everything in 3D that has a `body` by one tick, and answers what touched. Things without a body stay where they
 /// are, but touches between a trigger and something solid are reported even if neither has one. Things with a `transform_2d`
 /// are left alone: [[physics_2d]] moves those.
-pub fn physics<G>(mut w: World<G>) -> Vec<Hit> { w.simulate(false) }
+pub fn physics<G: Part>(mut w: World<G>) -> Vec<Hit> { w.simulate(false) }
 
 /// The same for flat games, for things with a `transform_2d`: boxes and balls are rectangles and circles, and things touch
 /// whatever their layers are.
-pub fn physics_2d<G>(mut w: World<G>) -> Vec<Hit> { w.simulate(true) }
+pub fn physics_2d<G: Part>(mut w: World<G>) -> Vec<Hit> { w.simulate(true) }
 
-fn World.simulate<G>(mut w: World<G>, flat: bool) -> Vec<Hit> {
+fn World.simulate<G: Part>(mut w: World<G>, flat: bool) -> Vec<Hit> {
     let things: Vec<systole_box.Thing> = []
     // Which entity each thing is, and the other way around.
     let who: Vec<u64> = []
@@ -70,7 +70,14 @@ fn World.simulate<G>(mut w: World<G>, flat: bool) -> Vec<Hit> {
     }
     let before = things.clone()
     let old = w.old_touches(who)
-    let touches = systole_box.step(mut things, old, flat, TICK.to_f32(), GRAVITY.to_f32())
+    let touches: Vec<systole_box.Touch> = []
+    match try systole_box.step(mut things, old, flat, TICK.to_f32(), GRAVITY.to_f32()) {
+        .Ok(found) => { touches = found.clone() }
+        .Err(_) => {
+            let _said = G.say("${STOPPED}there are too many things for physics in 3D; use fewer colliders")
+            assert false
+        }
+    }
     for k in 0..things.len() {
         if things[k].flags & systole_box.BODY != 0 { w.entities[who[k]].take(before[k], things[k], flat) }
     }
