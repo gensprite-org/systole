@@ -238,6 +238,9 @@ pub fn Project.tidy(p: Project, name: str) needs { std.sys.Fs } {
     for e in entries { if e.name.starts_with("game-$name.") { let _gone = try std.sys.Fs.remove(std.path.join(work, e.name)) } }
 }
 
+/// How the names of programs end.
+const PROGRAM: str = if std.os.target() is std.os.Os.Windows { ".exe" } else { "" }
+
 /// Builds the game's code. `name` keeps programs of different sessions apart. Answers the program's path.
 pub fn Project.build(p: Project, name: str) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Env } fails { systole.Refusal } {
     let work = std.path.join(p.dir, ".systole")
@@ -251,9 +254,9 @@ pub fn Project.build(p: Project, name: str) -> str needs { std.sys.Fs, std.sys.P
 }
 
 fn Project.build_now(p: Project, work: str, name: str) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Env } fails { systole.Refusal } {
-    let program = std.path.join(work, "game-$name")
+    let program = std.path.join(work, "game-$name$PROGRAM")
     // The compiler takes the old program away while it writes, and another command may be starting it. So it writes beside it.
-    let fresh = std.path.join(work, "new-$name")
+    let fresh = std.path.join(work, "new-$name$PROGRAM")
     let _kept = try std.sys.write_text(std.path.join(work, ".gitignore"), "*\n")
     let compiler = std.sys.Env.var("SYSTOLE_BLOOD") ?? "blood"
     // Without `--opt 1` physics is about ten times slower.

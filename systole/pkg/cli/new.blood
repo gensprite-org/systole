@@ -62,9 +62,8 @@ fn engine() -> str needs { std.sys.Fs, std.sys.Process } fails { systole.Refusal
 
 /// A folder's name as a title: `my-game` becomes `My game`.
 fn title_of(dir: str) -> str {
-    let last = dir.rsplit_once("/") ?? std.text.Pair { before: "", after: dir.clone() }
     let title = ""
-    for c in std.bytes.of_str(last.after) { title.push_byte(if c == '-' || c == '_' { ' ' } else if title.len() == 0 { std.text.ascii_upper(c) } else { c }) }
+    for c in std.bytes.of_str(std.path.file_name(dir) ?? dir) { title.push_byte(if c == '-' || c == '_' { ' ' } else if title.len() == 0 { std.text.ascii_upper(c) } else { c }) }
     if title.trim() == "" { "Game" } else { title }
 }
 

@@ -1,0 +1,145 @@
+/// How commands reach a session: through a socket that is a file, which only its user can open. Windows has these sockets too,
+/// but Blood's library doesn't know them there, so for Windows they are here.
+namespace systole_cli
+
+pub extern service WindowsSockets {
+    @target(os: "windows") priv fn wsa_start(version: u16, @ptr mut about: [u8]) -> i32 = "WSAStartup"
+    @target(os: "windows") priv fn make(family: i32, kind: i32, protocol: i32, info: u64, group: u32, flags: u32) -> u64 = "WSASocketW"
+    @target(os: "windows") priv fn bind(socket: u64, @ptr address: [u8], bytes: i32) -> i32 = "bind"
+    @target(os: "windows") priv fn listen(socket: u64, backlog: i32) -> i32 = "listen"
+    @target(os: "windows") priv fn accept(socket: u64, address: u64, bytes: u64) -> u64 = "accept"
+    @target(os: "windows") priv fn connect(socket: u64, @ptr address: [u8], bytes: i32) -> i32 = "connect"
+    @target(os: "windows") priv fn send(socket: u64, @ptr bytes: [u8], count: i32, flags: i32) -> i32 = "send"
+    @target(os: "windows") priv fn recv(socket: u64, @ptr mut bytes: [u8], count: i32, flags: i32) -> i32 = "recv"
+    @target(os: "windows") priv fn close(socket: u64) -> i32 = "closesocket"
+}
+
+/// What it takes to reach a session, or to be one.
+pub bundle Wire = { std.sys.Unix, std.sys.Net, WindowsSockets }
+
+/// One end of a connection, or what waits for them.
+pub enum Link { Fd(std.os.Fd), Windows(u64) }
+
+const NO_SOCKET: u64 = 0xFFFF_FFFF_FFFF_FFFF
+
+/// A `sockaddr_un`: the family 1, and the path in up to 107 bytes. Nothing if the path is longer.
+fn socket_address(path: str) -> Option<Vec<u8>> {
+    let bytes = std.bytes.of_str(path)
+    if bytes.len() > 107 { return .None }
+    let out: Vec<u8> = Vec.filled(110, 0u8)
+    out[0] = 1
+    for i in 0..bytes.len() { out[i + 2] = bytes[i] }
+    .Some(out)
+}
+
+test "a socket's address has its family, its path, and no more than fits" {
+    let .Some(a) = socket_address("C:\\x.sock") else { assert false; return }
+    assert a.len() == 110 && a[0] == 1 && a[1] == 0 && a[2] == 'C' && a[10] == 'k' && a[11] == 0
+    let long = ""
+    for _ in 0..108 { long.push("x") }
+    assert socket_address(long) is .None
+}
+
+/// A new socket of Windows, or [[NO_SOCKET]].
+fn windows_socket() -> u64 needs { WindowsSockets } {
+    if std.os.target() is std.os.Os.Windows {
+        let about: [u8; 408] = [0; 408]
+        if WindowsSockets.wsa_start(0x0202, mut about) != 0 { return NO_SOCKET }
+        // `AF_UNIX`, `SOCK_STREAM`, `WSA_FLAG_OVERLAPPED`, and programs that are started don't get it.
+        return WindowsSockets.make(1, 1, 0, 0, 0, 0x81)
+    }
+    NO_SOCKET
+}
+
+fn no_socket(why: str) -> systole.Refusal { refuse("no_session", "", "can't open the session's socket: $why", "") }
+
+/// Waits for commands at `path`, where nothing may be yet.
+fn Link.listen(path: str) -> Link needs { Wire } fails { systole.Refusal } {
+    if std.os.target() is std.os.Os.Windows {
+        let .Some(address) = socket_address(path) else { fail no_socket("the path `$path` is too long") }
+        let s = windows_socket()
+        if s == NO_SOCKET { fail no_socket("this Windows has no such sockets, which came with Windows 10") }
+        if WindowsSockets.bind(s, address, 110) != 0 || WindowsSockets.listen(s, 128) != 0 { let _ = WindowsSockets.close(s); fail no_socket("Windows doesn't allow it at `$path`") }
+        return .Windows(s)
+    }
+    // 384 is read and write for the owner alone.
+    match try std.sys.Unix.listen_with_mode(path, 128, 384) { .Ok(fd) => .Fd(move fd), .Err(e) => fail no_socket(io_words(e)) }
+}
+
+/// The next command that comes in.
+fn Link.accept(l: Link) -> Option<Link> needs { Wire } {
+    match l {
+        .Fd(fd) => match try std.sys.Unix.accept(fd) { .Ok(next) => .Some(.Fd(move next)), .Err(_) => .None }
+        .Windows(s) => {
+            if std.os.target() is std.os.Os.Windows {
+                let next = WindowsSockets.accept(s, 0, 0)
+                if next != NO_SOCKET { return .Some(.Windows(next)) }
+            }
+            .None
+        }
+    }
+}
+
+fn Link.connect(path: str) -> Option<Link> needs { Wire } {
+    if std.os.target() is std.os.Os.Windows {
+        let .Some(address) = socket_address(path) else { return .None }
+        let s = windows_socket()
+        if s == NO_SOCKET { return .None }
+        if WindowsSockets.connect(s, address, 110) != 0 { let _ = WindowsSockets.close(s); return .None }
+        return .Some(.Windows(s))
+    }
+    match try std.sys.Unix.connect(path) { .Ok(fd) => .Some(.Fd(move fd)), .Err(_) => .None }
+}
+
+/// Whether the other side belongs to the same user. Windows can't tell, but there no other user can open the folder.
+fn Link.is_mine(l: Link) -> bool needs { Wire } {
+    match l {
+        .Fd(fd) => {
+            let mine = try my_uid()
+            let theirs = try std.sys.Unix.peer(fd)
+            if mine is .Ok(a) { if theirs is .Ok(b) { return a == b.uid() } }
+            false
+        }
+        .Windows(_) => true
+    }
+}
+
+/// Reads what has come, and waits if there is nothing yet. 0 is the end.
+fn Link.receive(l: Link, mut into: std.bytes.Bytes) -> u64 needs { Wire } {
+    match l {
+        .Fd(fd) => std.sys.Net.recv(fd, mut into) ?? 0
+        .Windows(s) => {
+            if std.os.target() is std.os.Os.Windows {
+                let part: Vec<u8> = Vec.filled(65536, 0u8)
+                let n = WindowsSockets.recv(s, mut part, 65536, 0)
+                if n > 0 { into.push_bytes(part[0..n.to_u64()]); return n.to_u64() }
+            }
+            0
+        }
+    }
+}
+
+fn Link.send(l: Link, bytes: [u8]) -> bool needs { Wire } {
+    match l {
+        .Fd(fd) => (try std.sys.Net.send(fd, bytes)).is_ok()
+        .Windows(s) => {
+            if std.os.target() is std.os.Os.Windows {
+                let at: u64 = 0
+                while at < bytes.len {
+                    let n = WindowsSockets.send(s, bytes[at..bytes.len], std.num.min(bytes.len - at, 1 << 20).to_i32(), 0)
+                    if n <= 0 { return false }
+                    at += n.to_u64()
+                }
+                return true
+            }
+            false
+        }
+    }
+}
+
+pub fn Link.close(move l: Link) needs { Wire } {
+    match move l {
+        .Fd(fd) => std.sys.Net.close_quiet(move fd)
+        .Windows(s) => { if std.os.target() is std.os.Os.Windows { let _ = WindowsSockets.close(s) } }
+    }
+}
