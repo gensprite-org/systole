@@ -1,0 +1,69 @@
+# Builds a release on every system and collects it in a draft, which only people who can change this repository see. Nobody
+# gets it before the draft is published by hand. Start it under Actions, on the branch main.
+name: release
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: release
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-15, ubuntu-24.04, windows-2025]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    defaults:
+      run:
+        shell: bash
+    steps:
+      # Without this, Git on Windows changes how lines end.
+      - run: git config --global core.autocrlf false
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Install Blood
+        if: runner.os != 'Windows'
+        run: |
+          version=$(sed -n 's/^BLOOD=//p' install.sh)
+          curl -fsSLo "$RUNNER_TEMP/blood.sh" "https://github.com/anomalyco/blood/raw/v$version/tools/install/install.sh"
+          sh "$RUNNER_TEMP/blood.sh" --version "$version"
+          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+      - name: Install Blood on Windows
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $version = (Select-String -Path install.sh -Pattern '^BLOOD=(.*)$').Matches[0].Groups[1].Value
+          Invoke-WebRequest "https://github.com/anomalyco/blood/raw/v$version/tools/install/install.ps1" -OutFile "$env:RUNNER_TEMP\blood.ps1"
+          pwsh -File "$env:RUNNER_TEMP\blood.ps1" -Version $version
+          "$env:LOCALAPPDATA\Programs\Blood\bin" | Out-File $env:GITHUB_PATH -Append
+      - name: Build it
+        run: tools/release.sh
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.os }}
+          path: dist/
+          if-no-files-found: error
+  draft:
+    needs: build
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          path: parts
+      - name: Collect a draft
+        run: |
+          version=$(sed -n 's/^const VERSION: str = "\(.*\)"$/\1/p' systole/pkg/cli/new.blood)
+          if [ -n "$(gh api "repos/$GH_REPO/git/matching-refs/tags/v$version" --jq '.[].ref' | grep -x "refs/tags/v$version")" ]; then echo "v$version is released already"; exit 1; fi
+          cat parts/*/SHA256SUMS.txt > SHA256SUMS.txt; cat SHA256SUMS.txt
+          gh release create "v$version" --draft --target "$GITHUB_SHA" --title "Systole $version" --generate-notes parts/*/systole-* SHA256SUMS.txt
