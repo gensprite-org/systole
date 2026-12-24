@@ -565,6 +565,8 @@ This holds for the same build on the same kind of computer. Different processors
 
 ## 8. Agent commands
 
+`systole new DIR` makes a small game to begin with, and `systole --version` prints which systole this is.
+
 `systole start` launches a game in the background and gives it a session name. Later commands talk to it through a local socket that only the same user can open. Nothing listens on the network. The session holds a file lock for as long as it lives, so a session that was killed is noticed and its name can be used again.
 
 Every command prints one line of JSON:
@@ -880,8 +882,9 @@ With Blood 0.0.22 on an M2 Pro:
 - In the level editor, a coin is moved once with the mouse and once with commands. Both save the same file, with one line changed. Undoing everything gives the first file again, letter for letter. Scenes with mistakes and files outside the game's folder are refused.
 - `systole/tests/busy.sh`, which `commands.sh` also runs, sends 40 commands at once, reloads twice at the same moment while more commands arrive, kills a caller in the middle of a request, starts one session twice at the same moment, and kills a session.
 - Two commands may build the same game at the same moment. The new program replaces the old one in a single step, so a game that starts just then always finds one.
-- `systole/tests/playing.py` makes 21 checks of playing in real time.
-- `systole/tests/api.py` compares every signature in `API.md` with the engine's code.
+- `systole/tests/playing.py` makes 23 checks of playing in real time.
+- `systole/tests/api.py` compares every signature in `API.md`, and the game in `README.md`, with the engine's code.
+- `systole/tests/installing.sh` makes a release of a copy of this repository, installs it into an empty home folder and plays a new game with it, in 31 checks. Damaged downloads, installing twice, and an update while a game is running are among them.
 - `systole/tests/hearing.py` opens a window for three seconds and listens to a recording of what it plays: a loop, a different tone on each side, and a short beep. Reading Ogg Vorbis was compared with ffmpeg on 12 pieces of music, and no number was off by more than 2 of 32,768. `hum.ogg` was made with `oggenc`: ffmpeg's own Vorbis encoder lets tones falter, and its fast decoder can differ from the format's description, which `-cpuflags 0` avoids.
 - The font of the tests is our own: `systole/tests/make-font.py` makes it.
 
@@ -975,7 +978,9 @@ Typical time for one tick with 1,000 bodies, in milliseconds. At 60 ticks per se
 
 Not tested: anything on Linux, Windows or the web, and other Macs than this one.
 
-To run the tests, with `blood` on the PATH and from the `systole/` folder: `tests/commands.sh`, then `blood test pkg/box pkg/bbox3d pkg/systole pkg/view pkg/type pkg/sound`, `python3 tests/playing.py`, `python3 tests/hearing.py` and `python3 tests/api.py`. Together they take about a minute and a half, building included.
+To run the tests, with `blood` on the PATH and from the `systole/` folder: `tests/commands.sh`, then `blood test pkg/box pkg/bbox3d pkg/systole pkg/view pkg/type pkg/sound`, `python3 tests/playing.py`, `python3 tests/hearing.py`, `python3 tests/api.py` and `tests/installing.sh`. Together they take about two minutes, building included.
+
+**Making a release.** Set `VERSION` in `systole/pkg/cli/new.blood`, commit, and run `tools/release.sh`. It builds `systole` from that commit, packs it with all licenses into `dist/`, and prints the command that publishes it on GitHub, but doesn't run it. The tag has to be `v` and the version, because `systole new` writes it into the `package.blood` of new games. A new version of Blood has to be set in `workspace.blood`, `new.blood` and `install.sh`; the script refuses if they differ.
 
 ## 15. Open questions
 
