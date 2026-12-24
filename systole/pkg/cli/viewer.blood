@@ -7,10 +7,26 @@ fn key_name(key: bgpu_window.Key) -> str {
         .Escape => "escape", .Enter => "enter", .Space => "space", .Tab => "tab", .Backspace => "backspace"
         .Left => "left", .Right => "right", .Up => "up", .Down => "down", .Shift => "shift", .Control => "control", .Alt => "alt"
         .Char(c) => { let out = ""; out.push_byte(std.text.ascii_lower(c)); out }
-        // The numbers that macOS gives these keys.
-        .Other(43) => ",", .Other(47) | .Other(65) => ".", .Other(44) => "/", .Other(27) | .Other(78) => "-", .Other(24) => "=", .Other(103) => "f11"
-        _ => ""
+        .Other(code) => if std.os.target() is std.os.Os.Linux { linux_key(code) } else { macos_key(code) }
     }
+}
+
+/// By the numbers that macOS gives the places of keys.
+fn macos_key(code: u32) -> str {
+    match code { 43 => ",", 47 | 65 => ".", 44 => "/", 27 | 78 => "-", 24 => "=", 103 => "f11", _ => "" }
+}
+
+/// By the numbers that X11 and Wayland give what keys write, which for signs are those of ASCII.
+fn linux_key(code: u32) -> str {
+    // The second minus is that of the keypad.
+    match code { 0x2C => ",", 0x2E => ".", 0x2F => "/", 0x2D | 0xFFAD => "-", 0x3D => "=", 0xFFC8 => "f11", _ => "" }
+}
+
+test "signs and F11 have the same names on macOS and Linux" {
+    let names = [",", ".", "/", "-", "=", "f11"]
+    assert [macos_key(c) for c in [43u32, 47, 44, 27, 24, 103]] == names
+    assert [linux_key(c) for c in [0x2Cu32, 0x2E, 0x2F, 0x2D, 0x3D, 0xFFC8]] == names
+    assert linux_key(43) == "" && macos_key(0x2E) == ""
 }
 
 /// What a key types, on a keyboard with the American layout.

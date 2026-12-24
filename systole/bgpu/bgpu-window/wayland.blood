@@ -48,6 +48,8 @@ pub extern service Memory {
     has_pointer: bool = false
     has_keys: bool = false
     has_new_size: bool = false
+    /// Added for Systole: whether the compositor said last that the window fills the screen.
+    is_full_screen: bool = false
 }
 
 /// The log starts with where its events are, how many there are, and how many there is room for. An event has the object
@@ -89,11 +91,33 @@ pub fn dispatch_event(log: u64, target: u64, opcode: u32, message: u64, args: u6
                 let _ = Memory.read(mut words, args, 16)
                 let _ = Memory.copy_text(to + EVENT_TEXT * 8, words[1], 63)
             }
+            // Added for Systole. `iia`: a size and the states of a window, which are only good for now too.
+            if letters[0] == 0x616969 {
+                let list: [u64; 1] = [0]
+                let _ = Memory.read(mut list, args + 16, 8)
+                let _ = Memory.write(to + EVENT_TEXT * 8, [states_in(list[0])], 8)
+            }
             head[1] += 1
             let _ = Memory.write(log, head, 24)
         }
     }
     0
+}
+
+/// Added for Systole: the numbers in a `wl_array`, as a bit for each. It starts with its size in bytes, and its third word is
+/// where they are.
+priv fn states_in(list: u64) -> u64 needs { Memory } {
+    let out: u64 = 0
+    if std.os.target() is std.os.Os.Linux {
+        let array: [u64; 3] = [0; 3]
+        let _ = Memory.read(mut array, list, 24)
+        for i in 0..array[0] / 4 {
+            let state: [u64; 1] = [0]
+            let _ = Memory.read(mut state, array[2] + i * 4, 4)
+            if state[0] < 64 { out |= 1 << state[0] }
+        }
+    }
+    out
 }
 
 extern service Dispatcher { @c_symbol("bgpu_window_dispatch") fn address() -> std.ffi.CFn<fn(u64, u64, u32, u64, u64) -> i32> }
@@ -335,6 +359,8 @@ priv fn Wayland.event_of(mut w: Wayland, e: Raw, width: u32, height: u32) -> Opt
         w.request(w.base, 3, [e.arg(0).to_u64()])
     } else if object == w.toplevel {
         if opcode == 1 { return .Some(.CloseRequested) }
+        // `XDG_TOPLEVEL_STATE_FULLSCREEN` is 2.
+        w.is_full_screen = e.words[EVENT_TEXT] >> 2 & 1 != 0
         // Zero is for the program to choose, such as when it is no longer maximized.
         w.asked = if e.arg(0) == 0 || e.arg(1) == 0 { w.own } else { [e.arg(0), e.arg(1)] }
     } else if object == w.shell_surface {
@@ -414,6 +440,9 @@ fn Wayland.resize(mut w: Wayland, width: u32, height: u32) {
     w.asked = w.own
     w.has_new_size = true
 }
+
+/// Added for Systole. The compositor answers with a new size. Which screen it is, is for it to choose.
+fn Wayland.toggle_full_screen(w: Wayland) needs { Unix } { if w.is_full_screen { w.request(w.toplevel, 12, []) } else { w.request(w.toplevel, 11, [0]) } }
 
 fn Wayland.close(w: Wayland) needs { Unix, Memory } {
     let destroy = symbol(w.library, c"wl_proxy_destroy")

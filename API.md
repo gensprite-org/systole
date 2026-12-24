@@ -310,7 +310,7 @@ pub fn Commands.close_window(mut c: Commands)
 pub fn Commands.toggle_full_screen(mut c: Commands)
 ```
 
-`cmd.close_window()` closes it and pauses the game, for a Quit button, for example. `cmd.toggle_full_screen()` fills the screen or goes back, only on macOS so far. Without a window, both only leave a message in the log.
+`cmd.close_window()` closes it and pauses the game, for a Quit button, for example. `cmd.toggle_full_screen()` fills the screen or goes back, only on macOS and in Wayland windows on Linux so far. Without a window, both only leave a message in the log.
 
 ## Messages
 

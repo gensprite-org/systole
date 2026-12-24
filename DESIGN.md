@@ -521,7 +521,7 @@ If a tick fails, for example because it spawns a prefab that doesn't exist or a 
 
 **What a game remembers.** `cmd.remember("place", value)` keeps any JSON value under a name, even after the session has ended, and `cmd.recall("place")` asks for it. The answer comes in the next tick as the act `recalled`, whose value is `{ "name": "place", "value": … }`, with `null` if nothing was kept. The files are in `.systole/saves/SESSION/`, so sessions of the same game don't disturb each other. A recording keeps the answers that the game got, so replaying it gives the same result and changes no files.
 
-**The window.** `cmd.close_window()` closes it, which pauses the game like closing it by hand, and `cmd.toggle_full_screen()` fills the screen or goes back. Without a window, both only leave a message in the log. `f11` can be used as a key for it.
+**The window.** `cmd.close_window()` closes it, which pauses the game like closing it by hand, and `cmd.toggle_full_screen()` fills the screen or goes back. Without a window, both only leave a message in the log. Full screen works on macOS and in Wayland windows on Linux so far. `f11` can be used as a key for it.
 
 `hit.is_between(a, b)` accepts IDs or tags, and `hit.other` is the entity that matched `b`.
 
