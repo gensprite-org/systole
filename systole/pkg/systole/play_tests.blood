@@ -139,6 +139,17 @@ test "a saved world keeps its own count of numbers" {
     assert load<TParts>(save(w)?)?.next_id == w.next_id
 }
 
+test "a camera's effects are for its own picture" {
+    let w = load<TParts>(scene("{\"id\":\"eye\",\"camera\":{},\"effects\":[{\"kind\":\"bloom\",\"reach\":0.9}]},{\"id\":\"other\",\"camera\":{}}"))?
+    let s = w.scenery(200, 100, [], { _, _ => })?
+    assert s.effects == [Effect { kind: .Bloom, strength: 0.5, from: 0.8, reach: 0.9 }]
+    assert fingerprint(load<TParts>(save(w)?)?) == fingerprint(w) && w.entities[0].has("effects") && !w.entities[1].has("effects")
+    w.entities[0].visible = false
+    assert w.scenery(200, 100, [], { _, _ => })?.effects.len() == 0
+    let lost = try load<TParts>(scene("{\"id\":\"lamp\",\"effects\":[{\"kind\":\"bloom\"}]}"))
+    assert lost is .Err(_)
+}
+
 test "a scene only has the effects that it adds" {
     let w = load<TParts>(scene("{\"id\":\"eye\",\"camera\":{}},{\"id\":\"air\"},{\"id\":\"lamp\",\"light\":{\"kind\":\"point\",\"shadows\":true}}"))?
     let s = w.scenery(200, 100, [], { _, _ => })?

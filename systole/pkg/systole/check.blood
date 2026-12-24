@@ -147,6 +147,7 @@ fn has_part(whole: std.json.Value, name: str) -> bool { if field(whole, name) is
 /// Components of one entity that don't work the way they are put together. `whole` has everything from its prefab.
 fn check_together(whole: std.json.Value, at: str, mut out: Vec<Problem>) {
     if has_part(whole, "animation") && !has_part(whole, "model") { out.push(problem("conflict", "$at.animation", "an `animation` needs a `model` whose clip it plays", "add \"model\": { \"file\": \"hero.glb\" }")) }
+    if has_part(whole, "effects") && !has_part(whole, "camera") { out.push(problem("conflict", "$at.effects", "`effects` need a `camera` whose picture they change", "move them to the entity with the camera")) }
 }
 
 /// Checks what an element says beyond the types of its fields: classes, conditions, paths, and what its kind needs.

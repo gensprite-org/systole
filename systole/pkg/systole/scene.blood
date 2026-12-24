@@ -134,6 +134,10 @@ pub fn expand<G: Part>(text: str) -> Expanded {
                         if file != "" { pictures.push(Picture { at: "$at.$part", file }) }
                     }
                 }
+                if field(whole, "text") is .Some(v) {
+                    let font = text_field(v, "font")
+                    if font != "" && font != "sans" { pictures.push(Picture { at: "$at.text.font", file: "", font }) }
+                }
                 if field(whole, "ui") is .Some(v) {
                     if (try std.json.decode<Ui>(std.json.encode(v))) is .Ok(u) { check_ui<G>(u, "$at.ui", false, mut problems, mut pictures) }
                     has_ui = true

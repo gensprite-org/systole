@@ -1,0 +1,93 @@
+/// What a camera does to its picture after the world is drawn and before the interface is.
+namespace systole_view
+
+/// How many effects a camera can have. More are left out.
+const MAX_EFFECTS: u64 = 4
+/// How often a picture is halved at most. Each time, its light spreads twice as far.
+const MAX_HALVES: u64 = 8
+/// The numbers of one step: two rows, in a place of 256 bytes.
+const STEP_SIZE: u64 = 32
+
+/// A picture that a step draws on or looks at.
+@derive(Copy) struct Canvas { view: bgpu.TextureView, group: bgpu.BindGroup, width: u32, height: u32 }
+
+/// What effects need: the picture of the world as a texture, and smaller and smaller ones for light that spreads.
+struct Effects { size: (u32, u32), world: Canvas, halves: Vec<Canvas>, steps: bgpu.Buffer }
+
+fn Painter.canvas_for(p: Painter, d: bgpu.Device, format: bgpu_types.TextureFormat, width: u32, height: u32, steps: bgpu.Buffer) -> Canvas needs { Gpu } {
+    let texture = d.create_texture(size: .{ width: width, height: height }, format: format, usage: bgpu_types.TextureUsages.RENDER_ATTACHMENT | bgpu_types.TextureUsages.TEXTURE_BINDING)
+    let view_ = d.create_view(texture)
+    // The view keeps the texture.
+    d.drop(texture)
+    let group = d.create_bind_group(layout: p.effect_layout, entries: [.{ binding: 9, resource: .TextureView(view_) }, .{ binding: 10, resource: .Sampler(p.soft) }, .{ binding: 11, resource: .Buffer(.{ buffer: steps, size: .Some(STEP_SIZE) }) }])
+    Canvas { view: view_, group, width, height }
+}
+
+/// Makes the textures for effects, if there are none of this size yet.
+fn Painter.ready_effects(mut p: Painter, d: bgpu.Device, width: u32, height: u32) needs { Gpu } {
+    if p.effects is .Some(old) {
+        if old.size.0 == width && old.size.1 == height { return }
+        d.drop(old.world.view)
+        for h in old.halves { d.drop(h.view) }
+        d.drop(old.steps)
+    }
+    let steps = d.create_buffer(size: MAX_EFFECTS * MAX_HALVES * 2 * 256, usage: bgpu_types.BufferUsages.UNIFORM | bgpu_types.BufferUsages.COPY_DST)
+    let halves: Vec<Canvas> = []
+    let (w, h) = (width, height)
+    while halves.len() < MAX_HALVES && (halves.len() == 0 || std.num.min(w, h) >= 8) {
+        w = std.num.max(w / 2, 1)
+        h = std.num.max(h / 2, 1)
+        halves.push(p.canvas_for(d, .Rgba16Float, w, h, steps))
+    }
+    p.effects = .Some(Effects { size: (width, height), world: p.canvas_for(d, p.format, width, height, steps), halves, steps })
+}
+
+/// One step of an effect: the function of the shader, the picture it looks at, and which of the halves it draws on, or none
+/// for the picture of the world.
+struct Step { fragment: str, from: Canvas, onto: Option<u64>, numbers: [f32; 8] }
+
+/// The steps of bloom. What is bright goes into smaller and smaller pictures, comes back up through all of them, so that it is
+/// strong nearby and faint far away, and is added to the world.
+fn bloom_steps(x: Effects, e: systole.Effect, mut out: Vec<Step>) {
+    let from_ = std.f64.clamp(e.from, 0.0, 1.0).to_f32()
+    let reach = std.f64.clamp(e.reach, 0.0, 1.0).to_f32()
+    let strength = std.f64.max(e.strength, 0.0).to_f32()
+    let last = x.halves.len() - 1
+    for i in 0..x.halves.len() {
+        let (to, source) = (x.halves[i], if i == 0 { x.world } else { x.halves[i - 1] })
+        out.push(Step { fragment: "bloom_down", from: source, onto: .Some(i), numbers: [from_, reach, strength, if i == 0 { 1.0 } else { 0.0 }, to.width.to_f32(), to.height.to_f32(), 0.0, 0.0] })
+    }
+    for n in 0..last {
+        let to = x.halves[last - n - 1]
+        out.push(Step { fragment: "bloom_up", from: x.halves[last - n], onto: .Some(last - n - 1), numbers: [from_, reach, strength, 0.0, to.width.to_f32(), to.height.to_f32(), 0.0, 0.0] })
+    }
+    out.push(Step { fragment: "bloom_add", from: x.halves[0], onto: .None, numbers: [from_, reach, strength, 0.0, x.world.width.to_f32(), x.world.height.to_f32(), 0.0, 0.0] })
+}
+
+/// Draws the effects on the picture of the world, which is in `p.samples` and in the texture for it. `target` gets the result,
+/// unless an interface still has to be drawn on it.
+fn Painter.draw_effects(mut p: Painter, d: bgpu.Device, mut encoder: bgpu.CommandEncoder, effects: Vec<systole.Effect>, frame: (f64, f64, f64, f64), target: Option<bgpu.TextureView>) needs { Gpu } {
+    let .Some(x) = p.effects else { return }
+    let steps: Vec<Step> = []
+    let count = std.num.min(effects.len(), MAX_EFFECTS)
+    let ends: Vec<u64> = []
+    for i in 0..count { match effects[i].kind { .Bloom => bloom_steps(x, effects[i], mut steps) }; ends.push(steps.len()) }
+    let data: Vec<u8> = Vec.with_capacity(steps.len() * 256)
+    for s in steps { for n in s.numbers { data.push_u32_le(n.to_bits()) }; while data.len() % 256 != 0 { data.push(0) } }
+    d.write_buffer(x.steps, 0, data)
+    for i in 0..steps.len() {
+        let s = steps[i]
+        let pass = if s.onto is .Some(n) {
+            encoder.begin_render_pass(color_attachments: [.Some(.{ view: x.halves[n].view, ops: .{ load: if s.fragment == "bloom_up" { .Load } else { .Clear(.{ r: 0.0, g: 0.0, b: 0.0, a: 1.0 }) } } })])
+        } else {
+            // The next effect starts from what this one has made.
+            let is_last = ends[count - 1] == i + 1
+            encoder.begin_render_pass(color_attachments: [.Some(.{ view: p.samples, resolve_target: if is_last { target } else { .Some(x.world.view) }, ops: .{ load: .Load, store: if is_last && target is .Some(_) { .Discard } else { .Store } } })])
+        }
+        if s.onto is .None { pass.set_scissor_rect(frame.0.to_u32(), frame.1.to_u32(), frame.2.to_u32(), frame.3.to_u32()) }
+        pass.set_pipeline(p.pipeline(d, Kind { vertex: "whole_picture", fragment: s.fragment.clone(), mix: match s.fragment { "bloom_up" => .Through, "bloom_add" => .Add, _ => .Solid } }))
+        pass.set_bind_group(0, s.from.group, [(i * 256).to_u32()])
+        pass.draw(0..3)
+        pass.end(mut encoder)
+    }
+}
