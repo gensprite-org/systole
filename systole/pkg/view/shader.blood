@@ -27,10 +27,13 @@ struct Scene {
     lights: array<vec4<f32>, 128>,
     // Four rows for each shadow map, like those of the eye.
     maps: array<vec4<f32>, 16>,
-    // The rest is for the full look only. The exposure, how much light from everywhere is left inside, how many ways into the sky
-    // there are maps for, and 1 if there is a sky, 2 if it shows suns.
+    // The rest is for what a scene adds to its look. The exposure, what is all white, how much light from everywhere is left
+    // inside, and 1 if there is a sky, 2 if it shows suns.
     look: vec4<f32>,
-    // The colors of the sky, and how many times brighter it shines than it looks.
+    // How many ways into the sky there are maps for, how dark corners are, how far they reach, and how many times brighter the
+    // sky shines than it looks.
+    more: vec4<f32>,
+    // The colors of the sky.
     sky_top: vec4<f32>,
     sky_horizon: vec4<f32>,
     sky_ground: vec4<f32>,
@@ -249,60 +252,6 @@ fn let_through(map: u32, world: vec3<f32>, normal: vec3<f32>, dot_size: f32, dis
     return sum / 9.0;
 }
 
-fn lit_by(p: Point, gets_shadows: bool) -> vec4<f32> {
-    let color = seen_dot(p);
-    let glow = stuff.glow.rgb * textureSample(glow_picture, picture_sampler, p.uv).rgb;
-    var n = normalize(p.normal);
-    // If both sides of a surface can be seen, it faces whoever looks at it. Others are left alone: along the edge of something
-    // round, directions point a little away from the camera, and turning them there would light single dots from behind.
-    let forward = normalize(scene.eye[2].xyz);
-    var to_eye = scene.camera.xyz - p.world;
-    if (scene.camera.w > 0.5) { to_eye = -forward; }
-    if (TWO_SIDED && dot(n, to_eye) < 0.0) { n = -n; }
-    var light = mix(scene.bottom.rgb, scene.top.rgb, n.y * 0.5 + 0.5);
-    let count = u32(scene.size.z);
-    for (var i = 0u; i < count; i += 1u) {
-        let from_ = scene.lights[i * 4u];
-        let shine = scene.lights[i * 4u + 1u];
-        let cone = scene.lights[i * 4u + 2u];
-        let more = scene.lights[i * 4u + 3u];
-        var strength = 0.0;
-        var away = 1.0;
-        if (from_.w < 0.5) {
-            strength = max(dot(n, from_.xyz), 0.0) * 0.75;
-        } else {
-            let to_light = from_.xyz - p.world;
-            away = max(length(to_light), 0.0001);
-            let way = to_light / away;
-            let part = away / max(shine.w, 0.0001);
-            if (part >= 1.0) { continue; }
-            var reach = (1.0 - part) * (1.0 - part);
-            if (more.x > 0.0) {
-                let end = 1.0 - part * part * part * part;
-                reach = end * end * pow(away, -more.x);
-            }
-            strength = max(dot(n, way), 0.0) * reach;
-            if (from_.w > 1.5) {
-                let inside = dot(-way, cone.xyz);
-                if (inside <= cone.w) { continue; }
-                strength *= 1.0 - pow(max((1.0 - inside) / (1.0 - cone.w), 0.0001), 1.0 / more.y);
-            }
-        }
-        if (strength <= 0.0) { continue; }
-        if (gets_shadows && more.z > 0.5) { strength *= let_through(u32(more.z) - 1u, p.world, n, more.w, away); }
-        light += shine.rgb * strength;
-    }
-    return vec4<f32>(mix(color.rgb * light + glow, scene.fog.rgb, fog_at(p.world)), color.a);
-}
-
-@fragment
-fn lit(p: Point) -> @location(0) vec4<f32> { return lit_by(p, true); }
-
-@fragment
-fn lit_open(p: Point) -> @location(0) vec4<f32> { return lit_by(p, false); }
-
-// From here on: the full look.
-
 // Two directions across another one, the same as in shadow.blood.
 fn beside(along: vec3<f32>) -> vec3<f32> {
     if (abs(along.y) > 0.99) { return vec3<f32>(1.0, 0.0, 0.0); }
@@ -336,7 +285,7 @@ const LAMP_WIDE: f32 = 1.02;
 
 // How much of the sky gets to a place: as the surface faces, and from everywhere. `turn` moves where the maps are looked at.
 fn sky_at(world: vec3<f32>, n: vec3<f32>, turn: vec2<f32>, first: u32, by: u32) -> vec2<f32> {
-    let ways = u32(scene.look.z);
+    let ways = u32(scene.more.x);
     if (ways == 0u) { return vec2<f32>(1.0); }
     let step = 1.0 / vec2<f32>(textureDimensions(sky_maps));
     var faced = 0.0;
@@ -398,9 +347,6 @@ fn grain(pixel: vec2<i32>) -> f32 {
     return f32(((a & 1u) << 3u) | ((y & 1u) << 2u) | (a & 2u) | ((y & 2u) >> 1u)) / 16.0;
 }
 
-// Things that are nearer to each other than this many meters darken each other.
-const CORNER_REACH: f32 = 0.6;
-
 @fragment
 fn look_around(@builtin(position) at: vec4<f32>) -> @location(0) vec4<f32> {
     let pixel = vec2<i32>(at.xy);
@@ -423,10 +369,10 @@ fn look_around(@builtin(position) at: vec4<f32>) -> @location(0) vec4<f32> {
     let turned = grain(pixel);
     var pixel_size = length(scene.sight_up.xyz) * 2.0 / scene.frame.w;
     if (scene.camera.w < 0.5) { pixel_size *= away; }
-    let wide = min(CORNER_REACH / pixel_size, scene.frame.w * 0.15);
+    let wide = min(scene.more.z / pixel_size, scene.frame.w * 0.15);
     let reach = wide * pixel_size;
     var closed = 0.0;
-    if (wide > 1.5) {
+    if (wide > 1.5 && scene.more.y > 0.0) {
         for (var i = 0u; i < 12u; i += 1u) {
             let angle = (f32(i) * 2.399963 + turned * 6.283185);
             let spot = at.xy + vec2<f32>(cos(angle), sin(angle)) * wide * (f32(i) + 0.5 + turned * 0.5) / 12.5;
@@ -443,7 +389,7 @@ fn look_around(@builtin(position) at: vec4<f32>) -> @location(0) vec4<f32> {
     // Each pixel looks at a quarter of the sky, and its neighbors at the others. They are put together when it is made smooth.
     let first = (u32(pixel.x) & 1u) + (u32(pixel.y) & 1u) * 2u;
     let sky = sky_at(here, n, vec2<f32>(cos(around), sin(around)) * sqrt(turned + 0.03) * 2.0, first, 4u);
-    return vec4<f32>(clamp(1.0 - closed / 12.0 * 2.2, 0.0, 1.0), away, sky);
+    return vec4<f32>(clamp(1.0 - closed / 12.0 * 2.2 * scene.more.y, 0.0, 1.0), away, sky);
 }
 
 // Averages 4 by 4 pixels, but only those of the same surface.
@@ -499,19 +445,30 @@ fn sky_behind(@builtin(position) at: vec4<f32>) -> @location(0) vec4<f32> {
 }
 
 // Brings colors of any brightness to what a screen can show, as film does: up to 0.8 nothing changes, and brighter ones get
-// closer and closer to white. This is the upper part of the neutral tone mapper of Khronos, who made glTF.
+// closer and closer to white, until those as bright as `look.y` are there. This is the upper part of the neutral tone mapper of
+// Khronos, who made glTF, which never gets there.
 fn toned(color: vec3<f32>) -> vec3<f32> {
     let peak = max(color.r, max(color.g, color.b));
     if (peak < 0.8) { return color; }
-    let new_peak = 1.0 - 0.2 * 0.2 / (peak + 0.2 - 0.8);
+    let end = max((scene.look.y - 0.8) / 0.2, 1.0);
+    let over = min((peak - 0.8) / 0.2, end);
+    let new_peak = 0.8 + 0.2 * over * (1.0 + over / (end * end)) / (1.0 + over);
     let white = 1.0 - 1.0 / (0.15 * (peak - new_peak) + 1.0);
     return mix(color * new_peak / peak, vec3<f32>(new_peak), white);
 }
 
-// For mixes with what is behind, the color already counts as much as it covers.
-override GOES_THROUGH: bool = false;
+// What of all this is used. The others are left out when the pipeline is made, so they cost nothing.
+// Bumps, roughness and metal.
+override HAS_SURFACE: bool = false;
+// Glass lets things through and keeps its reflections, so its color already counts as much as it covers.
+override IS_GLASS: bool = false;
+override GETS_SHADOWS: bool = true;
+// Whether it is known what is around each pixel.
+override HAS_AROUND: bool = false;
+override HAS_CURVE: bool = false;
 
-fn full_by(p: Point, gets_shadows: bool) -> vec4<f32> {
+@fragment
+fn lit(p: Point) -> @location(0) vec4<f32> {
     // These need the neighbors, so they come before anything that isn't the same for all pixels.
     let relief_dot = textureSample(relief, picture_sampler, p.uv);
     let glow = stuff.glow.rgb * textureSample(glow_picture, picture_sampler, p.uv).rgb;
@@ -523,14 +480,16 @@ fn full_by(p: Point, gets_shadows: bool) -> vec4<f32> {
     let bend = dpdx(plain_n) * dpdx(plain_n) + dpdy(plain_n) * dpdy(plain_n);
     let base = seen_dot(p);
 
-    let forward = scene.sight_forward.xyz;
+    // If both sides of a surface can be seen, it faces whoever looks at it. Others are left alone: along the edge of something
+    // round, directions point a little away from the camera, and turning them there would light single dots from behind.
+    let forward = normalize(scene.eye[2].xyz);
     var to_eye = scene.camera.xyz - p.world;
     if (scene.camera.w > 0.5) { to_eye = -forward; }
     to_eye = normalize(to_eye);
     var flat_n = plain_n;
     if (TWO_SIDED && dot(flat_n, to_eye) < 0.0) { flat_n = -flat_n; }
     var n = flat_n;
-    if (stuff.surface.z > 0.0) {
+    if (HAS_SURFACE && stuff.surface.z > 0.0) {
         // Which way the picture runs on the surface, from how it changes from pixel to pixel.
         let a = cross(flat_n, world_y);
         let b = cross(world_x, flat_n);
@@ -544,37 +503,45 @@ fn full_by(p: Point, gets_shadows: bool) -> vec4<f32> {
             n = normalize(right * by.x - down * by.y + flat_n * high);
         }
     }
-    let metal = stuff.surface.x * relief_dot.a;
+    var through = 0.0;
+    var metal = 0.0;
+    if (HAS_SURFACE) { through = stuff.surface.w; metal = stuff.surface.x * relief_dot.a; }
     // Where a surface bends within a pixel it looks rougher. Without that, small shiny things would flicker.
     let bent_by = min((bend.x + bend.y + bend.z) * 0.5, 0.2);
     let rough = sqrt(sqrt(clamp(pow(max(stuff.surface.y * relief_dot.b, 0.05), 4.0) + bent_by, 0.0, 1.0)));
     let a2 = rough * rough * rough * rough;
-    let body = base.rgb * (1.0 - metal) * (1.0 - stuff.surface.w);
+    let body = base.rgb * (1.0 - metal) * (1.0 - through);
     let straight = mix(vec3<f32>(0.04), base.rgb, metal);
     let nv = max(dot(n, to_eye), 0.001);
 
     // What is known about this pixel, if it is about this surface and not about one behind or in front of it.
     var open = vec3<f32>(1.0);
     let away = dot(p.world - scene.camera.xyz, forward);
-    let near = textureLoad(nearby, vec2<i32>(p.position.xy), 0);
-    if (abs(near.y - away) < away * 0.02 + 0.05) { open = near.xzw; } else { open = vec3<f32>(1.0, sky_at(p.world, flat_n, vec2<f32>(0.0), 0u, 1u)); }
-    let inside = scene.look.y;
+    if (HAS_AROUND) {
+        let near = textureLoad(nearby, vec2<i32>(p.position.xy), 0);
+        if (abs(near.y - away) < away * 0.02 + 0.05) { open = near.xzw; } else { open = vec3<f32>(1.0, sky_at(p.world, flat_n, vec2<f32>(0.0), 0u, 1u)); }
+    }
+    let inside = scene.look.z;
     let up = n.y * 0.5 + 0.5;
     var light = (scene.top.rgb * up * mix(inside, 1.0, open.y) + scene.bottom.rgb * (1.0 - up) * mix(inside, 1.0, open.z)) * open.x;
 
     // Things that aren't dull show what is around them.
-    let back = reflect(-to_eye, n);
-    let seen_up = back.y * 0.5 + 0.5;
-    var around = mix(scene.bottom.rgb, scene.top.rgb, smoothstep(0.3, 0.7, seen_up));
-    if (scene.look.w > 0.5) { around = mix(sky_color(back) * scene.sky_top.w, around, rough); }
-    let c0 = vec4<f32>(-1.0, -0.0275, -0.572, 0.022);
-    let c1 = vec4<f32>(1.0, 0.0425, 1.04, -0.04);
-    let r = rough * c0 + c1;
-    let a004 = min(r.x * r.x, exp2(-9.28 * nv)) * r.x + r.y;
-    let share = vec2<f32>(-1.04, 1.04) * a004 + r.zw;
-    let mirrored = straight * share.x + share.y;
-    let sky_there = mix(open.z, open.y, clamp(dot(back, flat_n), 0.0, 1.0));
-    var shine = around * mirrored * mix(inside, 1.0, sky_there) * mix(open.x, 1.0, 0.3);
+    var mirrored = vec3<f32>(0.0);
+    var shine = vec3<f32>(0.0);
+    if (HAS_SURFACE) {
+        let back = reflect(-to_eye, n);
+        let seen_up = back.y * 0.5 + 0.5;
+        var around = mix(scene.bottom.rgb, scene.top.rgb, smoothstep(0.3, 0.7, seen_up));
+        if (scene.look.w > 0.5) { around = mix(sky_color(back) * scene.more.w, around, rough); }
+        let c0 = vec4<f32>(-1.0, -0.0275, -0.572, 0.022);
+        let c1 = vec4<f32>(1.0, 0.0425, 1.04, -0.04);
+        let r = rough * c0 + c1;
+        let a004 = min(r.x * r.x, exp2(-9.28 * nv)) * r.x + r.y;
+        let share = vec2<f32>(-1.04, 1.04) * a004 + r.zw;
+        mirrored = straight * share.x + share.y;
+        let sky_there = mix(open.z, open.y, clamp(dot(back, flat_n), 0.0, 1.0));
+        shine = around * mirrored * mix(inside, 1.0, sky_there) * mix(open.x, 1.0, 0.3);
+    }
 
     let count = u32(scene.size.z);
     for (var i = 0u; i < count; i += 1u) {
@@ -605,36 +572,34 @@ fn full_by(p: Point, gets_shadows: bool) -> vec4<f32> {
         let nl = dot(n, way);
         if (nl <= 0.0 || strength <= 0.0) { continue; }
         // Bumps can't catch light that comes from behind the surface.
-        strength *= smoothstep(-0.05, 0.1, dot(flat_n, way));
-        if (gets_shadows && more.z > 0.5 && strength > 0.0) {
+        if (HAS_SURFACE) { strength *= smoothstep(-0.05, 0.1, dot(flat_n, way)); }
+        if (GETS_SHADOWS && more.z > 0.5 && strength > 0.0) {
             if (from_.w > 0.5 && from_.w < 1.5) { strength *= lamp_through(u32(more.z) - 1u, from_.xyz, color.w, p.world, flat_n, more.w, distance); }
             else { strength *= let_through(u32(more.z) - 1u, p.world, flat_n, more.w, distance); }
         }
         if (strength <= 0.0) { continue; }
+        light += color.rgb * nl * strength;
+        if (!HAS_SURFACE) { continue; }
         let halfway = normalize(way + to_eye);
         let nh = max(dot(n, halfway), 0.0);
         let below = nh * nh * (a2 - 1.0) + 1.0;
         let seen = 0.5 / max(nl * sqrt(nv * nv * (1.0 - a2) + a2) + nv * sqrt(nl * nl * (1.0 - a2) + a2), 0.0001);
         let edge = straight + (1.0 - straight) * pow(1.0 - max(dot(to_eye, halfway), 0.0), 5.0);
-        light += color.rgb * nl * strength;
         shine += color.rgb * nl * strength * edge * min(a2 / (below * below) * seen, 1000.0);
     }
 
     var cover = base.a;
-    var color = toned((body * light + shine + glow) * scene.look.x);
-    if (GOES_THROUGH) {
+    var color = (body * light + shine + glow) * scene.look.x;
+    if (HAS_CURVE) { color = toned(color); }
+    if (IS_GLASS) {
         // Glass keeps its reflections and lets the rest through, less so where one looks along it.
-        let kept = 1.0 - stuff.surface.w * (1.0 - max(mirrored.r, max(mirrored.g, mirrored.b)));
+        let kept = 1.0 - through * (1.0 - max(mirrored.r, max(mirrored.g, mirrored.b)));
         color = mix(color, scene.fog.rgb * kept, fog_at(p.world)) * cover;
         cover *= kept;
         return vec4<f32>(color, cover);
     }
+    // Without reflections, glass is only a thin color.
+    if (!HAS_SURFACE) { cover *= 1.0 - 0.75 * stuff.surface.w; }
     return vec4<f32>(mix(color, scene.fog.rgb, fog_at(p.world)), cover);
 }
-
-@fragment
-fn full(p: Point) -> @location(0) vec4<f32> { return full_by(p, true); }
-
-@fragment
-fn full_open(p: Point) -> @location(0) vec4<f32> { return full_by(p, false); }
 "

@@ -6,13 +6,13 @@ namespace systole
 @derive(std.Json) pub struct Group { layer: Layer, look: Look, count: u64, data: str }
 
 /// What has to be the same for things to be drawn in one go: the shape, the picture on it and whether that is repeated,
-/// whether light falls on it, whether it adds its color to what is behind it, whether the fog leaves it alone, and what it
-/// has to do with shadows.
-@derive(Eq, std.Json) pub struct Look { shape: str, picture: str, repeats: bool = false, lit: bool = false, glows: bool = false, fogless: bool = false, shadows: Shadows = .Off }
+/// whether light falls on it, whether it adds its color to what is behind it, whether the fog leaves it alone, what it
+/// has to do with shadows, and what its surface is like.
+@derive(Eq, std.Json) pub struct Look { shape: str, picture: str, repeats: bool = false, lit: bool = false, glows: bool = false, fogless: bool = false, shadows: Shadows = .Off, surface: Surface = .Simple }
 
 /// A model from a file, as it is to be shown: three rows of its place, its color, and what it is doing. Of what it did
 /// `before`, the part `mix` is left. Bones and materials named in `hide` are left out.
-@derive(std.Json) pub struct ModelShown { file: str, place: Vec<f64>, color: Vec<f32>, lit: bool, shadows: Shadows, clip: str, time: f64, before: str, before_time: f64, mix: f64, glows: bool = false, fogless: bool = false, @std.Json(omit_empty) hide: Vec<str> = [] }
+@derive(std.Json) pub struct ModelShown { file: str, place: Vec<f64>, color: Vec<f32>, lit: bool, shadows: Shadows, clip: str, time: f64, before: str, before_time: f64, mix: f64, glows: bool = false, fogless: bool = false, surface: Surface = .Simple, @std.Json(omit_empty) hide: Vec<str> = [] }
 
 /// Solid things are in front of each other as they are in the world. Clear ones let through what is behind them, so they come
 /// from far to near. Those over the picture hide everything before them.
@@ -35,8 +35,9 @@ namespace systole
     lights: Vec<f32>
     /// The light from above and from below, and the fog's color with 1 if there is any, then where it starts and ends.
     surroundings: Vec<f32>
-    /// 1 for the full look, the exposure, how much light from everywhere is left inside, and 1 if there is a sky, 2 if it shows
-    /// suns; then its colors at the top, at the horizon and below it.
+    /// What a scene has added to its look: the exposure, and what is all white or 0 without a curve; the part of the light from
+    /// everywhere that is left inside, and 1 if the sky throws shadows; how strong corners are and how far they reach; 1 if there
+    /// is a sky, 2 if it shows suns, and its colors at the top, at the horizon and below it.
     look: Vec<f32>
     shown: Vec<ModelShown>
     /// To be drawn in this order.
@@ -239,7 +240,7 @@ fn Draw.world<G>(mut d: Draw, w: World<G>) {
         if !has_any || !w.is_shown(i) { continue }
         let p = w.place(i)
         if w.entities[i].mesh is .Some(m) {
-            let look = Look { shape: wire_name(m.shape), picture: m.texture.clone(), repeats: m.tiles != Vec2 { x: 1.0, y: 1.0 }, lit: !m.unlit && !m.glow, glows: m.glow, fogless: m.fogless, shadows: if m.glow { .Off } else { m.shadows } }
+            let look = Look { shape: wire_name(m.shape), picture: m.texture.clone(), repeats: m.tiles != Vec2 { x: 1.0, y: 1.0 }, lit: !m.unlit && !m.glow, glows: m.glow, fogless: m.fogless, shadows: if m.glow { .Off } else { m.shadows }, surface: m.surface }
             d.put(look, sized(p, m.size, m.shape is .Plane), color_of(m.color), Part4 { left: 0.0, top: 0.0, right: m.tiles.x, bottom: m.tiles.y }, m.glow)
         }
         if w.entities[i].model is .Some(m) {
@@ -247,7 +248,7 @@ fn Draw.world<G>(mut d: Draw, w: World<G>) {
             let a = w.entities[i].animation.clone() ?? Animation { clip: "" }
             let mix = if a.fade > 0.0 { std.f64.clamp(a.fading / a.fade, 0.0, 1.0) } else { 0.0 }
             let place: Vec<f64> = [p.x.x, p.y.x, p.z.x, p.at.x, p.x.y, p.y.y, p.z.y, p.at.y, p.x.z, p.y.z, p.z.z, p.at.z]
-            d.shown.push(ModelShown { file: m.file.clone(), place, color: [c.r, c.g, c.b, c.a], lit: !m.unlit, shadows: m.shadows, clip: a.clip.clone(), time: a.time, before: a.before.clone(), before_time: a.before_time, mix, glows: m.glow, fogless: m.fogless, hide: m.hide.clone() })
+            d.shown.push(ModelShown { file: m.file.clone(), place, color: [c.r, c.g, c.b, c.a], lit: !m.unlit, shadows: m.shadows, clip: a.clip.clone(), time: a.time, before: a.before.clone(), before_time: a.before_time, mix, glows: m.glow, fogless: m.fogless, surface: m.surface, hide: m.hide.clone() })
         }
         if w.entities[i].sprite is .Some(s) {
             let look = Look.board(s.image)
@@ -291,13 +292,20 @@ fn World.sky<G>(w: World<G>) -> Option<Sky> {
     .None
 }
 
-/// How the camera shows things, and the sky.
-fn World.tones<G>(w: World<G>, sight: Sight) -> Vec<f32> {
-    let inside = 0.3
-    for i in 0..w.entities.len() { if w.entities[i].surroundings is .Some(s) { if w.is_shown(i) { inside = s.inside; break } } }
-    let out: Vec<f32> = [if sight.look is .Full { 1.0f32 } else { 0.0 }, std.f64.max(sight.exposure, 0.0).to_f32(), std.f64.clamp(inside, 0.0, 1.0).to_f32()]
+/// What the scene has added to its look, in the order that [[Scenery]] says. What it hasn't added changes nothing.
+fn World.effects<G>(w: World<G>) -> Vec<f32> {
+    let (air, tones, corners) = (Surroundings {}, Tones { curve: .None }, Corners { strength: 0.0 })
+    for i in 0..w.entities.len() { if w.entities[i].surroundings is .Some(s) { if w.is_shown(i) { air = s.clone(); break } } }
+    for i in 0..w.entities.len() { if w.entities[i].tones is .Some(t) { if w.is_shown(i) { tones = t.clone(); break } } }
+    for i in 0..w.entities.len() { if w.entities[i].corners is .Some(c) { if w.is_shown(i) { corners = c.clone(); break } } }
     let sky = w.sky()
-    out.push(if sky is .Some(s) { if s.sun { 2.0 } else { 1.0 } } else { 0.0 })
+    let out: Vec<f32> = []
+    for x in [
+        std.f64.max(tones.exposure, 0.0), if tones.curve is .Film { std.f64.max(tones.white, 1.0) } else { 0.0 }
+        std.f64.clamp(air.inside, 0.0, 1.0), if air.sky_shadows { 1.0 } else { 0.0 }
+        std.f64.max(corners.strength, 0.0), std.f64.max(corners.reach, 0.0)
+        if sky is .Some(s) { if s.sun { 2.0 } else { 1.0 } } else { 0.0 }
+    ] { out.push(x.to_f32()) }
     let s = sky ?? Sky {}
     for c in [color_of(s.top), color_of(s.horizon), color_of(s.ground)] { for x in [c.r, c.g, c.b] { out.push(x) } }
     out
@@ -314,8 +322,9 @@ fn World.air<G>(w: World<G>) -> Vec<f32> {
     for i in 0..w.entities.len() {
         let .Some(s) = w.entities[i].surroundings else { continue }
         if !w.is_shown(i) { continue }
-        let (top, bottom, by) = (color_of(s.top), color_of(s.bottom), s.strength.to_f32())
-        out = [top.r * by, top.g * by, top.b * by, bottom.r * by, bottom.g * by, bottom.b * by]
+        if s.top != "" { let c = color_of(s.top); out[0] = c.r; out[1] = c.g; out[2] = c.b }
+        if s.bottom != "" { let c = color_of(s.bottom); out[3] = c.r; out[4] = c.g; out[5] = c.b }
+        for k in 0..6u64 { out[k] *= s.strength.to_f32() }
         break
     }
     for i in 0..w.entities.len() {
@@ -340,7 +349,7 @@ pub fn World.scenery<G: std.Json + Part>(w: World<G>, width: u64, height: u64, k
     for p in d.sorted_glass() { groups.push(p.sealed(.Clear)) }
     for p in d.over { groups.push(p.sealed(.Over)) }
     Scenery {
-        width, height, background: [b.r, b.g, b.b, 1.0], eye: d.sight.rows(), lights: w.lights(), surroundings: w.air(), look: w.tones(d.sight)
+        width, height, background: [b.r, b.g, b.b, 1.0], eye: d.sight.rows(), lights: w.lights(), surroundings: w.air(), look: w.effects()
         shown: d.shown, groups, models: d.models
     }
 }
@@ -349,7 +358,7 @@ pub fn World.scenery<G: std.Json + Part>(w: World<G>, width: u64, height: u64, k
 pub fn message_picture(text: str, width: u64, height: u64) -> Scenery {
     let place = turned(Vec3 {})
     let eye = Eye { at: Vec3 {}, right: place.x, up: place.y, forward: vec3(0.0, 0.0, -1.0) }
-    let d = Draw.on(Sight { camera: "", eye, flat: true, width: width.to_f64(), height: height.to_f64(), half_wide: 1.0, half_high: 1.0, near: 0.1, far: 10.0, background: "#20242c", look: .Plain, exposure: 1.0 }, width, height, [])
+    let d = Draw.on(Sight { camera: "", eye, flat: true, width: width.to_f64(), height: height.to_f64(), half_wide: 1.0, half_high: 1.0, near: 0.1, far: 10.0, background: "#20242c" }, width, height, [])
     let across = std.num.max((width - std.num.min(width, 80)) / 12, 10)
     let y = 40.0
     for paragraph in text.split("\n") {

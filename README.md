@@ -8,7 +8,7 @@ A small 2D and 3D game engine in [Blood](https://blood-lang.org), built for codi
 |---|---|
 | `systole/pkg` | The engine: `systole` (scenes, ticks, interfaces), `box` and `bbox3d` (physics), `view` (pictures), `cli` (the command) |
 | `systole/bgpu` | A fixed copy of [bgpu](https://github.com/Joseluk/bgpu), which draws |
-| `systole/games`, `systole/demos` | The coin game, and a small level editor |
+| `systole/games`, `systole/demos` | The coin game, a small level editor, a courtyard with every effect on to start from, and Intel's Sponza |
 | `systole/tests` | Tests that use the real command, and `frames.py`, which measures how fast a game is drawn |
 | `pictures` | Pictures made with the examples of bgpu |
 
