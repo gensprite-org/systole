@@ -116,9 +116,24 @@ models() {
 # Models from files, their clips, lights with shadows, and fog.
 want 0 '"entities":12' start tests/models
 want 0 '"met":true' shot tests/models/checks/models.png --compare
-want 0 '' patch camera '{"camera":{"look":"plain"}}'
-want 0 '"met":true' shot tests/models/checks/plain.png --compare
-want 0 '' patch camera '{"camera":{"look":"full"}}'
+# Each effect changes the picture by itself, and leaves nothing behind.
+want 0 '' patch air '{"corners":{"strength":1}}'
+want 1 '"met":false' shot tests/models/checks/models.png --compare
+want 0 '' patch air '{"corners":null,"tones":{"exposure":2}}'
+want 1 '"met":false' shot tests/models/checks/models.png --compare
+want 0 '' patch air '{"tones":null,"surroundings":{"sky_shadows":true,"inside":0}}'
+want 1 '"met":false' shot tests/models/checks/models.png --compare
+want 0 '' patch air '{"surroundings":{"sky_shadows":false}}'
+want 0 '' patch table '{"model":{"surface":"full"}}'
+want 1 '"met":false' shot tests/models/checks/models.png --compare
+want 0 '' patch table '{"model":{"surface":"simple"}}'
+want 0 '"met":true' shot tests/models/checks/models.png --compare
+# All of them together.
+want 0 '' patch air '{"corners":{},"tones":{},"surroundings":{"sky_shadows":true,"inside":0.3}}'
+for x in post still-post table table-swapped; do want 0 '' patch $x '{"model":{"surface":"full"}}'; done
+for x in ground pillar; do want 0 '' patch $x '{"mesh":{"surface":"full"}}'; done
+want 0 '"met":true' shot tests/models/checks/effects.png --compare
+want 0 '' load scenes/main.json
 want 0 '"met":true' shot tests/models/checks/models.png --compare
 want 0 '"draws":"model post.glb"' frame
 want 0 '"faces_camera"' schema
@@ -144,7 +159,9 @@ want 0 '' patch table '{"model":{"hide":["post"]}}'
 want 0 '"met":true' shot tests/models/checks/hidden.png --compare
 want 2 'needs a `model`' patch pillar '{"animation":{"clip":"Bend"}}'
 want 2 'is not a color' patch air '{"sky":{"top":"bluish"}}'
-want 2 'plain' patch camera '{"camera":{"look":"fancy"}}'
+want 2 'simple' patch table '{"model":{"surface":"fancy"}}'
+want 2 'film' patch air '{"tones":{"curve":"fancy"}}'
+want 2 'look' patch camera '{"camera":{"look":"full"}}'
 want 2 'is not a color' patch air '{"fog":{"color":"foggy"}}'
 want 0 '' patch post '{"animation":{"clip":"Swim"}}'
 want 0 'has no clip' frame
@@ -160,8 +177,16 @@ want 0 '"met":true' shot tests/models/checks/lamp.png --compare
 want 0 '' patch wall '{"transform":{"pos":{"x":-3}}}'
 want 0 '"met":true' shot tests/models/checks/lamp-moved.png --compare
 want 0 '' shot "$T/lamp.png"
-want 0 '' patch camera '{"camera":{"exposure":0.4}}'
+want 0 '' patch sky '{"tones":{"exposure":0.4}}'
 want 1 '"met":false' shot "$T/lamp.png" --compare
+want 0 '' stop
+# The example scene, and the keys that turn its effects off and on.
+want 0 '"warnings":[]' start demos/courtyard
+want 0 '"met":true' shot demos/courtyard/checks/evening.png --compare
+for x in corners sky_shadows lamp_shadows surfaces tones sky; do
+  want 0 '' input $x; want 0 '' step 2; want 1 '"met":false' shot demos/courtyard/checks/evening.png --compare
+  want 0 '' input $x; want 0 '' step 2; want 0 '"met":true' shot demos/courtyard/checks/evening.png --compare
+done
 want 0 '' stop
 }
 

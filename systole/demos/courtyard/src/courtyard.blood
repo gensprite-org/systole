@@ -1,0 +1,28 @@
+/// A courtyard in the evening. The arrows go around it, and 1 to 6 turn each effect off and on, to see what it does.
+namespace courtyard
+
+@derive(std.Json, systole.Part) @std.Json(deny_unknown_fields) pub struct Parts {}
+
+/// Shows or hides an entity, together with the effect that it has.
+fn flip(mut w: systole.World<Parts>, id: str) { for i in 0..w.entities.len() { if w.entities[i].id == id { w.entities[i].visible = !w.entities[i].visible } } }
+
+pub fn tick(mut w: systole.World<Parts>, input: systole.Input, mut cmd: systole.Commands) {
+    for id in ["corners", "tones", "sky"] { if input.was_pressed(id) { flip(mut w, id) } }
+    for i in 0..w.entities.len() {
+        if input.was_pressed("sky_shadows") { systole.change(mut w.entities[i].surroundings) { s => s.sky_shadows = !s.sky_shadows } }
+        if input.was_pressed("lamp_shadows") { systole.change(mut w.entities[i].light) { l => if l.kind is .Point { l.shadows = !l.shadows } } }
+        if input.was_pressed("surfaces") {
+            systole.change(mut w.entities[i].model) { m => m.surface = other(m.surface) }
+            systole.change(mut w.entities[i].mesh) { m => m.surface = other(m.surface) }
+        }
+        if w.entities[i].id == "stand" {
+            let rot = w.entities[i].rot()
+            rot.y += (if input.is_held("right") { 0.8 } else { 0.0 }) - (if input.is_held("left") { 0.8 } else { 0.0 })
+            w.entities[i].set_rot(rot)
+        }
+    }
+}
+
+fn other(s: systole.Surface) -> systole.Surface { if s is .Full { .Simple } else { .Full } }
+
+pub fn main() -> u8 needs { std.sys.Stdio } { systole.run<Parts>(tick) }

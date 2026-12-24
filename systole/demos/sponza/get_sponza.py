@@ -88,18 +88,21 @@ def turns(q):
     return {"x": d(math.asin(max(-1, min(1, -zy)))), "y": d(math.atan2(zx, zz)), "z": d(math.atan2(xy, yy))}
 
 
+LOOK = {"corners": {}, "tones": {}}
+
+
 def scenes(g):
     spot = lambda n: dict(zip("xyz", (round(v, 3) for v in n["translation"])))
     cameras = [{"id": f"view-{i + 1}", "visible": i == 0, "transform": {"pos": spot(n), "rot": turns(n["rotation"])}, "camera": {"fov": round(math.degrees(g["cameras"][n["camera"]]["perspective"]["yfov"]), 2)}} for i, n in enumerate(n for n in g["nodes"] if "camera" in n)]
-    building = {"id": "sponza", "model": {"file": "sponza.gltf"}}
+    building = {"id": "sponza", "model": {"file": "sponza.gltf", "surface": "full"}}
     def write(name, back, rest):
         out = [{**c, "camera": {**c["camera"], "background": back}} for c in cameras] + [building] + rest
         open(os.path.join(HERE, "scenes", name), "w").write('{\n  "version": 1,\n  "entities": [\n' + ",\n".join("    " + json.dumps(e) for e in out) + "\n  ]\n}\n")
     # The sun in the file isn't the one in Intel's own pictures (Render_Main_A.png and so on). This one was fitted to them, and so was how
     # much light comes from the sky.
-    write("main.json", "#dfe8f2", [{"id": "air", "surroundings": {"top": "#7f8794", "bottom": "#5a554e", "strength": 15, "inside": 0.05}, "sky": {"top": "#9dbde2", "horizon": "#e6edf4"}}, {"id": "sun", "transform": {"rot": {"x": -75, "y": 34}}, "light": {"color": "#fff4e4", "strength": 18, "shadows": True}}])
+    write("main.json", "#dfe8f2", [{"id": "air", "surroundings": {"top": "#7f8794", "bottom": "#5a554e", "strength": 15, "sky_shadows": True, "inside": 0.05}, "sky": {"top": "#9dbde2", "horizon": "#e6edf4"}, **LOOK}, {"id": "sun", "transform": {"rot": {"x": -75, "y": 34}}, "light": {"color": "#fff4e4", "strength": 18, "shadows": True}}])
     lamps = [{"id": n["name"].replace("_", "-"), "transform": {"pos": spot(n)}, "light": {"kind": "point", "color": "#ffb46e", "strength": 6, "range": 9, "falloff": 1.2, "shadows": True}} for n in g["nodes"] if n.get("name", "").startswith("lamp_light")]
-    write("night.json", "#05070d", [{"id": "air", "surroundings": {"top": "#4a4238", "bottom": "#4a3826", "strength": 2, "inside": 0.5}, "sky": {"top": "#04060c", "horizon": "#10162a", "ground": "#05060a", "sun": False}}, *lamps])
+    write("night.json", "#05070d", [{"id": "air", "surroundings": {"top": "#4a4238", "bottom": "#4a3826", "strength": 2, "sky_shadows": True, "inside": 0.5}, "sky": {"top": "#04060c", "horizon": "#10162a", "ground": "#05060a", "sun": False}, **LOOK}, *lamps])
 
 
 if __name__ == "__main__":

@@ -131,7 +131,8 @@ fn check_colors(entity: std.json.Value, at: str, mut out: Vec<Problem>) {
     for (part, name) in [("mesh", "color"), ("model", "color"), ("sprite", "color"), ("text", "color"), ("light", "color"), ("camera", "background"), ("surroundings", "top"), ("surroundings", "bottom"), ("sky", "top"), ("sky", "horizon"), ("sky", "ground"), ("fog", "color")] {
         if field(entity, part) is .Some(v) {
             if field(v, name) is .Some(.Str { value }) {
-                if !is_color(value) {
+                // The surroundings can take theirs from the sky.
+                if !is_color(value) && !(part == "surroundings" && value == "") {
                     let names = color_names()
                     let hint = if nearest(value, names) is .Some(n) { "did you mean `$n`?" } else { "use a basic name such as `red`, or `#rrggbb`, or `#rrggbbaa`" }
                     out.push(problem("wrong_value", "$at.$part.$name", "`$value` is not a color", hint))

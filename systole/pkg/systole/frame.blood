@@ -69,7 +69,7 @@ fn visible_points(p: Place, half: Vec3, s: Sight) -> Vec<Vec3> {
 }
 
 /// The camera that is in use, and how it turns places into pixels.
-pub struct Sight { camera: str, eye: Eye, flat: bool, width: f64, height: f64, half_wide: f64, half_high: f64, near: f64, far: f64, background: str, look: CameraLook, exposure: f64 }
+pub struct Sight { camera: str, eye: Eye, flat: bool, width: f64, height: f64, half_wide: f64, half_high: f64, near: f64, far: f64, background: str }
 
 /// The view through the first visible camera, on a picture of this size.
 pub fn World.sight<G>(w: World<G>, width: u64, height: u64) -> Sight fails { Refusal } {
@@ -79,12 +79,12 @@ pub fn World.sight<G>(w: World<G>, width: u64, height: u64) -> Sight fails { Ref
         let (wide, high) = (width.to_f64(), height.to_f64())
         // Half of what is visible, one meter away or, for an orthographic camera, at any distance.
         let half_high = if cam.kind is .Perspective { std.f64.tan(cam.fov * 0.5 * 0.017453292519943295) } else { cam.height * 0.5 }
-        return Sight { camera: w.entities[i].id.clone(), eye: w.eye(i, cam.look_at), flat: cam.kind is .Orthographic, width: wide, height: high, half_wide: half_high * wide / high, half_high, near: cam.near, far: cam.far, background: cam.background.clone(), look: cam.look, exposure: cam.exposure }
+        return Sight { camera: w.entities[i].id.clone(), eye: w.eye(i, cam.look_at), flat: cam.kind is .Orthographic, width: wide, height: high, half_wide: half_high * wide / high, half_high, near: cam.near, far: cam.far, background: cam.background.clone() }
     }
     // An interface needs no camera, for example that of a menu.
     for e in w.entities { if e.ui is .Some(_) {
         let eye = Eye { at: vec3(0.0, 0.0, 10.0), right: vec3(1.0, 0.0, 0.0), up: vec3(0.0, 1.0, 0.0), forward: vec3(0.0, 0.0, -1.0) }
-        return Sight { camera: "", eye, flat: true, width: width.to_f64(), height: height.to_f64(), half_wide: 5.0 * width.to_f64() / height.to_f64(), half_high: 5.0, near: 0.1, far: 1000.0, background: "#14171c", look: .Plain, exposure: 1.0 }
+        return Sight { camera: "", eye, flat: true, width: width.to_f64(), height: height.to_f64(), half_wide: 5.0 * width.to_f64() / height.to_f64(), half_high: 5.0, near: 0.1, far: 1000.0, background: "#14171c" }
     } }
     fail Refusal { code: "no_camera", message: "nothing has a visible `camera`, so there is nothing to look through", hint: "add a `camera` to an entity" }
 }
