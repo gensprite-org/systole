@@ -24,6 +24,8 @@ namespace systole
     items: Vec<FrameItem>
     /// The interface: its words and its controls, with what `systole act` calls them.
     @std.Json(omit_empty) ui: Vec<UiItem>
+    /// What can be heard.
+    @std.Json(omit_empty) sounds: Vec<SoundShown>
     /// Things that would be drawn but are out of the picture.
     off_screen: Vec<str>
 }
@@ -161,7 +163,7 @@ pub fn World.frame<G: std.Json + Part>(w: World<G>, width: u64, height: u64, lim
         }
         if w.entities[i].mesh is .Some(m) { things.push(("mesh ${wire_name(m.shape)}", m.color.clone(), if m.shape is .Plane { vec3(m.size.x, 0.0, m.size.z) } else { m.size })) }
         if w.entities[i].sprite is .Some(s) { things.push(("sprite ${s.image}", s.color.clone(), vec3(s.width, s.height, 0.0))) }
-        if w.entities[i].text is .Some(t) { things.push(("text ${t.value}", t.color.clone(), vec3(text_width(t.value, t.size), t.size, 0.0))) }
+        if w.entities[i].text is .Some(t) { things.push(("text ${t.value}", t.color.clone(), size_of_words(w.fonts, t.value, t.size))) }
         if things.len() == 0 || !w.is_shown(i) { continue }
         let p = w.place(i)
         for thing in things {
@@ -190,5 +192,5 @@ pub fn World.frame<G: std.Json + Part>(w: World<G>, width: u64, height: u64, lim
     items.sort_by { a, b => if a.distance < b.distance { .Less } else if a.distance > b.distance { .Greater } else { a.id.cmp(b.id) } }
     let count = items.len()
     items.truncate(limit)
-    Frame { camera: sight.camera.clone(), width, height, count, items, ui: w.ui_items(wide, high), off_screen: off }
+    Frame { camera: sight.camera.clone(), width, height, count, items, ui: w.ui_items(wide, high), sounds: w.heard(), off_screen: off }
 }

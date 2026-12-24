@@ -19,7 +19,7 @@ pub fn Game.start(program: str, project: Project, errors: str, patience: u64) ->
         .Err(e) => fail refuse("crashed", program, "the game's program didn't start: ${io_words(e)}", "")
     }
     let opened = try game.data(.Open { actions: project.action_names(), width: project.width, height: project.height }, project)
-    if opened is .Ok(_) { opened = try game.data(.Models { models: project.models() }, project) }
+    if opened is .Ok(_) { opened = try game.data(.Assets { models: project.models(), fonts: project.font_info(), sounds: project.sounds() }, project) }
     if opened is .Err(why) {
         Game.end(move game)
         fail why.clone()

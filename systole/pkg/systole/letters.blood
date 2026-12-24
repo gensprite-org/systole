@@ -1,0 +1,177 @@
+/// Words in the fonts of the project. The game only knows how wide letters are; the viewer has the files and draws them.
+/// Without fonts, words are made of the built-in dots.
+namespace systole
+
+/// A font of the project: its name in `project.json`, its files, how far a line reaches up and down from where letters stand,
+/// and how wide its letters are in each weight. All of it is for letters 1 high.
+@derive(std.Json) pub struct FontInfo { name: str, files: Vec<str>, up: f64, down: f64, faces: Vec<FaceInfo> }
+
+/// Letters from `first` to `last` are all `wide` ten-thousandths wide, in order. Any other letter is `other`.
+@derive(std.Json) pub struct FaceInfo { weight: u64, first: Vec<u32>, last: Vec<u32>, wide: Vec<u32>, other: u32 }
+
+/// The files of a font that a picture uses.
+@derive(std.Json) pub struct FontFiles { name: str, files: Vec<str> }
+
+/// How words look. `edge` is a line around each letter.
+pub struct Lettering { font: str = "sans", weight: u64 = 400, italic: bool = false, size: f64, edge: f64 = 0.0, edge_color: str = "#000000" }
+
+/// What the names of pictures with letters start with. The rest is the font, the weight, and an `i` if it has to be slanted.
+pub const FONT_PICTURE: str = "*font|"
+
+/// The letters of a text as numbers.
+pub fn codes_of(text: str) -> Vec<u32> {
+    let out: Vec<u32> = []
+    for x in std.bytes.of_str(text) {
+        if x < 128 { out.push(x.to_u32()) }
+        else if x >= 192 { out.push((if x < 224 { x & 31 } else if x < 240 { x & 15 } else { x & 7 }).to_u32()) }
+        else if out.len() > 0 { let last = out.len() - 1; out[last] = out[last] << 6 | (x & 63).to_u32() }
+    }
+    out
+}
+
+/// How many letters a text has.
+pub fn letter_count(text: str) -> u64 { codes_of(text).len() }
+
+/// The first `n` letters.
+pub fn first_letters(text: str, n: u64) -> str {
+    let b = std.bytes.of_str(text)
+    let (at, seen) = (0u64, 0u64)
+    while at < b.len() { if b[at] < 128 || b[at] >= 192 { if seen == n { break }; seen += 1 }; at += 1 }
+    std.text.from_utf8_lossy(b[0..at])
+}
+
+/// Capital letters, also in Cyrillic, Greek and with accents.
+fn in_case(text: str, upper: bool) -> str {
+    let out: Vec<u8> = []
+    for c in codes_of(text) {
+        let x = c
+        if upper {
+            if (c >= 97 && c <= 122) || (c >= 0xe0 && c <= 0xfe && c != 0xf7) || (c >= 0x430 && c <= 0x44f) || (c >= 0x3b1 && c <= 0x3c9 && c != 0x3c2) { x = c - 32 } else if c >= 0x450 && c <= 0x45f { x = c - 80 }
+        } else {
+            if (c >= 65 && c <= 90) || (c >= 0xc0 && c <= 0xde && c != 0xd7) || (c >= 0x410 && c <= 0x42f) || (c >= 0x391 && c <= 0x3a9) { x = c + 32 } else if c >= 0x400 && c <= 0x40f { x = c + 80 }
+        }
+        if x < 128 { out.push(x.to_u8()) }
+        else if x < 2048 { out.push((192 | x >> 6).to_u8()); out.push((128 | (x & 63)).to_u8()) }
+        else if x < 65536 { out.push((224 | x >> 12).to_u8()); out.push((128 | (x >> 6 & 63)).to_u8()); out.push((128 | (x & 63)).to_u8()) }
+        else { out.push((240 | x >> 18).to_u8()); out.push((128 | (x >> 12 & 63)).to_u8()); out.push((128 | (x >> 6 & 63)).to_u8()); out.push((128 | (x & 63)).to_u8()) }
+    }
+    std.text.from_utf8_lossy(out)
+}
+
+/// The font for some words, and whether it has to be slanted because it has no italic one beside it. A font called
+/// `sans-italic` is the italic one of `sans`.
+fn font_for(fonts: Vec<FontInfo>, t: Lettering) -> Option<(u64, bool)> {
+    let found: Option<u64> = .None
+    for i in 0..fonts.len() {
+        if t.italic && fonts[i].name == "${t.font}-italic" { return .Some((i, false)) }
+        if fonts[i].name == t.font || (found is .None && fonts[i].name == "sans") { found = .Some(i) }
+    }
+    if found is .Some(i) { .Some((i, t.italic)) } else { .None }
+}
+
+/// Which of a font's weights comes closest.
+fn FontInfo.face(f: FontInfo, weight: u64) -> u64 {
+    let (best, away) = (0u64, 10000u64)
+    for i in 0..f.faces.len() {
+        let w = f.faces[i].weight
+        let d = if w > weight { w - weight } else { weight - w }
+        if d < away { best = i; away = d }
+    }
+    best
+}
+
+/// How wide a letter is, for letters 1 high.
+pub fn FaceInfo.width_of(f: FaceInfo, letter: u32) -> f64 {
+    let (low, high) = (0u64, f.last.len())
+    while low < high { let middle = (low + high) / 2; if f.last[middle] < letter { low = middle + 1 } else { high = middle } }
+    (if low < f.last.len() && f.first[low] <= letter { f.wide[low] } else { f.other }).to_f64() / 10000.0
+}
+
+/// How wide a line of text is.
+fn width_in(fonts: Vec<FontInfo>, text: str, t: Lettering) -> f64 {
+    let .Some((n, _)) = font_for(fonts, t) else { return text_width(text, t.size) }
+    let face = fonts[n].face(t.weight)
+    let sum: f64 = 0.0
+    for c in codes_of(text) { sum += fonts[n].faces[face].width_of(c) }
+    sum * t.size
+}
+
+/// How high the letters of a line reach from top to bottom, and how far the next line is below it.
+fn heights_in(fonts: Vec<FontInfo>, t: Lettering) -> (f64, f64) {
+    let .Some((n, _)) = font_for(fonts, t) else { return (t.size, t.size * 1.25) }
+    let high = (fonts[n].up + fonts[n].down) * t.size
+    (high, high)
+}
+
+/// How wide and high words in the world are, if a line of them is `size` meters high.
+fn size_of_words(fonts: Vec<FontInfo>, text: str, size: f64) -> Vec3 {
+    let t = Lettering { size }
+    let high = heights_in(fonts, t).0
+    vec3(width_in(fonts, text, t) * size / high, size, 0.0)
+}
+
+/// How wide a line of words is, in pixels.
+pub fn Draw.width_of(d: Draw, text: str, t: Lettering) -> f64 { width_in(d.fonts, text, t) }
+
+/// Words with their top left corner at `x` and `y`.
+pub fn Draw.write(mut d: Draw, text: str, x: f64, y: f64, t: Lettering, color: str) {
+    // The line around the letters goes first, so that it is behind all of them.
+    if t.edge > 0.0 { d.lettered(text, x, y, t, color, true) }
+    d.lettered(text, x, y, t, color, false)
+}
+
+/// The letters themselves, or only the line around them, which built-in letters don't have.
+fn Draw.lettered(mut d: Draw, text: str, x: f64, y: f64, t: Lettering, color: str, edge: bool) {
+    let .Some((n, slanted)) = font_for(d.fonts, t) else { if !edge { d.dots(text, x, y, t, color) }; return }
+    let up = d.fonts[n].up * t.size
+    let step = heights_in(d.fonts, t).1
+    let at = Place { at: vec3(x, y + up, 0.0), x: vec3(t.size, 0.0, 0.0), y: vec3(0.0, 0.0 - t.size, 0.0), z: Vec3 {} }
+    if edge { d.line_of_letters(text, at, step, n, slanted, t.weight, t.edge / t.size, color_of(t.edge_color), true); return }
+    d.line_of_letters(text, at, step, n, slanted, t.weight, 0.0, color_of(color), true)
+}
+
+/// One thing for each letter. Its place is where the letter stands, with directions as long as a letter is high. What isn't
+/// needed for that holds the edge and the letter, and the viewer makes a part of a picture of it.
+fn Draw.line_of_letters(mut d: Draw, text: str, start: Place, step: f64, font: u64, slanted: bool, weight: u64, edge: f64, color: Rgba, over: bool) {
+    let info = d.fonts[font].name.clone()
+    let face = d.fonts[font].face(weight)
+    let picture = "$FONT_PICTURE$info|$weight${if slanted { "|i" } else { "|" }}"
+    if !d.used_fonts.contains(font) { d.used_fonts.push(font) }
+    let down = 0.0
+    // Turned things aren't cut, because what they would be cut to isn't turned.
+    let cut = if d.cut is .Some(c) { if d.bend is .None { Part4 { left: c.x, top: c.y, right: c.x + c.width, bottom: c.y + c.height } } else { WHOLE } } else { WHOLE }
+    for line in text.split("\n") {
+        let along: f64 = 0.0
+        for c in codes_of(line) {
+            let here = Place { at: start.at.add(start.x.times(along)).sub(start.y.times(down)), x: start.x, y: start.y, z: start.z }
+            along += d.fonts[font].faces[face].width_of(c)
+            if c <= 32 || c == 0xa0 { continue }
+            here.z = vec3(edge, c.to_f64(), 0.0)
+            if over { d.put_over(picture, here, color, cut) } else { d.put(Look.board(picture), here, color, WHOLE, true) }
+        }
+        down += step / std.f64.max(start.x.length(), 0.000001)
+    }
+}
+
+/// Turning, leaning and sizing things on the screen: where a place goes is `x` times the first pair and `y` times the second,
+/// and then the third.
+@derive(Copy) struct Bend { x: (f64, f64), y: (f64, f64), by: (f64, f64) }
+
+/// What the classes of an element do to it and to everything in it, around its middle.
+fn Style.bend(s: Style, b: ScreenBox) -> Option<Bend> {
+    if s.turn == 0.0 && s.lean == 0.0 && s.scale == 1.0 { return .None }
+    let (sin, cos) = (std.f64.sin(s.turn * 0.017453292519943295), std.f64.cos(s.turn * 0.017453292519943295))
+    let lean = std.f64.tan(std.f64.clamp(s.lean, -80.0, 80.0) * 0.017453292519943295)
+    let x = (cos * s.scale, sin * s.scale)
+    let y = ((lean * cos - sin) * s.scale, (lean * sin + cos) * s.scale)
+    let (mx, my) = (b.x + b.width * 0.5, b.y + b.height * 0.5)
+    .Some(Bend { x, y, by: (mx - x.0 * mx - y.0 * my, my - x.1 * mx - y.1 * my) })
+}
+
+fn Bend.way(b: Bend, v: Vec3) -> Vec3 { vec3(b.x.0 * v.x + b.y.0 * v.y, b.x.1 * v.x + b.y.1 * v.y, v.z) }
+fn Bend.place(b: Bend, v: Vec3) -> Vec3 { b.way(v).add(vec3(b.by.0, b.by.1, 0.0)) }
+/// Both, `inner` first.
+fn Bend.after(outer: Bend, inner: Bend) -> Bend {
+    let (x, y, by) = (outer.way(vec3(inner.x.0, inner.x.1, 0.0)), outer.way(vec3(inner.y.0, inner.y.1, 0.0)), outer.place(vec3(inner.by.0, inner.by.1, 0.0)))
+    Bend { x: (x.x, x.y), y: (y.x, y.y), by: (by.x, by.y) }
+}

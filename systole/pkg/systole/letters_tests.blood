@@ -1,0 +1,37 @@
+namespace systole
+
+/// Capital letters are 0.6 wide, everything else 0.5, and bold ones 0.1 wider.
+fn faces() -> Vec<FaceInfo> { [FaceInfo { weight: 400, first: [65], last: [90], wide: [6000], other: 5000 }, FaceInfo { weight: 700, first: [65], last: [90], wide: [7000], other: 6000 }] }
+fn font(name: str) -> FontInfo { FontInfo { name: name.clone(), files: ["$name.ttf"], up: 0.9, down: 0.3, faces: faces() } }
+
+test "letters of any alphabet" {
+    assert letter_count("Блюр!") == 5 && codes_of("aЯ") == [97u32, 0x42f]
+    assert first_letters("Блюр", 2) == "Бл" && first_letters("Блюр", 9) == "Блюр" && first_letters("Блюр", 0) == ""
+    assert in_case("ёлка été ß", true) == "ЁЛКА ÉTÉ ß" && in_case("ЁЛКА É", false) == "ёлка é"
+}
+
+test "how wide words are" {
+    let fonts: Vec<FontInfo> = [font("sans"), font("big"), font("big-italic")]
+    assert (width_in(fonts, "Ab", Lettering { size: 10.0 }) - 11.0).abs() < 0.0001
+    assert (width_in(fonts, "Ab", Lettering { size: 10.0, weight: 800 }) - 13.0).abs() < 0.0001
+    // The italic font is used if there is one, else letters are slanted.
+    assert font_for(fonts, Lettering { font: "big", italic: true, size: 1.0 }) == .Some((2u64, false))
+    assert font_for(fonts, Lettering { font: "sans", italic: true, size: 1.0 }) == .Some((0u64, true))
+    assert font_for([], Lettering { size: 1.0 }) is .None
+}
+
+test "classes for letters" {
+    let s = style_of(.Text, "font-big font-bold italic text-xl leading-[1.5] stroke-2 stroke-red-500 rotate-[-4deg] skew-x-6 scale-50", Moment { real: true })
+    assert s.font == "big" && s.weight == 700 && s.italic && s.size == 20.0 && s.leading_by == 1.5 && s.edge == 2.0 && s.edge_color == "#ef4444"
+    assert s.turn == -4.0 && s.lean == 6.0 && s.scale == 0.5
+    // Dots have their own sizes.
+    assert style_of(.Text, "text-xl", Moment {}).size == 27.0
+}
+
+test "text that appears keeps its room" {
+    let w = load<TParts>("{\"version\":1,\"entities\":[{\"id\":\"ui\",\"ui\":{\"class\":\"left-0 top-0\",\"items\":[{\"kind\":\"text\",\"class\":\"w-[60px] text-[10px]\",\"text\":\"abcd efgh ijkl mnop\",\"reveal\":\"3\"}]}}]}")?
+    w.fonts = [font("sans")]
+    let l = w.interface(1000.0, 800.0)[1]
+    // Nine letters of 5 pixels fit into 60, and a line is 12 high.
+    assert l.lines == ["abcd efgh", "ijkl mnop"] && l.box.height == 24.0 && l.ui.reveal == "3"
+}

@@ -1,0 +1,382 @@
+/// Reads TrueType fonts, also those that hold every weight in one file ("variable fonts").
+namespace systole_type
+
+/// Why a font can't be used, in words.
+pub struct Trouble { message: str }
+fn bad(what: str) -> Trouble { Trouble { message: what.clone() } }
+
+/// Where a table of the file is.
+@derive(Copy) struct Table { at: u64 = 0, size: u64 = 0 }
+
+/// Letters whose numbers follow each other, and what has to be added to get to their glyph. With `list`, their glyphs are
+/// in a list in the file instead, which starts there.
+@derive(Copy) struct Stretch { first: u32, last: u32, add: i64, list: u64 }
+
+/// How heavy the letters of a variable font can be, from `least` to `most`. Its outlines are those of `usual`.
+@derive(Copy) struct Weights { least: f64, usual: f64, most: f64, axis: u64, axes: u64 }
+
+pub struct Font {
+    data: Vec<u8>
+    /// How many units a letter is high, and how far a line reaches up and down from where letters stand, as parts of that.
+    units: f64
+    pub up: f64
+    pub down: f64
+    glyphs: u64
+    long: bool
+    wide: u64
+    glyf: Table
+    loca: Table
+    hmtx: Table
+    gvar: Table
+    stretches: Vec<Stretch>
+    weights: Option<Weights>
+    /// Pairs of `avar`: what a weight is made into.
+    bends: Vec<(f64, f64)>
+}
+
+fn u16_at(b: [u8], at: u64) -> u64 { if at + 2 > b.len() { 0 } else { b[at].to_u64() << 8 | b[at + 1].to_u64() } }
+fn i16_at(b: [u8], at: u64) -> i64 { let v = u16_at(b, at).to_i64(); if v > 32767 { v - 65536 } else { v } }
+fn u32_at(b: [u8], at: u64) -> u64 { u16_at(b, at) << 16 | u16_at(b, at + 2) }
+fn i8_at(b: [u8], at: u64) -> i64 { if at >= b.len() { return 0 }; let v = b[at].to_i64(); if v > 127 { v - 256 } else { v } }
+/// Numbers with 14 and with 16 bits after the point.
+fn f2_at(b: [u8], at: u64) -> f64 { i16_at(b, at).to_f64() / 16384.0 }
+fn f16_at(b: [u8], at: u64) -> f64 { i16_at(b, at).to_f64() + u16_at(b, at + 2).to_f64() / 65536.0 }
+
+fn find(data: [u8], tag: u64) -> Table {
+    for i in 0..u16_at(data, 4) { if u32_at(data, 12 + i * 16) == tag { return Table { at: u32_at(data, 20 + i * 16), size: u32_at(data, 24 + i * 16) } } }
+    Table {}
+}
+
+pub fn Font.open(move data: Vec<u8>) -> Font fails { Trouble } {
+    if data.len() < 12 { fail bad("it isn't a font file") }
+    let kind = u32_at(data, 0)
+    if kind == 0x4f54544f { fail bad("it is an OpenType font with PostScript outlines; save it as TrueType (.ttf)") }
+    if kind == 0x774f4646 || kind == 0x774f4632 { fail bad("it is a web font; use the .ttf file") }
+    if kind != 0x00010000 && kind != 0x74727565 { fail bad("it isn't a TrueType font (.ttf)") }
+    let (head, hhea, maxp, cmap) = (find(data, 0x68656164), find(data, 0x68686561), find(data, 0x6d617870), find(data, 0x636d6170))
+    let (glyf, loca, hmtx, gvar) = (find(data, 0x676c7966), find(data, 0x6c6f6361), find(data, 0x686d7478), find(data, 0x67766172))
+    let (fvar, avar) = (find(data, 0x66766172), find(data, 0x61766172))
+    for t in [head, hhea, maxp, cmap, glyf, loca, hmtx] { if t.size == 0 || t.at + t.size > data.len() { fail bad("it is damaged: a table is missing or cut off") } }
+    let units = u16_at(data, head.at + 18).to_f64()
+    if units < 16.0 { fail bad("it is damaged: its letters have no size") }
+    let weights: Option<Weights> = .None
+    if fvar.size > 0 {
+        let (start, axes, size) = (fvar.at + u16_at(data, fvar.at + 4), u16_at(data, fvar.at + 8), u16_at(data, fvar.at + 10))
+        for i in 0..axes {
+            let a = start + i * size
+            if u32_at(data, a) == 0x77676874 { weights = .Some(Weights { least: f16_at(data, a + 4), usual: f16_at(data, a + 8), most: f16_at(data, a + 12), axis: i, axes }) }
+            if weights is .Some(w) { if !(w.least <= w.usual && w.usual <= w.most) { fail bad("it is damaged: its weights are out of order") } }
+        }
+    }
+    let bends: Vec<(f64, f64)> = []
+    if avar.size > 0 { if weights is .Some(w) {
+        let at = avar.at + 8
+        for i in 0..w.axis + 1 {
+            let n = u16_at(data, at)
+            if i == w.axis { for k in 0..n { bends.push((f2_at(data, at + 2 + k * 4), f2_at(data, at + 4 + k * 4))) } }
+            at += 2 + n * 4
+        }
+    } }
+    let stretches = stretches_of(data, cmap)
+    if stretches.len() == 0 { fail bad("it doesn't say which letters it has") }
+    Font {
+        units, up: i16_at(data, hhea.at + 4).to_f64() / units, down: 0.0 - i16_at(data, hhea.at + 6).to_f64() / units
+        glyphs: u16_at(data, maxp.at + 4), long: u16_at(data, head.at + 50) == 1, wide: u16_at(data, hhea.at + 34)
+        glyf, loca, hmtx, gvar, stretches, weights, bends, data
+    }
+}
+
+/// The part of `cmap` that covers most letters.
+fn stretches_of(data: [u8], cmap: Table) -> Vec<Stretch> {
+    let out: Vec<Stretch> = []
+    let best: u64 = 0
+    let at: u64 = 0
+    for i in 0..u16_at(data, cmap.at + 2) {
+        let record = cmap.at + 4 + i * 8
+        let (system, code, here) = (u16_at(data, record), u16_at(data, record + 2), cmap.at + u32_at(data, record + 4))
+        if system != 0 && !(system == 3 && (code == 1 || code == 10)) { continue }
+        let format = u16_at(data, here)
+        let good: u64 = match format { 12 => 2, 4 => 1, _ => 0 }
+        if good > best { best = good; at = here }
+    }
+    if best == 2 {
+        for i in 0..std.num.min(u32_at(data, at + 12), 100000) {
+            let g = at + 16 + i * 12
+            let first = u32_at(data, g)
+            out.push(Stretch { first: first.to_u32(), last: u32_at(data, g + 4).to_u32(), add: u32_at(data, g + 8).to_i64() - first.to_i64(), list: 0 })
+        }
+    }
+    if best == 1 {
+        let n = u16_at(data, at + 6) / 2
+        for i in 0..n {
+            let (last, first) = (u16_at(data, at + 14 + i * 2), u16_at(data, at + 16 + n * 2 + i * 2))
+            let there = at + 16 + n * 6 + i * 2
+            let list = u16_at(data, there)
+            if first == 0xffff || first > last { continue }
+            out.push(Stretch { first: first.to_u32(), last: last.to_u32(), add: i16_at(data, at + 16 + n * 4 + i * 2), list: if list == 0 { 0 } else { there + list } })
+        }
+    }
+    out
+}
+
+fn Stretch.glyph(s: Stretch, data: [u8], letter: u32) -> u64 {
+    if s.list == 0 { return ((letter.to_i64() + s.add) & 0xffff).to_u64() }
+    let g = u16_at(data, s.list + (letter - s.first).to_u64() * 2)
+    if g == 0 { 0 } else { ((g.to_i64() + s.add) & 0xffff).to_u64() }
+}
+
+/// The glyph of a letter, or 0 if the font doesn't have it.
+pub fn Font.glyph(f: Font, letter: u32) -> u64 {
+    let (low, high) = (0u64, f.stretches.len())
+    while low < high {
+        let middle = (low + high) / 2
+        if f.stretches[middle].last < letter { low = middle + 1 } else { high = middle }
+    }
+    if low >= f.stretches.len() || f.stretches[low].first > letter { return 0 }
+    let g = f.stretches[low].glyph(f.data, letter)
+    if g < f.glyphs { g } else { 0 }
+}
+
+/// All letters below `end`, in order.
+pub fn Font.letters(f: Font, end: u32) -> Vec<u32> {
+    let out: Vec<u32> = []
+    for s in f.stretches {
+        if s.first >= end { continue }
+        for x in s.first..std.num.min(s.last + 1, end) { if s.glyph(f.data, x) != 0 { out.push(x) } }
+    }
+    out
+}
+
+/// Whether there is more than one weight in it.
+pub fn Font.has_weights(f: Font) -> bool { f.weights is .Some(_) && f.gvar.size > 0 }
+
+/// Whether letters can be this heavy, like 400 or 700.
+pub fn Font.has_weight(f: Font, weight: u64) -> bool { if f.has_weights() { if f.weights is .Some(w) { return weight.to_f64() >= w.least && weight.to_f64() <= w.most } }; false }
+
+/// Where a weight like 400 or 700 is between the lightest, the usual and the heaviest outlines: from -1 to 1.
+fn Font.weight_at(f: Font, weight: f64) -> f64 {
+    let .Some(w) = f.weights else { return 0.0 }
+    let x = std.f64.clamp(weight, w.least, w.most)
+    let v = if x < w.usual { (x - w.usual) / std.f64.max(w.usual - w.least, 1.0) } else { (x - w.usual) / std.f64.max(w.most - w.usual, 1.0) }
+    for i in 1..f.bends.len() {
+        let (a, b) = (f.bends[i - 1], f.bends[i])
+        if v <= b.0 { return if b.0 <= a.0 { b.1 } else { a.1 + (b.1 - a.1) * (v - a.0) / (b.0 - a.0) } }
+    }
+    v
+}
+
+/// A point of an outline. Those that aren't `on` it pull the line towards them.
+@derive(Copy) pub struct Point { pub x: f64, pub y: f64, pub on: bool, pub last: bool }
+
+fn Font.place(f: Font, g: u64) -> (u64, u64) {
+    let (a, b) = if f.long { (u32_at(f.data, f.loca.at + g * 4), u32_at(f.data, f.loca.at + g * 4 + 4)) } else { (u16_at(f.data, f.loca.at + g * 2) * 2, u16_at(f.data, f.loca.at + g * 2 + 2) * 2) }
+    if b <= a || b > f.glyf.size { (0, 0) } else { (f.glyf.at + a, b - a) }
+}
+
+fn Font.own_advance(f: Font, g: u64) -> f64 { if f.wide == 0 { 0.0 } else { u16_at(f.data, f.hmtx.at + std.num.min(g, f.wide - 1) * 4).to_f64() } }
+
+/// How far the next letter is from this one, for letters 1 high.
+pub fn Font.advance(f: Font, g: u64, weight: f64) -> f64 {
+    let own = f.own_advance(g)
+    let at = f.weight_at(weight)
+    if at == 0.0 || f.gvar.size == 0 { return own / f.units }
+    // The last four points are not of the outline: the first two of them are where the letter starts and ends.
+    let (points, ends) = f.raw_points(g)
+    let moved = f.moves(g, points, ends, at)
+    let n = moved.len()
+    if n < 4 { return own / f.units }
+    (own + moved[n - 3].0 - moved[n - 4].0) / f.units
+}
+
+struct Part { glyph: u64, x: f64, y: f64, m: [f64; 4] }
+
+/// The parts that a glyph is put together from, if it is.
+fn Font.parts(f: Font, g: u64) -> Vec<Part> {
+    let out: Vec<Part> = []
+    let (at, size) = f.place(g)
+    if size == 0 || i16_at(f.data, at) >= 0 { return out }
+    let p = at + 10
+    for _ in 0..64u64 {
+        let (flags, glyph) = (u16_at(f.data, p), u16_at(f.data, p + 2))
+        p += 4
+        let (x, y) = (0.0f64, 0.0f64)
+        let is_place = flags & 2 != 0
+        if flags & 1 != 0 { if is_place { x = i16_at(f.data, p).to_f64(); y = i16_at(f.data, p + 2).to_f64() }; p += 4 } else { if is_place { x = i8_at(f.data, p).to_f64(); y = i8_at(f.data, p + 1).to_f64() }; p += 2 }
+        let m: [f64; 4] = [1.0, 0.0, 0.0, 1.0]
+        if flags & 8 != 0 { let s = f2_at(f.data, p); m = [s, 0.0, 0.0, s]; p += 2 }
+        else if flags & 64 != 0 { m = [f2_at(f.data, p), 0.0, 0.0, f2_at(f.data, p + 2)]; p += 4 }
+        else if flags & 128 != 0 { m = [f2_at(f.data, p), f2_at(f.data, p + 2), f2_at(f.data, p + 4), f2_at(f.data, p + 6)]; p += 8 }
+        out.push(Part { glyph, x, y, m })
+        if flags & 32 == 0 { break }
+    }
+    out
+}
+
+/// The points of a simple glyph as they are in the file, or where the parts of another one are. Four more follow, for the
+/// letter's start, end, top and bottom. Also where each line ends.
+fn Font.raw_points(f: Font, g: u64) -> (Vec<Point>, Vec<u64>) {
+    let points: Vec<Point> = []
+    let ends: Vec<u64> = []
+    let (at, size) = f.place(g)
+    let lines = if size == 0 { 0 } else { i16_at(f.data, at) }
+    let left: f64 = 0.0
+    if lines < 0 { for p in f.parts(g) { points.push(Point { x: p.x, y: p.y, on: true, last: true }); ends.push(points.len() - 1) } }
+    if lines > 0 {
+        left = i16_at(f.data, at + 2).to_f64()
+        for i in 0..lines.to_u64() { ends.push(u16_at(f.data, at + 10 + i * 2)) }
+        let n = ends[ends.len() - 1] + 1
+        let p = at + 10 + ends.len() * 2
+        p += 2 + u16_at(f.data, p)
+        let flags: Vec<u64> = []
+        while flags.len() < n && p < at + size {
+            let v = f.data[p].to_u64()
+            p += 1
+            flags.push(v)
+            if v & 8 != 0 { for _ in 0..f.data[p] { flags.push(v) }; p += 1 }
+        }
+        if flags.len() < n { ends = []; n = 0 }
+        let xs: Vec<f64> = []
+        let ys: Vec<f64> = []
+        for (short, same, down) in [(2u64, 16u64, false), (4, 32, true)] {
+            let v: i64 = 0
+            for i in 0..n {
+                if flags[i] & short != 0 { let by = if p < f.data.len() { f.data[p].to_i64() } else { 0 }; v += if flags[i] & same != 0 { by } else { 0 - by }; p += 1 }
+                else if flags[i] & same == 0 { v += i16_at(f.data, p); p += 2 }
+                if down { ys.push(v.to_f64()) } else { xs.push(v.to_f64()) }
+            }
+        }
+        for i in 0..n { points.push(Point { x: xs[i], y: ys[i], on: flags[i] & 1 != 0, last: false }) }
+        for e in ends { if e < n { points[e].last = true } }
+    }
+    let start = left - (if f.wide == 0 { 0.0 } else if g < f.wide { i16_at(f.data, f.hmtx.at + g * 4 + 2).to_f64() } else { i16_at(f.data, f.hmtx.at + f.wide * 4 + (g - f.wide) * 2).to_f64() })
+    for x in [start, start + f.own_advance(g), 0.0, 0.0] { points.push(Point { x, y: 0.0, on: true, last: true }) }
+    (points, ends)
+}
+
+/// Point numbers, packed as `gvar` has them. None at all stands for every point. Also answers where they end.
+fn packed_points(b: [u8], at: u64) -> (Vec<u64>, u64) {
+    let p = at
+    let out: Vec<u64> = []
+    let n = if p < b.len() { b[p].to_u64() } else { 0 }
+    p += 1
+    if n & 128 != 0 { n = (n & 127) << 8 | b[p].to_u64(); p += 1 }
+    let v: u64 = 0
+    while out.len() < n && p < b.len() {
+        let run = b[p].to_u64()
+        p += 1
+        for _ in 0..(run & 127) + 1 { if run & 128 != 0 { v += u16_at(b, p); p += 2 } else { v += u16_at(b, p) >> 8; p += 1 }; out.push(v) }
+    }
+    (out, p)
+}
+
+fn packed_moves(b: [u8], at: u64, n: u64) -> (Vec<f64>, u64) {
+    let p = at
+    let out: Vec<f64> = []
+    while out.len() < n && p < b.len() {
+        let run = b[p].to_u64()
+        p += 1
+        for _ in 0..(run & 63) + 1 {
+            if run & 128 != 0 { out.push(0.0) } else if run & 64 != 0 { out.push(i16_at(b, p).to_f64()); p += 2 } else { out.push(i8_at(b, p).to_f64()); p += 1 }
+        }
+    }
+    while out.len() < n { out.push(0.0) }
+    (out, p)
+}
+
+/// How far each point moves for a weight.
+fn Font.moves(f: Font, g: u64, points: Vec<Point>, ends: Vec<u64>, weight: f64) -> Vec<(f64, f64)> {
+    let out: Vec<(f64, f64)> = [(0.0, 0.0) for _ in points]
+    let .Some(w) = f.weights else { return out }
+    let b = f.data.view_of()
+    let v = f.gvar.at
+    if f.gvar.size == 0 || g >= u16_at(b, v + 12) { return out }
+    let shared = v + u32_at(b, v + 8)
+    let long = u16_at(b, v + 14) & 1 != 0
+    let (from_, to) = if long { (u32_at(b, v + 20 + g * 4), u32_at(b, v + 24 + g * 4)) } else { (u16_at(b, v + 20 + g * 2) * 2, u16_at(b, v + 22 + g * 2) * 2) }
+    if to <= from_ { return out }
+    let at = v + u32_at(b, v + 16) + from_
+    let count = u16_at(b, at)
+    let data = at + u16_at(b, at + 2)
+    let all: Vec<u64> = []
+    if count & 0x8000 != 0 { let (found, next) = packed_points(b, data); all = found; data = next }
+    let head = at + 4
+    for _ in 0..count & 0xfff {
+        let (size, kind) = (u16_at(b, head), u16_at(b, head + 2))
+        head += 4
+        let peak_at = shared + (kind & 0xfff) * w.axes * 2
+        if kind & 0x8000 != 0 { peak_at = head; head += w.axes * 2 }
+        let between = head
+        if kind & 0x4000 != 0 { head += w.axes * 4 }
+        // How much of this set counts: all of it at its peak, and less the farther away the weight is.
+        let part: f64 = 1.0
+        for i in 0..w.axes {
+            let peak = f2_at(b, peak_at + i * 2)
+            if peak == 0.0 { continue }
+            let here = if i == w.axis { weight } else { 0.0 }
+            let (low, high) = if kind & 0x4000 != 0 { (f2_at(b, between + i * 2), f2_at(b, between + w.axes * 2 + i * 2)) } else { (std.f64.min(peak, 0.0), std.f64.max(peak, 0.0)) }
+            if here == peak { continue }
+            if here <= low || here >= high { part = 0.0 } else { part *= if here < peak { (here - low) / (peak - low) } else { (high - here) / (high - peak) } }
+        }
+        let next = data + size
+        if part != 0.0 {
+            let (own, p) = if kind & 0x2000 != 0 { packed_points(b, data) } else { (all.clone(), data) }
+            let n = if own.len() == 0 { points.len() } else { own.len() }
+            let (dx, after) = packed_moves(b, p, n)
+            let (dy, _) = packed_moves(b, after, n)
+            if own.len() == 0 { for i in 0..n { out[i] = (out[i].0 + dx[i] * part, out[i].1 + dy[i] * part) } }
+            else {
+                let set: Vec<Option<(f64, f64)>> = [.None for _ in points]
+                for i in 0..n { if own[i] < set.len() { set[own[i]] = .Some((dx[i], dy[i])) } }
+                follow(points, ends, mut set)
+                for i in 0..points.len() { if set[i] is .Some((x, y)) { out[i] = (out[i].0 + x * part, out[i].1 + y * part) } }
+            }
+        }
+        data = next
+    }
+    out
+}
+
+/// Points that a set doesn't name follow their neighbors on the same line.
+fn follow(points: Vec<Point>, ends: Vec<u64>, mut set: Vec<Option<(f64, f64)>>) {
+    let first: u64 = 0
+    for e in ends {
+        if e >= points.len() || e < first { return }
+        let named = [i for i in first..e + 1 if set[i] is .Some(_)]
+        for k in 0..named.len() {
+            let (a, b) = (named[k], named[(k + 1) % named.len()])
+            let i = if a == e { first } else { a + 1 }
+            let (.Some(ma), .Some(mb)) = (set[a], set[b]) else { continue }
+            while i != b && set[i] is .None {
+                set[i] = .Some((between(points[i].x, points[a].x, points[b].x, ma.0, mb.0), between(points[i].y, points[a].y, points[b].y, ma.1, mb.1)))
+                i = if i == e { first } else { i + 1 }
+            }
+        }
+        first = e + 1
+    }
+}
+
+fn between(x: f64, a: f64, b: f64, ma: f64, mb: f64) -> f64 {
+    if a == b { return if ma == mb { ma } else { 0.0 } }
+    let (low, high, ml, mh) = if a < b { (a, b, ma, mb) } else { (b, a, mb, ma) }
+    if x <= low { ml } else if x >= high { mh } else { ml + (mh - ml) * (x - low) / (high - low) }
+}
+
+/// The outline of a glyph for letters 1 high, with y going up from the line that letters stand on.
+pub fn Font.outline(f: Font, g: u64, weight: f64) -> Vec<Point> { [Point { x: p.x / f.units, y: p.y / f.units, on: p.on, last: p.last } for p in f.whole(g, f.weight_at(weight), 0)] }
+
+fn Font.whole(f: Font, g: u64, weight: f64, depth: u64) -> Vec<Point> {
+    let (points, ends) = f.raw_points(g)
+    let moved = if weight == 0.0 { [(0.0f64, 0.0f64) for _ in points] } else { f.moves(g, points, ends, weight) }
+    let n = points.len() - 4
+    let out: Vec<Point> = []
+    let parts = f.parts(g)
+    if parts.len() == 0 { for i in 0..n { out.push(Point { x: points[i].x + moved[i].0, y: points[i].y + moved[i].1, on: points[i].on, last: points[i].last }) }; return out }
+    if depth > 5 { return out }
+    for i in 0..parts.len() {
+        let m = parts[i].m
+        for p in f.whole(parts[i].glyph, weight, depth + 1) {
+            out.push(Point { x: p.x * m[0] + p.y * m[2] + parts[i].x + moved[i].0, y: p.x * m[1] + p.y * m[3] + parts[i].y + moved[i].1, on: p.on, last: p.last })
+        }
+    }
+    out
+}

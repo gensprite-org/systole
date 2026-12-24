@@ -46,6 +46,7 @@ pub fn advance<G: std.Json + Part + std.Clone + std.Storable>(mut w: World<G>, m
         }
     }
     w.animate()
+    w.hear()
     w.tick += 1
     w.settle()
     check_places(w)?
@@ -55,6 +56,7 @@ fn carry_out<G: std.Json + Part + std.Clone>(mut w: World<G>, mut log: Vec<LogLi
     match order {
         .Spawn { prefab, pos } => { let _id = w.spawn(prefab, .Some(pos))? }
         .Delete { id } => { let _gone = w.delete(id) }
+        .PlaySound { file, volume, pitch } => w.play_sound(file, volume, pitch)?
         .Log { text } => log.push(LogLine { tick: w.tick, text: text.clone() })
         .OpenFile { path } => w.tell_file(path, "opened", try Outside.open(path))
         .SaveFile { path, text } => {
@@ -70,6 +72,8 @@ fn carry_out<G: std.Json + Part + std.Clone>(mut w: World<G>, mut log: Vec<LogLi
             next.ui = w.ui.clone()
             next.tick = w.tick
             next.models = w.models.clone()
+            next.fonts = w.fonts.clone()
+            next.sounds = w.sounds.clone()
             w = next
         }
     }

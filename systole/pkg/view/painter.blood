@@ -69,13 +69,19 @@ pub struct Painter {
     shapes: Map<str, Shape>
     pictures: Map<str, Dressed>
     models: Vec<Built>
+    /// Fonts by the names of their files, and the letters that were needed so far.
+    font_names: Vec<str>
+    fonts: Vec<Option<systole_type.Font>>
+    sheet: Sheet
     things: bgpu.Buffer
     room: u64
     poses: bgpu.Buffer
     pose_group: bgpu.BindGroup
     pose_room: u64
     size: (u32, u32)
+    /// Both show the same dots. Through the first one colors mix like light, and through the second one as in a browser.
     samples: bgpu.TextureView
+    flat_samples: bgpu.TextureView
     depth: bgpu.TextureView
 }
 
@@ -107,9 +113,9 @@ fn Painter.pipeline(mut p: Painter, d: bgpu.Device, k: Kind) -> bgpu.RenderPipel
         d.create_render_pipeline(
             label: name.clone(), layout: .Some(if has_bones { p.bones_layout } else { p.layout }),
             vertex: .{ module: p.module, entry_point: k.vertex.clone(), buffers: if has_bones { [.Some(.{ array_stride: CORNER_SIZE, attributes: corner }), .Some(.{ array_stride: THING_SIZE, step_mode: .Instance, attributes: thing }), .Some(.{ array_stride: BONES_SIZE, attributes: bones })] } else { [.Some(.{ array_stride: CORNER_SIZE, attributes: corner }), .Some(.{ array_stride: THING_SIZE, step_mode: .Instance, attributes: thing })] } },
-            fragment: .Some(.{ module: p.module, entry_point: k.fragment.clone(), constants: switches, targets: [.Some(.{ format: p.format, blend: mixed })] }),
+            fragment: .Some(.{ module: p.module, entry_point: k.fragment.clone(), constants: switches, targets: [.Some(.{ format: if k.mix is .Over { p.format.remove_srgb_suffix() } else { p.format }, blend: mixed })] }),
             primitive: .{ cull_mode: match k.hidden { .Nothing => .None, .Back => .Some(.Back), .Front => .Some(.Front) } },
-            depth_stencil: .Some(.{ format: .Depth32Float, depth_write_enabled: .Some(k.mix is .Solid | .Hide), depth_compare: .Some(if k.mix is .Over { .Always } else { .LessEqual }) }),
+            depth_stencil: if k.mix is .Over { .None } else { .Some(.{ format: .Depth32Float, depth_write_enabled: .Some(k.mix is .Solid | .Hide), depth_compare: .Some(.LessEqual) }) },
             multisample: .{ count: SAMPLES },
         )
     }
@@ -141,7 +147,7 @@ pub fn Painter.new(d: bgpu.Device, format: bgpu_types.TextureFormat) -> Painter 
     let changes = bgpu_types.BufferUsages.UNIFORM | bgpu_types.BufferUsages.COPY_DST
     let scene = d.create_buffer(size: SCENE_SIZE, usage: changes)
     let room: u64 = 256 * THING_SIZE
-    let (samples, depth) = canvases(d, format, 1, 1)
+    let (samples, flat_samples, depth) = canvases(d, format, 1, 1)
     let shadow_sampler = d.create_sampler(mag_filter: .Linear, min_filter: .Linear, compare: .Some(.LessEqual))
     let lookers = [d.create_buffer(size: 64, usage: changes) for _ in 0..MAX_SHADOWS]
     let poses = d.create_buffer(size: POSE_SIZE, usage: changes)
@@ -159,14 +165,17 @@ pub fn Painter.new(d: bgpu.Device, format: bgpu_types.TextureFormat) -> Painter 
         no_glow: d.create_buffer_init(contents: bgpu.bytes_of([0.0f32, 0.0, 0.0, 0.0]), usage: bgpu_types.BufferUsages.UNIFORM)
         scene, lit: shadow_maps(d, scene_layout, scene, shadow_sampler, 0)
         lookers: [b for b in lookers], looker_groups: [d.create_bind_group(layout: looker_layout, entries: [.{ binding: 3, resource: b.as_entire_binding() }]) for b in lookers]
-        shapes: Map.new(), pictures: Map.new(), models: []
+        shapes: Map.new(), pictures: Map.new(), models: [], font_names: [], fonts: [], sheet: new_sheet(d)
         things: things_buffer(d, room), room
         poses, pose_group: pose_group(d, pose_layout, poses), pose_room: POSE_SIZE
-        size: (1, 1), samples, depth
+        size: (1, 1), samples, flat_samples, depth
     }
     for name in BUILT_IN { p.add_shape(d, name, bgpu.bytes_of(corners_of(name))) }
     p.add_picture(d, "", Image { width: 1, height: 1, pixels: [255, 255, 255, 255] })
     p.add_picture(d, systole.LETTER_PICTURE, letter_sheet())
+    let sheet = d.create_view(p.sheet.texture)
+    let letters = p.stuff(d, sheet, p.white, false, p.no_glow)
+    p.pictures.insert(systole.FONT_PICTURE.clone(), Dressed { once: letters, repeated: letters, clear: true })
     p
 }
 
@@ -185,11 +194,12 @@ fn shadow_maps(d: bgpu.Device, layout: bgpu.BindGroupLayout, scene: bgpu.Buffer,
 fn things_buffer(d: bgpu.Device, room: u64) -> bgpu.Buffer needs { Gpu } { d.create_buffer(size: room, usage: bgpu_types.BufferUsages.VERTEX | bgpu_types.BufferUsages.COPY_DST) }
 
 /// Where each pixel is drawn with several samples, which makes edges smooth, and how far away each is.
-fn canvases(d: bgpu.Device, format: bgpu_types.TextureFormat, width: u32, height: u32) -> (bgpu.TextureView, bgpu.TextureView) needs { Gpu } {
-    let usage = bgpu_types.TextureUsages.RENDER_ATTACHMENT | bgpu_types.TextureUsages.TRANSIENT_ATTACHMENT
-    let samples = d.create_texture(size: .{ width: width, height: height }, format: format, usage: usage, sample_count: SAMPLES)
-    let depth = d.create_texture(size: .{ width: width, height: height }, format: .Depth32Float, usage: usage, sample_count: SAMPLES)
-    let out = (d.create_view(samples), d.create_view(depth))
+fn canvases(d: bgpu.Device, format: bgpu_types.TextureFormat, width: u32, height: u32) -> (bgpu.TextureView, bgpu.TextureView, bgpu.TextureView) needs { Gpu } {
+    let usage = bgpu_types.TextureUsages.RENDER_ATTACHMENT
+    let flat = format.remove_srgb_suffix()
+    let samples = d.create_texture(size: .{ width: width, height: height }, format: format, usage: usage, sample_count: SAMPLES, view_formats: [flat])
+    let depth = d.create_texture(size: .{ width: width, height: height }, format: .Depth32Float, usage: usage | bgpu_types.TextureUsages.TRANSIENT_ATTACHMENT, sample_count: SAMPLES)
+    let out = (d.create_view(samples), d.create_view(samples, format: .Some(flat)), d.create_view(depth))
     d.drop(samples)
     d.drop(depth)
     out
@@ -265,7 +275,7 @@ pub fn Painter.add_model(mut p: Painter, d: bgpu.Device, name: str, move m: Mode
 /// The pictures that a description uses and that aren't here yet.
 pub fn Painter.wanted(p: Painter, s: systole.Scenery) -> Vec<str> {
     let out: Vec<str> = []
-    for g in s.groups { if !p.pictures.contains(g.look.picture) && !out.contains(g.look.picture) { out.push(g.look.picture.clone()) } }
+    for g in s.groups { if !g.look.picture.starts_with(systole.FONT_PICTURE) && !p.pictures.contains(g.look.picture) && !out.contains(g.look.picture) { out.push(g.look.picture.clone()) } }
     out
 }
 
@@ -284,11 +294,14 @@ fn Painter.built(p: Painter, file: str) -> Option<u64> {
 /// Lets go of what came from the game, because its code or its files have changed.
 pub fn Painter.forget(mut p: Painter, d: bgpu.Device) needs { Gpu } {
     let names = [k.clone() for k in p.pictures.keys()]
-    for k in names { if k != "" && k != systole.LETTER_PICTURE { let _gone = p.pictures.remove(k) } }
+    for k in names { if k != "" && k != systole.LETTER_PICTURE && k != systole.FONT_PICTURE { let _gone = p.pictures.remove(k) } }
     let made = p.known()
     for k in made { if (try p.shapes.get_str(k)).ok() is .Some(old) { d.drop(old.corners) }; let _gone = p.shapes.remove(k) }
     for m in p.models { for x in m.pieces { d.drop(x.corners); d.drop(x.order); if x.bones is .Some(b) { d.drop(b) } } }
     p.models = []
+    p.font_names = []
+    p.fonts = []
+    p.sheet.empty()
 }
 
 /// The shapes made by the game that are here, so that they needn't be sent again.
@@ -296,27 +309,40 @@ pub fn Painter.known(p: Painter) -> Vec<str> { [k.clone() for k in p.shapes.keys
 
 fn unpacked(data: str) -> Vec<u8> { std.enc.base64_decode_vec(std.bytes.of_str(data), .Standard) ?? [] }
 
-/// Draws the picture on `target`, which has this size in pixels.
-pub fn Painter.paint(mut p: Painter, d: bgpu.Device, s: systole.Scenery, target: bgpu.TextureView, width: u32, height: u32) needs { Gpu } {
+/// Draws the picture on `target`, which has this size in pixels. `flat_target` is the same one, for colors as they are stored.
+pub fn Painter.paint(mut p: Painter, d: bgpu.Device, s: systole.Scenery, target: bgpu.TextureView, flat_target: bgpu.TextureView, width: u32, height: u32) needs { Gpu } {
     if p.size.0 != width || p.size.1 != height {
         d.drop(p.samples)
+        d.drop(p.flat_samples)
         d.drop(p.depth)
-        let (samples, depth) = canvases(d, p.format, width, height)
+        let (samples, flat_samples, depth) = canvases(d, p.format, width, height)
         p.samples = samples
+        p.flat_samples = flat_samples
         p.depth = depth
         p.size = (width, height)
     }
     for m in s.models { p.add_shape(d, m.key, unpacked(m.data)) }
 
 
+    let drawn = fit(s.width.to_f64(), s.height.to_f64(), width.to_f64(), height.to_f64())
     // One row for each thing, first those of the groups and then the models.
     let data = std.bytes.Bytes.new()
     let starts: Vec<u64> = []
-    for g in s.groups {
-        starts.push(data.len())
-        let own = unpacked(g.data)
-        // A group that doesn't hold what it says is left out.
-        if own.len() == g.count * THING_SIZE { data.push_bytes(own) }
+    // If there is no room for more letters, all of them are drawn anew.
+    for turn in 0..2u64 {
+        let full = false
+        for g in s.groups {
+            starts.push(data.len())
+            let own = unpacked(g.data)
+            // A group that doesn't hold what it says is left out.
+            if own.len() != g.count * THING_SIZE { continue }
+            if !g.look.picture.starts_with(systole.FONT_PICTURE) { data.push_bytes(own); continue }
+            if p.letters(d, s, g, own, drawn.2 / s.width.to_f64(), drawn.3) is .Some(rows) { data.push_bytes(rows) } else { full = true }
+        }
+        if !full || turn == 1 { break }
+        p.sheet.empty()
+        data = std.bytes.Bytes.new()
+        starts = []
     }
     starts.push(data.len())
     let stands: Vec<Stands> = []
@@ -409,28 +435,30 @@ pub fn Painter.paint(mut p: Painter, d: bgpu.Device, s: systole.Scenery, target:
     }
 
     // The world fills the target with its own shape kept: a window can have another one.
+    // An interface comes after it, if there is one.
+    let first = s.groups.len()
+    for i in 0..s.groups.len() { if s.groups[i].layer is .Over { first = i; break } }
     let b = s.background
     let pass = encoder.begin_render_pass(
-        color_attachments: [.Some(.{ view: p.samples, resolve_target: .Some(target), ops: .{ load: .Clear(.{ r: b[0].to_f64(), g: b[1].to_f64(), b: b[2].to_f64(), a: 1.0 }), store: .Discard } })],
+        color_attachments: [.Some(.{ view: p.samples, resolve_target: if first < s.groups.len() { .None } else { .Some(target) }, ops: .{ load: .Clear(.{ r: b[0].to_f64(), g: b[1].to_f64(), b: b[2].to_f64(), a: 1.0 }), store: if first < s.groups.len() { .Store } else { .Discard } } })],
         depth_stencil_attachment: .Some(.{ view: p.depth, depth_ops: .Some(.{ load: .Clear(1.0), store: .Discard }) }),
     )
-    let (x, y, w, h) = fit(s.width.to_f64(), s.height.to_f64(), width.to_f64(), height.to_f64())
+    let (x, y, w, h) = drawn
     pass.set_viewport(x.to_f32(), y.to_f32(), w.to_f32(), h.to_f32(), 0.0, 1.0)
     pass.set_scissor_rect(x.to_u32(), y.to_u32(), w.to_u32(), h.to_u32())
     pass.set_bind_group(0, p.lit.group)
     let shown = false
-    for i in 0..s.groups.len() {
+    for i in 0..first {
         let g = s.groups[i].look.clone()
         if !shown && !(s.groups[i].layer is .Solid) { shown = true; p.draw_models(mut pass, d, s, stands) }
         let number = (starts[i + 1] - starts[i]) / THING_SIZE
         let .Some(shape) = (try p.shapes.get_str(g.shape)).ok() else { continue }
-        let .Some(picture) = (try p.pictures.get_str(g.picture)).ok() else { continue }
+        let .Some(picture) = (try p.pictures.get_str(if g.picture.starts_with(systole.FONT_PICTURE) { systole.FONT_PICTURE } else { g.picture })).ok() else { continue }
         if number == 0 { continue }
         let light = if !g.lit { "plain" } else if gets(g.shadows) { "lit" } else { "lit_open" }
         pass.set_pipeline(p.pipeline(d, match s.groups[i].layer {
-            .Over => Kind { vertex: "on_screen", fragment: "flat_thing", mix: .Over }
             .Clear => Kind { vertex: "in_world", fragment: if g.glows { "glowing" } else { light }, mix: if g.glows { .Add } else { .Through }, fogless: g.fogless }
-            .Solid => Kind { vertex: "in_world", fragment: light, mix: if picture.clear || shape.clear { .Hide } else { .Solid }, fogless: g.fogless }
+            _ => Kind { vertex: "in_world", fragment: light, mix: if picture.clear || shape.clear { .Hide } else { .Solid }, fogless: g.fogless }
         }))
         pass.set_bind_group(1, if g.repeats { picture.repeated } else { picture.once })
         pass.set_vertex_buffer(0, shape.corners)
@@ -439,6 +467,25 @@ pub fn Painter.paint(mut p: Painter, d: bgpu.Device, s: systole.Scenery, target:
     }
     if !shown { p.draw_models(mut pass, d, s, stands) }
     pass.end(mut encoder)
+    if first < s.groups.len() {
+        let over = encoder.begin_render_pass(color_attachments: [.Some(.{ view: p.flat_samples, resolve_target: .Some(flat_target), ops: .{ load: .Load, store: .Discard } })])
+        over.set_viewport(x.to_f32(), y.to_f32(), w.to_f32(), h.to_f32(), 0.0, 1.0)
+        over.set_scissor_rect(x.to_u32(), y.to_u32(), w.to_u32(), h.to_u32())
+        over.set_bind_group(0, p.lit.group)
+        over.set_pipeline(p.pipeline(d, Kind { vertex: "on_screen", fragment: "flat_thing", mix: .Over }))
+        for i in first..s.groups.len() {
+            let g = s.groups[i].look.clone()
+            let number = (starts[i + 1] - starts[i]) / THING_SIZE
+            let .Some(shape) = (try p.shapes.get_str(g.shape)).ok() else { continue }
+            let .Some(picture) = (try p.pictures.get_str(if g.picture.starts_with(systole.FONT_PICTURE) { systole.FONT_PICTURE } else { g.picture })).ok() else { continue }
+            if number == 0 { continue }
+            over.set_bind_group(1, if g.repeats { picture.repeated } else { picture.once })
+            over.set_vertex_buffer(0, shape.corners)
+            over.set_vertex_buffer(1, p.things, starts[i], .Some(number * THING_SIZE))
+            over.draw(0..shape.count, 0..number)
+        }
+        over.end(mut encoder)
+    }
     let _ = d.submit([encoder.finish()])
 }
 

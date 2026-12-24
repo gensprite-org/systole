@@ -6,8 +6,8 @@ namespace systole
 pub enum Request {
     /// Sets up the project. Comes first.
     Open { actions: Vec<str>, width: u64, height: u64 }
-    /// Tells what is in the project's model files. Comes before a scene is loaded.
-    Models { models: Vec<ModelInfo> }
+    /// Tells what is in the project's models, fonts and sounds. Comes before a scene is loaded.
+    Assets { models: Vec<ModelInfo>, fonts: Vec<FontInfo>, sounds: Vec<SoundInfo> }
     Check { scene: str }
     /// With `drop`, fields that this code doesn't have are left out instead of being mistakes.
     Load { scene: str, drop: bool = false }
@@ -76,9 +76,11 @@ pub struct Running<G> {
     width: u64
     height: u64
     models: Vec<ModelInfo>
+    fonts: Vec<FontInfo>
+    sounds: Vec<SoundInfo>
 }
 
-pub fn Running.new<G>() -> Running<G> { Running { world: .None, log: [], dropped: 0, actions: [], width: 1280, height: 720, models: [] } }
+pub fn Running.new<G>() -> Running<G> { Running { world: .None, log: [], dropped: 0, actions: [], width: 1280, height: 720, models: [], fonts: [], sounds: [] } }
 
 fn nothing_loaded() -> Refusal { Refusal { code: "no_scene", message: "no scene is loaded", hint: "use `systole load SCENE`" } }
 
@@ -95,7 +97,7 @@ pub fn Running.answer<G: std.Json + Part + std.Clone + std.Storable>(mut r: Runn
             r.height = height
             return "{}"
         }
-        .Models { models } => { r.models = models.clone(); return "{}" }
+        .Assets { models, fonts, sounds } => { r.models = models.clone(); r.fonts = fonts.clone(); r.sounds = sounds.clone(); return "{}" }
         .Schema => { return std.json.encode(schema<G>()) }
         .Check { scene } => {
             let e = expand<G>(scene)
@@ -107,6 +109,8 @@ pub fn Running.answer<G: std.Json + Part + std.Clone + std.Storable>(mut r: Runn
             let e = expand<G>(d.text)
             let w = build<G>(e)?
             w.models = r.models.clone()
+            w.fonts = r.fonts.clone()
+            w.sounds = r.sounds.clone()
             let n = w.entities.len()
             r.world = .Some(w)
             return std.json.encode(CheckData { entities: n, warnings: e.warnings.clone(), pictures: e.pictures.clone(), dropped: d.dropped.clone() })

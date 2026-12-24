@@ -6,13 +6,13 @@ cd "$(dirname "$0")/.." || exit 1
 S="$PWD/bin/systole"; HOME_DIR="$PWD"
 if [ -z "$1" ]; then
   mkdir -p bin && blood build systole_cli.main -o bin/systole || exit 1
-  pids=""; for part in coins pictures models trouble files reload parts menu editor busy; do "$0" $part & pids="$pids $!"; done
+  pids=""; for part in coins pictures models trouble files reload parts menu words sounds editor busy; do "$0" $part & pids="$pids $!"; done
   wrong=0; for p in $pids; do wait $p || wrong=1; done
   exit $wrong
 fi
 # Each part keeps its sessions in a folder of its own.
 T=$(mktemp -d); export TMPDIR="$T"; unset XDG_RUNTIME_DIR; bad=0; n=0
-trap 'for s in coins trouble models looks menu mouse words; do "$S" stop --session $s >/dev/null 2>&1; done; rm -rf "$T"' EXIT
+trap 'for s in coins trouble models looks menu mouse words sounds; do "$S" stop --session $s >/dev/null 2>&1; done; rm -rf "$T"' EXIT
 # want EXIT TEXT ARGUMENTS...: the command must exit with EXIT and its reply must contain TEXT.
 want() {
   code=$1; text=$2; shift 2; n=$((n+1)); out=$("$S" "$@" 2>&1); got=$?
@@ -497,6 +497,33 @@ m 0 '' stop
 n=$((n+1)); left=$(ls demos/level-editor/.systole "$T/a/games/coins/.systole" "$T/b/games/coins/.systole" | grep '^edited\|^game'); if [ -n "$left" ]; then bad=$((bad+1)); echo "WRONG: programs were left behind: $left"; fi
 }
 
-case "$1" in coins|pictures|models|trouble|files|reload|parts|menu|editor) "$1";; busy) exec tests/busy.sh;; *) echo "parts: coins, pictures, models, trouble, files, reload, parts, menu, editor, busy"; exit 2;; esac
+words() {
+# A font of the project, in every way that letters can look.
+want 0 '"entities":4' start tests/words
+want 0 '"met":true' shot tests/words/words.png --compare
+want 0 '' patch talk '{"say":{"letters":0}}'
+want 1 '"met":false' shot tests/words/words.png --compare
+want 2 'did you mean `sans`' check tests/words/scenes/wrong.json
+want 2 '"no_sound"' check tests/words/scenes/wrong.json
+want 0 '' stop
+}
+
+sounds() {
+# What would be heard, without a window. `tests/hearing.py` listens to what a window plays.
+want 0 '"entities":2' start tests/sounds
+want 0 '' input beep
+want 0 '' step 2
+want 0 '"file":"beep.wav","volume":0.4,"pitch":2.0' frame
+want 0 '"file":"hum.ogg"' frame
+want 0 '' step 60
+want 0 '"entities":2' status
+want 0 '' patch music '{"sound":{"playing":false}}'
+want 0 '"items":[],"off_screen"' frame
+want 0 '' input wrong
+want 2 'did you mean `beep.wav`' step
+want 0 '' stop
+}
+
+case "$1" in coins|pictures|models|trouble|files|reload|parts|menu|words|sounds|editor) "$1";; busy) exec tests/busy.sh;; *) echo "parts: coins, pictures, models, trouble, files, reload, parts, menu, words, sounds, editor, busy"; exit 2;; esac
 echo "$1: $n commands, $bad wrong"
 [ $bad = 0 ]

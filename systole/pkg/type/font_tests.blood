@@ -1,0 +1,68 @@
+namespace systole_type
+
+/// Made by tests/make-font.py, which says what is in it.
+const TINY: str = "000100000009000000000000636d6170000000000000009c000000446676617200000000000000e000000024676c796600000000000001040000005c677661720000000000000160000000646865616400000000000001c4000000366868656100000000000001fc00000024686d74780000000000000220000000146c6f636100000000000002340000000c6d61787000000000000002400000000600000001000300010000000c000400380000000a00000000000000200041006f042fffff000000200041006f042fffffffe1ffc1ff95fbd40001000000000000000000000001000000100002000100140000000477676874012c000001900000038400000000010000010064000001f402bc00030000010101010064000001900000000002bc0000fd440000ffff00960000022602bc0003000200320000000000010064006401f401f400030000000000000064000001900000006401900000fe70000000010000000100000000002c000500010000002c0000000000000000000000000000002000000038000000380001000a0013a000400000470000000000c800c8000000c800000000870000000001000a000da000400000440000000000c80000000084000001000000000000000000005f0f3cf5000003e80000000000000000000000000000000000640000022602bc000000080002000000000000000100000320ff380000000000000000000000000000000000000000000000000000000501f40000012c00000258000002bc0000025800000000000000000012001c002e0000500000050000"
+
+fn tiny() -> Vec<u8> {
+    let hex = std.bytes.of_str(TINY)
+    [hex_digit(hex[i * 2]) * 16 + hex_digit(hex[i * 2 + 1]) for i in 0..hex.len() / 2]
+}
+fn hex_digit(b: u8) -> u8 { if b >= 97 { b - 87 } else { b - 48 } }
+/// The right edge of a letter.
+fn Font.right(f: Font, g: u64, weight: f64) -> f64 { let x = 0.0; for p in f.outline(g, weight) { x = std.f64.max(x, p.x) }; x }
+/// How much of the pixel is covered that is `x` to the right and `y` up.
+fn Stamp.at(s: Stamp, x: i64, y: i64) -> u8 { s.cover[((-1 - y - s.top) * s.width.to_i64() + x - s.left).to_u64()] }
+fn near(a: f64, b: f64) -> bool { (a - b).abs() < 0.0001 }
+
+test "letters and how wide they are" {
+    let f = Font.open(tiny())?
+    assert near(f.up, 0.8) && near(f.down, 0.2)
+    assert f.letters(0x10000) == [0x20, 0x41, 0x6f, 0x42f]
+    assert f.glyph(0x41) == 2 && f.glyph(0x42f) == 3 && f.glyph(0x42) == 0
+    assert near(f.advance(1, 400.0), 0.3) && near(f.advance(2, 400.0), 0.6)
+}
+
+test "weights in one file" {
+    let f = Font.open(tiny())?
+    assert f.has_weights() && f.has_weight(700) && !f.has_weight(100)
+    // Halfway from 400 to 900. What is lighter than the usual one stays as it is, because the font doesn't say more.
+    assert near(f.advance(2, 650.0), 0.7) && near(f.advance(2, 900.0), 0.8) && near(f.advance(2, 300.0), 0.6)
+    assert near(f.right(2, 400.0), 0.5) && near(f.right(2, 900.0), 0.7)
+    // The same box in a glyph that is put together, 0.05 to the right.
+    assert near(f.right(3, 400.0), 0.55) && near(f.right(3, 900.0), 0.75) && near(f.advance(3, 900.0), 0.9)
+}
+
+test "pixels of a letter" {
+    let f = Font.open(tiny())?
+    // 4 by 7 pixels, with an empty one around them.
+    let s = f.stamp(2, 400.0, 10.0, 0.0, 0.0)
+    let sum: u64 = 0
+    for c in s.cover { sum += c.to_u64() }
+    assert sum == 28 * 255
+    assert s.at(1, 0) == 255 && s.at(4, 6) == 255 && s.at(5, 1) == 0 && s.at(0, 1) == 0
+    // A line around it, 2 pixels wide, covers more, but not the corners.
+    let e = f.stamp(2, 400.0, 10.0, 2.0, 0.0)
+    let more: f64 = 0.0
+    for c in e.cover { more += c.to_f64() / 255.0 }
+    assert more > 28.0 + 44.0 && more < 28.0 + 44.0 + 16.0
+    // Round ones: a curve through the middles of the sides of a box covers 5/6 of it.
+    let o = f.stamp(4, 400.0, 100.0, 0.0, 0.0)
+    let part: f64 = 0.0
+    for c in o.cover { part += c.to_f64() / 255.0 }
+    assert (part / 1600.0 - 0.8333).abs() < 0.01
+}
+
+test "files that aren't usable fonts" {
+    for (bytes, words) in [(Vec.filled(20, 7u8), "isn't a TrueType"), ([0x4f, 0x54, 0x54, 0x4f, 0, 0, 0, 0, 0, 0, 0, 0], "PostScript"), ([], "isn't a font")] {
+        let why = match try Font.open(bytes.clone()) { .Ok(_) => "", .Err(e) => e.message.clone() }
+        assert why.contains(words)
+    }
+    // Cut off anywhere, and broken anywhere: an answer or a refusal, but no crash.
+    let whole = tiny()
+    for n in 0..whole.len() / 7 { if (try Font.open([whole[i] for i in 0..n * 7])).ok() is .Some(f) { let _s = f.stamp(2, 700.0, 20.0, 0.0, 0.0) } }
+    for n in 0..whole.len() {
+        let broken = whole.clone()
+        broken[n] = 255
+        if (try Font.open(broken)).ok() is .Some(f) { for g in 0..5u64 { let _a = f.advance(g, 800.0); let _o = f.outline(g, 800.0) } }
+    }
+}

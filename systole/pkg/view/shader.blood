@@ -181,16 +181,21 @@ fn glowing(p: Point) -> @location(0) vec4<f32> {
     return vec4<f32>(color.rgb, color.a * (1.0 - fog_at(p.world)));
 }
 
+// Light as the numbers that pictures are stored with. Interfaces are mixed as such numbers, like in a browser.
+fn as_stored(c: vec3<f32>) -> vec3<f32> {
+    return select(1.055 * pow(max(c, vec3<f32>(0.0)), vec3<f32>(1.0 / 2.4)) - 0.055, c * 12.92, c <= vec3<f32>(0.0031308));
+}
+
 @fragment
 fn flat_thing(p: Point) -> @location(0) vec4<f32> {
     let seen = look_up(p.uv);
     let pixel = max(length(dpdx(p.uv)), 0.0001);
-    if (p.round_box.x <= 0.0) { return p.color * seen; }
+    if (p.round_box.x <= 0.0) { let c = p.color * seen; return vec4<f32>(as_stored(c.rgb), c.a); }
     let q = abs(p.uv) - p.round_box.xy + p.round_box.z;
     let outside = length(max(q, vec2<f32>(0.0))) + min(max(q.x, q.y), 0.0) - p.round_box.z;
     var cover = clamp(0.5 - outside / pixel, 0.0, 1.0);
     if (p.round_box.w > 0.0) { cover *= clamp(0.5 + (outside + p.round_box.w) / pixel, 0.0, 1.0); }
-    return vec4<f32>(p.color.rgb, p.color.a * cover);
+    return vec4<f32>(as_stored(p.color.rgb), p.color.a * cover);
 }
 
 // How much of a light gets to a place: 1 if nothing is in between.

@@ -1,0 +1,107 @@
+/// Puts all sounds that are playing together into one.
+namespace systole_sound
+
+/// The moments each second that go to the speakers, each with a number for the left and one for the right.
+pub const RATE: u64 = 48000
+
+/// A sound that should be heard: `id` keeps it apart from others with the same file. `time` is how far into the file it is,
+/// in seconds. With `low_pass`, only what is lower than so many vibrations a second gets through.
+pub struct Playing { pub id: str, pub file: str, pub volume: f64, pub pitch: f64, pub loops: bool, pub time: f64, pub low_pass: f64 = 0.0 }
+
+/// What the mixer remembers of a sound: where in the file it is, how loud it was a moment ago, and what the filter needs.
+struct Voice { id: str, file: str, at: f64, volume: f64, to: f64, pitch: f64, loops: bool, low_pass: f64, begun: bool, ended: bool, left: Filter, right: Filter }
+@derive(Copy) struct Filter { a: f64 = 0.0, b: f64 = 0.0 }
+
+pub struct Mixer { voices: Vec<Voice>, sounds: Map<str, Sound> }
+
+pub fn Mixer.new() -> Mixer { Mixer { voices: [], sounds: Map.new() } }
+
+/// Adds the sound of a file. One that can't be read should be added without samples, so that it isn't asked for again.
+pub fn Mixer.add(mut m: Mixer, file: str, move s: Sound) { m.sounds.insert(file.clone(), s) }
+
+/// Files that are needed and that aren't here yet.
+pub fn Mixer.wanted(m: Mixer) -> Vec<str> {
+    let out: Vec<str> = []
+    for v in m.voices { if !m.sounds.contains(v.file) && !out.contains(v.file) { out.push(v.file.clone()) } }
+    out
+}
+
+/// Forgets all files, because they may have changed.
+pub fn Mixer.forget(mut m: Mixer) { m.sounds = Map.new() }
+
+/// How far a voice may be from where the game thinks it is, in seconds, before it jumps there.
+const APART: f64 = 0.2
+
+/// Says what should be heard from now on. Sounds that aren't in the list any more end softly.
+pub fn Mixer.hear(mut m: Mixer, all: Vec<Playing>) {
+    let had: Vec<bool> = [false for _ in m.voices]
+    for p in all {
+        let found: Option<u64> = .None
+        for i in 0..had.len() { if !had[i] && m.voices[i].id == p.id && m.voices[i].file == p.file { found = .Some(i) } }
+        let .Some(i) = found else {
+            m.voices.push(Voice { id: p.id.clone(), file: p.file.clone(), at: p.time, volume: if p.time < 0.05 { p.volume } else { 0.0 }, to: p.volume, pitch: p.pitch, loops: p.loops, low_pass: p.low_pass, begun: false, ended: false, left: Filter {}, right: Filter {} })
+            continue
+        }
+        had[i] = true
+        m.voices[i].to = p.volume
+        m.voices[i].pitch = p.pitch
+        m.voices[i].loops = p.loops
+        m.voices[i].low_pass = p.low_pass
+        let off = (p.time - m.voices[i].at).abs()
+        if p.loops { let long = m.seconds(p.file); if long > 0.0 { off = std.f64.min(off, (off - long).abs()) } }
+        // Until its file is read it waits where it should be. After its end it stays silent until it starts over.
+        if !m.voices[i].begun || (off > APART && !(m.voices[i].ended && p.time > m.voices[i].at - APART)) { m.voices[i].at = p.time; m.voices[i].ended = false }
+    }
+    for i in 0..had.len() { if !had[i] { m.voices[i].to = 0.0 } }
+}
+
+fn Mixer.seconds(m: Mixer, file: str) -> f64 { if (try m.sounds.get_str(file)).ok() is .Some(s) { s.frames().to_f64() / s.rate.to_f64() } else { 0.0 } }
+
+/// The next moments, left and right in turn, from -1 to 1.
+pub fn Mixer.next(mut m: Mixer, frames: u64) -> Vec<f32> {
+    let sum: Vec<f64> = Vec.filled(frames * 2, 0.0f64)
+    for v in 0..m.voices.len() {
+        let .Some(s) = (try m.sounds.get_str(m.voices[v].file)).ok() else { continue }
+        let voice = m.voices[v].clone()
+        let n = s.frames()
+        if voice.ended || n < 2 { voice.ended = true; voice.volume = voice.to; m.voices[v] = voice; continue }
+        voice.begun = true
+        let (rate, long) = (s.rate.to_f64(), n.to_f64())
+        let step = std.f64.max(voice.pitch, 0.0) * rate / RATE.to_f64()
+        let at = voice.at * rate
+        // From one volume to the other within these moments, so that nothing clicks.
+        let slope = (voice.to - voice.volume) / std.f64.max(frames.to_f64(), 1.0)
+        let through = if voice.low_pass > 0.0 { 1.0 - std.f64.exp(-6.283185307179586 * std.f64.min(voice.low_pass, 20000.0) / RATE.to_f64()) } else { 1.0 }
+        for i in 0..frames {
+            if at >= long { if voice.loops { at -= std.f64.floor(at / long) * long } else { voice.ended = true; break } }
+            voice.volume += slope
+            let k = at.to_u64()
+            let t = at - k.to_f64()
+            let (l, r) = if s.channels == 2 { (s.between(k, 0, t, voice.loops), s.between(k, 1, t, voice.loops)) } else { let x = s.between(k, 0, t, voice.loops); (x, x) }
+            if voice.low_pass > 0.0 { l = voice.left.pass(l, through); r = voice.right.pass(r, through) }
+            sum[i * 2] = sum[i * 2] + l * voice.volume
+            sum[i * 2 + 1] = sum[i * 2 + 1] + r * voice.volume
+            at += step
+        }
+        voice.at = at / rate
+        m.voices[v] = voice
+    }
+    m.voices.retain { v => v.to > 0.0 || v.volume > 0.0001 }
+    // Quiet sounds stay as they are, and very loud ones are bent instead of cut.
+    [(if x.abs() <= 0.8 { x } else { let over = x.abs() - 0.8; let y = 0.8 + 0.2 * over / (over + 0.2); if x < 0.0 { 0.0 - y } else { y } }).to_f32() for x in sum]
+}
+
+/// Two filters behind each other.
+fn Filter.pass(mut f: Filter, x: f64, part: f64) -> f64 { f.a += (x - f.a) * part; f.b += (f.a - f.b) * part; f.b }
+
+/// The number between moment `k` and the next, on a curve through four of them.
+fn Sound.between(s: Sound, k: u64, channel: u64, t: f64, loops: bool) -> f64 {
+    let n = s.frames()
+    let b = s.samples[k * s.channels + channel].to_f64()
+    if t == 0.0 { return b / 32768.0 }
+    let a = if k > 0 { s.samples[(k - 1) * s.channels + channel].to_f64() } else if loops { s.samples[(n - 1) * s.channels + channel].to_f64() } else { b }
+    let c = if k + 1 < n { s.samples[(k + 1) * s.channels + channel].to_f64() } else if loops { s.samples[(k + 1 - n) * s.channels + channel].to_f64() } else { 0.0 }
+    let d = if k + 2 < n { s.samples[(k + 2) * s.channels + channel].to_f64() } else if loops { s.samples[(k + 2 - n) * s.channels + channel].to_f64() } else { 0.0 }
+    let (c1, c2, c3) = ((c - a) * 0.5, a - b * 2.5 + c * 2.0 - d * 0.5, (d - a) * 0.5 + (b - c) * 1.5)
+    (((c3 * t + c2) * t + c1) * t + b) / 32768.0
+}

@@ -1,0 +1,92 @@
+namespace systole_sound
+
+/// A made-up sound that has the number of each moment as its level.
+fn steps(n: u64, channels: u64) -> Sound { Sound { rate: 48000, channels, samples: [(i * 10).to_i16() for i in 0..n * channels] } }
+fn flat(level: i16, n: u64) -> Sound { Sound { rate: 48000, channels: 1, samples: [level for _ in 0..n] } }
+fn playing(id: str, file: str, volume: f64, time: f64) -> Playing { Playing { id: id.clone(), file: file.clone(), volume, pitch: 1.0, loops: false, time } }
+fn near(a: f32, b: f64) -> bool { (a.to_f64() - b).abs() < 0.001 }
+
+test "a WAV file reads back the same" {
+    for channels in [1u64, 2u64] {
+        let s = steps(500, channels)
+        let file = s.to_wav()
+        let back = read_sound(file)?
+        assert back.rate == 48000 && back.channels == channels && back.samples == s.samples
+        assert (seconds_of(file)? - 500.0 / 48000.0).abs() < 0.000001
+    }
+}
+
+test "files that aren't usable sounds" {
+    let whole = steps(50, 2).to_wav()
+    // Cut off and broken anywhere: an answer or a refusal, but no crash.
+    for n in 0..whole.len() { let _r = (try read_sound([whole[i] for i in 0..n])).ok() }
+    for n in 0..whole.len() { let broken = whole.clone(); broken[n] = 255; let _r = (try read_sound(broken)).ok() }
+    for bytes in [std.bytes.of_str("hello there"), std.bytes.of_str("OggS and then nothing that makes sense, for a while")] { assert (try read_sound(bytes)).ok() is .None }
+}
+
+test "sounds are added up, and end by themselves" {
+    let m = Mixer.new()
+    m.hear([playing("a", "a.wav", 0.5, 0.0), playing("b", "b.wav", 1.0, 0.0)])
+    assert m.wanted() == ["a.wav", "b.wav"]
+    m.add("a.wav", flat(16384, 100))
+    m.add("b.wav", flat(8192, 1000))
+    assert m.wanted().len() == 0
+    let out = m.next(200)
+    assert out.len() == 400
+    assert near(out[20], 0.5) && near(out[21], 0.5)
+    // The first one is over after 100 moments.
+    assert near(out[300], 0.25)
+}
+
+test "volume changes without a jump, and what is gone fades out" {
+    let m = Mixer.new()
+    m.add("a.wav", flat(16384, 48000))
+    m.hear([playing("a", "a.wav", 1.0, 0.0)])
+    let _first = m.next(480)
+    m.hear([])
+    let out = m.next(480)
+    for i in 1..480u64 { assert out[i * 2] <= out[i * 2 - 2] && out[i * 2 - 2] - out[i * 2] < 0.01 }
+    let after = m.next(480)
+    assert near(after[0], 0.0) && near(after[900], 0.0)
+}
+
+test "a loop goes on from its start, and pitch makes it faster" {
+    let m = Mixer.new()
+    m.add("a.wav", steps(100, 1))
+    let p = playing("a", "a.wav", 1.0, 0.0)
+    p.loops = true
+    m.hear([p])
+    let out = m.next(250)
+    assert near(out[2 * 50], 500.0 / 32768.0) && near(out[2 * 150], 500.0 / 32768.0) && near(out[2 * 210], 100.0 / 32768.0)
+    let fast = Mixer.new()
+    fast.add("a.wav", steps(100, 1))
+    let q = playing("a", "a.wav", 1.0, 0.0)
+    q.pitch = 2.0
+    fast.hear([q])
+    let quick = fast.next(80)
+    assert near(quick[2 * 20], 400.0 / 32768.0) && near(quick[2 * 60], 0.0)
+}
+
+test "very loud sounds are bent, not cut" {
+    let m = Mixer.new()
+    m.add("a.wav", flat(32000, 480))
+    m.hear([playing("a", "a.wav", 1.0, 0.0), playing("b", "a.wav", 1.0, 0.0), playing("c", "a.wav", 1.0, 0.0)])
+    for x in m.next(400) { assert x > 0.8 && x < 1.0 }
+}
+
+test "a low pass lets the low through and takes the high away" {
+    let m = Mixer.new()
+    // As high as it can be: up and down at every moment.
+    m.add("high.wav", Sound { rate: 48000, channels: 1, samples: [if i % 2 == 0 { 16000i16 } else { -16000i16 } for i in 0..4800u64] })
+    m.add("low.wav", flat(16384, 4800))
+    let (h, l) = (playing("h", "high.wav", 1.0, 0.0), playing("l", "low.wav", 1.0, 0.0))
+    h.low_pass = 500.0
+    m.hear([h])
+    let high = m.next(2400)
+    assert high[4000].to_f64().abs() < 0.01
+    let n = Mixer.new()
+    n.add("low.wav", flat(16384, 4800))
+    l.low_pass = 500.0
+    n.hear([l])
+    assert (n.next(2400)[4000].to_f64() - 0.5).abs() < 0.01
+}

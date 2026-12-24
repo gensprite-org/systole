@@ -1,0 +1,127 @@
+/// Outlines as pixels.
+namespace systole_type
+
+/// How much of each pixel a letter covers, from 0 to 255, in rows from the top. `left` and `top` say where the first pixel
+/// is from the point where the letter stands: to the right, and down, so `top` is mostly below 0.
+pub struct Stamp { pub width: u64, pub height: u64, pub left: i64, pub top: i64, pub cover: Vec<u8> }
+
+@derive(Copy) struct Line { ax: f64, ay: f64, bx: f64, by: f64 }
+
+/// The outline as straight lines, for letters `size` pixels high, with y going down.
+fn lines_of(points: Vec<Point>, size: f64, slant: f64) -> Vec<Line> {
+    let out: Vec<Line> = []
+    let first: u64 = 0
+    for e in 0..points.len() {
+        if !points[e].last { continue }
+        let n = e + 1 - first
+        let own = [Point { x: (p.x + p.y * slant) * size, y: 0.0 - p.y * size, on: p.on, last: false } for p in points[first..e + 1]]
+        if n >= 2 {
+            // Two points beside the line with nothing between them have one in the middle that is on it.
+            let start = if own[0].on { own[0] } else if own[n - 1].on { own[n - 1] } else { middle(own[0], own[n - 1]) }
+            let here = start
+            for i in 0..n {
+                let p = own[i]
+                if p.on { out.push(Line { ax: here.x, ay: here.y, bx: p.x, by: p.y }); here = p; continue }
+                let next = own[(i + 1) % n]
+                let end = if next.on { next } else { middle(p, next) }
+                let (bent, steps) = ((here.x - p.x * 2.0 + end.x).abs() + (here.y - p.y * 2.0 + end.y).abs(), 1u64)
+                while steps < 32 && bent > 0.3 * (steps * steps).to_f64() { steps += 1 }
+                let old = here
+                for k in 1..steps + 1 {
+                    let t = k.to_f64() / steps.to_f64()
+                    let (a, b, c) = ((1.0 - t) * (1.0 - t), 2.0 * t * (1.0 - t), t * t)
+                    let q = Point { x: old.x * a + p.x * b + end.x * c, y: old.y * a + p.y * b + end.y * c, on: true, last: false }
+                    out.push(Line { ax: here.x, ay: here.y, bx: q.x, by: q.y })
+                    here = q
+                }
+            }
+            out.push(Line { ax: here.x, ay: here.y, bx: start.x, by: start.y })
+        }
+        first = e + 1
+    }
+    out
+}
+
+fn middle(a: Point, b: Point) -> Point { Point { x: (a.x + b.x) * 0.5, y: (a.y + b.y) * 0.5, on: true, last: false } }
+
+/// A glyph `size` pixels high. With `edge`, it is as many pixels thicker all around, for a line around the letter. `slant`
+/// leans it to the right, and `by` moves it there by a part of a pixel.
+pub fn Font.stamp(f: Font, g: u64, weight: f64, size: f64, edge: f64, slant: f64, by: f64 = 0.0) -> Stamp {
+    let lines = [Line { ax: l.ax + by, ay: l.ay, bx: l.bx + by, by: l.by } for l in lines_of(f.outline(g, weight), size, slant)]
+    if lines.len() == 0 { return Stamp { width: 0, height: 0, left: 0, top: 0, cover: [] } }
+    let (x0, y0, x1, y1) = (lines[0].ax, lines[0].ay, lines[0].ax, lines[0].ay)
+    for l in lines { x0 = std.f64.min(x0, l.bx); x1 = std.f64.max(x1, l.bx); y0 = std.f64.min(y0, l.by); y1 = std.f64.max(y1, l.by) }
+    let (left, top) = (std.f64.floor(x0 - edge) - 1.0, std.f64.floor(y0 - edge) - 1.0)
+    let (width, height) = ((std.f64.ceil(x1 + edge) + 1.0 - left).to_u64(), (std.f64.ceil(y1 + edge) + 1.0 - top).to_u64())
+    let moved = [Line { ax: l.ax - left, ay: l.ay - top, bx: l.bx - left, by: l.by - top } for l in lines]
+    let cover = filled(moved, width, height)
+    if edge > 0.0 { thicken(moved, width, height, edge, mut cover) }
+    Stamp { width, height, left: left.to_i64(), top: top.to_i64(), cover }
+}
+
+/// The part of each pixel that is inside. Every line adds to the pixels of the rows that it crosses how much of them is to
+/// the right of it, up or down.
+fn filled(lines: Vec<Line>, width: u64, height: u64) -> Vec<u8> {
+    let sums: Vec<f64> = [0.0 for _ in 0..(width + 1) * height + 1]
+    for l in lines {
+        if l.ay == l.by { continue }
+        let (way, ax, ay, bx, by) = if l.ay < l.by { (1.0f64, l.ax, l.ay, l.bx, l.by) } else { (-1.0f64, l.bx, l.by, l.ax, l.ay) }
+        let slope = (bx - ax) / (by - ay)
+        let x = ax
+        for row in ay.to_u64()..std.num.min(std.f64.ceil(by).to_u64(), height) {
+            let start = row * (width + 1)
+            let dy = std.f64.min((row + 1).to_f64(), by) - std.f64.max(row.to_f64(), ay)
+            let next = x + slope * dy
+            let d = dy * way
+            let (low, high) = if x < next { (x, next) } else { (next, x) }
+            let (first, last) = (std.f64.floor(low), std.f64.ceil(high))
+            let i = start + first.to_u64()
+            if last <= first + 1.0 {
+                let mean = 0.5 * (x + next) - first
+                sums[i] = sums[i] + d * (1.0 - mean)
+                sums[i + 1] = sums[i + 1] + d * mean
+            } else {
+                // It crosses several pixels of this row.
+                let per = 1.0 / (high - low)
+                let into = low - first
+                let a = 0.5 * per * (1.0 - into) * (1.0 - into)
+                sums[i] = sums[i] + d * a
+                let n = (last - first).to_u64()
+                let end = high - last + 1.0
+                let z = 0.5 * per * end * end
+                if n == 2 { sums[i + 1] = sums[i + 1] + d * (1.0 - a - z) } else {
+                    let b = per * (1.5 - into)
+                    sums[i + 1] = sums[i + 1] + d * (b - a)
+                    for k in 2..n - 1 { sums[i + k] = sums[i + k] + d * per }
+                    let c = b + (n - 3).to_f64() * per
+                    sums[i + n - 1] = sums[i + n - 1] + d * (1.0 - c - z)
+                }
+                sums[i + n] = sums[i + n] + d * z
+            }
+            x = next
+        }
+    }
+    let out: Vec<u8> = Vec.with_capacity(width * height)
+    for y in 0..height { let sum: f64 = 0.0; for x in 0..width { sum += sums[y * (width + 1) + x]; out.push((std.f64.min(sum.abs(), 1.0) * 255.0 + 0.5).to_u8()) } }
+    out
+}
+
+/// Adds everything that is at most `edge` pixels away.
+fn thicken(lines: Vec<Line>, width: u64, height: u64, edge: f64, mut cover: Vec<u8>) {
+    let near: Vec<f64> = [1000000.0 for _ in 0..width * height]
+    let reach = edge + 1.0
+    for l in lines {
+        let (dx, dy) = (l.bx - l.ax, l.by - l.ay)
+        let long = dx * dx + dy * dy
+        let (x0, x1) = (std.f64.max(std.f64.min(l.ax, l.bx) - reach, 0.0).to_u64(), std.num.min(std.f64.ceil(std.f64.max(l.ax, l.bx) + reach).to_u64(), width))
+        let (y0, y1) = (std.f64.max(std.f64.min(l.ay, l.by) - reach, 0.0).to_u64(), std.num.min(std.f64.ceil(std.f64.max(l.ay, l.by) + reach).to_u64(), height))
+        for y in y0..y1 { for x in x0..x1 {
+            let (px, py) = (x.to_f64() + 0.5 - l.ax, y.to_f64() + 0.5 - l.ay)
+            let t = if long == 0.0 { 0.0 } else { std.f64.clamp((px * dx + py * dy) / long, 0.0, 1.0) }
+            let (qx, qy) = (px - dx * t, py - dy * t)
+            let away = qx * qx + qy * qy
+            if away < near[y * width + x] { near[y * width + x] = away }
+        } }
+    }
+    for i in 0..cover.len() { let c = (std.f64.clamp(edge + 0.5 - std.f64.sqrt(near[i]), 0.0, 1.0) * 255.0 + 0.5).to_u8(); if c > cover[i] { cover[i] = c } }
+}

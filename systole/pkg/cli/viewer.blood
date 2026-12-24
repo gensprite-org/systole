@@ -77,20 +77,94 @@ fn send_beat(sessions: str, name: str, move b: Beat, width: u64, height: u64) ->
     } catch { std.json.Bad { .. } => .None }
 }
 
-pub bundle Showing = { systole_view.Painting, bgpu_window.System, std.sys.Unix, std.sys.Net, std.sys.Stdio }
+pub bundle Showing = { systole_view.Painting, systole_sound.Speakers, std.tasks.Tasks, bgpu_window.System, std.sys.Unix, std.sys.Net, std.sys.Stdio }
 
 /// Shows a session in a window until either is closed. With `proof`, the first picture also goes to that PNG file, as the
 /// window got it, which is for testing.
 fn show(name: str, dir: str, proof: str) needs { Showing } fails { systole.Refusal } {
     let sessions = sessions_dir()?
     let project = Project.open(dir)?
-    try { show_window(sessions, name, project, proof)? } catch {
+    show_window(sessions, name, project, proof)?
+}
+
+/// What the window and its threads for sound share.
+struct Deck { mixer: systole_sound.Mixer, over: bool = false }
+
+/// Gives the speakers what they need, a few milliseconds at a time. For tests, which should be quiet, there can be something
+/// `instead`: `off`, or the name of a WAV file for what would have been heard.
+fn play_sounds(deck: std.sync.Mutex<Deck>, instead: str) needs { systole_sound.Speakers, std.sys.Clock, std.sys.Fs } {
+    if instead == "off" { return }
+    if instead != "" { record_sounds(deck, instead); return }
+    let .Some(speaker) = systole_sound.Speaker.open() else { return }
+    defer speaker.close()
+    loop {
+        let room = speaker.room()
+        let (over, part) = deck.with { mut d => (d.over, if room > 0 { d.mixer.next(room) } else { [] }) }
+        if over { return }
+        if room > 0 { speaker.say(part) }
+        std.sys.Clock.sleep(std.time.millis(4))
+    }
+}
+
+fn record_sounds(deck: std.sync.Mutex<Deck>, file: str) needs { std.sys.Clock, std.sys.Fs } {
+    let sound = systole_sound.Sound { rate: systole_sound.RATE.to_u32(), channels: 2, samples: [] }
+    let start = std.sys.Clock.now()
+    loop {
+        let due = (std.sys.Clock.now() - start) / 1000 * systole_sound.RATE / 1000000
+        let missing = due - std.num.min(sound.frames(), due)
+        let (over, part) = deck.with { mut d => (d.over, d.mixer.next(missing)) }
+        for x in part { sound.samples.push((x * 32767.0).to_i16()) }
+        if over { let _saved = try std.sys.Fs.write(file, sound.to_wav()); return }
+        std.sys.Clock.sleep(std.time.millis(4))
+    }
+}
+
+/// Reads sound files when they are first needed, beside everything else, because it takes a moment.
+fn load_sounds(deck: std.sync.Mutex<Deck>, assets: Vec<str>) needs { std.sys.Fs, std.sys.Clock } {
+    loop {
+        let (over, wanted) = deck.with { mut d => (d.over, d.mixer.wanted()) }
+        if over { return }
+        for file in wanted {
+            let sound = systole_sound.Sound { rate: 48000, channels: 1, samples: [] }
+            for folder in assets { let data: Vec<u8> = std.sys.Fs.read(std.path.join(folder, file)) ?? []; if (try systole_sound.read_sound(data)).ok() is .Some(s) { sound = s; break } }
+            deck.with { mut d => d.mixer.add(file, sound.clone()) }
+        }
+        std.sys.Clock.sleep(std.time.millis(8))
+    }
+}
+
+/// What can be heard now. While the game stands still that is nothing.
+fn heard_in(s: systole.Scenery, playing: bool) -> Vec<systole_sound.Playing> {
+    if !playing { return [] }
+    [systole_sound.Playing { id: x.id.clone(), file: x.file.clone(), volume: x.volume, pitch: x.pitch, loops: x.loops, time: x.time, low_pass: x.low_pass } for x in s.sounds]
+}
+
+fn show_window(sessions: str, name: str, project: Project, proof: str) needs { Showing } fails { systole.Refusal } {
+    let status = read_reply((try call(sessions, name, std.json.encode(Ask.Status))).ok() ?? "")
+    let assets = picture_folders(std.json.decode<std.json.Value>(status.data) ?? .Null)
+    let instead = std.sys.Env.var("SYSTOLE_SOUND") ?? ""
+    let deck = std.sync.Mutex.new(Deck { mixer: systole_sound.Mixer.new() })
+    let shown: Result<(), systole.Refusal> = scope {
+        let player = fork { play_sounds(deck, instead) }
+        let loader = fork { load_sounds(deck, assets) }
+        let result = try pictures_or_why(sessions, name, project, proof, deck, assets)
+        deck.with { mut d => d.over = true }
+        player.join_ok()
+        loader.join_ok()
+        result
+    }
+    let _done = std.sync.Mutex.into_inner(move deck)
+    shown?
+}
+
+fn pictures_or_why(sessions: str, name: str, project: Project, proof: str, deck: std.sync.Mutex<Deck>, assets: Vec<str>) needs { Showing } fails { systole.Refusal } {
+    try { show_pictures(sessions, name, project, proof, deck, assets)? } catch {
         bgpu.Error { message, .. } => fail refuse("no_window", "", "can't draw in a window: $message", "`systole shot FILE` may still work")
         bgpu_window.Error { message } => fail refuse("no_window", "", "can't open a window: $message", "`systole shot FILE` works without one")
     }
 }
 
-fn show_window(sessions: str, name: str, project: Project, proof: str) needs { Showing } fails { bgpu.Error, bgpu_window.Error } {
+fn show_pictures(sessions: str, name: str, project: Project, proof: str, deck: std.sync.Mutex<Deck>, assets: Vec<str>) needs { Showing } fails { bgpu.Error, bgpu_window.Error } {
     let window = bgpu_window.Window.open(title: if project.title == "" { name.clone() } else { project.title.clone() }, width: project.width.to_u32(), height: project.height.to_u32())?
     defer window.close()
     let scale = window.scale()
@@ -106,16 +180,14 @@ fn show_window(sessions: str, name: str, project: Project, proof: str) needs { S
     let (width, height) = window.size()
     let .Some(config) = surface.get_default_config(adapter, std.num.max(width, 1), std.num.max(height, 1)) else { fail bgpu.Error { kind: .Unavailable, message: "the GPU can't show anything in a window" } }
     let format = config.format.add_srgb_suffix()
-    config.view_formats = [format]
+    config.view_formats = [format, format.remove_srgb_suffix()]
     if proof != "" { config.usage = config.usage | bgpu_types.TextureUsages.COPY_SRC }
     surface.configure(d, config)
 
     let painter = systole_view.Painter.new(d, format)
-    let status = read_reply((try call(sessions, name, std.json.encode(Ask.Status))).ok() ?? "")
-    let assets = picture_folders(std.json.decode<std.json.Value>(status.data) ?? .Null)
     let g = Gathered { point: Moved { x: 0.0, y: 0.0, press: false, release: false, right: false, scroll: 0.0 } }
     let scene: Option<systole.Scenery> = .None
-    let (seen, code, said_ready) = (0u64, 0u64, false)
+    let (seen, code, said_ready, was_playing) = (0u64, 0u64, false, false)
     while window.is_open() {
         while window.next_event() is .Some(e) {
             match e {
@@ -137,14 +209,16 @@ fn show_window(sessions: str, name: str, project: Project, proof: str) needs { S
             }
         }
         let .Some(a) = send_beat(sessions, name, g.take(seen, painter.known()), project.width, project.height) else { return }
-        if a.code != code { code = a.code; painter.forget(d); if seen != 0 { seen = 0; continue } }
+        if a.code != code { code = a.code; painter.forget(d); deck.with { mut x => x.mixer.forget() }; if seen != 0 { seen = 0; continue } }
         let fresh = a.picture is .Some(_)
         if a.picture is .Some(s) { scene = .Some(s.clone()) }
         seen = a.stamp
+        if fresh || a.playing != was_playing { was_playing = a.playing; let now = if scene is .Some(s) { heard_in(s, a.playing) } else { [] }; deck.with { mut x => x.mixer.hear(now) } }
         if !fresh && !g.resized { std.sys.Clock.sleep(std.time.millis(if a.playing { 2 } else { 30 })); continue }
         g.resized = false
         let .Some(s) = scene else { continue }
         for file in painter.wanted(s) { painter.add_picture(d, file, systole_view.picture_file(assets, file)) }
+        for file in painter.wanted_fonts(s) { painter.add_font(file, systole_view.font_file(assets, file)) }
         for file in painter.wanted_models(s) { painter.add_model(d, file, systole_view.model_file(assets, file)) }
         let frame = try { surface.get_current_texture(d)? } catch { why => {
             if why is .Lost | .Validation { return }
@@ -154,7 +228,8 @@ fn show_window(sessions: str, name: str, project: Project, proof: str) needs { S
             continue
         } }
         let on = d.create_view(frame.texture(), .{ format: .Some(format) })
-        painter.paint(d, s, on, config.width, config.height)
+        let flat = d.create_view(frame.texture(), .{ format: .Some(format.remove_srgb_suffix()) })
+        painter.paint(d, s, on, flat, config.width, config.height)
         if proof != "" && !said_ready {
             let got: Option<systole_view.Image> = try { .Some(systole_view.read_back(d, frame.texture(), config.width.to_u64(), config.height.to_u64())?) } catch { bgpu.Error { .. } => .None }
             if got is .Some(m) { let _saved = try write_png(proof, m) }
