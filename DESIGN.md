@@ -242,6 +242,8 @@ A score or a setting is a component on an ordinary entity:
 | `unlit`, `glow`, `fogless`, `shadows` | false, false, false, `full` | As for a `mesh` |
 | `surface` | `simple` | `simple` only uses the colors of its materials. `full` also uses their bumps, roughness, metal and glass. |
 | `hide` | none | Names of bones and materials that aren't shown. What hangs on a hidden bone is hidden too, such as a guitar. A wrong name is answered with those that exist. |
+| `paint` | none | Other pictures for its materials, such as another face: `[{ "material": "Face", "picture": "faces/angry.png" }]` |
+| `turns` | none | Bones that are turned on top of what the clip does, such as a head that looks up: `[{ "bone": "Head", "rot": { "x": 20 } }]`, in degrees around the bone's own axes |
 
 glTF is the only format, because Blender and most other programs can write it. Read are shapes, their colors and PNG pictures, bumps, roughness, metal, glass, glow, clear and cut-out parts, skeletons, and clips that move, turn or size things. A file with something that can't be drawn, such as compressed shapes, JPEG pictures or bare lines, is refused when the scene is checked, with the reason.
 
@@ -304,6 +306,8 @@ The first visible camera in the list is used.
 | `angle` | 60 | How wide the cone of a `spot` is, in degrees |
 | `edge` | 0.2 | How much of the cone is its soft edge, 0 to 1 |
 | `shadows` | false | Throws shadows. At most 4 of the kinds `sun` and `spot` at once, and 24 of the kind `point`. |
+| `only_on` | none | A tag. The light shines only on entities that have it, like a lamp that only the actors on a stage need. |
+| `not_on` | none | A tag. The light leaves out entities that have it. A scene can use 15 tags for this and for `only_on`. |
 
 **`surroundings`: light from everywhere.** One entity has it for the whole scene.
 
@@ -426,7 +430,7 @@ Colors that can be seen through are mixed as in a browser, which looks darker th
 "fonts": { "sans": ["fonts/Rubik.ttf", "fonts/Extra.ttf"], "sans-italic": ["fonts/Rubik-Italic.ttf"], "display": ["fonts/Dela.ttf"] }
 ```
 
-They are TrueType files in `assets/`, for any alphabet that is written from left to right in single letters. A letter that isn't in the first file is taken from the next. `font-display` chooses a font, `font-bold` a weight, if the file has several, and `italic` the font called `-italic`, or else leaning letters. Beyond Tailwind there are `stroke-4 stroke-red-600` for a line around letters, and `rotate-[-4deg]`, `skew-x-6` and `scale-110` turn any element with all that is in it, but clicks go by where it was before. Letters keep their distance from each other in every pair, because kerning isn't read.
+They are TrueType files in `assets/`, for any alphabet that is written from left to right in single letters. A letter that isn't in the first file is taken from the next. `font-display` chooses a font, `font-bold` a weight, if the file has several, and `italic` the font called `-italic`, or else leaning letters. Beyond Tailwind there are `stroke-4 stroke-red-600` for a line around letters, and `rotate-[-4deg]`, `skew-x-6`, `scale-110` and `scale-x-50` turn any element with all that is in it, but clicks go by where it was before. Letters keep their distance from each other in every pair, because kerning isn't read.
 
 A project without fonts gets letters made of dots, only those of an American keyboard, whose height is always a multiple of 9 pixels: `text-xs` is 9, `text-sm` to `text-lg` are 18, and `text-xl` and `text-2xl` are 27.
 
@@ -493,12 +497,16 @@ The world also offers `index_of(id)`, `only(component)`, `tagged(tag)`, `distanc
 
 1. Input for this tick is fixed. Controls write the values they stand for, and what was done to them is in `input.acts`.
 2. Your `tick` runs. Physics happens when you call `physics`, and it returns what touched.
-3. `cmd` requests are applied in the order they were made: `spawn`, `delete`, `load_scene`, `play_sound`, `log`, `open`, `save`.
+3. `cmd` requests are applied in the order they were made: `spawn`, `delete`, `load_scene`, `play_sound`, `log`, `open`, `save`, `remember`, `recall`, `close_window`, `toggle_full_screen`.
 4. The tick number goes up by one.
 
 If a tick fails, for example because it spawns a prefab that doesn't exist or a position stops being a number, the whole command is undone. Its log messages are kept, since they help to find the cause.
 
 `cmd.load_scene` keeps the tick number and held actions, and every entity with `"keep": true`, so a score survives a change of level. If the new scene has an entity with the same ID, that one is used. Something kept can't have a parent that is gone.
+
+**What a game remembers.** `cmd.remember("place", value)` keeps any JSON value under a name, even after the session has ended, and `cmd.recall("place")` asks for it. The answer comes in the next tick as the act `recalled`, whose value is `{ "name": "place", "value": … }`, with `null` if nothing was kept. The files are in `.systole/saves/SESSION/`, so sessions of the same game don't disturb each other. A recording keeps the answers that the game got, so replaying it gives the same result and changes no files.
+
+**The window.** `cmd.close_window()` closes it, which pauses the game like closing it by hand, and `cmd.toggle_full_screen()` fills the screen or goes back. Without a window, both only leave a message in the log. `f11` can be used as a key for it.
 
 `hit.is_between(a, b)` accepts IDs or tags, and `hit.other` is the entity that matched `b`.
 
@@ -852,7 +860,7 @@ With Blood 0.0.22 on an M2 Pro:
 - The player of the coin game falls, lands, walks and reaches a score of 3 at tick 113, using commands only. Replaying it, and going back to a snapshot and playing on, both give the same fingerprint. The recording is `systole/demos/coins/checks/three-coins.json`.
 - 88 tests of the libraries cover fonts, also damaged ones, sound files, mixing, sounds in the world, glTF files, clips, shadow maps, surfaces, what can be seen from where, scenes, transforms in 2D and 3D, data that exists once and is kept, messages about the old form, checking, saving, random numbers, the camera math, physics, pictures, Tailwind classes, layout, controls, undo and editing scenes.
 - 38 physics scenes have to go exactly as recorded, to the last bit after every one of 600 to 900 ticks: 24 flat ones and 14 in 3D. They fall, tip, slide over tiles, roll, bounce, stand as a tower and a pyramid, pass triggers, hit thin walls with up to 3,000 meters per second, touch 70 to 80 others at once, and pile up in heaps of 150 mixed things. The flat ones gave the same numbers in the C code of Box2D before it was taken out.
-- `systole/tests/commands.sh` runs 503 commands through the real program, in parts that run at the same time: playing in 3D and flat, comparing pictures with saved ones, misspellings, broken scenes, code that doesn't compile, crashes, endless loops, changing code while the game runs, an interface, models with their clips and shadows, each effect alone and all together, and the level editor.
+- `systole/tests/commands.sh` runs 541 commands through the real program, in parts that run at the same time: playing in 3D and flat, comparing pictures with saved ones, misspellings, broken scenes, code that doesn't compile, crashes, endless loops, changing code while the game runs, an interface, models with their clips and shadows, each effect alone and all together, and the level editor.
 - In the level editor, a coin is moved once with the mouse and once with commands. Both save the same file, with one line changed. Undoing everything gives the first file again, letter for letter. Scenes with mistakes and files outside the game's folder are refused.
 - `systole/tests/busy.sh`, which `commands.sh` also runs, sends 40 commands at once, reloads twice at the same moment while more commands arrive, kills a caller in the middle of a request, starts one session twice at the same moment, and kills a session.
 - Two commands may build the same game at the same moment. The new program replaces the old one in a single step, so a game that starts just then always finds one.

@@ -7,12 +7,13 @@ namespace systole
 
 /// What has to be the same for things to be drawn in one go: the shape, the picture on it and whether that is repeated,
 /// whether light falls on it, whether it adds its color to what is behind it, whether the fog leaves it alone, what it
-/// has to do with shadows, and what its surface is like.
-@derive(Eq, std.Json) pub struct Look { shape: str, picture: str, repeats: bool = false, lit: bool = false, glows: bool = false, fogless: bool = false, shadows: Shadows = .Off, surface: Surface = .Simple }
+/// has to do with shadows, and what its surface is like. `tags` has a bit for each tag that a light asks for.
+@derive(Eq, std.Json) pub struct Look { shape: str, picture: str, repeats: bool = false, lit: bool = false, glows: bool = false, fogless: bool = false, shadows: Shadows = .Off, surface: Surface = .Simple, tags: u64 = 0 }
 
 /// A model from a file, as it is to be shown: three rows of its place, its color, and what it is doing. Of what it did
 /// `before`, the part `mix` is left. Bones and materials named in `hide` are left out.
-@derive(std.Json) pub struct ModelShown { file: str, place: Vec<f64>, color: Vec<f32>, lit: bool, shadows: Shadows, clip: str, time: f64, before: str, before_time: f64, mix: f64, glows: bool = false, fogless: bool = false, surface: Surface = .Simple, @std.Json(omit_empty) hide: Vec<str> = [] }
+/// `paint` and `turns` are those of the [[Model]].
+@derive(std.Json) pub struct ModelShown { file: str, place: Vec<f64>, color: Vec<f32>, lit: bool, shadows: Shadows, clip: str, time: f64, before: str, before_time: f64, mix: f64, glows: bool = false, fogless: bool = false, surface: Surface = .Simple, @std.Json(omit_empty) hide: Vec<str> = [], @std.Json(omit_empty) paint: Vec<Paint> = [], @std.Json(omit_empty) turns: Vec<BoneTurn> = [], tags: u64 = 0 }
 
 /// Solid things are in front of each other as they are in the world. Clear ones let through what is behind them, so they come
 /// from far to near. Those over the picture hide everything before them.
@@ -29,7 +30,8 @@ namespace systole
     background: Vec<f32>
     /// Four rows that turn a place in the world into one on the screen, and where the camera is.
     eye: Vec<f32>
-    /// Sixteen numbers each: the direction to a sun or the place of a light, and 0 for a sun, 1 for a point, 2 for a spot;
+    /// Sixteen numbers each: the direction to a sun or the place of a light, and 0 for a sun, 1 for a point, 2 for a spot,
+    /// with 4 times the number of the tag that it shines on and 64 times that of the tag it leaves out, counted from 1;
     /// the color, and the reach; the way a spot shines, and the cosine of half its angle; its falloff, its edge, and 1 if it
     /// throws shadows.
     lights: Vec<f32>
@@ -263,12 +265,14 @@ fn Draw.sorted_glass(mut d: Draw) -> Vec<Pile> {
 
 /// Every entity that can be seen.
 fn Draw.world<G>(mut d: Draw, w: World<G>) {
+    let asked = w.light_tags()
     for i in 0..w.entities.len() {
         let has_any = w.entities[i].mesh is .Some(_) || w.entities[i].model is .Some(_) || w.entities[i].sprite is .Some(_) || w.entities[i].text is .Some(_)
         if !has_any || !w.is_shown(i) { continue }
         let p = w.place(i)
+        let tags = tag_bits(asked, w.entities[i].tags)
         if w.entities[i].mesh is .Some(m) {
-            let look = Look { shape: wire_name(m.shape), picture: m.texture.clone(), repeats: m.tiles != Vec2 { x: 1.0, y: 1.0 }, lit: !m.unlit && !m.glow, glows: m.glow, fogless: m.fogless, shadows: if m.glow { .Off } else { m.shadows }, surface: m.surface }
+            let look = Look { shape: wire_name(m.shape), picture: m.texture.clone(), repeats: m.tiles != Vec2 { x: 1.0, y: 1.0 }, lit: !m.unlit && !m.glow, glows: m.glow, fogless: m.fogless, shadows: if m.glow { .Off } else { m.shadows }, surface: m.surface, tags }
             d.put(look, sized(p, m.size, m.shape is .Plane), color_of(m.color), Part4 { left: 0.0, top: 0.0, right: m.tiles.x, bottom: m.tiles.y }, m.glow)
         }
         if w.entities[i].model is .Some(m) {
@@ -276,7 +280,7 @@ fn Draw.world<G>(mut d: Draw, w: World<G>) {
             let a = w.entities[i].animation.clone() ?? Animation { clip: "" }
             let mix = if a.fade > 0.0 { std.f64.clamp(a.fading / a.fade, 0.0, 1.0) } else { 0.0 }
             let place: Vec<f64> = [p.x.x, p.y.x, p.z.x, p.at.x, p.x.y, p.y.y, p.z.y, p.at.y, p.x.z, p.y.z, p.z.z, p.at.z]
-            d.shown.push(ModelShown { file: m.file.clone(), place, color: [c.r, c.g, c.b, c.a], lit: !m.unlit, shadows: m.shadows, clip: a.clip.clone(), time: a.time, before: a.before.clone(), before_time: a.before_time, mix, glows: m.glow, fogless: m.fogless, surface: m.surface, hide: m.hide.clone() })
+            d.shown.push(ModelShown { file: m.file.clone(), place, color: [c.r, c.g, c.b, c.a], lit: !m.unlit, shadows: m.shadows, clip: a.clip.clone(), time: a.time, before: a.before.clone(), before_time: a.before_time, mix, glows: m.glow, fogless: m.fogless, surface: m.surface, hide: m.hide.clone(), paint: m.paint.clone(), turns: m.turns.clone(), tags })
         }
         if w.entities[i].sprite is .Some(s) {
             let look = Look.board(s.image)
@@ -297,9 +301,27 @@ fn sprite_part(s: Sprite) -> Part4 {
     if s.flip_x { Part4 { left: left + wide, top, right: left, bottom: top + high } } else { Part4 { left, top, right: left + wide, bottom: top + high } }
 }
 
+/// The tags that lights ask for, each once. A light shines on everything if there is no room for its tag.
+fn World.light_tags<G>(w: World<G>) -> Vec<str> {
+    let out: Vec<str> = []
+    for e in w.entities { if e.light is .Some(l) { for tag in [l.only_on.clone(), l.not_on.clone()] { if tag != "" && !out.contains(tag) && out.len() < 15 { out.push(tag.clone()) } } } }
+    out
+}
+
+/// Which of them a tag is, counted from 1, or 0.
+fn tag_number(asked: Vec<str>, tag: str) -> f64 { for k in 0..asked.len() { if asked[k] == tag { return (k + 1).to_f64() } }; 0.0 }
+
+/// A bit for each of these tags that is among those of an entity.
+fn tag_bits(asked: Vec<str>, own: Vec<str>) -> u64 {
+    let out: u64 = 0
+    if own.len() > 0 { for k in 0..asked.len() { if own.contains(asked[k]) { out |= 1u64 << k } } }
+    out
+}
+
 /// The lights of the world. Without any, a sun stands behind the viewer's shoulder, so that things can be seen.
 fn World.lights<G>(w: World<G>) -> Vec<f32> {
     let out: Vec<f32> = []
+    let asked = w.light_tags()
     for i in 0..w.entities.len() {
         let .Some(l) = w.entities[i].light else { continue }
         if !w.is_shown(i) { continue }
@@ -307,7 +329,7 @@ fn World.lights<G>(w: World<G>) -> Vec<f32> {
         let c = color_of(l.color)
         let from = if l.kind is .Sun { p.z.unit() } else { p.at }
         let along = p.z.unit().times(-1.0)
-        let kind = match l.kind { .Sun => 0.0, .Point => 1.0, .Spot => 2.0 }
+        let kind = match l.kind { .Sun => 0.0, .Point => 1.0, .Spot => 2.0 } + tag_number(asked, l.only_on) * 4.0 + tag_number(asked, l.not_on) * 64.0
         for v in [from.x, from.y, from.z, kind, c.r.to_f64() * l.strength, c.g.to_f64() * l.strength, c.b.to_f64() * l.strength, l.range] { out.push(v.to_f32()) }
         for v in [along.x, along.y, along.z, std.f64.cos(std.f64.clamp(l.angle, 1.0, 179.0) * 0.5 * 0.017453292519943295), l.falloff, std.f64.clamp(l.edge, 0.001, 1.0), if l.shadows { 1.0 } else { 0.0 }, 0.0] { out.push(v.to_f32()) }
     }

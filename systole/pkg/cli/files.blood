@@ -56,7 +56,9 @@ fn failure_of(r: systole.Refusal) -> systole.Failure { systole.Failure { code: r
 
 /// Answers a game's question about a file.
 fn Game.fetch(mut g: Game, w: systole.Wanted, project: Project) -> systole.Fetched needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env } {
-    if w.want != "open" && w.want != "save" {
+    if w.want == "window" { g.wish = w.file.clone(); return systole.Fetched { scene: .Some("") } }
+    let about_files = w.want is "open" | "save" | "remember" | "recall"
+    if !about_files {
         return match try project.scene_text(w.want) { .Ok(text) => systole.Fetched { scene: .Some(text) }, .Err(why) => systole.Fetched { error: .Some(failure_of(why)) } }
     }
     if g.script is .Some(left) {
@@ -69,12 +71,37 @@ fn Game.fetch(mut g: Game, w: systole.Wanted, project: Project) -> systole.Fetch
         } }
         return systole.Fetched { error: .Some(systole.Failure { code: "no_file", at: w.file.clone(), message: "the recording has no answer for this file" }) }
     }
-    let result: Result<str, systole.Refusal> = if w.want == "open" { try open_data(project, w.file) } else { match try save_data(project, w.file, w.text) { .Ok(_) => .Ok(""), .Err(why) => .Err(why) } }
+    let result: Result<str, systole.Refusal> = if w.want == "open" { try open_data(project, w.file) } else if w.want == "recall" { try recall(g.saves, w.file) } else { match (if w.want == "save" { try save_data(project, w.file, w.text) } else { try remember(g.saves, w.file, w.text) }) { .Ok(_) => .Ok(""), .Err(why) => .Err(why) } }
     let seen = match result { .Ok(text) => FileSeen { do: w.want.clone(), path: w.file.clone(), text: .Some(text) }, .Err(why) => FileSeen { do: w.want.clone(), path: w.file.clone(), refused: .Some(failure_of(why)) } }
     let answer = seen.answer()
     g.files.push(seen)
     answer
 }
+
+/// Where a game keeps something under a name. `saves` is the session's folder for that, and only a session has one.
+fn save_file(saves: str, name: str) -> str fails { systole.Refusal } {
+    let fine = name != "" && name.len() <= 64
+    for c in std.bytes.of_str(name) { if !(std.text.is_ascii_lower(c) || std.text.is_ascii_upper(c) || std.text.is_ascii_digit(c) || c == '-' || c == '_') { fine = false } }
+    if !fine { fail refuse("bad_name", name, "nothing can be remembered as `$name`", "names have letters, digits, `-` and `_`") }
+    if saves == "" { "" } else { std.path.join(saves, "$name.json") }
+}
+
+fn remember(saves: str, name: str, text: str) needs { std.sys.Fs } fails { systole.Refusal } {
+    let full = save_file(saves, name)?
+    if full == "" { return }
+    let _made = try std.sys.Fs.make_dir_all(saves)
+    let half = "$full.saving"
+    if (try std.sys.write_text(half, text)) is .Err(why) { fail refuse("no_file", name, "can't write `$full`: ${io_words(why)}", "") }
+    if (try std.sys.Fs.rename(half, full)) is .Err(why) { fail refuse("no_file", name, "can't write `$full`: ${io_words(why)}", "") }
+}
+
+fn recall(saves: str, name: str) -> str needs { std.sys.Fs } fails { systole.Refusal } {
+    let full = save_file(saves, name)?
+    if full == "" || !(std.sys.Fs.exists(full) ?? false) { "null" } else { read_text(full, name)? }
+}
+
+/// What the game wants of its window, once.
+fn Game.take_wish(mut g: Game) -> str { let w = g.wish.clone(); g.wish = ""; w }
 
 /// The files that the game asked for since the last time.
 fn Game.take_files(mut g: Game) -> Vec<FileSeen> { let all = g.files.clone(); g.files = []; all }

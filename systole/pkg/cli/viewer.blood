@@ -8,7 +8,7 @@ fn key_name(key: bgpu_window.Key) -> str {
         .Left => "left", .Right => "right", .Up => "up", .Down => "down", .Shift => "shift", .Control => "control", .Alt => "alt"
         .Char(c) => { let out = ""; out.push_byte(std.text.ascii_lower(c)); out }
         // The numbers that macOS gives these keys.
-        .Other(43) => ",", .Other(47) | .Other(65) => ".", .Other(44) => "/", .Other(27) | .Other(78) => "-", .Other(24) => "="
+        .Other(43) => ",", .Other(47) | .Other(65) => ".", .Other(44) => "/", .Other(27) | .Other(78) => "-", .Other(24) => "=", .Other(103) => "f11"
         _ => ""
     }
 }
@@ -16,7 +16,7 @@ fn key_name(key: bgpu_window.Key) -> str {
 /// What a key types, on a keyboard with the American layout.
 fn typed_by(name: str, shift: bool) -> str {
     match name {
-        "" | "shift" | "control" | "alt" => ""
+        "" | "shift" | "control" | "alt" | "f11" => ""
         "space" => " "
         _ => {
             if name.len() > 1 || !shift { return name.clone() }
@@ -59,7 +59,7 @@ fn Gathered.take(mut g: Gathered, seen: u64, known: Vec<str>) -> Beat {
     b
 }
 
-struct Answered { playing: bool, code: u64, stamp: u64, picture: Option<systole.Scenery> }
+struct Answered { playing: bool, code: u64, stamp: u64, picture: Option<systole.Scenery>, wish: str = "" }
 
 /// Sends a beat to the session. Nothing comes back if the session is gone.
 fn send_beat(sessions: str, name: str, move b: Beat, width: u64, height: u64) -> Option<Answered> needs { std.sys.Unix, std.sys.Net, std.sys.Fs, std.sys.Clock } {
@@ -73,7 +73,7 @@ fn send_beat(sessions: str, name: str, move b: Beat, width: u64, height: u64) ->
     try {
         let c = std.json.Cursor.new(std.bytes.of_str(r.data))
         let picture: Option<systole.Scenery> = std.json.decode<Option<systole.Scenery>>(std.text.from_utf8_lossy(c.field("picture")?.raw()?))?
-        .Some(Answered { playing: c.field("playing")?.as_bool()?, code: c.field("code")?.as_u64()?, stamp: c.field("stamp")?.as_u64()?, picture })
+        .Some(Answered { playing: c.field("playing")?.as_bool()?, code: c.field("code")?.as_u64()?, stamp: c.field("stamp")?.as_u64()?, picture, wish: c.field("wish")?.as_str()? })
     } catch { std.json.Bad { .. } => .None }
 }
 
@@ -210,6 +210,7 @@ fn show_pictures(sessions: str, name: str, project: Project, proof: str, deck: s
         }
         let .Some(a) = send_beat(sessions, name, g.take(seen, painter.known()), project.width, project.height) else { return }
         if a.code != code { code = a.code; painter.forget(d); deck.with { mut x => x.mixer.forget() }; if seen != 0 { seen = 0; continue } }
+        match a.wish { "close" => break, "full-screen" => window.toggle_full_screen(), _ => {} }
         let fresh = a.picture is .Some(_)
         if a.picture is .Some(s) { scene = .Some(s.clone()) }
         seen = a.stamp

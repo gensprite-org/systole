@@ -27,26 +27,24 @@ fn Shapes.at(s: Shapes, path: str) -> Outline fails { Refusal } {
     walk_outline(s.entity, parts, 1)?
 }
 
+/// Goes on from `from` along `parts`, starting at `start`. Only the end is copied: the whole tree is large.
 fn walk_outline(from: Outline, parts: Vec<str>, start: u64) -> Outline fails { Refusal } {
-    let o = from.clone()
-    for i in start..parts.len() {
-        if o is .Maybe { inner } { let next = inner[0].clone(); o = next }
-        o = o.open()
-        let next: Option<Outline> = .None
-        let names: Vec<str> = []
-        match o {
-            .Any => { return .Any }
-            .List { item } => { let n: Option<u64> = try std.num.parse_u64(parts[i]); if n is .Some(_) { next = .Some(item[0].clone()) } }
-            .Object { name: _, fields } => { for f in fields { names.push(f.name.clone()); if f.name == parts[i] { next = .Some(f.outline.clone()) } } }
-            _ => {}
+    if start >= parts.len() { return from.clone() }
+    let names: Vec<str> = []
+    match from {
+        .Maybe { inner } => { return walk_outline(inner[0], parts, start)? }
+        .Element => { return walk_outline(element_outline(), parts, start)? }
+        .Any => { return .Any }
+        .List { item } => { let n: Option<u64> = try std.num.parse_u64(parts[start]); if n is .Some(_) { return walk_outline(item[0], parts, start + 1)? } }
+        .Object { name: _, fields } => {
+            for f in fields { if f.name == parts[start] { return walk_outline(f.outline, parts, start + 1)? } }
+            for f in fields { names.push(f.name.clone()) }
         }
-        if next is .Some(n) { o = n.clone() } else {
-            let before = parts[i - 1].clone()
-            let hint = if o is .List { .. } { "use a position in the list, starting at 0" } else if names.len() == 0 { "`$before` is ${o.accepts()}, so nothing can follow it" } else { hint_for(parts[i], names) }
-            fail Refusal { code: "unknown_field", at: std.text.join(parts, "."), message: "there is no field `${parts[i]}` in `$before`", hint }
-        }
+        _ => {}
     }
-    o
+    let before = parts[start - 1].clone()
+    let hint = if from is .List { .. } { "use a position in the list, starting at 0" } else if names.len() == 0 { "`$before` is ${from.accepts()}, so nothing can follow it" } else { hint_for(parts[start], names) }
+    fail Refusal { code: "unknown_field", at: std.text.join(parts, "."), message: "there is no field `${parts[start]}` in `$before`", hint }
 }
 
 fn walk_value(from: std.json.Value, parts: Vec<str>, start: u64) -> Found {

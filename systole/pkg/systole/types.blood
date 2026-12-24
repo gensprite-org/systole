@@ -55,10 +55,17 @@ pub struct Transform2d { pos: Vec2 = Vec2 {}, rot: f64 = 0.0, scale: Vec2 = Vec2
 pub struct Mesh { shape: MeshShape, size: Vec3 = ONE, color: str = "white", texture: str = "", tiles: Vec2 = Vec2 { x: 1.0, y: 1.0 }, unlit: bool = false, glow: bool = false, fogless: bool = false, shadows: Shadows = .Full, surface: Surface = .Simple }
 /// A 3D model from a `.glb` or `.gltf` file in `assets/`, with its own materials. `color` is multiplied with
 /// theirs, and light doesn't fall on it if it is `unlit`. The parts named in `hide` aren't shown: bones with all that hangs
-/// on them, and materials. `glow` and `fogless` do the same as for a [[Mesh]]. With a `full` surface it has the bumps,
-/// roughness, metal and glass of its materials; else only their colors.
+/// on them, and materials. `paint` gives materials other pictures, and `turns` turns bones on top of what the clip does.
+/// `glow` and `fogless` do the same as for a [[Mesh]]. With a `full` surface it has the bumps, roughness, metal and glass of
+/// its materials; else only their colors.
 @derive(std.Json, Part) @std.Json(deny_unknown_fields)
-pub struct Model { file: str, color: str = "white", unlit: bool = false, glow: bool = false, fogless: bool = false, shadows: Shadows = .Full, surface: Surface = .Simple, @std.Json(omit_empty) hide: Vec<str> = [] }
+pub struct Model { file: str, color: str = "white", unlit: bool = false, glow: bool = false, fogless: bool = false, shadows: Shadows = .Full, surface: Surface = .Simple, @std.Json(omit_empty) hide: Vec<str> = [], @std.Json(omit_empty) paint: Vec<Paint> = [], @std.Json(omit_empty) turns: Vec<BoneTurn> = [] }
+/// A `picture` from `assets/` for a material of a model, instead of its own: another face, or a shirt of another color.
+@derive(Eq, std.Json, Part) @std.Json(deny_unknown_fields)
+pub struct Paint { material: str, picture: str }
+/// How far a bone of a model is turned from where its clip has it, in degrees around its own axes, such as a head that looks up.
+@derive(Eq, std.Json, Part) @std.Json(deny_unknown_fields)
+pub struct BoneTurn { bone: str, rot: Vec3 }
 /// Which of its model's clips something plays, and how many seconds into it it is. It starts over at the end, or stays there
 /// if it plays only `once`. For `fading` more seconds of `fade`, what it did `before` is still mixed in; [[Entity.play]]
 /// takes care of that.
@@ -76,9 +83,10 @@ pub struct Camera { kind: CameraKind = .Perspective, fov: f64 = 60.0, height: f6
 /// A light. A sun shines everywhere along its -z axis, a point shines to all sides, and a spot shines along its -z axis in a
 /// cone that is `angle` degrees wide, of which the part `edge` (0 to 1) is soft. Point and spot reach `range` meters. With
 /// `falloff` 0 they fade evenly on the way; 1 to 2 weakens them with the distance, as real lamps do. Each kind can
-/// throw `shadows`.
+/// throw `shadows`. If `only_on` is a tag, it shines only on what has this tag. It leaves out what has the tag `not_on`.
+/// A scene can use up to 15 such tags.
 @derive(std.Json, Part) @std.Json(deny_unknown_fields)
-pub struct Light { kind: LightKind = .Sun, color: str = "white", strength: f64 = 1.0, range: f64 = 10.0, falloff: f64 = 0.0, angle: f64 = 60.0, edge: f64 = 0.2, shadows: bool = false }
+pub struct Light { kind: LightKind = .Sun, color: str = "white", strength: f64 = 1.0, range: f64 = 10.0, falloff: f64 = 0.0, angle: f64 = 60.0, edge: f64 = 0.2, shadows: bool = false, @std.Json(omit_empty) only_on: str = "", @std.Json(omit_empty) not_on: str = "" }
 /// The light that comes from everywhere, one color from `top` and one from `bottom`. A color that is left out comes from the
 /// scene's `sky`, or is a gray if there is none. With `sky_shadows` there is less of this light under a roof, and where nothing
 /// of the sky can be seen, the part `inside` (0 to 1) is left. One entity has it for the whole scene.
@@ -158,10 +166,10 @@ pub struct Pointer { x: f64 = 0.0, y: f64 = 0.0, down: bool = false, pressed: bo
 @derive(std.Json, Part) @std.Json(deny_unknown_fields)
 pub struct Contact { a: str, b: str, points: Vec<u32>, push: Vec<f64>, rub: Vec3 = Vec3 {}, twist: f64 = 0.0 }
 
-/// What is known about a model file: the box that its shapes fill, its clips, and the names of what it can `hide`. `systole` reads it from the file.
 /// A sound file, and how many seconds it lasts.
 @derive(std.Json) pub struct SoundInfo { file: str, seconds: f64 }
 
+/// What is known about a model file: the box that its shapes fill, its clips, and the names of what it can `hide`. `systole` reads it from the file.
 @derive(std.Json) pub struct ModelInfo { file: str, low: Vec3, high: Vec3, clips: Vec<ClipInfo>, parts: Vec<str> = [] }
 @derive(std.Json) pub struct ClipInfo { name: str, seconds: f64 }
 
