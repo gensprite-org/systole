@@ -2,7 +2,7 @@
 namespace systole_view
 
 /// How one part of a model looks. `picture` and `glow_picture` are places in the model's `pictures`.
-pub struct Material { picture: Option<u64>, glow_picture: Option<u64>, glow: [f32; 3], lit: bool, clear: bool, cut: f32, two_sided: bool }
+pub struct Material { name: str, picture: Option<u64>, glow_picture: Option<u64>, glow: [f32; 3], lit: bool, clear: bool, cut: f32, two_sided: bool }
 /// A picture, and whether it is repeated outside of its edges.
 pub struct ModelPicture { image: u64, repeats: bool }
 /// Triangles with the same material. `corners` is like that of other shapes. If the model can move, `bones` has 20 bytes for
@@ -26,6 +26,8 @@ pub struct ModelFile {
     images: Vec<Image>
     clips: Vec<Clip>
     nodes: Vec<Node>
+    /// What the nodes are called.
+    names: Vec<str>
     /// The nodes in an order where those above come first.
     downward: Vec<u64>
     /// Empty if nothing in the model can move.
@@ -45,7 +47,7 @@ pub const MAX_JOINTS: u64 = 256
 }
 @derive(std.Json) struct GAsset { version: str }
 @derive(std.Json) struct GScene { nodes: Vec<u64> = [] }
-@derive(std.Json) struct GNode { mesh: Option<u64> = .None, skin: Option<u64> = .None, children: Vec<u64> = [], matrix: Vec<f64> = [], translation: Vec<f64> = [], rotation: Vec<f64> = [], scale: Vec<f64> = [] }
+@derive(std.Json) struct GNode { name: str = "", mesh: Option<u64> = .None, skin: Option<u64> = .None, children: Vec<u64> = [], matrix: Vec<f64> = [], translation: Vec<f64> = [], rotation: Vec<f64> = [], scale: Vec<f64> = [] }
 @derive(std.Json) struct GMesh { primitives: Vec<GPrimitive> }
 @derive(std.Json) struct GPrimitive { attributes: GCorner, indices: Option<u64> = .None, material: Option<u64> = .None, mode: u64 = 4 }
 @derive(std.Json) struct GCorner {
@@ -54,7 +56,7 @@ pub const MAX_JOINTS: u64 = 256
     @std.Json(rename: "JOINTS_0") joints: Option<u64> = .None, @std.Json(rename: "WEIGHTS_0") weights: Option<u64> = .None
 }
 @derive(std.Json) @std.Json(rename_all: "camelCase") struct GMaterial {
-    pbr_metallic_roughness: Option<GSurface> = .None, emissive_factor: Vec<f64> = [], emissive_texture: Option<GUse> = .None
+    name: str = "", pbr_metallic_roughness: Option<GSurface> = .None, emissive_factor: Vec<f64> = [], emissive_texture: Option<GUse> = .None
     alpha_mode: str = "OPAQUE", alpha_cutoff: f64 = 0.5, double_sided: bool = false, extensions: Option<GMaterialMore> = .None
 }
 @derive(std.Json) struct GMaterialMore { @std.Json(rename: "KHR_materials_unlit") unlit: Option<std.json.Value> = .None, @std.Json(rename: "KHR_materials_emissive_strength") glow: Option<GGlow> = .None }
@@ -282,6 +284,7 @@ pub fn read_model(path: str, with_pictures: bool = true) -> ModelFile needs { st
         let glow_picture: Option<u64> = if m.emissive_texture is .Some(u) { .Some(u.index) } else { .None }
         for p in [picture, glow_picture] { if p is .Some(n) { if n >= pictures.len() { fail missing("texture", n) } } }
         materials.push(Material {
+            name: m.name.clone()
             picture, glow_picture, glow: if g.len() == 3 { [(g[0] * by).to_f32(), (g[1] * by).to_f32(), (g[2] * by).to_f32()] } else { [0.0, 0.0, 0.0] }
             lit: more.unlit is .None, clear: m.alpha_mode == "BLEND", cut: if m.alpha_mode == "MASK" { m.alpha_cutoff.to_f32() } else { 0.0 }, two_sided: m.double_sided
         })
@@ -407,11 +410,19 @@ pub fn read_model(path: str, with_pictures: bool = true) -> ModelFile needs { st
             images.push(match try read_png(data) { .Ok(m) => m.clone(), .Err(why) => fail bad("one of its pictures can't be used: ${why.message}") })
         }
     }
-    ModelFile { parts, materials, pictures, images, clips, nodes, downward, joints, low, high }
+    ModelFile { parts, materials, pictures, images, clips, nodes, names: [n.name.clone() for n in f.nodes], downward, joints, low, high }
 }
 
 /// What the engine has to know about a model.
-pub fn ModelFile.info(m: ModelFile, file: str) -> systole.ModelInfo { systole.ModelInfo { file: file.clone(), low: m.low, high: m.high, clips: [systole.ClipInfo { name: c.name.clone(), seconds: c.seconds } for c in m.clips] } }
+pub fn ModelFile.info(m: ModelFile, file: str) -> systole.ModelInfo { systole.ModelInfo { file: file.clone(), low: m.low, high: m.high, clips: [systole.ClipInfo { name: c.name.clone(), seconds: c.seconds } for c in m.clips], parts: m.parts_to_hide() } }
+
+/// The names of what can be left out: the materials, and if the model can move, the nodes that move something.
+pub fn ModelFile.parts_to_hide(m: ModelFile) -> Vec<str> {
+    let out: Vec<str> = []
+    for j in m.joints { if m.names[j.node] != "" && !out.contains(m.names[j.node]) { out.push(m.names[j.node].clone()) } }
+    for x in m.materials { if x.name != "" && !out.contains(x.name) { out.push(x.name.clone()) } }
+    out
+}
 
 /// The value of a track at a time: three numbers, or four for a turn.
 fn Track.at(t: Track, time: f64) -> [f64; 4] {
@@ -495,6 +506,7 @@ pub fn ModelFile.pose(m: ModelFile, s: systole.ModelShown) -> Vec<f32> {
             now[i].size = now[i].size.add(old[i].size.sub(now[i].size).times(s.mix))
         }
     }
+    if s.hide.len() > 0 { for i in 0..now.len() { if s.hide.contains(m.names[i]) { now[i].fixed = .None; now[i].size = systole.Vec3 {} } } }
     let places = all_places(now, m.downward)
     let out: Vec<f32> = Vec.with_capacity(m.joints.len() * 12)
     for j in m.joints {
@@ -512,8 +524,8 @@ pub fn missing_model() -> ModelFile {
     for i in 0..count { order.push_u32_le(i.to_u32()) }
     ModelFile {
         parts: [ModelPart { corners: [b for b in corners], bones: [], order, count, material: 0 }]
-        materials: [Material { picture: .Some(0), glow_picture: .None, glow: [0.0, 0.0, 0.0], lit: false, clear: false, cut: 0.0, two_sided: true }]
-        pictures: [ModelPicture { image: 0, repeats: false }], images: [missing_picture()], clips: [], nodes: [], downward: [], joints: []
+        materials: [Material { name: "", picture: .Some(0), glow_picture: .None, glow: [0.0, 0.0, 0.0], lit: false, clear: false, cut: 0.0, two_sided: true }]
+        pictures: [ModelPicture { image: 0, repeats: false }], images: [missing_picture()], clips: [], nodes: [], names: [], downward: [], joints: []
         low: systole.vec3(-0.5, -0.5, -0.5), high: systole.vec3(0.5, 0.5, 0.5)
     }
 }

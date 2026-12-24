@@ -52,7 +52,7 @@ test "a file that can't be used says why" {
 /// The square on a node that a clip turns by 90 degrees to the left within one second.
 fn swing() -> Vec<u8> {
     let half: f32 = 0.70710678
-    glb("{\"asset\":{\"version\":\"2.0\"},\"buffers\":[{\"byteLength\":88}],\"bufferViews\":[{\"buffer\":0,\"byteLength\":48},{\"buffer\":0,\"byteOffset\":48,\"byteLength\":8},{\"buffer\":0,\"byteOffset\":56,\"byteLength\":32}],\"accessors\":[{\"bufferView\":0,\"componentType\":5126,\"count\":4,\"type\":\"VEC3\"},{\"bufferView\":1,\"componentType\":5126,\"count\":2,\"type\":\"SCALAR\"},{\"bufferView\":2,\"componentType\":5126,\"count\":2,\"type\":\"VEC4\"}],\"meshes\":[{\"primitives\":[{\"attributes\":{\"POSITION\":0},\"mode\":5}]}],\"nodes\":[{\"mesh\":0}],\"scenes\":[{\"nodes\":[0]}],\"scene\":0,\"animations\":[{\"name\":\"Swing\",\"channels\":[{\"sampler\":0,\"target\":{\"node\":0,\"path\":\"rotation\"}}],\"samplers\":[{\"input\":1,\"output\":2}]}]}",
+    glb("{\"asset\":{\"version\":\"2.0\"},\"buffers\":[{\"byteLength\":88}],\"bufferViews\":[{\"buffer\":0,\"byteLength\":48},{\"buffer\":0,\"byteOffset\":48,\"byteLength\":8},{\"buffer\":0,\"byteOffset\":56,\"byteLength\":32}],\"accessors\":[{\"bufferView\":0,\"componentType\":5126,\"count\":4,\"type\":\"VEC3\"},{\"bufferView\":1,\"componentType\":5126,\"count\":2,\"type\":\"SCALAR\"},{\"bufferView\":2,\"componentType\":5126,\"count\":2,\"type\":\"VEC4\"}],\"meshes\":[{\"primitives\":[{\"attributes\":{\"POSITION\":0},\"mode\":5}]}],\"nodes\":[{\"name\":\"wing\",\"mesh\":0}],\"scenes\":[{\"nodes\":[0]}],\"scene\":0,\"animations\":[{\"name\":\"Swing\",\"channels\":[{\"sampler\":0,\"target\":{\"node\":0,\"path\":\"rotation\"}}],\"samplers\":[{\"input\":1,\"output\":2}]}]}",
         [0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 1.0, 1.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, half, half])
 }
 
@@ -87,4 +87,12 @@ test "a spot's shadow map sees its cone and nothing else" {
     let edge = seen_by(rows, systole.vec3(5.0, 0.0, 0.0))
     assert std.f64.abs(systole.vec3(edge.x, edge.y, 0.0).length() - 1.0) < 0.0001
     assert seen_by(rows, systole.vec3(0.0, 3.0, 0.0)).z < middle.z
+}
+
+test "a named bone can be hidden" {
+    let m = read_bytes("a.glb", swing())?
+    assert m.info("a.glb").parts == ["wing"]
+    let s = shown("Swing", 0.5, "", 1.0)
+    s.hide = ["wing"]
+    for x in m.pose(s) { assert x == 0.0f32 }
 }

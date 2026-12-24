@@ -133,13 +133,19 @@ want 0 '' snapshot mixed
 want 0 '' step 50
 want 0 '"tick":82' restore mixed
 want 0 '"met":true' shot tests/models/checks/mixed.png --compare
+want 0 '' patch post '{"model":{"hide":["high"]}}'
+want 0 '' patch still-post '{"model":{"glow":true,"color":"#ff804080"}}'
+want 0 '' patch pillar '{"mesh":{"glow":true,"color":"#4080ff80","fogless":true}}'
+want 0 '' patch table '{"model":{"hide":["post"]}}'
+want 0 '"met":true' shot tests/models/checks/hidden.png --compare
 want 2 'needs a `model`' patch pillar '{"animation":{"clip":"Bend"}}'
 want 2 "a point light can't throw shadows" patch sun '{"light":{"kind":"point"}}'
-want 2 'is not a color' patch air '{"surroundings":{"fog":"foggy"}}'
+want 2 'is not a color' patch air '{"fog":{"color":"foggy"}}'
 want 0 '' patch post '{"animation":{"clip":"Swim"}}'
 want 0 'has no clip' frame
-want 2 'the scene has 6 problems' check tests/models/scenes/broken.json
+want 2 'the scene has 7 problems' check tests/models/scenes/broken.json
 want 2 'it has Bend, Hop' check tests/models/scenes/broken.json
+want 2 'did you mean `high`' check tests/models/scenes/broken.json
 want 2 'it is cut off' check tests/models/scenes/broken.json
 want 2 '`post.obj` isn'"'"'t a glTF file' check tests/models/scenes/broken.json
 want 0 '"warnings":[]' check tests/models/scenes/main.json

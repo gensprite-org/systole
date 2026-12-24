@@ -148,17 +148,19 @@ fn look_up(uv: vec2<f32>) -> vec4<f32> {
     return textureSampleGrad(picture, picture_sampler, sharp, dx, dy);
 }
 
+// Not everything gets lost in the fog.
+override HAS_FOG: bool = true;
+// Leaving out dots and mixing colors both keep the GPU from skipping what is hidden, so only things that need it do it.
+override HAS_HOLES: bool = false;
+override IS_SOLID: bool = false;
+
 // How much of the fog is between the camera and a place.
 fn fog_at(world: vec3<f32>) -> f32 {
-    if (scene.fog.w < 0.5) { return 0.0; }
+    if (!HAS_FOG || scene.fog.w < 0.5) { return 0.0; }
     var away = distance(scene.camera.xyz, world);
     if (scene.camera.w > 0.5) { away = dot(world - scene.camera.xyz, normalize(scene.eye[2].xyz)); }
     return smoothstep(scene.fog_reach.x, max(scene.fog_reach.y, scene.fog_reach.x + 0.001), away);
 }
-
-// Leaving out dots and mixing colors both keep the GPU from skipping what is hidden, so only things that need it do it.
-override HAS_HOLES: bool = false;
-override IS_SOLID: bool = false;
 
 fn seen_dot(p: Point) -> vec4<f32> {
     let color = p.color * look_up(p.uv);

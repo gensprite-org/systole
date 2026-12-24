@@ -21,6 +21,7 @@ struct Core {
     @std.Json(omit_empty) ui: Option<Ui> = .None
     @std.Json(omit_empty) light: Option<Light> = .None
     @std.Json(omit_empty) surroundings: Option<Surroundings> = .None
+    @std.Json(omit_empty) fog: Option<Fog> = .None
     @std.Json(omit_empty) collider: Option<Collider> = .None
     @std.Json(omit_empty) body: Option<Body> = .None
 }
@@ -53,7 +54,7 @@ pub fn Entity.text_of<G: std.Json>(e: Entity<G>) -> str {
     let core = Core {
         id: e.id.clone(), parent: e.parent.clone(), tags: e.tags.clone(), visible: e.visible, keep: if e.keep { .Some(true) } else { .None }
         transform: e.transform, transform_2d: e.transform_2d, mesh: e.mesh.clone(), model: e.model.clone(), animation: e.animation.clone(), sprite: e.sprite.clone(), text: e.text.clone()
-        camera: e.camera.clone(), ui: e.ui.clone(), light: e.light.clone(), surroundings: e.surroundings.clone(), collider: e.collider, body: e.body
+        camera: e.camera.clone(), ui: e.ui.clone(), light: e.light.clone(), surroundings: e.surroundings.clone(), fog: e.fog.clone(), collider: e.collider, body: e.body
     }
     joined(std.json.encode(core), std.json.encode(e.game))
 }
@@ -69,12 +70,12 @@ fn entity_of<G: std.Json>(v: std.json.Value) -> Entity<G> fails { std.json.Bad }
     if v is .Object { keys, values } {
         for i in 0..keys.len() { if mine.contains(keys[i]) { core = with_field(core, keys[i], values[i].clone()) } else { game = with_field(game, keys[i], values[i].clone()) } }
     }
-    let c = std.json.decode<Core>(std.json.encode(core))?
+    let c = std.json.decode<Core>(std.json.encode(with_ones(core)))?
     let g = std.json.decode<G>(std.json.encode(game))?
     Entity {
         id: c.id.clone(), parent: c.parent.clone(), tags: c.tags.clone(), visible: c.visible, keep: c.keep ?? false
         transform: c.transform, transform_2d: c.transform_2d, mesh: c.mesh.clone(), model: c.model.clone(), animation: c.animation.clone(), sprite: c.sprite.clone(), text: c.text.clone()
-        camera: c.camera.clone(), ui: c.ui.clone(), light: c.light.clone(), surroundings: c.surroundings.clone(), collider: c.collider, body: c.body, game: g
+        camera: c.camera.clone(), ui: c.ui.clone(), light: c.light.clone(), surroundings: c.surroundings.clone(), fog: c.fog.clone(), collider: c.collider, body: c.body, game: g
     }
 }
 
@@ -149,6 +150,22 @@ const PLACED: [str; 8] = ["mesh", "model", "sprite", "text", "camera", "light", 
 
 fn is_flat_value(v: std.json.Value) -> bool { if field(v, "transform_2d") is .Some(t) { !(t is .Null) } else { false } }
 fn has_place(v: std.json.Value) -> bool { if is_flat_value(v) { return true }; if field(v, "transform") is .Some(t) { !(t is .Null) } else { false } }
+
+/// Numbers that are 1 if they are left out, also when others beside them are given: `"scale": {"y": 2}`.
+const ONES: [(str, str, str); 5] = [("transform", "scale", "xyz"), ("transform_2d", "scale", "xy"), ("mesh", "size", "xyz"), ("mesh", "tiles", "xy"), ("collider", "size", "xyz")]
+
+fn with_ones(whole: std.json.Value) -> std.json.Value {
+    let out = whole.clone()
+    for (part, name, axes) in ONES {
+        let .Some(p) = field(out, part) else { continue }
+        let .Some(v) = field(p, name) else { continue }
+        if !(v is .Object) { continue }
+        let full = v.clone()
+        for axis in ["x", "y", "z"] { if axes.contains(axis) && field(v, axis) is .None { full = with_field(full, axis, number_value(1.0)) } }
+        out = with_field(out, part, with_field(p, name, full))
+    }
+    out
+}
 
 /// Reports an entity that is in 2D and in 3D, and gives a `transform` to one that has to be somewhere.
 fn settled(whole: std.json.Value, at: str, mut out: Vec<Problem>) -> std.json.Value {

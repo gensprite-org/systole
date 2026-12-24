@@ -3,7 +3,7 @@ namespace systole
 
 /// A picture or model file that a scene uses, and the clip that is to be in it. The engine library can't see files, so whoever
 /// asked for the check looks.
-@derive(std.Json) pub struct Picture { at: str, file: str, @std.Json(omit_empty) clip: str = "" }
+@derive(std.Json) pub struct Picture { at: str, file: str, @std.Json(omit_empty) clip: str = "", @std.Json(omit_empty) part: str = "" }
 
 pub struct Expanded { world: std.json.Value, problems: Vec<Problem>, warnings: Vec<Problem>, pictures: Vec<Picture> }
 
@@ -122,6 +122,10 @@ pub fn expand<G: Part>(text: str) -> Expanded {
                 if field(whole, "animation") is .Some(a) { if field(whole, "model") is .Some(m) {
                     let (file, clip) = (text_field(m, "file"), text_field(a, "clip"))
                     if file != "" && clip != "" { pictures.push(Picture { at: "$at.animation.clip", file, clip }) }
+                } }
+                if field(whole, "model") is .Some(m) { if field(m, "hide") is .Some(.List { items }) {
+                    let file = text_field(m, "file")
+                    for i in 0..items.len() { if items[i] is .Str { value } { if file != "" && value != "" { pictures.push(Picture { at: "$at.model.hide.$i", file: file.clone(), part: value.clone() }) } } }
                 } }
                 for part in ["mesh.texture", "sprite.image", "model.file"] {
                     let names = part.split_once(".") ?? std.text.Pair { before: "", after: "" }

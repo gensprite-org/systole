@@ -44,13 +44,15 @@ pub struct Transform { pos: Vec3 = Vec3 {}, rot: Vec3 = Vec3 {}, scale: Vec3 = O
 @derive(Copy, Eq, std.Json, Part) @std.Json(deny_unknown_fields)
 pub struct Transform2d { pos: Vec2 = Vec2 {}, rot: f64 = 0.0, scale: Vec2 = Vec2 { x: 1.0, y: 1.0 }, layer: f64 = 0.0 }
 
-/// A 3D shape. `tiles` is how many times its texture is repeated across it.
+/// A 3D shape. `tiles` is how many times its texture is repeated across it. One that can `glow` adds its light to what is
+/// behind it, like a beam in the air, instead of hiding that. The fog doesn't hide one that is `fogless`.
 @derive(std.Json, Part) @std.Json(deny_unknown_fields)
-pub struct Mesh { shape: MeshShape, size: Vec3 = ONE, color: str = "white", texture: str = "", tiles: Vec2 = Vec2 { x: 1.0, y: 1.0 }, unlit: bool = false, shadows: Shadows = .Full }
+pub struct Mesh { shape: MeshShape, size: Vec3 = ONE, color: str = "white", texture: str = "", tiles: Vec2 = Vec2 { x: 1.0, y: 1.0 }, unlit: bool = false, glow: bool = false, fogless: bool = false, shadows: Shadows = .Full }
 /// A 3D model from a `.glb` or `.gltf` file in `assets/`, with its own materials. `color` is multiplied with
-/// theirs, and light doesn't fall on it if it is `unlit`.
+/// theirs, and light doesn't fall on it if it is `unlit`. The parts named in `hide` aren't shown: bones with all that hangs
+/// on them, and materials. `glow` and `fogless` do the same as for a [[Mesh]].
 @derive(std.Json, Part) @std.Json(deny_unknown_fields)
-pub struct Model { file: str, color: str = "white", unlit: bool = false, shadows: Shadows = .Full }
+pub struct Model { file: str, color: str = "white", unlit: bool = false, glow: bool = false, fogless: bool = false, shadows: Shadows = .Full, @std.Json(omit_empty) hide: Vec<str> = [] }
 /// Which of its model's clips something plays, and how many seconds into it it is. It starts over at the end, or stays there
 /// if it plays only `once`. For `fading` more seconds of `fade`, what it did `before` is still mixed in; [[Entity.play]]
 /// takes care of that.
@@ -58,7 +60,7 @@ pub struct Model { file: str, color: str = "white", unlit: bool = false, shadows
 pub struct Animation { clip: str, time: f64 = 0.0, speed: f64 = 1.0, once: bool = false, before: str = "", before_time: f64 = 0.0, before_once: bool = false, fade: f64 = 0.0, fading: f64 = 0.0 }
 /// A flat picture. It can turn to face the camera all by itself, and it can `glow`: add its light to what is behind it.
 @derive(std.Json, Part) @std.Json(deny_unknown_fields)
-pub struct Sprite { image: str, width: f64 = 1.0, height: f64 = 1.0, color: str = "white", columns: u32 = 1, rows: u32 = 1, frame: u32 = 0, flip_x: bool = false, faces_camera: bool = false, glow: bool = false }
+pub struct Sprite { image: str, width: f64 = 1.0, height: f64 = 1.0, color: str = "white", columns: u32 = 1, rows: u32 = 1, frame: u32 = 0, flip_x: bool = false, faces_camera: bool = false, glow: bool = false, fogless: bool = false }
 /// Words in the world.
 @derive(std.Json, Part) @std.Json(deny_unknown_fields)
 pub struct Text { value: str, size: f64 = 0.5, color: str = "white" }
@@ -70,10 +72,13 @@ pub struct Camera { kind: CameraKind = .Perspective, fov: f64 = 60.0, height: f6
 /// throw `shadows`.
 @derive(std.Json, Part) @std.Json(deny_unknown_fields)
 pub struct Light { kind: LightKind = .Sun, color: str = "white", strength: f64 = 1.0, range: f64 = 10.0, falloff: f64 = 0.0, angle: f64 = 60.0, edge: f64 = 0.2, shadows: bool = false }
-/// The light that comes from everywhere, one color from `top` and one from `bottom`, and the fog: nothing nearer than
-/// `fog_from` meters is in it, and nothing can be seen beyond `fog_to`. One entity has it for the whole scene.
+/// The light that comes from everywhere, one color from `top` and one from `bottom`. One entity has it for the whole scene.
 @derive(std.Json, Part) @std.Json(deny_unknown_fields)
-pub struct Surroundings { top: str = "#95979e", bottom: str = "#6f6f79", strength: f64 = 1.0, fog: str = "", fog_from: f64 = 10.0, fog_to: f64 = 50.0 }
+pub struct Surroundings { top: str = "#95979e", bottom: str = "#6f6f79", strength: f64 = 1.0 }
+/// Fog: nothing nearer than `near` meters is in it, and nothing can be seen beyond `far`. One entity has it for the whole
+/// scene.
+@derive(std.Json, Part) @std.Json(deny_unknown_fields)
+pub struct Fog { color: str = "#a9c1d6", near: f64 = 10.0, far: f64 = 50.0 }
 /// Takes up space.
 @derive(Copy, std.Json, Part) @std.Json(deny_unknown_fields)
 pub struct Collider { shape: ColliderShape = .Box, size: Vec3 = ONE, trigger: bool = false }
@@ -103,6 +108,7 @@ pub struct Entity<G> {
     ui: Option<Ui> = .None
     light: Option<Light> = .None
     surroundings: Option<Surroundings> = .None
+    fog: Option<Fog> = .None
     collider: Option<Collider> = .None
     body: Option<Body> = .None
     game: G
@@ -122,8 +128,8 @@ pub struct Pointer { x: f64 = 0.0, y: f64 = 0.0, down: bool = false, pressed: bo
 @derive(std.Json, Part) @std.Json(deny_unknown_fields)
 pub struct Contact { a: str, b: str, points: Vec<u32>, push: Vec<f64>, rub: Vec3 = Vec3 {}, twist: f64 = 0.0 }
 
-/// What is known about a model file: the box that its shapes fill, and its clips. `systole` reads it from the file.
-@derive(std.Json) pub struct ModelInfo { file: str, low: Vec3, high: Vec3, clips: Vec<ClipInfo> }
+/// What is known about a model file: the box that its shapes fill, its clips, and the names of what it can `hide`. `systole` reads it from the file.
+@derive(std.Json) pub struct ModelInfo { file: str, low: Vec3, high: Vec3, clips: Vec<ClipInfo>, parts: Vec<str> = [] }
 @derive(std.Json) pub struct ClipInfo { name: str, seconds: f64 }
 
 /// Everything that can affect the future of the game, so saving it saves the run.
@@ -210,6 +216,7 @@ pub fn Entity.has<G: Part>(e: Entity<G>, component: str) -> bool {
         "ui" => e.ui is .Some(_)
         "light" => e.light is .Some(_)
         "surroundings" => e.surroundings is .Some(_)
+        "fog" => e.fog is .Some(_)
         "collider" => e.collider is .Some(_)
         "body" => e.body is .Some(_)
         _ => e.game.has(component)

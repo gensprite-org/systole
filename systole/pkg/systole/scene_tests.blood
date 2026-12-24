@@ -152,3 +152,12 @@ test "the only one is found, and anything else is a mistake" {
     let .Some(two) = (try w.find_only("score")).err() else { assert false; return }
     assert two.message.contains("`a` and `match` both have a `score`")
 }
+
+test "a size that is left out is 1, not 0" {
+    let w = load<TParts>("{\"version\":1,\"prefabs\":{\"p\":{\"mesh\":{\"shape\":\"cube\",\"size\":{\"x\":3}}}},\"entities\":[{\"id\":\"a\",\"prefab\":\"p\",\"transform\":{\"scale\":{\"y\":2}},\"mesh\":{\"size\":{\"z\":4}}},{\"id\":\"b\",\"transform_2d\":{\"scale\":{\"x\":5}}}]}")?
+    assert w.entities[0].scale() == vec3(1.0, 2.0, 1.0)
+    let size = if w.entities[0].mesh is .Some(m) { m.size } else { Vec3 {} }
+    assert size == vec3(3.0, 1.0, 4.0)
+    let flat = if w.entities[1].transform_2d is .Some(t) { t.scale } else { Vec2 {} }
+    assert flat == Vec2 { x: 5.0, y: 1.0 }
+}

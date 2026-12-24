@@ -126,11 +126,17 @@ pub fn Project.models(p: Project) -> Vec<systole.ModelInfo> needs { std.sys.Fs }
 /// What is wrong with a model that a scene uses, or with the clip that is to be played.
 fn model_problem(picture: systole.Picture, path: str) -> Option<systole.Problem> needs { std.sys.Fs } {
     if !is_model(picture.file) { return .Some(systole.Problem { code: "bad_model", at: picture.at.clone(), message: "`${picture.file}` isn't a glTF file", hint: "models are `.glb` or `.gltf` files; Blender and other programs can export them" }) }
-    let m = match try systole_view.read_model(path, picture.clip == "") {
+    let is_about_file = picture.clip == "" && picture.part == ""
+    let m = match try systole_view.read_model(path, is_about_file) {
         .Ok(m) => m
-        .Err(why) => return if picture.clip != "" { .None } else { .Some(systole.Problem { code: "bad_model", at: picture.at.clone(), message: "can't use the model `assets/${picture.file}`: ${why.message}", hint: "" }) }
+        .Err(why) => return if !is_about_file { .None } else { .Some(systole.Problem { code: "bad_model", at: picture.at.clone(), message: "can't use the model `assets/${picture.file}`: ${why.message}", hint: "" }) }
     }
-    if picture.clip == "" { return .None }
+    if is_about_file { return .None }
+    if picture.part != "" {
+        let parts = m.parts_to_hide()
+        if parts.contains(picture.part) { return .None }
+        return .Some(systole.Problem { code: "unknown_part", at: picture.at.clone(), message: "the model `${picture.file}` has no bone or material `${picture.part}`", hint: if parts.len() == 0 { "it has none with a name" } else { systole.hint_for(picture.part, parts) } })
+    }
     let names = [c.name.clone() for c in m.clips]
     if names.contains(picture.clip) { return .None }
     .Some(systole.Problem { code: "unknown_clip", at: picture.at.clone(), message: "the model `${picture.file}` has no clip `${picture.clip}`", hint: if names.len() == 0 { "it has no clips at all" } else { "it has ${std.text.join(names, ", ")}" } })
@@ -143,13 +149,13 @@ pub fn Project.missing_pictures(p: Project, pictures: Vec<systole.Picture>) -> V
     for picture in pictures {
         let path = (try p.file("assets/${picture.file}")).ok() ?? ""
         let is_there = path != "" && (std.sys.Fs.exists(path) ?? false)
-        if picture.at.ends_with(".model.file") || picture.clip != "" {
+        if picture.at.ends_with(".model.file") || picture.clip != "" || picture.part != "" {
             // Many things can have the same model, and reading it takes time.
-            let known = "${picture.file} ${picture.clip}"
+            let known = "${picture.file} ${picture.clip} ${picture.part}"
             if seen.contains(known) { continue }
             seen.push(known)
             if is_there || !is_model(picture.file) { if model_problem(picture, path) is .Some(why) { problems.push(why.clone()) } }
-            else if picture.clip == "" { problems.push(systole.Problem { code: "no_model", at: picture.at.clone(), message: "there is no model `assets/${picture.file}`", hint: "" }) }
+            else if picture.clip == "" && picture.part == "" { problems.push(systole.Problem { code: "no_model", at: picture.at.clone(), message: "there is no model `assets/${picture.file}`", hint: "" }) }
             continue
         }
         if !is_there {

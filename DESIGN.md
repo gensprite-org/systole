@@ -72,6 +72,14 @@ my-game/
   .systole/         the built game; made by the engine, safe to delete
 ```
 
+A game can be in a repository of its own. Its `package.blood` then names the engine's repository and the exact version that it was made with, and `blood pkg lock` writes that down in a lock file:
+
+```text
+deps: [Dep { name: "systole", source: .Git { url: "https://github.com/gensprite-org/systole.git", rev: "<commit>", path: "systole/pkg/systole" }, caps: [.Stdio] }]
+```
+
+For that to work, `workspace.blood` is at the top of the engine's repository.
+
 ## 4. Scene format
 
 ```json
@@ -220,6 +228,8 @@ A score or a setting is a component on an ordinary entity:
 | `texture` | none | A PNG in `assets/` |
 | `tiles` | 1, 1 | How many times the texture is repeated across it |
 | `unlit` | false | Ignores lights |
+| `glow` | false | Adds its light to what is behind it instead of hiding that, like a beam in the air. Nothing shines on it, and it throws no shadow. |
+| `fogless` | false | Can be seen through the `fog`: the sky, the lights of a city, a lamp |
 | `shadows` | `full` | `cast` only throws them, `receive` only gets them, `off` does neither |
 
 **`model`: a 3D model from a file**
@@ -228,7 +238,8 @@ A score or a setting is a component on an ordinary entity:
 |---|---|---|
 | `file` | required | A `.glb` or `.gltf` file in `assets/` |
 | `color` | `white` | Multiplied with the model's own colors |
-| `unlit`, `shadows` | false, `full` | As for a `mesh` |
+| `unlit`, `glow`, `fogless`, `shadows` | false, false, false, `full` | As for a `mesh` |
+| `hide` | none | Names of bones and materials that aren't shown. What hangs on a hidden bone is hidden too, such as a guitar. A wrong name is answered with those that exist. |
 
 glTF is the only format, because Blender and most other programs can write it. Read are shapes, their colors and PNG pictures, glow, clear and cut-out parts, skeletons, and clips that move, turn or size things. A file with something that can't be drawn, such as compressed shapes, JPEG pictures or bare lines, is refused when the scene is checked, with the reason.
 
@@ -256,6 +267,7 @@ Game code uses `play("Walk")`, which goes over from the last clip within 0.2 sec
 | `flip_x` | false | Mirrors it |
 | `faces_camera` | false | Always turns to the camera |
 | `glow` | false | Adds its light to what is behind it, for lamps and sparks |
+| `fogless` | false | Can be seen through the `fog` |
 
 **`text`: words in the world**
 
@@ -291,14 +303,19 @@ The first visible camera in the list is used.
 | `edge` | 0.2 | How much of the cone is its soft edge, 0 to 1 |
 | `shadows` | false | Throws shadows, for `sun` and `spot`. At most 4 lights at once. |
 
-**`surroundings`: light from everywhere, and fog.** One entity has it for the whole scene.
+**`surroundings`: light from everywhere.** One entity has it for the whole scene.
 
 | Field | Default | Meaning |
 |---|---|---|
 | `top`, `bottom` | `#95979e`, `#6f6f79` | The light that falls on what faces up, and on what faces down |
 | `strength` | 1 | |
-| `fog` | none | The fog's color |
-| `fog_from`, `fog_to` | 10, 50 | Where it starts, and where nothing can be seen any more, in meters |
+
+**`fog`: fog.** One entity has it for the whole scene. Without it there is none.
+
+| Field | Default | Meaning |
+|---|---|---|
+| `color` | `#a9c1d6` | The same as the camera's `background` by default, so that far things fade into it |
+| `near`, `far` | 10, 50 | Where it starts, and where nothing can be seen any more, in meters |
 
 **`collider`: takes up space**
 

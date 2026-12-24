@@ -6,12 +6,13 @@ namespace systole
 @derive(std.Json) pub struct Group { layer: Layer, look: Look, count: u64, data: str }
 
 /// What has to be the same for things to be drawn in one go: the shape, the picture on it and whether that is repeated,
-/// whether light falls on it, whether it adds its color to what is behind it, and what it has to do with shadows.
-@derive(Eq, std.Json) pub struct Look { shape: str, picture: str, repeats: bool = false, lit: bool = false, glows: bool = false, shadows: Shadows = .Off }
+/// whether light falls on it, whether it adds its color to what is behind it, whether the fog leaves it alone, and what it
+/// has to do with shadows.
+@derive(Eq, std.Json) pub struct Look { shape: str, picture: str, repeats: bool = false, lit: bool = false, glows: bool = false, fogless: bool = false, shadows: Shadows = .Off }
 
 /// A model from a file, as it is to be shown: three rows of its place, its color, and what it is doing. Of what it did
-/// `before`, the part `mix` is left.
-@derive(std.Json) pub struct ModelShown { file: str, place: Vec<f64>, color: Vec<f32>, lit: bool, shadows: Shadows, clip: str, time: f64, before: str, before_time: f64, mix: f64 }
+/// `before`, the part `mix` is left. Bones and materials named in `hide` are left out.
+@derive(std.Json) pub struct ModelShown { file: str, place: Vec<f64>, color: Vec<f32>, lit: bool, shadows: Shadows, clip: str, time: f64, before: str, before_time: f64, mix: f64, glows: bool = false, fogless: bool = false, @std.Json(omit_empty) hide: Vec<str> = [] }
 
 /// Solid things are in front of each other as they are in the world. Clear ones let through what is behind them, so they come
 /// from far to near. Those over the picture hide everything before them.
@@ -235,19 +236,20 @@ fn Draw.world<G>(mut d: Draw, w: World<G>) {
         if !has_any || !w.is_shown(i) { continue }
         let p = w.place(i)
         if w.entities[i].mesh is .Some(m) {
-            let look = Look { shape: wire_name(m.shape), picture: m.texture.clone(), repeats: m.tiles != Vec2 { x: 1.0, y: 1.0 }, lit: !m.unlit, shadows: m.shadows }
-            d.put(look, sized(p, m.size, m.shape is .Plane), color_of(m.color), Part4 { left: 0.0, top: 0.0, right: m.tiles.x, bottom: m.tiles.y }, false)
+            let look = Look { shape: wire_name(m.shape), picture: m.texture.clone(), repeats: m.tiles != Vec2 { x: 1.0, y: 1.0 }, lit: !m.unlit && !m.glow, glows: m.glow, fogless: m.fogless, shadows: if m.glow { .Off } else { m.shadows } }
+            d.put(look, sized(p, m.size, m.shape is .Plane), color_of(m.color), Part4 { left: 0.0, top: 0.0, right: m.tiles.x, bottom: m.tiles.y }, m.glow)
         }
         if w.entities[i].model is .Some(m) {
             let c = color_of(m.color)
             let a = w.entities[i].animation.clone() ?? Animation { clip: "" }
             let mix = if a.fade > 0.0 { std.f64.clamp(a.fading / a.fade, 0.0, 1.0) } else { 0.0 }
             let place: Vec<f64> = [p.x.x, p.y.x, p.z.x, p.at.x, p.x.y, p.y.y, p.z.y, p.at.y, p.x.z, p.y.z, p.z.z, p.at.z]
-            d.shown.push(ModelShown { file: m.file.clone(), place, color: [c.r, c.g, c.b, c.a], lit: !m.unlit, shadows: m.shadows, clip: a.clip.clone(), time: a.time, before: a.before.clone(), before_time: a.before_time, mix })
+            d.shown.push(ModelShown { file: m.file.clone(), place, color: [c.r, c.g, c.b, c.a], lit: !m.unlit, shadows: m.shadows, clip: a.clip.clone(), time: a.time, before: a.before.clone(), before_time: a.before_time, mix, glows: m.glow, fogless: m.fogless, hide: m.hide.clone() })
         }
         if w.entities[i].sprite is .Some(s) {
             let look = Look.board(s.image)
             look.glows = s.glow
+            look.fogless = s.fogless
             d.put(look, sized(if s.faces_camera { d.sight.facing(p) } else { p }, vec3(s.width, s.height, 1.0), false), color_of(s.color), sprite_part(s), true)
         }
         if w.entities[i].text is .Some(t) { d.words(t.value, p, t.size, t.color) }
@@ -281,15 +283,25 @@ fn World.lights<G>(w: World<G>) -> Vec<f32> {
     out
 }
 
-/// The light from everywhere and the fog, from the first visible entity that has them.
+/// The light from everywhere and the fog, each from the first visible entity that has it.
 fn World.air<G>(w: World<G>) -> Vec<f32> {
+    let out = [0.30f32, 0.31, 0.34, 0.16, 0.16, 0.19]
     for i in 0..w.entities.len() {
         let .Some(s) = w.entities[i].surroundings else { continue }
         if !w.is_shown(i) { continue }
-        let (top, bottom, fog, by) = (color_of(s.top), color_of(s.bottom), color_of(if s.fog == "" { "black" } else { s.fog }), s.strength.to_f32())
-        return [top.r * by, top.g * by, top.b * by, bottom.r * by, bottom.g * by, bottom.b * by, fog.r, fog.g, fog.b, if s.fog == "" { 0.0 } else { 1.0 }, s.fog_from.to_f32(), s.fog_to.to_f32()]
+        let (top, bottom, by) = (color_of(s.top), color_of(s.bottom), s.strength.to_f32())
+        out = [top.r * by, top.g * by, top.b * by, bottom.r * by, bottom.g * by, bottom.b * by]
+        break
     }
-    [0.30, 0.31, 0.34, 0.16, 0.16, 0.19, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+    for i in 0..w.entities.len() {
+        let .Some(f) = w.entities[i].fog else { continue }
+        if !w.is_shown(i) { continue }
+        let c = color_of(f.color)
+        for x in [c.r, c.g, c.b, 1.0, f.near.to_f32(), f.far.to_f32()] { out.push(x) }
+        return out
+    }
+    for _ in 0..6u64 { out.push(0.0) }
+    out
 }
 
 /// Describes what the camera sees, with what `draw` adds.
