@@ -1,0 +1,122 @@
+/// One step of a world.
+namespace bbox3d
+
+/// Moves the world on by `dt` seconds, in `sub_steps` sub-steps. More of these make contacts stiffer. A good start is 1/60 and 4.
+/// With a `dt` of 0 the contacts are updated and nothing moves.
+pub fn World.step(mut w: World, dt: f32, sub_steps: i32) fails { WorldError } {
+    let hooks = NoHooks {}
+    w.step_with(mut hooks, dt, sub_steps)?
+}
+
+/// The same, asking `hooks` what the user wants to decide.
+pub fn World.step_with<H: StepHooks>(mut w: World, mut hooks: H, dt: f32, sub_steps: i32) fails { WorldError } {
+    if !dt.is_finite() { fail .InvalidInput }
+    w.body_events.clear()
+    w.begin_events.clear()
+    w.hit_events.clear()
+    note_capacity(mut w)
+
+    update_pairs(mut w, mut hooks)
+
+    let t = StepTimes.new(dt, sub_steps)
+    w.inv_h = t.inv_h
+    w.inv_dt = t.inv_dt
+    let awake = AWAKE_SET.to_u64()
+    let will_solve = dt > 0.0 && !w.sets[awake].sims.is_empty()
+    collide(mut w, mut hooks, will_solve)
+
+    if dt > 0.0 {
+        w.step_index += 1
+        // Splitting may leave the awake set as it is or with more islands, never without bodies.
+        if !w.sets[awake].sims.is_empty() {
+            if w.split_island != NONE {
+                split_island(mut w, w.split_island)
+                w.split_island = NONE
+            }
+            solve_constraints(mut w, t)
+            finalize_bodies(mut w, mut hooks, t)
+            report_hits(mut w)
+            w.broad_phase.refit()
+            finish_bullets(mut w, mut hooks, dt)
+            sleep_islands(mut w)
+        }
+    }
+
+    // What ended in this step can be read until the end of the next one.
+    w.end_event_index = 1 - w.end_event_index
+    w.end_events[w.end_event_index].clear()
+}
+
+
+/// Remembers the most there has been of everything, for `World.max_capacity`.
+priv fn note_capacity(mut w: World) {
+    let fixed = count_of(w.sets[STATIC_SET.to_u64()].sims)
+    let c = w.max_capacity
+    w.max_capacity = Capacity {
+        static_shape_count: std.num.max(c.static_shape_count, w.broad_phase.proxy_count(.Static)),
+        dynamic_shape_count: std.num.max(c.dynamic_shape_count, w.broad_phase.proxy_count(.Dynamic)),
+        static_body_count: std.num.max(c.static_body_count, fixed),
+        dynamic_body_count: std.num.max(c.dynamic_body_count, w.body_ids.count() - fixed),
+        contact_count: std.num.max(c.contact_count, w.contact_ids.count()),
+    }
+}
+
+/// Updates every awake contact, and then does what follows from those that began or stopped touching.
+priv fn collide<H: StepHooks>(mut w: World, mut hooks: H, will_solve: bool) {
+    w.step.contacts.clear()
+    for color in w.graph.colors {
+        for id in color.convex { w.step.contacts.push(id) }
+        for id in color.others { w.step.contacts.push(id) }
+    }
+    for id in w.sets[AWAKE_SET.to_u64()].contacts { w.step.contacts.push(id) }
+    if w.step.contacts.is_empty() { return }
+
+    w.step.changed.reset(w.contact_ids.capacity().to_u64())
+    w.step.recycled_contacts = 0
+    w.step.sat_calls = 0
+    w.step.sat_cache_hits = 0
+    for i in 0..w.step.contacts.len() { update_awake_contact(mut w, mut hooks, w.step.contacts[i], will_solve) }
+
+    for word in 0..w.step.changed.word_len() {
+        let bits = w.step.changed.word(word)
+        while bits != 0 {
+            let id = (64 * word + bits.trailing_zeros()).to_i32()
+            bits = bits.clear_lowest()
+            apply_contact_change(mut w, id)
+        }
+    }
+}
+
+/// The contact was destroyed by its boxes parting, or it began or stopped touching.
+priv fn apply_contact_change(mut w: World, id: i32) {
+    let at = id.to_u64()
+    let contact = w.contacts[at]
+    if contact.flags & SIM_DISJOINT != 0 {
+        destroy_contact(mut w, id, false)
+        return
+    }
+    let events = contact.flags & CONTACT_ENABLE_EVENTS != 0
+    if contact.flags & SIM_STARTED_TOUCHING != 0 {
+        if events {
+            let event = ContactBeginEvent { shape_a: w.shape_id(contact.shape_a), shape_b: w.shape_id(contact.shape_b), contact: w.contact_id(id) }
+            w.begin_events.push(event)
+        }
+        // Linked first, since that wakes the bodies and puts them where the graph can find them.
+        w.contacts[at].flags = (contact.flags & ~SIM_STARTED_TOUCHING) | CONTACT_TOUCHING
+        link_contact(mut w, id)
+        let local_index = w.contacts[at].local_index
+        add_contact_to_graph(mut w, id)
+        take_contact(mut w, AWAKE_SET, local_index)
+    } else if contact.flags & SIM_STOPPED_TOUCHING != 0 {
+        w.contacts[at].flags = contact.flags & ~(SIM_STOPPED_TOUCHING | CONTACT_TOUCHING)
+        if events {
+            let event = ContactEndEvent { shape_a: w.shape_id(contact.shape_a), shape_b: w.shape_id(contact.shape_b), contact: w.contact_id(id) }
+            w.end_events[w.end_event_index].push(event)
+        }
+        unlink_contact(mut w, id)
+        w.contacts[at].color_index = NONE
+        w.contacts[at].local_index = count_of(w.sets[AWAKE_SET.to_u64()].contacts)
+        w.sets[AWAKE_SET.to_u64()].contacts.push(id)
+        remove_contact_from_graph(mut w, contact.edges[0].body, contact.edges[1].body, contact.color_index, contact.local_index, contact.flags)
+    }
+}

@@ -1,0 +1,230 @@
+/// Convex hulls: what they are made of, and what can be asked of one.
+namespace bbox3d
+
+/// Half of an edge: from its origin to that of the next one, with its face on the left.
+@derive(Copy, Eq)
+pub struct HullHalfEdge {
+    /// The next one around the face.
+    pub next: u8 = 0
+    /// The other half, which goes the other way. The two halves of an edge follow each other in the list.
+    pub twin: u8 = 0
+    /// The vertex it starts at.
+    pub origin: u8 = 0
+    pub face: u8 = 0
+}
+
+/// A convex solid with flat faces. Make one with `Hull.from_points` or `Hull.from_box`, and do not change it.
+pub struct Hull {
+    /// Tells hulls apart. Two that are alike have the same one.
+    pub hash: u64 = 0
+    pub aabb: AABB = AABB {}
+    pub surface_area: f32 = 0.0
+    pub volume: f32 = 0.0
+    /// The radius of the largest ball around the center that fits in.
+    pub inner_radius: f32 = 0.0
+    /// The center of mass.
+    pub center: Vec3 = Vec3 {}
+    /// The inertia about the center, for a density of 1.
+    pub central_inertia: Matrix3 = Matrix3 {}
+    pub points: Vec<Vec3> = []
+    /// A half edge that starts at each vertex.
+    pub vertex_edges: Vec<u8> = []
+    pub edges: Vec<HullHalfEdge> = []
+    pub planes: Vec<Plane> = []
+    /// A half edge of each face.
+    pub face_edges: Vec<u8> = []
+    /// The points again: all x, all y and all z, each list as long as `soa_stride` of the points says and filled up with
+    /// the first point.
+    pub soa_points: Vec<f32> = []
+    /// The normals of the faces in the same way, filled up with zeros.
+    pub soa_normals: Vec<f32> = []
+    /// For each edge, the cosine of the angle between the normals of its faces.
+    pub edge_cosines: Vec<f32> = []
+}
+
+/// How long a list for eight at a time is.
+@inline(always)
+pub fn soa_stride(count: u64) -> u64 { (count + 7) & ~7u64 }
+
+@inline(always)
+pub fn Hull.vertex_count(h: Hull) -> u64 { h.points.len() }
+
+/// How many half edges there are.
+@inline(always)
+pub fn Hull.edge_count(h: Hull) -> u64 { h.edges.len() }
+
+@inline(always)
+pub fn Hull.face_count(h: Hull) -> u64 { h.planes.len() }
+
+/// The vertex farthest along a direction. The first one wins.
+pub fn Hull.support_vertex(h: Hull, direction: Vec3) -> u64 {
+    let stride = soa_stride(h.points.len())
+    let xs = h.soa_points[0..stride]
+    let ys = h.soa_points[stride..2 * stride]
+    let zs = h.soa_points[2 * stride..3 * stride]
+    let d = Vec3x8.splat(direction)
+    let eight = std.simd.f32x8.splat(8.0)
+    let index = std.simd.f32x8.from_array([0.0, 1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0])
+    let best_dot = std.simd.f32x8.splat(-std.f32.MAX)
+    let best_index = std.simd.f32x8.splat(-1.0)
+    let i: u64 = 0
+    while i < stride {
+        let v = Vec3x8.load(xs, ys, zs, i)
+        let dot = d.dot(v)
+        let better = dot > best_dot
+        best_dot = blend_x8(best_dot, dot, better)
+        best_index = blend_x8(best_index, index, better)
+        index = index + eight
+        i = i + 8
+    }
+    let dots: [f32; 8] = std.simd.f32x8.to_array(best_dot)
+    let indices: [f32; 8] = std.simd.f32x8.to_array(best_index)
+    let best: f32 = -1.0
+    let most = -std.f32.MAX
+    for lane in 0..8 {
+        let at = indices[lane]
+        if at >= 0.0 && (dots[lane] > most || (dots[lane] == most && at < best)) {
+            best = at
+            most = dots[lane]
+        }
+    }
+    max_f32(best, 0.0).to_u64()
+}
+
+/// The face whose normal goes most along a direction. The first one wins.
+pub fn Hull.support_face(h: Hull, direction: Vec3) -> u64 {
+    let best: u64 = 0
+    let most = -std.f32.MAX
+    for i in 0..h.planes.len() {
+        let dot = h.planes[i].normal.dot(direction)
+        if dot > most {
+            most = dot
+            best = i
+        }
+    }
+    best
+}
+
+pub fn Hull.mass(h: Hull, density: f32) -> MassData {
+    MassData { mass: density * h.volume, center: h.center, inertia: h.central_inertia.scale(density) }
+}
+
+/// The box around the hull's own box, turned. It can be larger than that of the hull turned.
+@inline
+pub fn Hull.world_aabb(h: Hull, transform: Transform) -> AABB { h.aabb.transform(transform) }
+
+/// The box around the hull at both transforms.
+pub fn Hull.swept_aabb(h: Hull, xf1: Transform, xf2: Transform) -> AABB { h.aabb.transform(xf1).union(h.aabb.transform(xf2)) }
+
+/// How far the hull is from `origin` at most, along each axis, and the radius of the ball inside.
+pub fn Hull.extent(h: Hull, origin: Vec3) -> ShapeExtent {
+    let most = Vec3.ZERO
+    for p in h.points { most = most.max(p.sub(origin).abs()) }
+    ShapeExtent { min_extent: h.inner_radius, max_extent: most }
+}
+
+/// The area that the hull shows from a direction, a unit vector.
+pub fn Hull.projected_area(h: Hull, direction: Vec3) -> f32 {
+    let area: f32 = 0.0
+    for first in h.face_edges {
+        let edge = h.edges[first.to_u64()]
+        let p1 = h.points[edge.origin.to_u64()]
+        edge = h.edges[edge.next.to_u64()]
+        let p2 = h.points[edge.origin.to_u64()]
+        let at = edge.next
+        while at != first {
+            edge = h.edges[at.to_u64()]
+            let p3 = h.points[edge.origin.to_u64()]
+            area = area + max_f32(p2.sub(p1).cross(p3.sub(p1)).dot(direction), 0.0)
+            p2 = p3
+            at = edge.next
+        }
+    }
+    0.5 * area
+}
+
+/// Whether the hull, at a transform, and a proxy overlap.
+pub fn Hull.overlap(h: Hull, transform: Transform, proxy: ShapeProxy) -> bool { proxies_overlap(ShapeProxy.new(h.points, 0.0), transform, proxy) }
+
+/// A ray that begins inside hits at once.
+pub fn Hull.ray_cast(h: Hull, input: RayCastInput) -> CastOutput {
+    let lower: f32 = 0.0
+    let upper = input.max_fraction
+    let best = h.planes.len()
+    for i in 0..h.planes.len() {
+        let plane = h.planes[i]
+        let distance = plane.offset - plane.normal.dot(input.origin)
+        let denominator = plane.normal.dot(input.translation)
+        if denominator == 0.0 {
+            // Along the face, and outside of it.
+            if distance < 0.0 { return CastOutput {} }
+        } else {
+            let fraction = distance / denominator
+            if denominator < 0.0 {
+                if fraction > lower {
+                    best = i
+                    lower = fraction
+                }
+            } else if fraction < upper {
+                upper = fraction
+            }
+            if upper < lower { return CastOutput {} }
+        }
+    }
+    if best == h.planes.len() { return CastOutput { point: input.origin, hit: true } }
+    CastOutput {
+        point: input.origin.add(input.translation.scale(lower))
+        normal: h.planes[best].normal
+        fraction: lower
+        hit: true
+    }
+}
+
+pub fn Hull.shape_cast(h: Hull, input: ShapeCastInput) -> CastOutput { cast_at_proxy(ShapeProxy.new(h.points, 0.0), input) }
+
+/// The plane between the hull and a character, if they touch. None when the segment of the character is inside.
+pub fn Hull.collide_mover(h: Hull, mover: Capsule) -> Option<PlaneResult> {
+    let points: [Vec3; 2] = [mover.center1, mover.center2]
+    let cache = SimplexCache {}
+    let d = shape_distance(ShapeProxy.new(h.points, 0.0), ShapeProxy.new(points, mover.radius), Transform.IDENTITY, false, mut cache)
+    if d.distance == 0.0 || !(d.distance <= mover.radius) { return .None }
+    .Some(PlaneResult { plane: Plane { normal: d.normal, offset: mover.radius - d.distance }, point: d.point_a })
+}
+
+/// Whether the parts fit together: every edge has two faces, every face goes around, and there is something inside.
+pub fn Hull.is_valid(h: Hull) -> bool {
+    let vertices = h.points.len()
+    let edges = h.edges.len()
+    if vertices + h.planes.len() != edges / 2 + 2 { return false }
+    if h.vertex_edges.len() != vertices || h.face_edges.len() != h.planes.len() { return false }
+    for i in 0..vertices {
+        if h.edges[h.vertex_edges[i].to_u64()].origin.to_u64() != i { return false }
+    }
+    for i in 0..edges {
+        if h.edges[i].twin.to_u64() != i ^ 1 { return false }
+    }
+    for f in 0..h.planes.len() {
+        if h.planes[f].separation(h.center) >= 0.0 { return false }
+        let first = h.face_edges[f]
+        let at = first
+        loop {
+            let edge = h.edges[at.to_u64()]
+            let twin = h.edges[edge.twin.to_u64()]
+            if edge.face.to_u64() != f || twin.twin != at { return false }
+            if h.edges[edge.next.to_u64()].origin != twin.origin { return false }
+            at = edge.next
+            if at == first { break }
+        }
+    }
+    h.volume > 0.0 && h.surface_area > 0.0 && h.inner_radius > 0.0
+}
+
+/// Whether two hulls are the same, bit for bit.
+pub fn Hull.same(a: Hull, b: Hull) -> bool {
+    if a.hash != b.hash || a.points.len() != b.points.len() || a.edges.len() != b.edges.len() { return false }
+    let first = std.bytes.Bytes.new()
+    let second = std.bytes.Bytes.new()
+    a.write_bytes(mut first)
+    b.write_bytes(mut second)
+    first.view_of() == second.view_of()
+}

@@ -1,0 +1,112 @@
+/// The tests of Box3D for its containers: `test_container.c`, `test_bitset.c`, `test_table.c` and `test_id.c`.
+namespace bbox3d
+
+test "taking the first out moves the last there (test_container.c)" {
+    let a: Vec<i32> = [i for i in 0..100i32]
+    let sum: i32 = 0
+    for i in 0..100i32 {
+        sum += a[0]
+        let moved = remove_swap(mut a, 0)
+        assert moved == (if i == 99 { NONE } else { 99 - i })
+    }
+    assert sum == 100 * 99 / 2 && a.len() == 0
+}
+
+test "a list of a step grows and keeps what it has" {
+    let a: Vec<i32> = [7, 8]
+    grow_to(mut a, 3, 0)
+    assert a.len() == 4 && a[1] == 8 && a[3] == 0
+    grow_to(mut a, 2, 5)
+    assert a.len() == 4
+}
+
+test "ids are used again, the last one given back first" {
+    let pool = IdPool.new()
+    for i in 0..5i32 { assert pool.alloc() == i }
+    pool.release(1)
+    pool.release(3)
+    assert pool.count() == 3 && pool.capacity() == 5 && pool.is_free(3) && !pool.is_free(2)
+    assert pool.alloc() == 3
+    assert pool.alloc() == 1
+    assert pool.alloc() == 5
+}
+
+test "powers of two (test_bitset.c, test_table.c)" {
+    for i in 1..1000u32 {
+        let e = lower_power_of_2_exponent(i)
+        assert (1u32 << e) <= i && i < (2u32 << e)
+    }
+    assert bounding_power_of_2(3008) == 12
+    assert round_up_power_of_2(3008) == 4096
+}
+
+test "bits (test_bitset.c)" {
+    let count: u64 = 169
+    let set = BitSet.new(count)
+    set.reset(count)
+    let values: Vec<bool> = Vec.filled(count, false)
+    let i1: u64 = 0
+    let i2: u64 = 1
+    set.set(0)
+    values[0] = true
+    while i2 < count {
+        set.set(i2.to_i32())
+        values[i2] = true
+        let next = i1 + i2
+        i1 = i2
+        i2 = next
+    }
+    let n: u64 = 0
+    for i in 0..count {
+        assert set.get(i.to_i32()) == values[i]
+        if values[i] { n += 1 }
+    }
+    assert set.count() == n
+    set.clear(2)
+    assert !set.get(2) && set.count() == n - 1
+    assert !set.get(100000)
+    set.set_grow(1000)
+    assert set.get(1000) && set.get(5) && !set.get(999)
+}
+
+test "a set of pairs (test_table.c)" {
+    let n: i32 = 317
+    let item_count: u64 = (317 * 317 - 317) / 2
+    let set = PairSet.new(16)
+    for i in 0..n { for j in i + 1..n { assert !set.add(pair_key(i, j, 0)) } }
+    assert set.len() == item_count
+    assert set.add(pair_key(5, 3, 0))
+    assert set.len() == item_count
+
+    let removed: u64 = 0
+    for i in 0..n - 1 {
+        assert set.remove(pair_key(i, i + 1, 0))
+        removed += 1
+    }
+    assert set.len() == item_count - removed
+    for i in 0..n { for j in i + 1..n { assert set.contains(pair_key(j, i, 0)) == (j != i + 1) } }
+    for i in 0..n { for j in i + 1..n { assert set.remove(pair_key(i, j, 0)) == (j != i + 1) } }
+    assert set.len() == 0
+}
+
+test "a key says its pair" {
+    let (a, b, c) = pair_of_key(pair_key(4194303, 17, 1048575))
+    assert a == 17 && b == 4194303 && c == 1048575
+}
+
+test "ids in one number (test_id.c)" {
+    let x: u64 = 0x0123456789ABCDEF
+    assert BodyId.from_u64(x).to_u64() == x
+    assert ShapeId.from_u64(x).to_u64() == x
+    assert JointId.from_u64(x).to_u64() == x
+    let c = ContactId { index1: 5, world: 3, generation: 4000000000 }
+    assert ContactId.from_array(c.to_array()) == c
+}
+
+test "a hash of bytes" {
+    // From b3Hash( B3_HASH_INIT, data, 11 ) with data[i] = 7 * i + 1.
+    let data: Vec<u8> = [(7 * i + 1).to_u8() for i in 0..11u32]
+    let by_hand = hash_word(hash_word(HASH_INIT, 0x160f0801), 0x322b241d)
+    for i in 8..11u64 { by_hand = hash_word(by_hand, data[i].to_u32()) }
+    assert hash_bytes(HASH_INIT, data) == by_hand
+}

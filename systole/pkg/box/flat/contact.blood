@@ -1,0 +1,476 @@
+/// Pushing things apart, with friction, bouncing and rolling. From `contact_solver.c` and `contact_solver_wide.inl` of Box2D
+/// v3.2.0, under the MIT licence in `LICENSE-Box2D`.
+///
+/// Contacts are sorted into colors, so that no body is in two contacts of one color. Then four of a color can be worked out at
+/// once. The few that fit no color are done one by one, in `leftover.blood`.
+namespace systole_box
+
+@inline(always)
+fn four(x: f32) -> simd<f32, 4> { std.simd.f32x4.splat(x) }
+@inline(always)
+fn pick(mask: simd<bool, 4>, a: simd<f32, 4>, b: simd<f32, 4>) -> simd<f32, 4> { std.simd.f32x4.select(mask, a, b) }
+/// The greater ones. Of two that are equal it answers `b`, which matters if one is -0: the C code answers +0 then. So `b` is
+/// always the one that is right in that case.
+@inline(always)
+fn most4(a: simd<f32, 4>, b: simd<f32, 4>) -> simd<f32, 4> { pick(a > b, a, b) }
+/// The smaller ones, or `b` if they are equal, like `most4`.
+@inline(always)
+fn least4(a: simd<f32, 4>, b: simd<f32, 4>) -> simd<f32, 4> { pick(a < b, a, b) }
+
+/// How a body moves during a tick. The first one stands for everything that never moves.
+@derive(Copy)
+struct Motion {
+    /// Its speed in x and y, and how fast it turns.
+    speed: simd<f32, 4>
+    /// How far it has gone in this tick: x, y, and the cosine and sine of how far it turned.
+    gone: simd<f32, 4>
+}
+
+/// Two bodies that touch, by their places in the list of motions.
+struct Contact {
+    /// Which bodies they are.
+    body_a: u32
+    body_b: u32
+    a: u32
+    b: u32
+    m: Meeting
+    friction: f32
+    bounce: f32
+    /// How hard it is to roll.
+    roll: f32
+    /// One divided by the weight, and by how hard it is to turn.
+    mass_a: f32
+    turn_a: f32
+    mass_b: f32
+    turn_b: f32
+}
+
+/// How soft contacts are. Hard ones would make everything tremble.
+@derive(Copy)
+struct Soft { bias: f32, mass: f32, push: f32 }
+
+fn soft(hertz: f32, damping: f32, h: f32) -> Soft {
+    let omega = 2.0 * PI * hertz
+    let a1 = 2.0 * damping + h * omega
+    let a2 = h * omega * a1
+    let a3 = 1.0 / (1.0 + a2)
+    Soft { bias: omega / a1, mass: a2 * a3, push: a3 }
+}
+
+/// What is the same for all contacts in a tick.
+@derive(Copy)
+struct Pace { inv_h: f32, moving: Soft, still: Soft }
+
+/// Things may be pushed apart this fast at most, in meters per second.
+const PUSH_SPEED: f32 = 3.0
+/// Things that meet more slowly than this don't bounce.
+const BOUNCE_SPEED: f32 = 1.0
+
+/// One point of four contacts.
+@derive(Copy)
+struct Points4 {
+    ax: simd<f32, 4>
+    ay: simd<f32, 4>
+    bx: simd<f32, 4>
+    by: simd<f32, 4>
+    gap: simd<f32, 4>
+    push: simd<f32, 4>
+    rub: simd<f32, 4>
+    pushed: simd<f32, 4>
+    /// How fast they met, and how hard they were pushed for bouncing.
+    met: simd<f32, 4>
+    bounced: simd<f32, 4>
+    normal_mass: simd<f32, 4>
+    tangent_mass: simd<f32, 4>
+}
+
+/// Four contacts of one color.
+@derive(Copy)
+struct Contacts4 {
+    a: [u32; 4]
+    b: [u32; 4]
+    mass_a: simd<f32, 4>
+    mass_b: simd<f32, 4>
+    turn_a: simd<f32, 4>
+    turn_b: simd<f32, 4>
+    nx: simd<f32, 4>
+    ny: simd<f32, 4>
+    friction: simd<f32, 4>
+    bounce: simd<f32, 4>
+    roll: simd<f32, 4>
+    twist: simd<f32, 4>
+    has_still: simd<bool, 4>
+    bounces: bool
+    rolls: bool
+    p: Points4
+    q: Points4
+}
+
+/// Four bodies.
+@derive(Copy)
+struct Bodies4 { vx: simd<f32, 4>, vy: simd<f32, 4>, w: simd<f32, 4>, x: simd<f32, 4>, y: simd<f32, 4>, c: simd<f32, 4>, s: simd<f32, 4> }
+
+@inline(always)
+fn gather(all: [Motion], at: [u32; 4]) -> Bodies4 {
+    let a = all[at[0].to_u64()]
+    let b = all[at[1].to_u64()]
+    let c = all[at[2].to_u64()]
+    let d = all[at[3].to_u64()]
+    Bodies4 {
+        vx: std.simd.f32x4.from_array([a.speed.lane(0), b.speed.lane(0), c.speed.lane(0), d.speed.lane(0)])
+        vy: std.simd.f32x4.from_array([a.speed.lane(1), b.speed.lane(1), c.speed.lane(1), d.speed.lane(1)])
+        w: std.simd.f32x4.from_array([a.speed.lane(2), b.speed.lane(2), c.speed.lane(2), d.speed.lane(2)])
+        x: std.simd.f32x4.from_array([a.gone.lane(0), b.gone.lane(0), c.gone.lane(0), d.gone.lane(0)])
+        y: std.simd.f32x4.from_array([a.gone.lane(1), b.gone.lane(1), c.gone.lane(1), d.gone.lane(1)])
+        c: std.simd.f32x4.from_array([a.gone.lane(2), b.gone.lane(2), c.gone.lane(2), d.gone.lane(2)])
+        s: std.simd.f32x4.from_array([a.gone.lane(3), b.gone.lane(3), c.gone.lane(3), d.gone.lane(3)])
+    }
+}
+
+/// Gives four bodies their new speeds. What never moves stays that way.
+@inline(always)
+fn scatter(mut all: [Motion], at: [u32; 4], s: Bodies4) {
+    if at[0] != 0 { all[at[0].to_u64()].speed = std.simd.f32x4.from_array([s.vx.lane(0), s.vy.lane(0), s.w.lane(0), 0.0]) }
+    if at[1] != 0 { all[at[1].to_u64()].speed = std.simd.f32x4.from_array([s.vx.lane(1), s.vy.lane(1), s.w.lane(1), 0.0]) }
+    if at[2] != 0 { all[at[2].to_u64()].speed = std.simd.f32x4.from_array([s.vx.lane(2), s.vy.lane(2), s.w.lane(2), 0.0]) }
+    if at[3] != 0 { all[at[3].to_u64()].speed = std.simd.f32x4.from_array([s.vx.lane(3), s.vy.lane(3), s.w.lane(3), 0.0]) }
+}
+
+/// Puts up to four contacts side by side. Places that are left over are filled with zeros and do nothing.
+fn side_by_side(all: Vec<Contact>, which: [u32], motions: [Motion]) -> Contacts4 {
+    let zero = [0.0f32, 0.0, 0.0, 0.0]
+    let a: [u32; 4] = [0, 0, 0, 0]
+    let b: [u32; 4] = [0, 0, 0, 0]
+    // First the twelve numbers of the contacts, then seven of each point.
+    let of: [[f32; 4]; 12] = [zero, zero, zero, zero, zero, zero, zero, zero, zero, zero, zero, zero]
+    let points: [[[f32; 4]; 7]; 2] = [[zero, zero, zero, zero, zero, zero, zero], [zero, zero, zero, zero, zero, zero, zero]]
+    for i in 0..which.len() {
+        let c: view Contact = all[which[i].to_u64()]
+        a[i] = c.a
+        b[i] = c.b
+        of[0][i] = c.mass_a
+        of[1][i] = c.mass_b
+        of[2][i] = c.turn_a
+        of[3][i] = c.turn_b
+        of[4][i] = c.m.normal.x
+        of[5][i] = c.m.normal.y
+        of[6][i] = c.friction
+        of[7][i] = c.bounce
+        of[8][i] = c.roll
+        of[9][i] = c.m.twist
+        of[10][i] = c.m.count.to_f32()
+        for k in 0..2u64 {
+            let p = c.m.points[k]
+            points[k][0][i] = p.a.x
+            points[k][1][i] = p.a.y
+            points[k][2][i] = p.b.x
+            points[k][3][i] = p.b.y
+            points[k][4][i] = p.gap
+            points[k][5][i] = p.push
+            points[k][6][i] = p.rub
+        }
+    }
+    let nothing = four(0.0)
+    let empty = Points4 { ax: nothing, ay: nothing, bx: nothing, by: nothing, gap: nothing, push: nothing, rub: nothing, pushed: nothing, met: nothing, bounced: nothing, normal_mass: nothing, tangent_mass: nothing }
+    let bounce = std.simd.f32x4.from_array(of[7])
+    let roll = std.simd.f32x4.from_array(of[8])
+    let c = Contacts4 {
+        a, b
+        mass_a: std.simd.f32x4.from_array(of[0])
+        mass_b: std.simd.f32x4.from_array(of[1])
+        turn_a: std.simd.f32x4.from_array(of[2])
+        turn_b: std.simd.f32x4.from_array(of[3])
+        nx: std.simd.f32x4.from_array(of[4])
+        ny: std.simd.f32x4.from_array(of[5])
+        friction: std.simd.f32x4.from_array(of[6])
+        bounce, roll
+        twist: std.simd.f32x4.from_array(of[9])
+        has_still: std.simd.boolx4.from_array([a[0] == 0 || b[0] == 0, a[1] == 0 || b[1] == 0, a[2] == 0 || b[2] == 0, a[3] == 0 || b[3] == 0])
+        bounces: (bounce > nothing).any()
+        rolls: (roll != nothing).any()
+        p: empty
+        q: empty
+    }
+    let sa = gather(motions, a)
+    let sb = gather(motions, b)
+    c.p = c.point(points[0], sa, sb)
+    c.q = c.point(points[1], sa, sb)
+    // Those with only one point do nothing at the second.
+    let two = std.simd.f32x4.from_array(of[10]) > four(1.0)
+    c.q.normal_mass = pick(two, c.q.normal_mass, nothing)
+    c.q.tangent_mass = pick(two, c.q.tangent_mass, nothing)
+    c
+}
+
+@inline(always)
+fn Contacts4.point(c: Contacts4, of: [[f32; 4]; 7], sa: Bodies4, sb: Bodies4) -> Points4 {
+    let zero = four(0.0)
+    let one = four(1.0)
+    let ax = std.simd.f32x4.from_array(of[0])
+    let ay = std.simd.f32x4.from_array(of[1])
+    let bx = std.simd.f32x4.from_array(of[2])
+    let by = std.simd.f32x4.from_array(of[3])
+    let tx = c.ny
+    let ty = -c.nx
+    let gap = std.simd.f32x4.from_array(of[4]) - ((bx - ax) * c.nx + (by - ay) * c.ny)
+    let na = ax * c.ny - ay * c.nx
+    let nb = bx * c.ny - by * c.nx
+    let kn = c.mass_a + c.mass_b + c.turn_a * (na * na) + c.turn_b * (nb * nb)
+    let ta = ax * ty - ay * tx
+    let tb = bx * ty - by * tx
+    let kt = c.mass_a + c.mass_b + c.turn_a * (ta * ta) + c.turn_b * (tb * tb)
+    let met = zero
+    if c.bounces {
+        let dx = (sb.vx - sb.w * by) - (sa.vx - sa.w * ay)
+        let dy = (sb.vy + sb.w * bx) - (sa.vy + sa.w * ax)
+        met = dx * c.nx + dy * c.ny
+    }
+    Points4 {
+        ax, ay, bx, by, gap, met
+        push: std.simd.f32x4.from_array(of[5])
+        rub: std.simd.f32x4.from_array(of[6])
+        pushed: zero
+        bounced: zero
+        normal_mass: pick(kn > zero, one / kn, zero)
+        tangent_mass: pick(kt > zero, one / kt, zero)
+    }
+}
+
+/// Starts with the pushes of the last small step, which are nearly right already.
+fn Contacts4.start(mut c: Contacts4, mut all: [Motion]) {
+    let sa = gather(all, c.a)
+    let sb = gather(all, c.b)
+    c.p.start(c.nx, c.ny, c.mass_a, c.mass_b, c.turn_a, c.turn_b, mut sa, mut sb)
+    c.q.start(c.nx, c.ny, c.mass_a, c.mass_b, c.turn_a, c.turn_b, mut sa, mut sb)
+    sa.w = sa.w - c.turn_a * c.twist
+    sb.w = sb.w + c.turn_b * c.twist
+    scatter(mut all, c.a, sa)
+    scatter(mut all, c.b, sb)
+}
+
+@inline(always)
+fn Points4.start(mut p: Points4, nx: simd<f32, 4>, ny: simd<f32, 4>, mass_a: simd<f32, 4>, mass_b: simd<f32, 4>, turn_a: simd<f32, 4>, turn_b: simd<f32, 4>, mut sa: Bodies4, mut sb: Bodies4) {
+    let tx = ny
+    let ty = four(0.0) - nx
+    let px = p.push * nx + p.rub * tx
+    let py = p.push * ny + p.rub * ty
+    sa.w = sa.w - turn_a * (p.ax * py - p.ay * px)
+    sa.vx = sa.vx - mass_a * px
+    sa.vy = sa.vy - mass_a * py
+    sb.w = sb.w + turn_b * (p.bx * py - p.by * px)
+    sb.vx = sb.vx + mass_b * px
+    sb.vy = sb.vy + mass_b * py
+    p.pushed = p.pushed + p.push
+}
+
+/// How far apart they are now.
+@inline(always)
+fn Points4.gap_now(p: Points4, nx: simd<f32, 4>, ny: simd<f32, 4>, sa: Bodies4, sb: Bodies4) -> simd<f32, 4> {
+    let x = (sb.x - sa.x) + ((sb.c * p.bx - sb.s * p.by) - (sa.c * p.ax - sa.s * p.ay))
+    let y = (sb.y - sa.y) + ((sb.s * p.bx + sb.c * p.by) - (sa.s * p.ax + sa.c * p.ay))
+    (nx * x + ny * y) + p.gap
+}
+
+/// Pushes apart what overlaps, softly.
+fn Contacts4.push_apart(mut c: Contacts4, mut all: [Motion], pace: Pace) {
+    let zero = four(0.0)
+    let one = four(1.0)
+    let sa = gather(all, c.a)
+    let sb = gather(all, c.b)
+    let inv_h = four(pace.inv_h)
+    let slowest = four(-PUSH_SPEED)
+    let bias = pick(c.has_still, four(pace.still.mass * pace.still.bias), four(pace.moving.mass * pace.moving.bias))
+    let mass = pick(c.has_still, four(pace.still.mass), four(pace.moving.mass))
+    let push = pick(c.has_still, four(pace.still.push), four(pace.moving.push))
+
+    let gap1 = c.p.gap_now(c.nx, c.ny, sa, sb)
+    let apart1 = gap1 > zero
+    let bias1 = pick(apart1, gap1 * inv_h, most4(bias * gap1, slowest))
+    let mass1 = pick(apart1, one, mass)
+    let push1 = pick(apart1, zero, push)
+    let gap2 = c.q.gap_now(c.nx, c.ny, sa, sb)
+    let apart2 = gap2 > zero
+    let bias2 = pick(apart2, gap2 * inv_h, most4(bias * gap2, slowest))
+    let mass2 = pick(apart2, one, mass)
+    let push2 = pick(apart2, zero, push)
+
+    let na1 = c.p.ax * c.ny - c.p.ay * c.nx
+    let nb1 = c.p.bx * c.ny - c.p.by * c.nx
+    let na2 = c.q.ax * c.ny - c.q.ay * c.nx
+    let nb2 = c.q.bx * c.ny - c.q.by * c.nx
+    let k21 = (c.mass_a + c.mass_b) + (c.turn_a * na1 * na2 + c.turn_b * nb1 * nb2)
+    let dn = (sb.vx - sa.vx) * c.nx + (sb.vy - sa.vy) * c.ny
+    let v1 = dn + (sb.w * nb1 - sa.w * na1)
+    let v2 = dn + (sb.w * nb2 - sa.w * na2)
+
+    let less1 = c.p.normal_mass * (mass1 * v1 + bias1) + push1 * c.p.push
+    let more1 = most4(-c.p.push, -less1)
+    c.p.push = c.p.push + more1
+    c.p.pushed = c.p.pushed + more1
+    v2 = v2 + k21 * more1
+    let less2 = c.q.normal_mass * (mass2 * v2 + bias2) + push2 * c.q.push
+    let more2 = most4(-c.q.push, -less2)
+    c.q.push = c.q.push + more2
+    c.q.pushed = c.q.pushed + more2
+
+    let more = more1 + more2
+    let px = more * c.nx
+    let py = more * c.ny
+    sa.vx = sa.vx - c.mass_a * px
+    sa.vy = sa.vy - c.mass_a * py
+    sa.w = sa.w - c.turn_a * (more1 * na1 + more2 * na2)
+    sb.vx = sb.vx + c.mass_b * px
+    sb.vy = sb.vy + c.mass_b * py
+    sb.w = sb.w + c.turn_b * (more1 * nb1 + more2 * nb2)
+    scatter(mut all, c.a, sa)
+    scatter(mut all, c.b, sb)
+}
+
+/// Keeps things from moving into each other, and slows down rubbing and rolling.
+fn Contacts4.settle(mut c: Contacts4, mut all: [Motion], pace: Pace) {
+    let zero = four(0.0)
+    let sa = gather(all, c.a)
+    let sb = gather(all, c.b)
+    let inv_h = four(pace.inv_h)
+    let tx = c.ny
+    let ty = -c.nx
+    let bias1 = most4(c.p.gap_now(c.nx, c.ny, sa, sb) * inv_h, zero)
+    let bias2 = most4(c.q.gap_now(c.nx, c.ny, sa, sb) * inv_h, zero)
+
+    let na1 = c.p.ax * c.ny - c.p.ay * c.nx
+    let nb1 = c.p.bx * c.ny - c.p.by * c.nx
+    let na2 = c.q.ax * c.ny - c.q.ay * c.nx
+    let nb2 = c.q.bx * c.ny - c.q.by * c.nx
+    let ta1 = c.p.ax * ty - c.p.ay * tx
+    let tb1 = c.p.bx * ty - c.p.by * tx
+    let ta2 = c.q.ax * ty - c.q.ay * tx
+    let tb2 = c.q.bx * ty - c.q.by * tx
+    let wna1 = c.turn_a * na1
+    let wnb1 = c.turn_b * nb1
+    let wna2 = c.turn_a * na2
+    let wnb2 = c.turn_b * nb2
+    let wta1 = c.turn_a * ta1
+    let wtb1 = c.turn_b * tb1
+    let mass = c.mass_a + c.mass_b
+    let k21 = mass + (wna1 * na2 + wnb1 * nb2)
+    let k31 = wna1 * ta1 + wnb1 * tb1
+    let k32 = wna2 * ta1 + wnb2 * tb1
+    let k41 = wna1 * ta2 + wnb1 * tb2
+    let k42 = wna2 * ta2 + wnb2 * tb2
+    let k43 = mass + (wta1 * ta2 + wtb1 * tb2)
+
+    let dx = sb.vx - sa.vx
+    let dy = sb.vy - sa.vy
+    let dn = dx * c.nx + dy * c.ny
+    let dt = (dx * tx + dy * ty) - zero
+    let vn1 = dn + (sb.w * nb1 - sa.w * na1)
+    let vn2 = dn + (sb.w * nb2 - sa.w * na2)
+    let vt1 = dt + (sb.w * tb1 - sa.w * ta1)
+    let vt2 = dt + (sb.w * tb2 - sa.w * ta2)
+
+    let push1 = most4(-c.p.push, -(c.p.normal_mass * (vn1 + bias1)))
+    c.p.push = c.p.push + push1
+    c.p.pushed = c.p.pushed + push1
+    vn2 = vn2 + k21 * push1
+    let push2 = most4(-c.q.push, -(c.q.normal_mass * (vn2 + bias2)))
+    c.q.push = c.q.push + push2
+    c.q.pushed = c.q.pushed + push2
+    vt1 = vt1 + k31 * push1 + k32 * push2
+    vt2 = vt2 + k41 * push1 + k42 * push2
+    let around_a = push1 * na1 + push2 * na2
+    let around_b = push1 * nb1 + push2 * nb2
+
+    if c.rolls {
+        let w = (sa.w - sb.w) - ((wna1 + wnb1) * push1 + (wna2 + wnb2) * push2)
+        let k = c.turn_a + c.turn_b
+        let more = pick(k > zero, w / k, zero)
+        let before = c.twist
+        let limit = c.roll * (c.p.push + c.q.push)
+        c.twist = most4(-limit, least4(limit, before + more))
+        more = c.twist - before
+        vt1 = vt1 + (wta1 + wtb1) * more
+        vt2 = vt2 + (c.turn_a * ta2 + c.turn_b * tb2) * more
+        around_a = around_a + more
+        around_b = around_b + more
+    }
+
+    let limit1 = c.friction * c.p.push
+    let rub1 = most4(-limit1 - c.p.rub, least4(limit1 - c.p.rub, -(c.p.tangent_mass * vt1)))
+    c.p.rub = c.p.rub + rub1
+    vt2 = vt2 + k43 * rub1
+    let limit2 = c.friction * c.q.push
+    let rub2 = most4(-limit2 - c.q.rub, least4(limit2 - c.q.rub, -(c.q.tangent_mass * vt2)))
+    c.q.rub = c.q.rub + rub2
+    around_a = around_a + (rub1 * ta1 + rub2 * ta2)
+    around_b = around_b + (rub1 * tb1 + rub2 * tb2)
+
+    let push = push1 + push2
+    let rub = rub1 + rub2
+    let px = push * c.nx + rub * tx
+    let py = push * c.ny + rub * ty
+    sa.vx = sa.vx - c.mass_a * px
+    sa.vy = sa.vy - c.mass_a * py
+    sa.w = sa.w - c.turn_a * around_a
+    sb.vx = sb.vx + c.mass_b * px
+    sb.vy = sb.vy + c.mass_b * py
+    sb.w = sb.w + c.turn_b * around_b
+    scatter(mut all, c.a, sa)
+    scatter(mut all, c.b, sb)
+}
+
+/// Makes things bounce that met fast enough.
+fn Contacts4.bounce_off(mut c: Contacts4, mut all: [Motion], pace: Pace) {
+    if !c.bounces { return }
+    let sa = gather(all, c.a)
+    let sb = gather(all, c.b)
+    let k = c
+    c.p.bounce_off(k, pace.inv_h, mut sa, mut sb)
+    c.q.bounce_off(k, pace.inv_h, mut sa, mut sb)
+    scatter(mut all, c.a, sa)
+    scatter(mut all, c.b, sb)
+}
+
+@inline(always)
+fn Points4.bounce_off(mut p: Points4, c: Contacts4, inv_h: f32, mut sa: Bodies4, mut sb: Bodies4) {
+    let zero = four(0.0)
+    let bouncy = c.bounce > zero
+    let mass = pick(bouncy, p.normal_mass, zero)
+    let pressed = p.pushed - p.bounced
+    let bounces = bouncy & (p.met < four(-BOUNCE_SPEED)) & (pressed > zero)
+    let bias = pick(bounces, c.bounce * p.met, most4(p.gap_now(c.nx, c.ny, sa, sb) * four(inv_h), zero))
+    let dx = (sb.vx - sb.w * p.by) - (sa.vx - sa.w * p.ay)
+    let dy = (sb.vy + sb.w * p.bx) - (sa.vy + sa.w * p.ax)
+    let v = dx * c.nx + dy * c.ny
+    let push = most4(p.push - mass * (v + bias), zero) - p.push
+    let stops = least4(most4(-(mass * v), zero), most4(push, zero))
+    let spare = c.bounce * (pressed + stops) - p.bounced
+    push = pick(bounces, least4(push, stops + most4(spare, zero)), push)
+    p.push = p.push + push
+    p.bounced = p.bounced + (push - stops)
+    p.pushed = p.pushed + push
+    let px = push * c.nx
+    let py = push * c.ny
+    sa.vx = sa.vx - c.mass_a * px
+    sa.vy = sa.vy - c.mass_a * py
+    sa.w = sa.w - c.turn_a * (p.ax * py - p.ay * px)
+    sb.vx = sb.vx + c.mass_b * px
+    sb.vy = sb.vy + c.mass_b * py
+    sb.w = sb.w + c.turn_b * (p.bx * py - p.by * px)
+}
+
+/// Writes how hard they pressed back to the contacts.
+fn Contacts4.keep(c: Contacts4, mut all: Vec<Contact>, which: [u32]) {
+    let twist = c.twist.to_array()
+    let p = [c.p.push.to_array(), c.p.rub.to_array(), c.p.pushed.to_array()]
+    let q = [c.q.push.to_array(), c.q.rub.to_array(), c.q.pushed.to_array()]
+    for i in 0..which.len() {
+        let at = which[i].to_u64()
+        all[at].m.twist = twist[i]
+        all[at].m.points[0].push = p[0][i]
+        all[at].m.points[0].rub = p[1][i]
+        all[at].m.points[0].pushed = p[2][i]
+        all[at].m.points[1].push = q[0][i]
+        all[at].m.points[1].rub = q[1][i]
+        all[at].m.points[1].pushed = q[2][i]
+    }
+}

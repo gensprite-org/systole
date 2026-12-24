@@ -1,0 +1,134 @@
+/// Capsules.
+namespace bbox3d
+
+/// The solid around a segment, as far as a radius.
+@derive(Copy, Eq)
+pub struct Capsule { pub center1: Vec3 = Vec3 {}, pub center2: Vec3 = Vec3 {}, pub radius: f32 = 0.0 }
+
+pub fn Capsule.mass(shape: Capsule, density: f32) -> MassData {
+    let r = shape.radius
+    let height = shape.center1.distance(shape.center2)
+    let cylinder_volume = PI * r * r * height
+    let cylinder_mass = cylinder_volume * density
+    let sphere_volume = (4.0 / 3.0) * PI * r * r * r
+    let sphere_mass = sphere_volume * density
+
+    // As if along y, with the two halves of the ball moved to the ends.
+    let inertia = cylinder_inertia(cylinder_mass, r, height).add(sphere_inertia(sphere_mass, r))
+    let moved = 0.125 * sphere_mass * (3.0 * r + 2.0 * height) * height
+    inertia.cx.x = inertia.cx.x + moved
+    inertia.cz.z = inertia.cz.z + moved
+
+    let rotation = Matrix3.IDENTITY
+    if height * height > TINY {
+        let direction = shape.center2.sub(shape.center1).normalize()
+        rotation = Matrix3.from_quat(Quat.between_unit_vectors(Vec3.AXIS_Y, direction))
+    }
+    MassData {
+        mass: sphere_mass + cylinder_mass
+        center: shape.center1.add(shape.center2).scale(0.5)
+        inertia: rotation.mul(inertia.mul(rotation.transpose()))
+    }
+}
+
+@inline
+pub fn Capsule.aabb(shape: Capsule, transform: Transform) -> AABB {
+    let center1 = transform.point(shape.center1)
+    let center2 = transform.point(shape.center2)
+    let extent = Vec3.splat(shape.radius)
+    AABB { lower_bound: center1.min(center2).sub(extent), upper_bound: center1.max(center2).add(extent) }
+}
+
+/// The box around the capsule at both transforms.
+pub fn Capsule.swept_aabb(shape: Capsule, xf1: Transform, xf2: Transform) -> AABB {
+    let r = Vec3.splat(shape.radius)
+    let a = xf1.point(shape.center1)
+    let b = xf1.point(shape.center2)
+    let c = xf2.point(shape.center1)
+    let d = xf2.point(shape.center2)
+    AABB { lower_bound: a.min(b).min(c.min(d)).sub(r), upper_bound: a.max(b).max(c.max(d)).add(r) }
+}
+
+/// Whether the capsule, at a transform, and a proxy overlap.
+pub fn Capsule.overlap(shape: Capsule, transform: Transform, proxy: ShapeProxy) -> bool {
+    let points: [Vec3; 2] = [shape.center1, shape.center2]
+    proxies_overlap(ShapeProxy.new(points, shape.radius), transform, proxy)
+}
+
+/// A ray that begins inside hits at once.
+pub fn Capsule.ray_cast(shape: Capsule, input: RayCastInput) -> CastOutput {
+    let c1 = shape.center1
+    let r = shape.radius
+    let d = shape.center2.sub(c1)
+    let tol: f32 = 0.01 * LINEAR_SLOP
+    let length_squared = d.length_squared()
+    if length_squared < tol * tol {
+        let center = shape.center1.add(shape.center2).scale(0.5)
+        return Sphere { center: center, radius: r }.ray_cast(input)
+    }
+
+    // From the first center, which keeps what precision there is.
+    let s = input.origin.sub(c1)
+    let length = length_squared.sqrt()
+    let axis = d.scale(1.0 / length)
+    let u = s.dot(axis)
+    let sc = s.sub(axis.scale(u))
+    let sc2 = sc.length_squared()
+    if sc2 < r * r {
+        // Within the endless cylinder: inside of the capsule, or under one of its caps.
+        let cp = axis.scale(clamp_f32(u, 0.0, length))
+        if s.sub(cp).length_squared() < r * r { return CastOutput { hit: true, point: input.origin } }
+        return Sphere { center: c1.add(cp), radius: r }.ray_cast(input)
+    }
+
+    let (ray_length, ray_axis) = input.translation.length_and_normal()
+    if ray_length == 0.0 { return CastOutput {} }
+    let v = u + input.max_fraction * input.translation.dot(axis)
+    if (u < -r && v < -r) || (length + r < u && length + r < v) { return CastOutput {} }
+
+    // Where the ray enters the endless cylinder.
+    let a12 = axis.dot(ray_axis)
+    let tr: f32 = 0.0
+    let det = 1.0 - a12 * a12
+    if det < std.f32.EPSILON {
+        // Almost along the axis: work from how the ray strays from it.
+        let perp = ray_axis.mul_sub(a12, axis)
+        let perp2 = perp.length_squared()
+        let beta = sc.dot(perp)
+        let gamma = sc2 - r * r
+        let disc = beta * beta - perp2 * gamma
+        if beta >= 0.0 || disc < 0.0 { return CastOutput {} }
+        tr = gamma / (-beta + disc.sqrt())
+    } else {
+        let inv_det = 1.0 / det
+        let sa2 = s.dot(ray_axis)
+        let t1 = (u - a12 * sa2) * inv_det
+        let t2 = (a12 * u - sa2) * inv_det
+        let g2 = s.mul_add(t2, ray_axis).sub(axis.scale(t1)).length_squared()
+        if g2 > r * r { return CastOutput {} }
+        tr = t2 - ((r * r - g2) * inv_det).sqrt()
+    }
+    if tr < 0.0 || input.max_fraction * ray_length < tr { return CastOutput {} }
+
+    let tc = u + tr * a12
+    if tc < 0.0 { return Sphere { center: c1, radius: r }.ray_cast(input) }
+    if length < tc { return Sphere { center: shape.center2, radius: r }.ray_cast(input) }
+    let p = s.mul_add(tr, ray_axis)
+    CastOutput {
+        point: c1.add(p)
+        normal: p.mul_sub(tc, axis).normalize()
+        fraction: clamp_f32(tr / ray_length, 0.0, input.max_fraction)
+        hit: true
+    }
+}
+
+pub fn Capsule.shape_cast(shape: Capsule, input: ShapeCastInput) -> CastOutput {
+    let points: [Vec3; 2] = [shape.center1, shape.center2]
+    cast_at_proxy(ShapeProxy.new(points, shape.radius), input)
+}
+
+/// The plane between the capsule and a character, if they touch.
+pub fn Capsule.collide_mover(shape: Capsule, mover: Capsule) -> Option<PlaneResult> {
+    let approach = segment_distance(shape.center1, shape.center2, mover.center1, mover.center2)
+    mover_plane(approach.point1, approach.point2, shape.radius, mover)
+}

@@ -1,0 +1,189 @@
+/// What a user gives to make worlds, bodies and shapes. Each has the defaults that suit most.
+namespace bbox3d
+
+/// What a call on a world can fail with.
+@derive(Copy, Eq)
+pub enum WorldError {
+    /// The body, shape or contact was destroyed, or belongs to another world.
+    StaleId,
+    /// A number is not finite, a quaternion is not normalized, or something is negative that cannot be.
+    InvalidInput,
+    /// There is no room for another shape.
+    TooManyShapes,
+}
+
+/// A rough idea of how much a world will hold, so that its lists need not grow. `World.max_capacity` tells it for one that has run.
+@derive(Copy, Eq)
+pub struct Capacity {
+    pub static_shape_count: i32 = 0,
+    pub dynamic_shape_count: i32 = 0,
+    pub static_body_count: i32 = 0,
+    pub dynamic_body_count: i32 = 0,
+    pub contact_count: i32 = 0,
+}
+
+priv const DEFAULT_THRESHOLD: f32 = 1.0 * LENGTH_UNITS_PER_METER
+priv const DEFAULT_CONTACT_SPEED: f32 = 3.0 * LENGTH_UNITS_PER_METER
+priv const DEFAULT_MAX_SPEED: f32 = 400.0 * LENGTH_UNITS_PER_METER
+priv const DEFAULT_SLEEP_THRESHOLD: f32 = 0.05 * LENGTH_UNITS_PER_METER
+priv const WATER_DENSITY: f32 = 1000.0 / (LENGTH_UNITS_PER_METER * LENGTH_UNITS_PER_METER * LENGTH_UNITS_PER_METER)
+
+@derive(Copy)
+pub struct WorldDef {
+    pub gravity: Vec3 = Vec3 { x: 0.0, y: -10.0, z: 0.0 },
+    /// Shapes bounce only when they meet faster than this, in meters per second.
+    pub restitution_threshold: f32 = DEFAULT_THRESHOLD,
+    /// Rounds of the solver for bouncing, at most `MAX_RESTITUTION_ITERATIONS`. With 0 nothing bounces.
+    pub restitution_iterations: u32 = 2,
+    /// Lets a bounce go through contacts that do not bounce themselves.
+    pub enable_restitution_propagation: bool = false,
+    /// Shapes with hit events tell of meetings faster than this.
+    pub hit_event_threshold: f32 = DEFAULT_THRESHOLD,
+    /// How stiff contacts are, in cycles per second.
+    pub contact_hertz: f32 = 30.0,
+    /// How much of the bounce of a soft contact is damped away. 1 is critical damping.
+    pub contact_damping_ratio: f32 = 10.0,
+    /// The fastest that overlapping shapes are pushed apart.
+    pub contact_speed: f32 = DEFAULT_CONTACT_SPEED,
+    pub maximum_linear_speed: f32 = DEFAULT_MAX_SPEED,
+    /// Bodies whose inertia differs less than this between axes skip gyroscopic torque. From 0 to 1.
+    pub isotropic_inertia_tolerance: f32 = 0.2,
+    pub enable_sleep: bool = true,
+    /// Keeps fast bodies from passing through what does not move.
+    pub enable_continuous: bool = true,
+    pub capacity: Capacity = Capacity {},
+    /// Goes into every id, so that the ids of one world are stale in another.
+    pub world: u16 = 0,
+}
+
+@derive(Copy, Eq)
+pub enum BodyType {
+    /// Has no mass and no velocity, and moves only when told where to be.
+    Static,
+    /// Has no mass, moves at the velocity it is given, and no force changes it.
+    Kinematic,
+    /// Has mass and moves by forces and contacts.
+    Dynamic,
+}
+
+pub struct BodyDef {
+    pub body_type: BodyType = .Static,
+    pub position: Pos = Pos {},
+    pub rotation: Quat = Quat {},
+    pub linear_velocity: Vec3 = Vec3 {},
+    /// In radians per second.
+    pub angular_velocity: Vec3 = Vec3 {},
+    pub linear_damping: f32 = 0.0,
+    pub angular_damping: f32 = 0.0,
+    pub gravity_scale: f32 = 1.0,
+    /// The body can sleep while it is slower than this.
+    pub sleep_threshold: f32 = DEFAULT_SLEEP_THRESHOLD,
+    /// Continuous collision begins when the body moves more than this part of its least extent in a step.
+    pub safety_factor: f32 = 0.5,
+    pub name: str = "",
+    pub user_data: u64 = 0,
+    pub fixed_rotation: bool = false,
+    pub enable_sleep: bool = true,
+    pub is_awake: bool = true,
+    /// Continuous collision also against kinematic and dynamic bodies that are not bullets.
+    pub is_bullet: bool = false,
+    pub is_enabled: bool = true,
+    /// Lets the body turn more than a quarter of a half turn in a step. For round things.
+    pub allow_fast_rotation: bool = false,
+    /// Lets contacts that barely moved keep their points for another step.
+    pub enable_contact_recycling: bool = true,
+}
+
+pub const DEFAULT_CATEGORY_BITS: u64 = std.u64.MAX
+pub const DEFAULT_MASK_BITS: u64 = std.u64.MAX
+
+/// Which shapes collide. Two do if each one's mask has a bit of the other's category.
+@derive(Copy, Eq)
+pub struct Filter {
+    pub category_bits: u64 = std.u64.MAX,
+    pub mask_bits: u64 = std.u64.MAX,
+    /// Shapes of the same group always collide if it is positive, and never if it is negative. 0 is no group.
+    pub group_index: i32 = 0,
+}
+
+/// Which shapes a query finds.
+@derive(Copy, Eq)
+pub struct QueryFilter {
+    pub category_bits: u64 = std.u64.MAX,
+    pub mask_bits: u64 = std.u64.MAX,
+}
+
+@derive(Copy)
+pub struct SurfaceMaterial {
+    pub friction: f32 = 0.6,
+    /// How much of the speed is given back. 0 does not bounce and 1 loses nothing.
+    pub restitution: f32 = 0.0,
+    /// How hard it is to roll, as a part of the radius.
+    pub rolling_resistance: f32 = 0.0,
+    /// The surface moves at this velocity, as a belt does.
+    pub tangent_velocity: Vec3 = Vec3 {},
+    /// For the user. It comes back in queries, hit events and mixing rules.
+    pub user_material_id: u64 = 0,
+}
+
+pub struct ShapeDef {
+    pub name: str = "",
+    pub user_data: u64 = 0,
+    pub material: SurfaceMaterial = SurfaceMaterial {},
+    /// In kilograms per cubic meter.
+    pub density: f32 = WATER_DENSITY,
+    pub explosion_scale: f32 = 1.0,
+    pub filter: Filter = Filter {},
+    /// Asks `StepHooks.should_collide` about this shape.
+    pub enable_custom_filtering: bool = false,
+    pub enable_contact_events: bool = false,
+    pub enable_hit_events: bool = false,
+    /// Asks `StepHooks.pre_solve` about this shape.
+    pub enable_pre_solve_events: bool = false,
+    /// Looks for contacts of a static shape as soon as it is made. Others always do.
+    pub invoke_contact_creation: bool = true,
+    /// Computes the mass of the body again. Say no when adding many, and call `World.apply_mass_from_shapes` at the end.
+    pub update_body_mass: bool = true,
+    /// Makes contact points before shapes touch.
+    pub enable_speculative_contact: bool = true,
+}
+
+/// Pushes bodies away from a point.
+@derive(Copy)
+pub struct ExplosionDef {
+    pub mask_bits: u64 = std.u64.MAX,
+    pub position: Pos = Pos {},
+    pub radius: f32 = 0.0,
+    /// How far past the radius the push fades to nothing.
+    pub falloff: f32 = 0.0,
+    pub impulse_per_area: f32 = 0.0,
+}
+
+@inline
+pub fn Filter.should_collide(a: Filter, b: Filter) -> bool {
+    if a.group_index == b.group_index && a.group_index != 0 { return a.group_index > 0 }
+    a.mask_bits & b.category_bits != 0 && a.category_bits & b.mask_bits != 0
+}
+
+@inline
+pub fn Filter.accepts(shape: Filter, query: QueryFilter) -> bool {
+    shape.category_bits & query.mask_bits != 0 && shape.mask_bits & query.category_bits != 0
+}
+
+pub fn SurfaceMaterial.is_valid(m: SurfaceMaterial) -> bool {
+    m.friction.is_finite() && m.friction >= 0.0 && m.restitution.is_finite() && m.restitution >= 0.0 &&
+        m.rolling_resistance.is_finite() && m.rolling_resistance >= 0.0 && m.tangent_velocity.is_valid()
+}
+
+pub fn BodyDef.is_valid(def: BodyDef) -> bool {
+    def.position.is_valid() && def.rotation.is_valid() && def.linear_velocity.is_valid() && def.angular_velocity.is_valid() &&
+        def.linear_damping.is_finite() && def.linear_damping >= 0.0 && def.angular_damping.is_finite() && def.angular_damping >= 0.0 &&
+        def.sleep_threshold.is_finite() && def.sleep_threshold >= 0.0 && def.safety_factor.is_finite() && def.safety_factor >= 0.0 &&
+        def.gravity_scale.is_finite()
+}
+
+pub fn WorldDef.is_valid(def: WorldDef) -> bool {
+    def.gravity.is_valid() && def.restitution_threshold.is_finite() && def.hit_event_threshold.is_finite() &&
+        def.contact_hertz.is_finite() && def.contact_damping_ratio.is_finite() && def.contact_speed.is_finite() &&
+        def.maximum_linear_speed.is_finite() && def.maximum_linear_speed > 0.0 && def.isotropic_inertia_tolerance.is_finite()
+}

@@ -1,0 +1,111 @@
+/// Points, turns and places. From `math_functions.h` of Box2D v3.2.0, under the MIT licence in `LICENSE-Box2D`.
+///
+/// Everywhere in this package sums are done in the same order as in the C code, because another order rounds differently.
+namespace systole_box
+
+/// The shortest length, squared, that a direction can still be made of: 1000 times the smallest ordinary number.
+const TINY: f32 = 1000.0 * std.f32.MIN_POSITIVE
+const PI: f32 = 3.141_592_7
+
+/// A point or a direction.
+@derive(Copy)
+struct Vec2 { x: f32, y: f32 }
+const ZERO: Vec2 = Vec2 { x: 0.0, y: 0.0 }
+
+/// A turn, as the cosine and sine of its angle.
+@derive(Copy)
+struct Turn { c: f32, s: f32 }
+const UNTURNED: Turn = Turn { c: 1.0, s: 0.0 }
+
+/// Where something is and how it is turned.
+@derive(Copy)
+struct Place { p: Vec2, q: Turn }
+
+@derive(Copy)
+struct Bounds { low: Vec2, high: Vec2 }
+
+@inline(always)
+fn least(a: f32, b: f32) -> f32 { if a < b { a } else { b } }
+@inline(always)
+fn most(a: f32, b: f32) -> f32 { if a > b { a } else { b } }
+@inline(always)
+fn within(a: f32, low: f32, high: f32) -> f32 { if a < low { low } else if a > high { high } else { a } }
+@inline(always)
+fn size(a: f32) -> f32 { if a < 0.0 { -a } else { a } }
+
+@inline(always)
+fn vec2(x: f32, y: f32) -> Vec2 { Vec2 { x, y } }
+@inline(always)
+fn Vec2.plus(a: Vec2, b: Vec2) -> Vec2 { vec2(a.x + b.x, a.y + b.y) }
+@inline(always)
+fn Vec2.minus(a: Vec2, b: Vec2) -> Vec2 { vec2(a.x - b.x, a.y - b.y) }
+@inline(always)
+fn Vec2.negative(a: Vec2) -> Vec2 { vec2(-a.x, -a.y) }
+@inline(always)
+fn Vec2.times(a: Vec2, s: f32) -> Vec2 { vec2(s * a.x, s * a.y) }
+/// `a + s * b`.
+@inline(always)
+fn Vec2.go(a: Vec2, s: f32, b: Vec2) -> Vec2 { vec2(a.x + s * b.x, a.y + s * b.y) }
+@inline(always)
+fn Vec2.dot(a: Vec2, b: Vec2) -> f32 { a.x * b.x + a.y * b.y }
+@inline(always)
+fn Vec2.cross(a: Vec2, b: Vec2) -> f32 { a.x * b.y - a.y * b.x }
+/// A quarter turn to the left, times `s`.
+@inline(always)
+fn Vec2.left(a: Vec2, s: f32) -> Vec2 { vec2(-s * a.y, s * a.x) }
+/// A quarter turn to the right.
+@inline(always)
+fn Vec2.right(a: Vec2) -> Vec2 { vec2(a.y, -a.x) }
+@inline(always)
+fn Vec2.length(a: Vec2) -> f32 { std.f32.sqrt(a.x * a.x + a.y * a.y) }
+@inline(always)
+fn Vec2.toward(a: Vec2, b: Vec2, t: f32) -> Vec2 { vec2((1.0 - t) * a.x + t * b.x, (1.0 - t) * a.y + t * b.y) }
+/// Makes its length 1, or nothing if it has next to none.
+@inline(always)
+fn Vec2.unit(a: Vec2) -> Vec2 {
+    let square = a.dot(a)
+    if square > TINY { a.times(1.0 / std.f32.sqrt(square)) } else { ZERO }
+}
+
+@inline(always)
+fn Turn.unit(q: Turn) -> Turn {
+    let length = std.f32.sqrt(q.s * q.s + q.c * q.c)
+    let by: f32 = if length > 0.0 { 1.0 / length } else { 0.0 }
+    Turn { c: q.c * by, s: q.s * by }
+}
+/// Turns on by a small angle.
+@inline(always)
+fn Turn.go(q: Turn, angle: f32) -> Turn { Turn { c: q.c - angle * q.s, s: q.s + angle * q.c }.unit() }
+@inline(always)
+fn Turn.toward(a: Turn, b: Turn, t: f32) -> Turn { Turn { c: (1.0 - t) * a.c + t * b.c, s: (1.0 - t) * a.s + t * b.s }.unit() }
+/// First `r`, then `q`.
+@inline(always)
+fn Turn.after(q: Turn, r: Turn) -> Turn { Turn { c: q.c * r.c - q.s * r.s, s: q.s * r.c + q.c * r.s } }
+/// `b` as seen from something that is turned by `a`.
+@inline(always)
+fn Turn.sees(a: Turn, b: Turn) -> Turn { Turn { c: a.c * b.c + a.s * b.s, s: a.c * b.s - a.s * b.c } }
+@inline(always)
+fn Turn.turn(q: Turn, v: Vec2) -> Vec2 { vec2(q.c * v.x - q.s * v.y, q.s * v.x + q.c * v.y) }
+@inline(always)
+fn Turn.turn_back(q: Turn, v: Vec2) -> Vec2 { vec2(q.c * v.x + q.s * v.y, -q.s * v.x + q.c * v.y) }
+
+/// Where a point of something at this place is.
+@inline(always)
+fn Place.at(t: Place, p: Vec2) -> Vec2 { vec2((t.q.c * p.x - t.q.s * p.y) + t.p.x, (t.q.s * p.x + t.q.c * p.y) + t.p.y) }
+/// `b` as seen from `a`.
+@inline(always)
+fn Place.sees(a: Place, b: Place) -> Place { Place { p: a.q.turn_back(b.p.minus(a.p)), q: a.q.sees(b.q) } }
+
+@inline(always)
+fn Bounds.around(a: Bounds, b: Bounds) -> Bounds {
+    Bounds { low: vec2(least(a.low.x, b.low.x), least(a.low.y, b.low.y)), high: vec2(most(a.high.x, b.high.x), most(a.high.y, b.high.y)) }
+}
+@inline(always)
+fn Bounds.meets(a: Bounds, b: Bounds) -> bool { a.low.x <= b.high.x && a.low.y <= b.high.y && a.high.x >= b.low.x && a.high.y >= b.low.y }
+@inline(always)
+fn Bounds.middle(a: Bounds) -> Vec2 { vec2(0.5 * (a.low.x + a.high.x), 0.5 * (a.low.y + a.high.y)) }
+/// Half the way around it.
+@inline(always)
+fn Bounds.edge(a: Bounds) -> f32 { let w = vec2(a.high.x - a.low.x, a.high.y - a.low.y); 2.0 * (w.x + w.y) }
+@inline(always)
+fn Bounds.grown(a: Bounds, by: f32) -> Bounds { Bounds { low: vec2(a.low.x - by, a.low.y - by), high: vec2(a.high.x + by, a.high.y + by) } }

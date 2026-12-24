@@ -1,0 +1,8 @@
+/// Getting from one value to the next.
+namespace systole
+
+/// How a value moves on to the next key: evenly, gently at both ends, or all at once when the next key is reached.
+@derive(Copy, Eq, std.Json, Part) @std.Json(rename_all: "snake_case") pub enum Ease { Linear, Smooth, Step }
+
+/// How far along the value is when `x` of the time has passed, both from 0 to 1.
+pub fn Ease.at(e: Ease, x: f64) -> f64 { match e { .Linear => x, .Smooth => x * x * (3.0 - 2.0 * x), .Step => if x >= 1.0 { 1.0 } else { 0.0 } } }

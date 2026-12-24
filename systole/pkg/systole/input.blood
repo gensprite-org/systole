@@ -1,0 +1,43 @@
+/// What the player is doing during one tick, and what a tick can ask for.
+namespace systole
+
+/// `typed` has the letters typed since the last tick, and `enter`, `backspace`, `tab`, `escape`, `left`, `right`, `up` and
+/// `down` for those keys. `acts` is what was done to controls of the interface. While the mouse is over the interface, `on_ui` is
+/// true and `pointer` reports no presses; while something is being typed in, `typed` is empty.
+pub struct Input { held: Vec<str>, pressed: Vec<str>, pointer: Pointer = Pointer {}, typed: Vec<str> = [], acts: Vec<Act> = [], on_ui: bool = false }
+
+/// Whether the action is down during this tick.
+pub fn Input.is_held(i: Input, action: str) -> bool { i.held.contains(action) }
+/// Whether the action went down in this very tick.
+pub fn Input.was_pressed(i: Input, action: str) -> bool { i.pressed.contains(action) }
+
+/// The value that a control was given during this tick, if anything was done to it. For buttons it is `null`.
+pub fn Input.act(i: Input, id: str) -> Option<std.json.Value> {
+    let found: Option<std.json.Value> = .None
+    for a in i.acts { if a.id == id { found = .Some(a.value.clone()) } }
+    found
+}
+/// Whether anything was done to a control during this tick, such as pressing a button.
+pub fn Input.did(i: Input, id: str) -> bool { i.act(id) is .Some(_) }
+
+/// A request made by a tick. All of them are carried out in order when the tick ends.
+pub enum Order {
+    Spawn { prefab: str, pos: Vec3 }
+    Delete { id: str }
+    LoadScene { path: str }
+    Log { text: str }
+    OpenFile { path: str }
+    SaveFile { path: str, text: str }
+}
+
+pub struct Commands { orders: Vec<Order> }
+
+/// Adds a copy of a prefab from the scene, at `pos`.
+pub fn Commands.spawn(mut c: Commands, prefab: str, pos: Vec3) { c.orders.push(.Spawn { prefab: prefab.clone(), pos }) }
+/// Removes an entity and its children. Asking twice is fine.
+pub fn Commands.delete(mut c: Commands, id: str) { c.orders.push(.Delete { id: id.clone() }) }
+/// Replaces the world with another scene of the project. Entities that are to `keep` stay, unless it has one with the
+/// same ID.
+pub fn Commands.load_scene(mut c: Commands, path: str) { c.orders.push(.LoadScene { path: path.clone() }) }
+/// Leaves a message that `systole log` shows.
+pub fn Commands.log(mut c: Commands, text: str) { c.orders.push(.Log { text: text.clone() }) }

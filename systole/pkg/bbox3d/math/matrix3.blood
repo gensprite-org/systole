@@ -1,0 +1,177 @@
+/// Matrices of three columns, and the inertia of simple solids.
+namespace bbox3d
+
+@derive(Copy, Eq)
+pub struct Matrix3 { pub cx: Vec3 = Vec3 {}, pub cy: Vec3 = Vec3 {}, pub cz: Vec3 = Vec3 {} }
+
+pub const Matrix3.ZERO: Matrix3 = Matrix3 { cx: Vec3.ZERO, cy: Vec3.ZERO, cz: Vec3.ZERO }
+pub const Matrix3.IDENTITY: Matrix3 = Matrix3 { cx: Vec3.AXIS_X, cy: Vec3.AXIS_Y, cz: Vec3.AXIS_Z }
+
+@inline
+pub fn Matrix3.diagonal(a: f32, b: f32, c: f32) -> Matrix3 {
+    Matrix3 { cx: Vec3.new(a, 0.0, 0.0), cy: Vec3.new(0.0, b, 0.0), cz: Vec3.new(0.0, 0.0, c) }
+}
+
+/// The matrix of a rotation. Worth it to rotate many vectors.
+@inline(always)
+pub fn Matrix3.from_quat(q: Quat) -> Matrix3 {
+    let xx = q.v.x * q.v.x
+    let yy = q.v.y * q.v.y
+    let zz = q.v.z * q.v.z
+    let xy = q.v.x * q.v.y
+    let xz = q.v.x * q.v.z
+    let xw = q.v.x * q.s
+    let yz = q.v.y * q.v.z
+    let yw = q.v.y * q.s
+    let zw = q.v.z * q.s
+    Matrix3 {
+        cx: Vec3.new(1.0 - 2.0 * (yy + zz), 2.0 * (xy + zw), 2.0 * (xz - yw))
+        cy: Vec3.new(2.0 * (xy - zw), 1.0 - 2.0 * (xx + zz), 2.0 * (yz + xw))
+        cz: Vec3.new(2.0 * (xz + yw), 2.0 * (yz - xw), 1.0 - 2.0 * (xx + yy))
+    }
+}
+
+@inline(always)
+pub fn Matrix3.det(m: Matrix3) -> f32 { m.cx.dot(m.cy.cross(m.cz)) }
+
+/// `m * a`
+@inline(always)
+pub fn Matrix3.mul_vec(m: Matrix3, a: Vec3) -> Vec3 {
+    Vec3 {
+        x: m.cx.x * a.x + m.cy.x * a.y + m.cz.x * a.z
+        y: m.cx.y * a.x + m.cy.y * a.y + m.cz.y * a.z
+        z: m.cx.z * a.x + m.cy.z * a.y + m.cz.z * a.z
+    }
+}
+
+@inline
+pub fn Matrix3.neg(a: Matrix3) -> Matrix3 { Matrix3 { cx: a.cx.neg(), cy: a.cy.neg(), cz: a.cz.neg() } }
+
+@inline
+pub fn Matrix3.add(a: Matrix3, b: Matrix3) -> Matrix3 {
+    Matrix3 { cx: a.cx.add(b.cx), cy: a.cy.add(b.cy), cz: a.cz.add(b.cz) }
+}
+
+@inline
+pub fn Matrix3.sub(a: Matrix3, b: Matrix3) -> Matrix3 {
+    Matrix3 { cx: a.cx.sub(b.cx), cy: a.cy.sub(b.cy), cz: a.cz.sub(b.cz) }
+}
+
+/// `s * a`
+@inline
+pub fn Matrix3.scale(a: Matrix3, s: f32) -> Matrix3 {
+    Matrix3 { cx: a.cx.scale(s), cy: a.cy.scale(s), cz: a.cz.scale(s) }
+}
+
+/// `a * b`
+@inline
+pub fn Matrix3.mul(a: Matrix3, b: Matrix3) -> Matrix3 {
+    Matrix3 { cx: a.mul_vec(b.cx), cy: a.mul_vec(b.cy), cz: a.mul_vec(b.cz) }
+}
+
+@inline
+pub fn Matrix3.transpose(m: Matrix3) -> Matrix3 {
+    Matrix3 {
+        cx: Vec3.new(m.cx.x, m.cy.x, m.cz.x)
+        cy: Vec3.new(m.cx.y, m.cy.y, m.cz.y)
+        cz: Vec3.new(m.cx.z, m.cy.z, m.cz.z)
+    }
+}
+
+/// The inverse, or zero when there is none.
+@inline
+pub fn Matrix3.invert(m: Matrix3) -> Matrix3 { m.invert_transposed().transpose() }
+
+/// The inverse of a symmetric matrix, or the transposed inverse of any. Zero when there is none.
+@inline
+pub fn Matrix3.invert_transposed(m: Matrix3) -> Matrix3 {
+    let det = m.det()
+    if abs_f32(det) > TINY {
+        let inv_det = 1.0 / det
+        return Matrix3 {
+            cx: m.cy.cross(m.cz).scale(inv_det)
+            cy: m.cz.cross(m.cx).scale(inv_det)
+            cz: m.cx.cross(m.cy).scale(inv_det)
+        }
+    }
+    Matrix3.ZERO
+}
+
+/// `inv(m) * a`, or zero when there is no inverse.
+@inline(always)
+pub fn Matrix3.solve(m: Matrix3, a: Vec3) -> Vec3 {
+    let det = m.det()
+    if abs_f32(det) > TINY {
+        let inv_det = 1.0 / det
+        return Vec3 {
+            x: inv_det * m.cy.cross(m.cz).dot(a)
+            y: inv_det * m.cz.cross(m.cx).dot(a)
+            z: inv_det * m.cx.cross(m.cy).dot(a)
+        }
+    }
+    Vec3.ZERO
+}
+
+/// The absolute value of each component.
+@inline
+pub fn Matrix3.abs(m: Matrix3) -> Matrix3 { Matrix3 { cx: m.cx.abs(), cy: m.cy.abs(), cz: m.cz.abs() } }
+
+/// A bound for the eigenvalues of an inertia: the greatest sum of a row's absolute values.
+@inline
+pub fn Matrix3.max_abs_row_sum(m: Matrix3) -> f32 {
+    let x = abs_f32(m.cx.x) + abs_f32(m.cy.x) + abs_f32(m.cz.x)
+    let y = abs_f32(m.cx.y) + abs_f32(m.cy.y) + abs_f32(m.cz.y)
+    let z = abs_f32(m.cx.z) + abs_f32(m.cy.z) + abs_f32(m.cz.z)
+    max_f32(x, max_f32(y, z))
+}
+
+/// No component is a NaN or an infinity.
+@inline
+pub fn Matrix3.is_valid(a: Matrix3) -> bool { a.cx.is_valid() && a.cy.is_valid() && a.cz.is_valid() }
+
+/// What the inertia of a mass gains when its center is at `origin`. The inertia about the center is the one about the
+/// origin less this.
+pub fn steiner(mass: f32, origin: Vec3) -> Matrix3 {
+    let ixx = mass * (origin.y * origin.y + origin.z * origin.z)
+    let iyy = mass * (origin.x * origin.x + origin.z * origin.z)
+    let izz = mass * (origin.x * origin.x + origin.y * origin.y)
+    let ixy = -mass * origin.x * origin.y
+    let ixz = -mass * origin.x * origin.z
+    let iyz = -mass * origin.y * origin.z
+    Matrix3 { cx: Vec3.new(ixx, ixy, ixz), cy: Vec3.new(ixy, iyy, iyz), cz: Vec3.new(ixz, iyz, izz) }
+}
+
+/// The inertia of a solid ball about its center.
+pub fn sphere_inertia(mass: f32, radius: f32) -> Matrix3 {
+    let i = 0.4 * mass * radius * radius
+    Matrix3.diagonal(i, i, i)
+}
+
+/// The inertia of a solid cylinder along y, about its center.
+pub fn cylinder_inertia(mass: f32, radius: f32, height: f32) -> Matrix3 {
+    let ixx = mass * (3.0 * radius * radius + height * height) / 12.0
+    let iyy = 0.5 * mass * radius * radius
+    Matrix3.diagonal(ixx, iyy, ixx)
+}
+
+/// The inertia of a solid box about its center.
+pub fn box_inertia(mass: f32, lower: Vec3, upper: Vec3) -> Matrix3 {
+    let delta = upper.sub(lower)
+    let ixx = mass * (delta.y * delta.y + delta.z * delta.z) / 12.0
+    let iyy = mass * (delta.x * delta.x + delta.z * delta.z) / 12.0
+    let izz = mass * (delta.x * delta.x + delta.y * delta.y) / 12.0
+    Matrix3.diagonal(ixx, iyy, izz)
+}
+
+/// An inertia about the center of mass, seen from a frame turned by `q`.
+@inline
+pub fn rotate_inertia(q: Quat, central_inertia: Matrix3) -> Matrix3 {
+    let r = Matrix3.from_quat(q)
+    r.mul(central_inertia.mul(r.transpose()))
+}
+
+/// An inertia about the center of mass, turned and then taken about the origin of `t`.
+@inline
+pub fn transform_inertia(t: Transform, central_inertia: Matrix3, mass: f32) -> Matrix3 {
+    rotate_inertia(t.q, central_inertia).add(steiner(mass, t.p))
+}

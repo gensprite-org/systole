@@ -1,0 +1,178 @@
+/// Quaternions as rotations.
+namespace bbox3d
+
+/// A vector part `v` and a scalar part `s`.
+@derive(Copy, Eq)
+pub struct Quat { pub v: Vec3 = Vec3 {}, pub s: f32 = 1.0 }
+
+pub const Quat.IDENTITY: Quat = Quat { v: Vec3 { x: 0.0, y: 0.0, z: 0.0 }, s: 1.0 }
+
+@inline(always)
+pub fn Quat.new(x: f32, y: f32, z: f32, s: f32) -> Quat { Quat { v: Vec3 { x: x, y: y, z: z }, s: s } }
+
+/// Unit length, within what rounding leaves.
+@inline
+pub fn Quat.is_normalized(q: Quat) -> bool {
+    let qq = q.dot(q)
+    1.0 - 20.0 * std.f32.EPSILON < qq && qq < 1.0 + 20.0 * std.f32.EPSILON
+}
+
+/// `v + 2 * cross(q.v, cross(q.v, v) + q.s * v)`
+@inline(always)
+pub fn Quat.rotate(q: Quat, v: Vec3) -> Vec3 {
+    let t1 = q.v.cross(v)
+    let t2 = t1.mul_add(q.s, v)
+    let t3 = q.v.cross(t2)
+    v.mul_add(2.0, t3)
+}
+
+/// Rotates by the inverse of `q`.
+@inline(always)
+pub fn Quat.inv_rotate(q: Quat, v: Vec3) -> Vec3 {
+    let t1 = q.v.cross(v)
+    let t2 = t1.mul_sub(q.s, v)
+    let t3 = q.v.cross(t2)
+    v.mul_add(2.0, t3)
+}
+
+/// Below zero when the two are on opposite sides of the sphere.
+@inline(always)
+pub fn Quat.dot(a: Quat, b: Quat) -> f32 { a.v.x * b.v.x + a.v.y * b.v.y + a.v.z * b.v.z + a.s * b.s }
+
+/// `a * b`: rotates by `b`, then by `a`.
+@inline(always)
+pub fn Quat.mul(a: Quat, b: Quat) -> Quat {
+    let t1 = a.v.cross(b.v)
+    let t2 = t1.mul_add(a.s, b.v)
+    let t3 = t2.mul_add(b.s, a.v)
+    Quat { v: t3, s: a.s * b.s - a.v.dot(b.v) }
+}
+
+/// `inv(a) * b`: the rotation from `a` to `b`.
+@inline(always)
+pub fn Quat.inv_mul(a: Quat, b: Quat) -> Quat {
+    let t1 = b.v.cross(a.v)
+    let t2 = t1.mul_add(a.s, b.v)
+    let t3 = t2.mul_sub(b.s, a.v)
+    Quat { v: t3, s: a.s * b.s + a.v.dot(b.v) }
+}
+
+/// The inverse of a rotation.
+@inline(always)
+pub fn Quat.conjugate(q: Quat) -> Quat { Quat { v: q.v.neg(), s: q.s } }
+
+/// The same rotation from the other side of the sphere.
+@inline(always)
+pub fn Quat.neg(q: Quat) -> Quat { Quat { v: q.v.neg(), s: -q.s } }
+
+/// Unit length, or the identity if there is almost no length.
+@inline
+pub fn Quat.normalize(q: Quat) -> Quat {
+    let length_sq = q.dot(q)
+    if length_sq > TINY {
+        let s = 1.0 / length_sq.sqrt()
+        Quat { v: q.v.scale(s), s: s * q.s }
+    } else { Quat.IDENTITY }
+}
+
+/// The turn by an angle around a unit axis.
+@inline
+pub fn Quat.from_axis_angle(axis: Vec3, radians: f32) -> Quat {
+    let cs = cos_sin(0.5 * radians)
+    Quat { v: axis.scale(cs.sine), s: cs.cosine }
+}
+
+/// The axis and the angle in radians. The axis is zero for no rotation.
+@inline
+pub fn Quat.axis_angle(q: Quat) -> (Vec3, f32) {
+    let length = q.v.length_squared().sqrt()
+    let radians = 2.0 * atan2(length, q.s)
+    if length > 0.0 { (q.v.scale(1.0 / length), radians) } else { (Vec3.ZERO, radians) }
+}
+
+/// The angle of the rotation in radians.
+@inline
+pub fn Quat.angle(q: Quat) -> f32 { 2.0 * atan2(q.v.length_squared().sqrt(), q.s) }
+
+/// The rotation of a matrix whose columns are unit vectors at right angles.
+pub fn Quat.from_matrix(m: Matrix3) -> Quat {
+    let c1 = m.cx
+    let c2 = m.cy
+    let c3 = m.cz
+    let trace = c1.x + c2.y + c3.z
+    let q = if trace >= 0.0 {
+        Quat.new(c2.z - c3.y, c3.x - c1.z, c1.y - c2.x, trace + 1.0)
+    } else if c1.x > c2.y && c1.x > c3.z {
+        Quat.new(c1.x - c2.y - c3.z + 1.0, c2.x + c1.y, c3.x + c1.z, c2.z - c3.y)
+    } else if c2.y > c3.z {
+        Quat.new(c1.y + c2.x, c2.y - c3.z - c1.x + 1.0, c3.y + c2.z, c3.x - c1.z)
+    } else {
+        Quat.new(c1.z + c3.x, c2.z + c3.y, c3.z - c1.x - c2.y + 1.0, c1.y - c2.x)
+    }
+    q.normalize()
+}
+
+/// The shortest rotation from one unit vector to another.
+pub fn Quat.between_unit_vectors(v1: Vec3, v2: Vec3) -> Quat {
+    let m = v1.lerp(v2, 0.5)
+    let tolerance: f32 = 100.0 * std.f32.EPSILON
+    let q = if m.length_squared() > tolerance * tolerance {
+        Quat { v: v1.cross(m), s: v1.dot(m) }
+    } else if abs_f32(v1.x) > 0.5 {
+        // Opposite vectors: any half turn around an axis at a right angle.
+        Quat.new(v1.y, -v1.x, 0.0, 0.0)
+    } else {
+        Quat.new(0.0, v1.z, -v1.y, 0.0)
+    }
+    q.normalize()
+}
+
+/// The turn around the z axis, for limits of twist and of revolute joints.
+@inline
+pub fn Quat.twist_angle(q: Quat) -> f32 {
+    let twist = if q.s < 0.0 { atan2(-q.v.z, -q.s) } else { atan2(q.v.z, q.s) }
+    twist * 2.0
+}
+
+/// The lean of the z axis, for limits of cones.
+@inline
+pub fn Quat.swing_angle(q: Quat) -> f32 {
+    let x = (q.v.z * q.v.z + q.s * q.s).sqrt()
+    let y = (q.v.x * q.v.x + q.v.y * q.v.y).sqrt()
+    2.0 * atan2(y, x)
+}
+
+/// Between two rotations, the short way, made of unit length. `alpha` is in [0, 1].
+@inline
+pub fn Quat.nlerp(a: Quat, b: Quat, alpha: f32) -> Quat {
+    let from = if a.dot(b) < 0.0 { a.neg() } else { a }
+    Quat { v: from.v.lerp(b.v, alpha), s: (1.0 - alpha) * from.s + alpha * b.s }.normalize()
+}
+
+/// The rotation by an angle and an axis given as one vector.
+pub fn Quat.from_rotation_vector(v: Vec3) -> Quat {
+    let angle = v.length()
+    if angle < 0.018581361 {
+        return Quat { v: v.scale(0.5 + angle * angle / 48.0), s: cos(0.5 * angle) }
+    }
+    Quat.from_axis_angle(v.scale(1.0 / angle), angle)
+}
+
+/// The rotation after turning by `delta_rotation`, an angular velocity times a time step.
+@inline
+pub fn Quat.integrate(q1: Quat, delta_rotation: Vec3) -> Quat {
+    let qd = Quat { v: delta_rotation.scale(0.5), s: 0.0 }.mul(q1)
+    Quat { v: q1.v.add(qd.v), s: qd.s + q1.s }.normalize()
+}
+
+/// The angular displacement that takes `q` to `target`, for small ones.
+@inline
+pub fn Quat.delta_rotation(q: Quat, target: Quat) -> Vec3 {
+    let s = if q.dot(target) < 0.0 { q.neg() } else { q }
+    let diff = Quat { v: target.v.sub(s.v), s: target.s - s.s }
+    diff.mul(s.conjugate()).v.scale(2.0)
+}
+
+/// Unit length, with no NaN and no infinity.
+@inline
+pub fn Quat.is_valid(q: Quat) -> bool { q.v.is_valid() && q.s.is_finite() && q.is_normalized() }

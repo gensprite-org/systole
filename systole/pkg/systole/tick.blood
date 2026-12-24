@@ -1,0 +1,251 @@
+/// Moving the world on by one tick, and the changes that ticks and commands can both make.
+namespace systole
+
+/// What ticks need from the `systole` program.
+pub service Outside {
+    /// Tells it that a tick is about to run, so that it knows which one a crash was in.
+    fn reached(tick: u64);
+    /// Reads one of the project's scene files.
+    fn read(path: str) -> str fails { Refusal };
+    /// Reads a data file of the game that is being edited, which is this game unless it was started with --edit.
+    fn open(path: str) -> str fails { Refusal };
+    /// Checks a data file of that game and saves it.
+    fn save(path: str, text: str) fails { Refusal };
+}
+
+pub struct LogLine { tick: u64, text: str }
+
+/// Runs one tick: what was done to the interface, your function, then what it asked for, then the clock.
+pub fn advance<G: std.Json + Part + std.Clone + std.Storable>(mut w: World<G>, mut log: Vec<LogLine>, width: u64, height: u64, tick: (mut World<G>, Input, mut Commands) -> ()) needs { Outside } fails { Refusal } {
+    let used = w.use_interface(width.to_f64(), height.to_f64())
+    let pointer = w.pointer ?? Pointer {}
+    if used.on_ui { pointer.pressed = false; pointer.scroll = 0.0 }
+    let input = Input {
+        held: [h.action.clone() for h in w.held]
+        pressed: [h.action.clone() for h in w.held if h.fresh]
+        pointer
+        typed: if used.typing { [] } else { w.typed.clone() }
+        acts: used.acts.clone()
+        on_ui: used.on_ui
+    }
+    let cmd = Commands { orders: [] }
+    Outside.reached(w.tick)
+    tick(mut w, input, mut cmd)
+
+    let still: Vec<Hold> = []
+    for h in w.held { if h.ticks > 1 { still.push(Hold { action: h.action.clone(), ticks: h.ticks - 1, fresh: false }) } }
+    w.held = still
+    w.typed = []
+    if w.pointer is .Some(p) { w.pointer = .Some(Pointer { x: p.x, y: p.y, down: p.down, right: p.right }) }
+
+    for order in cmd.orders {
+        if (try carry_out(mut w, mut log, order)) is .Err(why) {
+            let told = why.clone()
+            told.message = "the game asked for something at tick ${w.tick} that failed: ${why.message}"
+            fail told
+        }
+    }
+    w.tick += 1
+    w.settle()
+    check_places(w)?
+}
+
+fn carry_out<G: std.Json + Part + std.Clone>(mut w: World<G>, mut log: Vec<LogLine>, order: Order) needs { Outside } fails { Refusal } {
+    match order {
+        .Spawn { prefab, pos } => { let _id = w.spawn(prefab, .Some(pos))? }
+        .Delete { id } => { let _gone = w.delete(id) }
+        .Log { text } => log.push(LogLine { tick: w.tick, text: text.clone() })
+        .OpenFile { path } => w.tell_file(path, "opened", try Outside.open(path))
+        .SaveFile { path, text } => {
+            let result: Result<str, Refusal> = match try Outside.save(path, text) { .Ok(_) => .Ok(""), .Err(why) => .Err(why) }
+            w.tell_file(path, "saved", result)
+        }
+        .LoadScene { path } => {
+            let e = expand<G>(Outside.read(path)?)
+            let next = build<G>(e)?
+            w.keep_in(mut next)?
+            next.held = w.held.clone()
+            next.pointer = w.pointer
+            next.ui = w.ui.clone()
+            next.tick = w.tick
+            w = next
+        }
+    }
+}
+
+/// Takes what is to `keep` along into another scene, in front of what that has. If the scene has the same ID, its own wins.
+fn World.keep_in<G: std.Clone>(w: World<G>, mut next: World<G>) fails { Refusal } {
+    let kept: Vec<Entity<G>> = []
+    for e in w.entities { if e.keep && next.index_of(e.id) is .None { kept.push(e.clone()) } }
+    let new = next.entities.len()
+    let ids = [e.id.clone() for e in kept]
+    for e in next.entities { kept.push(e.clone()) }
+    next.entities = kept
+    // The numbers of what was spawned before aren't given out again.
+    next.next_id = std.num.max(next.next_id, w.next_id)
+    for i in 0..next.entities.len() - new {
+        let e = next.entities[i].clone()
+        if e.parent != "" && next.index_of(e.parent) is .None { fail Refusal { code: "unknown_entity", at: "${e.id}.parent", message: "`${e.id}` is to be kept, but its parent `${e.parent}` isn't in the new scene", hint: "keep `${e.parent}` too, or take the parent away before loading the scene" } }
+        check_entity_links(next, e)?
+    }
+}
+
+/// Has the next tick hear what became of a file.
+fn World.tell_file<G>(mut w: World<G>, path: str, done: str, result: Result<str, Refusal>) {
+    let v = with_field(empty_object(), "path", text_value(path))
+    let id = done.clone()
+    match result {
+        .Ok(text) => { if done == "opened" { v = with_field(v, "value", std.json.decode<std.json.Value>(text) ?? .Null) } }
+        .Err(why) => {
+            id = "refused"
+            let list = why.message.clone()
+            for p in why.problems { list = "$list\n${p.at}: ${p.message}" }
+            v = with_field(with_field(v, "message", text_value(if why.at == "" || why.problems.len() > 0 { list } else { "${why.at}: $list" })), "hint", text_value(why.hint))
+        }
+    }
+    let u = w.ui.clone() ?? UiState {}
+    u.acts.push(Act { id, value: v })
+    w.ui = .Some(u)
+}
+
+/// Refuses a world where a position has become infinite or not a number, or where something is both in 2D and in 3D,
+/// naming the entity while it is still easy to see why.
+fn check_places<G>(w: World<G>) fails { Refusal } {
+    for e in w.entities {
+        let bad = ""
+        if e.transform is .Some(_) && e.transform_2d is .Some(_) {
+            let p = both_places(e.id)
+            fail Refusal { code: p.code, at: p.at, message: "the game gave `${e.id}` both a `transform` and a `transform_2d`, at tick ${w.tick}", hint: "take one away: `transform = .None`" }
+        }
+        let kind = if e.is_flat() { "transform_2d" } else { "transform" }
+        if !e.pos().is_finite() { bad = "$kind.pos" }
+        if !e.rot().is_finite() { bad = "$kind.rot" }
+        if !e.scale().is_finite() { bad = "$kind.scale" }
+        if e.body is .Some(b) { if !b.vel.is_finite() { bad = "body.vel" } else if !b.spin.is_finite() { bad = "body.spin" } }
+        if bad != "" {
+            fail Refusal { code: "broken_number", at: "${e.id}.$bad", message: "the game set `${e.id}.$bad` to something that isn't a normal number, at tick ${w.tick}", hint: "look for a division by zero in `tick`" }
+        }
+    }
+}
+
+/// Adds a copy of a prefab and answers its new ID. Without `pos` it goes where the prefab says. In a flat
+/// game only x and y count, and the layer is the prefab's.
+pub fn World.spawn<G: std.Json + Part>(mut w: World<G>, prefab: str, pos: Option<Vec3>) -> str fails { Refusal } {
+    let .Some(template) = field(w.prefabs, prefab) else {
+        fail Refusal { code: "unknown_prefab", at: prefab.clone(), message: "there is no prefab `$prefab`", hint: hint_for(prefab, field_names(w.prefabs)) }
+    }
+    let id = "$prefab-${w.next_id}"
+    while w.index_of(id) is .Some(_) {
+        w.next_id += 1
+        id = "$prefab-${w.next_id}"
+    }
+    let whole = with_field(merge(empty_object(), template), "id", text_value(id))
+    if pos is .Some(p) { whole = placed_at(whole, if is_flat_value(whole) { to_value(Vec2 { x: p.x, y: p.y }) } else { to_value(p) }) }
+    let e = entity_from<G>(whole, id)?
+    check_entity_links(w, e)?
+    w.entities.push(e)
+    w.next_id += 1
+    id
+}
+
+/// Removes an entity and everything that has it as a parent, however deep. Answers what was removed.
+pub fn World.delete<G>(mut w: World<G>, id: str) -> Vec<str> {
+    let gone: Vec<str> = []
+    if w.index_of(id) is .Some(_) { gone.push(id.clone()) } else { return gone }
+    let next: u64 = 0
+    while next < gone.len() {
+        for e in w.entities { if e.parent == gone[next] && !gone.contains(e.id) { gone.push(e.id.clone()) } }
+        next += 1
+    }
+    w.entities.retain { e => !gone.contains(e.id) }
+    gone
+}
+
+/// An entity from its JSON, after the same checks that a scene gets.
+pub fn entity_from<G: std.Json + Part>(own: std.json.Value, at: str) -> Entity<G> fails { Refusal } {
+    let problems: Vec<Problem> = []
+    let shape: Outline = entity_outline<G>()
+    let whole = settled(without_moved(shape, merge(empty_object(), own), at, mut problems), at, mut problems)
+    check_fields(shape, whole, at, false, mut problems)
+    check_missing(shape, whole, at, mut problems)
+    check_colors(whole, at, mut problems)
+    if problems.len() > 0 { fail Refusal.of_all("bad_entity", "`$at`", problems) }
+    match try entity_of<G>(whole) {
+        .Ok(e) => e
+        .Err(b) => fail Refusal { code: "wrong_value", at: "$at.${b.path() ?? ""}", message: "a value doesn't fit its field: expected ${b.expected}", hint: "check that numbers are in range" }
+    }
+}
+
+/// Checks that an entity's `parent` and `look_at` exist, and that its parents don't lead back to it.
+pub fn check_entity_links<G>(w: World<G>, e: Entity<G>) fails { Refusal } {
+    let ids = [o.id.clone() for o in w.entities]
+    if e.parent != "" {
+        if !ids.contains(e.parent) && e.parent != e.id { fail Refusal { code: "unknown_entity", at: "${e.id}.parent", message: "there is no entity `${e.parent}`", hint: hint_for(e.parent, ids) } }
+        if e.body is .Some(_) { fail Refusal { code: "conflict", at: e.id.clone(), message: "an entity with a `body` can't have a `parent`", hint: "remove one of them" } }
+        let up = e.parent.clone()
+        for step in 0..ids.len() + 1 {
+            if up == e.id { fail Refusal { code: "parent_loop", at: "${e.id}.parent", message: "`${e.id}` would end up being its own parent" } }
+            let .Some(i) = w.index_of(up) else { break }
+            up = w.entities[i].parent.clone()
+        }
+    }
+    if e.camera is .Some(c) {
+        if c.look_at != "" && c.look_at != e.id && !ids.contains(c.look_at) {
+            fail Refusal { code: "unknown_entity", at: "${e.id}.camera.look_at", message: "there is no entity `${c.look_at}`", hint: hint_for(c.look_at, ids) }
+        }
+    }
+}
+
+/// Holds an action down for the next `ticks` ticks. Each call is a new press, and 0 ticks lets go.
+pub fn World.hold<G>(mut w: World<G>, action: str, ticks: u64) {
+    w.held.retain { h => h.action != action }
+    if ticks > 0 { w.held.push(Hold { action: action.clone(), ticks, fresh: true }) }
+}
+
+/// Moves the mouse, and presses or lets go of its button. A press and a release before the same tick are a click.
+pub fn World.point<G>(mut w: World<G>, x: f64, y: f64, press: bool, release: bool, right: bool, scroll: f64) {
+    let p = w.pointer ?? Pointer {}
+    p.x = x
+    p.y = y
+    if press && !p.down { p.pressed = true; p.down = true }
+    if release && p.down { p.released = true; p.down = false }
+    p.right = right
+    p.scroll += scroll
+    w.pointer = .Some(p)
+}
+
+/// The world as text. Refused if the game put something in it that can't be written down.
+pub fn save<G: std.Json + Part>(w: World<G>) -> str fails { Refusal } {
+    let text = w.text_of()
+    let problems: Vec<Problem> = []
+    check_whole<G>(std.json.decode<std.json.Value>(text) ?? .Null, mut problems)
+    if problems.len() > 0 { fail Refusal { code: "cannot_save", at: problems[0].at.clone(), message: problems[0].message.clone(), hint: "the game has put a value here that isn't a normal number, for example by dividing by zero" } }
+    let e = expand<G>(text)
+    if e.problems.len() > 0 {
+        let r = Refusal.of_all("cannot_save", "the world", e.problems.clone())
+        r.code = "cannot_save"
+        r.hint = "the game has changed the world into something a scene can't hold, such as a `parent` that is gone"
+        fail r
+    }
+    text
+}
+
+/// Finds `null` where a value has to be, which is how a number that isn't a normal number gets written.
+fn check_whole<G: Part>(world: std.json.Value, mut problems: Vec<Problem>) {
+    let shape: Outline = entity_outline<G>()
+    if field(world, "entities") is .Some(.List { items }) {
+        for i in 0..items.len() { check_fields(shape, items[i], text_field(items[i], "id"), false, mut problems) }
+    }
+}
+
+/// A short fingerprint: two worlds that differ in anything have different ones.
+pub fn fingerprint<G: std.Json>(w: World<G>) -> str {
+    fingerprint_of(w.text_of())
+}
+
+fn fingerprint_of(text: str) -> str {
+    let h = std.hash.Blake3.new()
+    h.update(std.bytes.of_str(text))
+    let all = h.finish()
+    std.enc.hex_str(all[0..8])
+}

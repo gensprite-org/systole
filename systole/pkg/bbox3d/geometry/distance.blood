@@ -1,0 +1,245 @@
+/// The nearest points of two convex shapes (GJK), and casts of one against the other.
+namespace bbox3d
+
+/// The nearest points of two shapes, in the frame of A.
+@derive(Copy, Eq)
+pub struct DistanceOutput {
+    pub point_a: Vec3 = Vec3 {}
+    pub point_b: Vec3 = Vec3 {}
+    /// From A to B. Zero when they overlap.
+    pub normal: Vec3 = Vec3 {}
+    /// Zero when they overlap.
+    pub distance: f32 = 0.0
+    pub iterations: u32 = 0
+    /// How many simplexes were kept for looking at them.
+    pub simplex_count: u32 = 0
+}
+
+/// The point farthest along `axis`. The first one wins.
+@inline
+pub fn point_support(points: [Vec3], axis: Vec3) -> u64 {
+    // From the first point, so that far from the origin there is precision left.
+    let origin = points[0]
+    let best: u64 = 0
+    let most: f32 = 0.0
+    for i in 1..points.len() {
+        let projection = axis.dot(points[i].sub(origin))
+        if projection > most {
+            best = i
+            most = projection
+        }
+    }
+    best
+}
+
+priv const MAX_GJK_ITERATIONS: u32 = 32
+
+/// The nearest points of two shapes. `transform` takes points of B to the frame of A. With `use_radii` the distance is
+/// between the surfaces, and otherwise between the clouds of points.
+pub fn shape_distance(a: ShapeProxy, b: ShapeProxy, transform: Transform, use_radii: bool, mut cache: SimplexCache) -> DistanceOutput {
+    let none: Vec<Simplex> = []
+    search_distance(mut cache, mut none, 0, a, b, transform, use_radii)
+}
+
+/// The same, keeping up to `capacity` of the simplexes it goes through, to look at how it works.
+pub fn shape_distance_traced(
+    a: ShapeProxy, b: ShapeProxy, transform: Transform, use_radii: bool, mut cache: SimplexCache, mut trace: Vec<Simplex>,
+    capacity: u64,
+) -> DistanceOutput {
+    trace.clear()
+    search_distance(mut cache, mut trace, capacity, a, b, transform, use_radii)
+}
+
+priv fn search_distance(
+    mut cache: SimplexCache, mut trace: Vec<Simplex>, capacity: u64, a: ShapeProxy, b: ShapeProxy, transform: Transform,
+    use_radii: bool,
+) -> DistanceOutput {
+    let points_a = a.points[..]
+    let points_b = b.points[..]
+    let m = Matrix3.from_quat(transform.q)
+    let mt = m.transpose()
+
+    // Start where the last search ended, if the simplex has not changed much.
+    let s = Simplex { count: cache.count }
+    for i in 0..std.num.min(cache.count, 4).to_u64() {
+        s.vertices[i] = make_vertex(points_a, points_b, m, transform.p, cache.index_a[i].to_u64(), cache.index_b[i].to_u64())
+    }
+    if s.count > 0 {
+        let metric1 = cache.metric
+        let metric2 = simplex_metric(s)
+        if 2.0 * metric1 < metric2 || metric2 < 0.5 * metric1 || metric2 < std.f32.EPSILON { s.count = 0 }
+    }
+    if s.count == 0 {
+        s.count = 1
+        s.vertices[0] = make_vertex(points_a, points_b, m, transform.p, 0, 0)
+    }
+
+    let backup = Simplex {}
+    if trace.len() < capacity { trace.push(s) }
+    let output = DistanceOutput {}
+    let distance_sq = std.f32.MAX
+    let normal = Vec3.ZERO
+    let iteration: u32 = 0
+    while iteration < MAX_GJK_ITERATIONS {
+        let solved = match s.count {
+            1 => {
+                s.vertices[0].a = 1.0
+                true
+            }
+            2 => solve2(mut s)
+            3 => solve3(mut s)
+            4 => solve4(mut s)
+            _ => false
+        }
+        if !solved {
+            s = backup
+            break
+        }
+        if trace.len() < capacity { trace.push(s) }
+        if s.count == 4 { return overlapped(s, iteration, trace.len()) }
+
+        // It must come nearer each time, or it is as near as it gets.
+        let old_distance_sq = distance_sq
+        let v0 = s.vertices[0]
+        let v1 = s.vertices[1]
+        let v2 = s.vertices[2]
+        let closest = match s.count {
+            1 => v0.w
+            2 => blend2(v0.a, v0.w, v1.a, v1.w)
+            _ => blend3(v0.a, v0.w, v1.a, v1.w, v2.a, v2.w)
+        }
+        distance_sq = closest.dot(closest)
+        if distance_sq >= old_distance_sq {
+            s = backup
+            break
+        }
+
+        // From the simplex to the origin.
+        let direction = match s.count {
+            1 => v0.w.neg()
+            2 => {
+                let ab = v1.w.sub(v0.w)
+                ab.cross(v0.w.neg()).cross(ab)
+            }
+            _ => {
+                let n = v1.w.sub(v0.w).cross(v2.w.sub(v0.w))
+                if n.dot(v0.w) < 0.0 { n } else { n.neg() }
+            }
+        }
+        if direction.length_squared() < TINY { return overlapped(s, iteration, trace.len()) }
+        normal = direction.neg()
+
+        let index_a = point_support(points_a, direction.neg())
+        let index_b = point_support(points_b, mt.mul_vec(direction))
+        backup = s
+        // A vertex that is there already means that there is no way on.
+        let duplicate = for i in 0..s.count.to_u64() {
+            if s.vertices[i].index_a.to_u64() == index_a && s.vertices[i].index_b.to_u64() == index_b { break true }
+        } else { false }
+        if duplicate { break }
+        let at = s.count.to_u64()
+        let weight = s.vertices[at].a
+        s.vertices[at] = make_vertex(points_a, points_b, m, transform.p, index_a, index_b)
+        s.vertices[at].a = weight
+        s.count = s.count + 1
+        iteration = iteration + 1
+    }
+
+    let (point_a, point_b) = witness_points(s)
+    output.point_a = point_a
+    output.point_b = point_b
+    output.iterations = iteration
+    output.simplex_count = trace.len().to_u32()
+    normal = normal.normalize()
+    if !normal.is_normalized() { return output }
+    output.distance = point_a.distance(point_b)
+    output.normal = normal
+    if use_radii {
+        output.distance = max_f32(0.0, output.distance - a.radius - b.radius)
+        output.point_a = output.point_a.add(normal.scale(a.radius))
+        output.point_b = output.point_b.sub(normal.scale(b.radius))
+    }
+    write_cache(mut cache, s)
+    output
+}
+
+@inline(always)
+priv fn make_vertex(points_a: [Vec3], points_b: [Vec3], m: Matrix3, p: Vec3, index_a: u64, index_b: u64) -> SimplexVertex {
+    let w_a = points_a[index_a]
+    let w_b = m.mul_vec(points_b[index_b]).add(p)
+    SimplexVertex { w_a: w_a, w_b: w_b, w: w_b.sub(w_a), a: 0.0, index_a: index_a.to_u32(), index_b: index_b.to_u32() }
+}
+
+priv fn overlapped(s: Simplex, iteration: u32, traced: u64) -> DistanceOutput {
+    let (point_a, point_b) = witness_points(s)
+    DistanceOutput { point_a: point_a, point_b: point_b, iterations: iteration, simplex_count: traced.to_u32() }
+}
+
+/// Two shapes, of which B moves without turning.
+@derive(Copy)
+pub struct ShapeCastPairInput {
+    pub proxy_a: ShapeProxy
+    pub proxy_b: ShapeProxy
+    /// Takes points of B, where it starts, to the frame of A.
+    pub transform: Transform = Transform {}
+    /// The way of B, in the frame of A.
+    pub translation_b: Vec3 = Vec3 {}
+    pub max_fraction: f32 = 1.0
+    /// Lets shapes with a radius that touch from the start come a little nearer.
+    pub can_encroach: bool = false
+}
+
+/// Moves B until it touches A, by steps that cannot go too far.
+pub fn shape_cast(input: ShapeCastPairInput) -> CastOutput {
+    let slop = LINEAR_SLOP
+    let a = input.proxy_a
+    let b = input.proxy_b
+    let target = max_f32(slop, a.radius + b.radius - slop)
+    let tolerance: f32 = 0.25 * slop
+    let cache = SimplexCache {}
+    let transform = input.transform
+    let delta = input.translation_b
+    let output = CastOutput { triangle_index: -1 }
+    let alpha: f32 = 0.0
+    for iteration in 0u32..20 {
+        output.iterations = output.iterations + 1
+        let d = shape_distance(a, b, transform, false, mut cache)
+        if d.distance < target + tolerance {
+            if iteration > 0 {
+                if d.distance > 0.0 && !d.normal.is_normalized() { return output }
+                output.fraction = alpha
+                output.point = d.point_a.mul_add(a.radius, d.normal)
+                output.normal = d.normal
+                output.hit = true
+                return output
+            }
+            if input.can_encroach && d.distance > 2.0 * slop {
+                target = d.distance - slop
+            } else if input.can_encroach && d.distance > 0.0 {
+                // Too near for steps: go straight to where half a slop is left.
+                let needed = d.distance - 0.5 * slop
+                let approach = -delta.dot(d.normal)
+                if approach <= max_f32(needed, 0.0) { return output }
+                let fraction: f32 = if needed > 0.0 { needed / approach } else { 0.0 }
+                if fraction >= input.max_fraction { return output }
+                output.fraction = fraction
+                output.point = d.point_a.mul_add(a.radius, d.normal)
+                output.normal = d.normal
+                output.hit = true
+                return output
+            } else {
+                output.hit = true
+                let c1 = d.point_a.mul_add(a.radius, d.normal)
+                let c2 = d.point_b.mul_add(-b.radius, d.normal)
+                output.point = c1.lerp(c2, 0.5)
+                return output
+            }
+        }
+        let denominator = delta.dot(d.normal)
+        if denominator >= 0.0 { return output }
+        alpha = alpha + (target - d.distance) / denominator
+        if alpha >= input.max_fraction { return output }
+        transform.p = input.transform.p.mul_add(alpha, delta)
+    }
+    output
+}

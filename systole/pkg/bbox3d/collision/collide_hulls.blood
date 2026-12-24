@@ -1,0 +1,340 @@
+/// Contact points of two hulls: the axis of the last step if it still serves, or else the best one, and a face clipped by another
+/// or two edges that cross.
+namespace bbox3d
+
+/// The most a contact may come nearer, or go away, with the feature of the last step still the right one.
+priv const CACHE_SLOP: f32 = LINEAR_SLOP
+
+/// The corners of a face of B in the frame of A.
+priv fn build_polygon(mut out: [ClipVertex; 264], xf: Transform, hull: Hull, face: u64, ref_plane: Plane) -> u64 {
+    let m = Matrix3.from_quat(xf.q)
+    let first = hull.face_edges[face]
+    let at = first
+    let n: u64 = 0
+    loop {
+        let next = hull.edges[at.to_u64()].next
+        let position = m.mul_vec(hull.points[hull.edges[next.to_u64()].origin.to_u64()]).add(xf.p)
+        out[n] = ClipVertex {
+            position: position
+            separation: ref_plane.separation(position)
+            pair: FeaturePair { owner1: 1, index1: at, owner2: 1, index2: next }
+        }
+        n = n + 1
+        at = next
+        if at == first || n == MAX_CLIP_POINTS { return n }
+    }
+}
+
+/// Takes the point at `i` out of a list, and puts the last one there.
+@inline
+priv fn take_point(mut points: [LocalManifoldPoint; 64], mut count: u64, i: u64) -> LocalManifoldPoint {
+    let p = points[i]
+    count = count - 1
+    points[i] = points[count]
+    p
+}
+
+/// Chooses the four points, or fewer, that hold the shape best: one that is deep and far to a side, the one farthest from it, the
+/// one that makes the largest triangle with both, and the one that adds the most area to that. A point must be clearly better than those
+/// before it, so that the choice does not flicker.
+priv fn reduce_points(mut m: LocalManifold, mut points: [LocalManifoldPoint; 64], total: u64) {
+    let count = total
+    if count <= 4 {
+        for i in 0..count { m.points[i] = points[i] }
+        m.point_count = count.to_i32()
+        return
+    }
+    let normal = m.normal
+    let tol_sqr: f32 = SPECULATIVE_DISTANCE * SPECULATIVE_DISTANCE
+    let bias: f32 = 0.95
+    let none = count
+    m.point_count = 0
+
+    let best = none
+    let best_score = -std.f32.MAX
+    let direction = normal.arbitrary_perp()
+    for i in 0..count {
+        if points[i].separation > SPECULATIVE_DISTANCE { continue }
+        let score = -points[i].separation + direction.dot(points[i].point)
+        if bias * score > best_score {
+            best = i
+            best_score = score
+        }
+    }
+    if best == none { return }
+    m.points[0] = take_point(mut points, mut count, best)
+    m.point_count = 1
+    let a = m.points[0].point
+
+    best = none
+    best_score = 0.0
+    for i in 0..count {
+        let d = points[i].point.sub(a)
+        let v = d.mul_sub(d.dot(normal), normal)
+        let depth = max_f32(0.0, -points[i].separation)
+        let score = v.length_squared() + 4.0 * depth * depth
+        if bias * score > best_score {
+            best = i
+            best_score = score
+        }
+    }
+    if best_score < tol_sqr || best == none { return }
+    m.points[1] = take_point(mut points, mut count, best)
+    m.point_count = 2
+    let b = m.points[1].point
+
+    best = none
+    best_score = tol_sqr
+    let best_area: f32 = 0.0
+    let ba = b.sub(a)
+    for i in 0..count {
+        let area = normal.dot(ba.cross(points[i].point.sub(a)))
+        let score = abs_f32(area)
+        if bias * score >= best_score {
+            best = i
+            best_score = score
+            best_area = area
+        }
+    }
+    if best == none { return }
+    m.points[2] = take_point(mut points, mut count, best)
+    m.point_count = 3
+    let c = m.points[2].point
+
+    best = none
+    best_score = tol_sqr
+    let sign: f32 = if best_area < 0.0 { -1.0 } else { 1.0 }
+    for i in 0..count {
+        let p = points[i].point
+        let u1 = sign * normal.dot(p.sub(a).cross(ba))
+        let u2 = sign * normal.dot(p.sub(b).cross(c.sub(b)))
+        let u3 = sign * normal.dot(p.sub(c).cross(a.sub(c)))
+        let score = max_f32(u1, max_f32(u2, u3))
+        if bias * score > best_score {
+            best = i
+            best_score = score
+        }
+    }
+    if best != none {
+        m.points[3] = points[best]
+        m.point_count = 4
+    }
+}
+
+/// The face of B most against a face of A, clipped by its sides. False if they do not touch, and the cache is emptied.
+priv fn build_face_a_contact(
+    mut m: LocalManifold, mut cache: SatCache, mut s: CollideScratch, a: Hull, b: Hull, xf: Transform, face: u64, vertex: u64,
+) -> bool {
+    let ref_plane = a.planes[face]
+    let incident = find_incident_face(b, xf.q.inv_rotate(ref_plane.normal), vertex)
+    let count = build_polygon(mut s.clip1, xf, b, incident, ref_plane)
+    let first = a.face_edges[face]
+    let at = first
+    let in_first = true
+    loop {
+        let edge = a.edges[at.to_u64()]
+        let vertex1 = a.points[edge.origin.to_u64()]
+        let vertex2 = a.points[a.edges[edge.next.to_u64()].origin.to_u64()]
+        let binormal = vertex2.sub(vertex1).normalize().cross(ref_plane.normal)
+        let side = Plane.from_normal_and_point(binormal, vertex1)
+        count = if in_first {
+            clip_polygon(mut s.clip2, s.clip1, count, side, at, ref_plane)
+        } else {
+            clip_polygon(mut s.clip1, s.clip2, count, side, at, ref_plane)
+        }
+        in_first = !in_first
+        if count < 3 {
+            cache = SatCache {}
+            return false
+        }
+        at = edge.next
+        if at == first { break }
+    }
+
+    count = std.num.min(count, MAX_CLIP_POINTS)
+    let least = std.f32.MAX
+    m.normal = ref_plane.normal
+    for i in 0..count {
+        let v = if in_first { s.clip1[i] } else { s.clip2[i] }
+        s.points[i] = LocalManifoldPoint {
+            point: v.position.mul_sub(0.5 * v.separation, ref_plane.normal)
+            separation: v.separation
+            pair: v.pair
+        }
+        least = min_f32(least, v.separation)
+    }
+    if least >= SPECULATIVE_DISTANCE {
+        cache = SatCache {}
+        return false
+    }
+    reduce_points(mut m, mut s.points, count)
+    cache = SatCache { separation: least, kind: .FaceA, index_a: face.to_u8(), index_b: vertex.to_u8(), hit: cache.hit }
+    true
+}
+
+/// The same with the shapes the other way around.
+priv fn build_face_b_contact(
+    mut m: LocalManifold, mut cache: SatCache, mut s: CollideScratch, a: Hull, b: Hull, xf: Transform, vertex: u64, face: u64,
+) -> bool {
+    if !build_face_a_contact(mut m, mut cache, mut s, b, a, xf.invert(), face, vertex) { return false }
+    let r = Matrix3.from_quat(xf.q)
+    m.normal = r.mul_vec(m.normal).neg()
+    for i in 0..m.point_count.to_u64() {
+        m.points[i].point = r.mul_vec(m.points[i].point).add(xf.p)
+        m.points[i].pair = flip_pair(m.points[i].pair)
+    }
+    cache.kind = .FaceB
+    cache.index_a = vertex.to_u8()
+    cache.index_b = face.to_u8()
+    true
+}
+
+/// One point where two edges are nearest. False if that is not on both, and the cache is emptied.
+priv fn build_edge_contact(mut m: LocalManifold, mut cache: SatCache, a: Hull, b: Hull, xf: Transform, normal: Vec3, edge_a: u8, edge_b: u8) -> bool {
+    let ea = a.edges[edge_a.to_u64()]
+    let pa = a.points[ea.origin.to_u64()]
+    let qa = a.points[a.edges[ea.twin.to_u64()].origin.to_u64()]
+    let eb = b.edges[edge_b.to_u64()]
+    let pb = xf.point(b.points[eb.origin.to_u64()])
+    let qb = xf.point(b.points[b.edges[eb.twin.to_u64()].origin.to_u64()])
+    let nearest = line_distance(pa, qa.sub(pa), pb, qb.sub(pb))
+    if !nearest.is_within_segments() {
+        cache = SatCache {}
+        return false
+    }
+    let separation = normal.dot(nearest.point2.sub(nearest.point1))
+    m.normal = normal
+    m.point_count = 1
+    m.points[0] = LocalManifoldPoint {
+        point: nearest.point1.add(nearest.point2).scale(0.5)
+        separation: separation
+        pair: FeaturePair { owner1: 0, index1: edge_a, owner2: 1, index2: edge_b }
+    }
+    cache = SatCache { separation: separation, kind: .EdgePair, index_a: edge_a, index_b: edge_b, hit: cache.hit }
+    true
+}
+
+/// Tries the axis of the last step. True if it is all that is needed: it still parts the hulls, or its contact is much as it was.
+priv fn try_cached_axis(mut m: LocalManifold, mut s: CollideScratch, cache: SatCache, a: Hull, b: Hull, xf: Transform) -> bool {
+    let now = SatCache {}
+    let touching = match cache.kind {
+        .FaceA => {
+            let face = cache.index_a.to_u64()
+            let plane = a.planes[face]
+            let vertex = b.support_vertex(xf.q.inv_rotate(plane.normal).neg())
+            if plane.separation(xf.point(b.points[vertex])) >= SPECULATIVE_DISTANCE { return true }
+            build_face_a_contact(mut m, mut now, mut s, a, b, xf, face, vertex)
+        }
+        .FaceB => {
+            let face = cache.index_b.to_u64()
+            let plane = b.planes[face]
+            let vertex = a.support_vertex(xf.q.rotate(plane.normal).neg())
+            if plane.separation(xf.inv_point(a.points[vertex])) >= SPECULATIVE_DISTANCE { return true }
+            build_face_b_contact(mut m, mut now, mut s, a, b, xf, vertex, face)
+        }
+        .EdgePair => {
+            let ia = cache.index_a.to_u64()
+            let edge_a = a.edges[ia]
+            let twin_a = a.edges[ia + 1]
+            let qa = a.points[twin_a.origin.to_u64()]
+            let ea = qa.sub(a.points[edge_a.origin.to_u64()])
+            let ib = cache.index_b.to_u64()
+            let edge_b = b.edges[ib]
+            let twin_b = b.edges[ib + 1]
+            let qb = xf.point(b.points[twin_b.origin.to_u64()])
+            let eb = qb.sub(xf.point(b.points[edge_b.origin.to_u64()]))
+            let ub = xf.q.rotate(b.planes[edge_b.face.to_u64()].normal)
+            let vb = xf.q.rotate(b.planes[twin_b.face.to_u64()].normal)
+            let cba = ub.dot(ea)
+            let dba = vb.dot(ea)
+            let adc = -a.planes[edge_a.face.to_u64()].normal.dot(eb)
+            let bdc = -a.planes[twin_a.face.to_u64()].normal.dot(eb)
+            if !(cba * dba < 0.0 && adc * bdc < 0.0 && cba * bdc > 0.0) { return false }
+            let squared_tolerance: f32 = PARALLEL_EDGE_TOL * PARALLEL_EDGE_TOL
+            if !(max_f32(cba * cba, dba * dba) >= squared_tolerance * ea.length_squared()) { return false }
+            let axis = ub.lerp(vb, cba / (cba - dba)).normalize()
+            if axis.dot(qa.sub(qb)) > SPECULATIVE_DISTANCE { return true }
+            build_edge_contact(mut m, mut now, a, b, xf, axis.neg(), cache.index_a, cache.index_b)
+        }
+        _ => false
+    }
+    touching && abs_f32(cache.separation - now.separation) < CACHE_SLOP
+}
+
+/// Uses the best axis of one kind, whatever the others are.
+@cold
+priv fn collide_by_hand(mut cache: SatCache, mut s: CollideScratch, a: Hull, b: Hull, xf: Transform) -> LocalManifold {
+    let m = LocalManifold {}
+    let q = separating_axis(mut s, a, b, xf, false)
+    match cache.kind {
+        .ManualFaceA => {
+            let _ = build_face_a_contact(mut m, mut cache, mut s, a, b, xf, q.face_a.index_a.to_u64(), q.face_a.index_b.to_u64())
+        }
+        .ManualFaceB => {
+            let _ = build_face_b_contact(mut m, mut cache, mut s, a, b, xf, q.face_b.index_a.to_u64(), q.face_b.index_b.to_u64())
+        }
+        _ => if q.edge.index_a != -1 {
+            let _ = build_edge_contact(mut m, mut cache, a, b, xf, q.edge.normal, q.edge.index_a.to_u8(), q.edge.index_b.to_u8())
+        }
+    }
+    m
+}
+
+@inline
+priv fn axis_cache(kind: SeparatingFeature, axis: SeparatingAxis) -> SatCache {
+    SatCache { separation: axis.separation, kind: kind, index_a: axis.index_a.to_u8(), index_b: axis.index_b.to_u8() }
+}
+
+/// The cache is that of the last step for the same two shapes, or an empty one.
+pub fn collide_hulls(mut cache: SatCache, mut scratch: CollideScratch, a: Hull, b: Hull, xf: Transform) -> LocalManifold {
+    let m = LocalManifold {}
+    cache.hit = false
+    match cache.kind {
+        .FaceA | .FaceB | .EdgePair => {
+            if try_cached_axis(mut m, mut scratch, cache, a, b, xf) {
+                cache.hit = true
+                return m
+            }
+        }
+        .ManualFaceA | .ManualFaceB | .ManualEdgePair => return collide_by_hand(mut cache, mut scratch, a, b, xf)
+        .Invalid | .Backside | .ClosestPoints => ()
+    }
+
+    m.point_count = 0
+    cache = SatCache {}
+    let q = separating_axis(mut scratch, a, b, xf, true)
+    match q.separated {
+        .FaceA => {
+            cache = axis_cache(.FaceA, q.face_a)
+            return m
+        }
+        .FaceB => {
+            cache = axis_cache(.FaceB, q.face_b)
+            return m
+        }
+        .EdgePair => {
+            cache = axis_cache(.EdgePair, q.edge)
+            return m
+        }
+        _ => ()
+    }
+
+    if q.face_a.separation > q.face_b.separation {
+        let _ = build_face_a_contact(mut m, mut cache, mut scratch, a, b, xf, q.face_a.index_a.to_u64(), q.face_a.index_b.to_u64())
+    } else if q.face_b.index_b != -1 {
+        let _ = build_face_b_contact(mut m, mut cache, mut scratch, a, b, xf, q.face_b.index_a.to_u64(), q.face_b.index_b.to_u64())
+    }
+    if q.edge.index_a == -1 { return m }
+
+    // Edges only when they are clearly better, or when the faces gave nothing.
+    let face_separation = max_f32(q.face_a.separation, q.face_b.separation)
+    if (m.point_count == 0 && q.edge.separation > face_separation) || q.edge.separation > cache.separation + LINEAR_SLOP {
+        let edge_manifold = LocalManifold {}
+        let edge_cache = SatCache {}
+        if build_edge_contact(mut edge_manifold, mut edge_cache, a, b, xf, q.edge.normal, q.edge.index_a.to_u8(), q.edge.index_b.to_u8()) {
+            cache = edge_cache
+            return edge_manifold
+        }
+    }
+    m
+}

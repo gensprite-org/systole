@@ -1,0 +1,173 @@
+/// Boxes along the axes.
+namespace bbox3d
+
+@derive(Copy, Eq)
+pub struct AABB { pub lower_bound: Vec3 = Vec3 {}, pub upper_bound: Vec3 = Vec3 {} }
+
+/// The box with nothing in it, to start a union from.
+pub const AABB.EMPTY: AABB = AABB {
+    lower_bound: Vec3 { x: std.f32.MAX, y: std.f32.MAX, z: std.f32.MAX }
+    upper_bound: Vec3 { x: std.f32.MIN, y: std.f32.MIN, z: std.f32.MIN }
+}
+
+@inline(always)
+pub fn AABB.new(lower_bound: Vec3, upper_bound: Vec3) -> AABB { AABB { lower_bound: lower_bound, upper_bound: upper_bound } }
+
+/// The box of one point or more, grown by `radius`.
+@inline
+pub fn AABB.from_points(points: [Vec3], radius: f32) -> AABB {
+    let lower = points[0]
+    let upper = points[0]
+    for i in 1..points.len() {
+        lower = lower.min(points[i])
+        upper = upper.max(points[i])
+    }
+    let r = Vec3.splat(radius)
+    AABB { lower_bound: lower.sub(r), upper_bound: upper.add(r) }
+}
+
+/// Whether `b` is inside `a`.
+@inline
+pub fn AABB.contains(a: AABB, b: AABB) -> bool {
+    if a.lower_bound.x > b.lower_bound.x || b.upper_bound.x > a.upper_bound.x { return false }
+    if a.lower_bound.y > b.lower_bound.y || b.upper_bound.y > a.upper_bound.y { return false }
+    if a.lower_bound.z > b.lower_bound.z || b.upper_bound.z > a.upper_bound.z { return false }
+    true
+}
+
+/// The area of the surface.
+@inline
+pub fn AABB.area(a: AABB) -> f32 {
+    let delta = a.upper_bound.sub(a.lower_bound)
+    2.0 * (delta.x * delta.y + delta.y * delta.z + delta.z * delta.x)
+}
+
+/// The area again with its products in the order that the dynamic tree sums them, which can round otherwise.
+@inline
+pub fn AABB.perimeter(a: AABB) -> f32 {
+    let w = a.upper_bound.sub(a.lower_bound)
+    2.0 * (w.x * w.z + w.y * w.x + w.z * w.y)
+}
+
+@inline(always)
+pub fn AABB.center(a: AABB) -> Vec3 { a.upper_bound.add(a.lower_bound).scale(0.5) }
+
+/// Half of the size.
+@inline(always)
+pub fn AABB.extents(a: AABB) -> Vec3 { a.upper_bound.sub(a.lower_bound).scale(0.5) }
+
+@inline(always)
+pub fn AABB.union(a: AABB, b: AABB) -> AABB {
+    AABB { lower_bound: a.lower_bound.min(b.lower_bound), upper_bound: a.upper_bound.max(b.upper_bound) }
+}
+
+@inline(always)
+pub fn AABB.add_point(a: AABB, point: Vec3) -> AABB {
+    AABB { lower_bound: a.lower_bound.min(point), upper_bound: a.upper_bound.max(point) }
+}
+
+/// The box grown by `extension` on every side.
+@inline
+pub fn AABB.inflate(a: AABB, extension: f32) -> AABB {
+    let r = Vec3.splat(extension)
+    AABB { lower_bound: a.lower_bound.sub(r), upper_bound: a.upper_bound.add(r) }
+}
+
+/// Grows `a` until `b` is inside. Tells whether it had to.
+@inline
+pub fn AABB.enlarge(mut a: AABB, b: AABB) -> bool {
+    let changed = false
+    if b.lower_bound.x < a.lower_bound.x { a.lower_bound.x = b.lower_bound.x; changed = true }
+    if b.lower_bound.y < a.lower_bound.y { a.lower_bound.y = b.lower_bound.y; changed = true }
+    if b.lower_bound.z < a.lower_bound.z { a.lower_bound.z = b.lower_bound.z; changed = true }
+    if a.upper_bound.x < b.upper_bound.x { a.upper_bound.x = b.upper_bound.x; changed = true }
+    if a.upper_bound.y < b.upper_bound.y { a.upper_bound.y = b.upper_bound.y; changed = true }
+    if a.upper_bound.z < b.upper_bound.z { a.upper_bound.z = b.upper_bound.z; changed = true }
+    changed
+}
+
+/// Boxes that only touch overlap.
+@inline
+pub fn AABB.overlaps(a: AABB, b: AABB) -> bool {
+    if a.upper_bound.x < b.lower_bound.x || a.lower_bound.x > b.upper_bound.x { return false }
+    if a.upper_bound.y < b.lower_bound.y || a.lower_bound.y > b.upper_bound.y { return false }
+    if a.upper_bound.z < b.lower_bound.z || a.lower_bound.z > b.upper_bound.z { return false }
+    true
+}
+
+/// The box around the turned box. It can be larger than one made from what was inside.
+@inline(always)
+pub fn AABB.transform(a: AABB, t: Transform) -> AABB {
+    let center = t.point(a.center())
+    let extent = Matrix3.from_quat(t.q).abs().mul_vec(a.extents())
+    AABB { lower_bound: center.sub(extent), upper_bound: center.add(extent) }
+}
+
+/// The point of the box nearest to `point`.
+@inline
+pub fn AABB.closest_point(a: AABB, point: Vec3) -> Vec3 { point.clamp(a.lower_bound, a.upper_bound) }
+
+/// The corner of the box farthest from `p`.
+@inline
+pub fn AABB.farthest_point(b: AABB, p: Vec3) -> Vec3 {
+    let l = b.lower_bound
+    let u = b.upper_bound
+    Vec3 {
+        x: if p.x - l.x > u.x - p.x { l.x } else { u.x }
+        y: if p.y - l.y > u.y - p.y { l.y } else { u.y }
+        z: if p.z - l.z > u.z - p.z { l.z } else { u.z }
+    }
+}
+
+/// No NaN, no infinity, and no side below zero.
+pub fn AABB.is_valid(a: AABB) -> bool {
+    a.lower_bound.is_valid() && a.upper_bound.is_valid() && !(a.lower_bound.x > a.upper_bound.x) &&
+        !(a.lower_bound.y > a.upper_bound.y) && !(a.lower_bound.z > a.upper_bound.z)
+}
+
+/// Not farther from the origin than `HUGE`.
+pub fn AABB.is_bounded(a: AABB) -> bool {
+    let l = a.lower_bound
+    let u = a.upper_bound
+    !(l.x < -HUGE || l.y < -HUGE || l.z < -HUGE || u.x > HUGE || u.y > HUGE || u.z > HUGE)
+}
+
+/// Valid and bounded.
+pub fn AABB.is_sane(a: AABB) -> bool { a.is_valid() && a.is_bounded() }
+
+/// Where the segment from `p1` to `p2` enters and leaves the box, as fractions of it, or `.None` for a miss.
+pub fn AABB.ray_cast(a: AABB, p1: Vec3, p2: Vec3) -> Option<(f32, f32)> {
+    let d = p2.sub(p1)
+    let ray_length = d.length()
+    let lower = a.lower_bound
+    let upper = a.upper_bound
+    if ray_length < std.f32.EPSILON {
+        let inside = p1.x >= lower.x && p1.x <= upper.x && p1.y >= lower.y && p1.y <= upper.y && p1.z >= lower.z &&
+            p1.z <= upper.z
+        return if inside { .Some((0.0, 0.0)) } else { .None }
+    }
+    let dir = d.scale(1.0 / ray_length)
+    let t_min: f32 = 0.0
+    let t_max: f32 = ray_length
+    if !clip_slab(mut t_min, mut t_max, dir.x, p1.x, lower.x, upper.x) { return .None }
+    if !clip_slab(mut t_min, mut t_max, dir.y, p1.y, lower.y, upper.y) { return .None }
+    if !clip_slab(mut t_min, mut t_max, dir.z, p1.z, lower.z, upper.z) { return .None }
+    if t_max < 0.0 { return .None }
+    .Some((clamp_f32(t_min / ray_length, 0.0, 1.0), clamp_f32(t_max / ray_length, 0.0, 1.0)))
+}
+
+/// Keeps the part of a ray between two planes. False when nothing is left.
+@inline(always)
+priv fn clip_slab(mut t_min: f32, mut t_max: f32, dir: f32, start: f32, lower: f32, upper: f32) -> bool {
+    if abs_f32(dir) < std.f32.EPSILON { return !(start < lower || start > upper) }
+    let t1 = (lower - start) / dir
+    let t2 = (upper - start) / dir
+    if t1 > t2 {
+        let t = t1
+        t1 = t2
+        t2 = t
+    }
+    t_min = max_f32(t_min, t1)
+    t_max = min_f32(t_max, t2)
+    !(t_min > t_max)
+}

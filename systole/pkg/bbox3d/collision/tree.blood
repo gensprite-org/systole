@@ -1,0 +1,431 @@
+/// A binary tree of boxes that can change: the broad phase, and any other use for finding boxes fast.
+namespace bbox3d
+
+/// A box with two others in it, or one that somebody put in the tree. The two in a box are at an even index and the one after.
+@derive(Copy)
+pub struct TreeNode {
+    pub aabb: AABB = AABB {}
+    /// `LEAF_NODE` and `MOVED_NODE`, and in the bits below them the index of the first node inside, or for a leaf its proxy.
+    pub flag_index: u32 = 0
+    /// How many levels there are below. For a leaf, the low half of its user data.
+    pub height: i32 = 0
+}
+
+pub const LEAF_NODE: u32 = 0x80000000
+
+/// It has moved since the tree was last rebuilt, or something inside has: it may touch something new.
+pub const MOVED_NODE: u32 = 0x40000000
+
+priv const NODE_INDEX_MASK: u32 = 0x3FFFFFFF
+
+/// A node with nothing. It passes for a leaf, so that nobody looks inside.
+priv const EMPTY_NODE: u32 = 0xBFFFFFFF
+
+@inline(always)
+pub fn TreeNode.is_leaf(n: TreeNode) -> bool { n.flag_index & LEAF_NODE != 0 }
+
+@inline(always)
+pub fn TreeNode.is_moved(n: TreeNode) -> bool { n.flag_index & MOVED_NODE != 0 }
+
+@inline(always)
+pub fn TreeNode.is_empty(n: TreeNode) -> bool { n.flag_index == EMPTY_NODE }
+
+/// The first of the two nodes inside, or the proxy of a leaf.
+@inline(always)
+pub fn TreeNode.index(n: TreeNode) -> i32 { (n.flag_index & NODE_INDEX_MASK).to_i32() }
+
+/// What there is about a leaf besides its box.
+@derive(Copy)
+pub struct TreeProxy {
+    pub user_data: u64 = 0
+    pub category_bits: u64 = 0
+    /// Its node, or -1 for a proxy that is free.
+    pub node: i32 = -1
+    /// The next free one.
+    pub next: i32 = -1
+}
+
+/// The root is at 0, and nothing is at 1. Proxies keep their number until they are destroyed, and nodes do not.
+pub struct DynamicTree {
+    pub nodes: Vec<TreeNode>
+    pub proxies: Vec<TreeProxy> = []
+    /// The node around each node. In a free pair the first has the next free pair.
+    priv parents: Vec<i32>
+    /// No node in use is at this index or later.
+    priv node_end: i32 = 2
+    priv free_pair: i32 = -1
+    priv free_proxy: i32 = -1
+    priv count: i32 = 0
+    /// Every node comes before those inside, as a rebuild leaves them. New proxies can break it.
+    priv ordered: bool = true
+    // For rebuilding: the other list of nodes, and the leaves with the order they get.
+    priv swap_nodes: Vec<TreeNode> = []
+    priv leaf_nodes: Vec<TreeNode> = []
+    priv leaf_indices: Vec<i32> = []
+    priv leaf_centers: Vec<Vec3> = []
+}
+
+priv fn empty_node() -> TreeNode {
+    TreeNode {
+        aabb: AABB { lower_bound: Vec3.splat(std.f32.INFINITY), upper_bound: Vec3.splat(std.f32.NEG_INFINITY) }
+        flag_index: EMPTY_NODE
+    }
+}
+
+/// An empty tree with room for `capacity` proxies.
+pub fn DynamicTree.new(capacity: u64) -> DynamicTree {
+    let room = std.num.max(capacity, 16)
+    let t = DynamicTree { nodes: Vec.with_capacity<TreeNode>(2 * room), parents: Vec.with_capacity<i32>(2 * room) }
+    t.proxies.reserve(room)
+    for _ in 0..2 {
+        t.nodes.push(empty_node())
+        t.parents.push(-1)
+    }
+    t
+}
+
+priv fn allocate_pair(mut t: DynamicTree) -> i32 {
+    let pair = t.free_pair
+    if pair != -1 {
+        t.free_pair = t.parents[pair.to_u64()]
+        return pair
+    }
+    pair = t.node_end
+    t.node_end = pair + 2
+    while t.nodes.len() < t.node_end.to_u64() { t.nodes.push(empty_node()) }
+    while t.parents.len() < t.node_end.to_u64() { t.parents.push(-1) }
+    pair
+}
+
+priv fn free_pair(mut t: DynamicTree, pair: i32) {
+    let i = pair.to_u64()
+    t.nodes[i] = empty_node()
+    t.nodes[i + 1] = empty_node()
+    t.parents[i] = t.free_pair
+    t.parents[i + 1] = -1
+    t.free_pair = pair
+}
+
+@inline(always)
+priv fn node_height(n: TreeNode) -> i32 { if n.is_leaf() { 0 } else { n.height } }
+
+/// The node around a pair.
+@inline
+priv fn internal_node(nodes: [TreeNode], pair: i32) -> TreeNode {
+    let c1 = nodes[pair.to_u64()]
+    let c2 = nodes[pair.to_u64() + 1]
+    TreeNode {
+        aabb: c1.aabb.union(c2.aabb)
+        flag_index: pair.to_u32() | ((c1.flag_index | c2.flag_index) & MOVED_NODE)
+        height: 1 + std.num.max(node_height(c1), node_height(c2))
+    }
+}
+
+/// Tells what a node holds where it is now.
+@inline
+priv fn link_children(mut t: DynamicTree, index: i32) {
+    let node = t.nodes[index.to_u64()]
+    let inside = node.index().to_u64()
+    if node.is_leaf() {
+        t.proxies[inside].node = index
+    } else {
+        t.parents[inside] = index
+        t.parents[inside + 1] = index
+    }
+}
+
+/// Whether a node comes before those inside.
+@inline
+priv fn is_ordered(nodes: [TreeNode], index: i32) -> bool {
+    let node = nodes[index.to_u64()]
+    node.is_leaf() || index < node.index()
+}
+
+/// The node to put a new box next to, for the least growth of the boxes around. It goes down where that may still be found, and one
+/// way only.
+priv fn find_best_sibling(nodes: [TreeNode], box: AABB) -> i32 {
+    let root = nodes[0]
+    if root.is_leaf() { return 0 }
+    let center = box.center()
+    let area = box.perimeter()
+    let index: i32 = 0
+    let area_base = root.aabb.perimeter()
+    // Of the new node around both, and of what the nodes above grow.
+    let direct_cost = root.aabb.union(box).perimeter()
+    let inherited_cost: f32 = 0.0
+    let best = index
+    let best_cost = direct_cost
+    loop {
+        let child1 = nodes[index.to_u64()].index()
+        let child2 = child1 + 1
+        let cost = direct_cost + inherited_cost
+        if cost < best_cost {
+            best = index
+            best_cost = cost
+        }
+        inherited_cost = inherited_cost + (direct_cost - area_base)
+
+        let node1 = nodes[child1.to_u64()]
+        let node2 = nodes[child2.to_u64()]
+        let leaf1 = node1.is_leaf()
+        let leaf2 = node2.is_leaf()
+        // The least that anything inside can cost.
+        let lower_cost1 = std.f32.MAX
+        let direct_cost1 = node1.aabb.union(box).perimeter()
+        let area1: f32 = 0.0
+        if leaf1 {
+            let cost1 = direct_cost1 + inherited_cost
+            if cost1 < best_cost {
+                best = child1
+                best_cost = cost1
+            }
+        } else {
+            area1 = node1.aabb.perimeter()
+            lower_cost1 = inherited_cost + direct_cost1 + min_f32(area - area1, 0.0)
+        }
+        let lower_cost2 = std.f32.MAX
+        let direct_cost2 = node2.aabb.union(box).perimeter()
+        let area2: f32 = 0.0
+        if leaf2 {
+            let cost2 = direct_cost2 + inherited_cost
+            if cost2 < best_cost {
+                best = child2
+                best_cost = cost2
+            }
+        } else {
+            area2 = node2.aabb.perimeter()
+            lower_cost2 = inherited_cost + direct_cost2 + min_f32(area - area2, 0.0)
+        }
+        if (leaf1 && leaf2) || (best_cost <= lower_cost1 && best_cost <= lower_cost2) { return best }
+        if lower_cost1 == lower_cost2 && !leaf1 {
+            lower_cost1 = node1.aabb.center().sub(center).length_squared()
+            lower_cost2 = node2.aabb.center().sub(center).length_squared()
+        }
+        if lower_cost1 < lower_cost2 && !leaf1 {
+            index = child1
+            area_base = area1
+            direct_cost = direct_cost1
+        } else {
+            index = child2
+            area_base = area2
+            direct_cost = direct_cost2
+        }
+    }
+}
+
+/// Changes one of a pair, at `down`, with one a level below that is inside the other, at `up`.
+priv fn swap_nodes(mut t: DynamicTree, down: i32, up: i32) {
+    let node = t.nodes[down.to_u64()]
+    t.nodes[down.to_u64()] = t.nodes[up.to_u64()]
+    t.nodes[up.to_u64()] = node
+    link_children(mut t, down)
+    link_children(mut t, up)
+    if !is_ordered(t.nodes, down) || !is_ordered(t.nodes, up) { t.ordered = false }
+    let other = (down ^ 1).to_u64()
+    let pair = t.nodes[other].index()
+    t.nodes[other] = internal_node(t.nodes, pair)
+}
+
+/// Makes the boxes inside a node smaller if changing two that are inside does.
+priv fn rotate_nodes(mut t: DynamicTree, index: i32) {
+    let b = t.nodes[index.to_u64()].index()
+    let c = b + 1
+    let node_b = t.nodes[b.to_u64()]
+    let node_c = t.nodes[c.to_u64()]
+    let best_down: i32 = -1
+    let best_up: i32 = -1
+    let best_delta: f32 = 0.0
+    if !node_c.is_leaf() {
+        let f = node_c.index()
+        let area = node_c.aabb.perimeter()
+        let delta_f = node_b.aabb.union(t.nodes[f.to_u64() + 1].aabb).perimeter() - area
+        if delta_f < best_delta {
+            best_down = b
+            best_up = f
+            best_delta = delta_f
+        }
+        let delta_g = node_b.aabb.union(t.nodes[f.to_u64()].aabb).perimeter() - area
+        if delta_g < best_delta {
+            best_down = b
+            best_up = f + 1
+            best_delta = delta_g
+        }
+    }
+    if !node_b.is_leaf() {
+        let d = node_b.index()
+        let area = node_b.aabb.perimeter()
+        let delta_d = node_c.aabb.union(t.nodes[d.to_u64() + 1].aabb).perimeter() - area
+        if delta_d < best_delta {
+            best_down = c
+            best_up = d
+            best_delta = delta_d
+        }
+        let delta_e = node_c.aabb.union(t.nodes[d.to_u64()].aabb).perimeter() - area
+        if delta_e < best_delta {
+            best_down = c
+            best_up = d + 1
+        }
+    }
+    if best_down != -1 { swap_nodes(mut t, best_down, best_up) }
+}
+
+priv fn insert_leaf(mut t: DynamicTree, box: AABB, proxy: i32, moved: bool, rotate: bool) {
+    let leaf = TreeNode {
+        aabb: box
+        flag_index: proxy.to_u32() | LEAF_NODE | (if moved { MOVED_NODE } else { 0 })
+        height: t.proxies[proxy.to_u64()].user_data.to_u32().to_i32()
+    }
+    if t.nodes[0].is_empty() {
+        t.nodes[0] = leaf
+        t.proxies[proxy.to_u64()].node = 0
+        return
+    }
+    // What was there goes down into a new pair with the leaf.
+    let sibling = find_best_sibling(t.nodes, box)
+    let pair = allocate_pair(mut t)
+    let i = pair.to_u64()
+    t.nodes[i] = t.nodes[sibling.to_u64()]
+    t.nodes[i + 1] = leaf
+    t.parents[i] = sibling
+    t.parents[i + 1] = sibling
+    link_children(mut t, pair)
+    t.proxies[proxy.to_u64()].node = pair + 1
+    t.nodes[sibling.to_u64()] = internal_node(t.nodes, pair)
+    if !is_ordered(t.nodes, sibling) || !is_ordered(t.nodes, pair) { t.ordered = false }
+
+    let index = sibling
+    while index != -1 {
+        if rotate { rotate_nodes(mut t, index) }
+        let inside = t.nodes[index.to_u64()].index()
+        t.nodes[index.to_u64()] = internal_node(t.nodes, inside)
+        index = t.parents[index.to_u64()]
+    }
+}
+
+priv fn remove_leaf(mut t: DynamicTree, proxy: i32) {
+    let leaf = t.proxies[proxy.to_u64()].node
+    if leaf == 0 {
+        t.nodes[0] = empty_node()
+        return
+    }
+    // The other one of the pair goes up into the node around both.
+    let parent = t.parents[leaf.to_u64()]
+    t.nodes[parent.to_u64()] = t.nodes[(leaf ^ 1).to_u64()]
+    link_children(mut t, parent)
+    free_pair(mut t, leaf & ~1)
+    let index = t.parents[parent.to_u64()]
+    while index != -1 {
+        let inside = t.nodes[index.to_u64()].index()
+        t.nodes[index.to_u64()] = internal_node(t.nodes, inside)
+        index = t.parents[index.to_u64()]
+    }
+}
+
+/// Puts a box in the tree and returns its proxy. With `moved` it is marked as moved from the start.
+pub fn DynamicTree.create_proxy(mut t: DynamicTree, box: AABB, category_bits: u64, user_data: u64, moved: bool) -> i32 {
+    let proxy = t.free_proxy
+    if proxy != -1 {
+        t.free_proxy = t.proxies[proxy.to_u64()].next
+    } else {
+        proxy = t.proxies.len().to_i32()
+        t.proxies.push(TreeProxy {})
+    }
+    t.proxies[proxy.to_u64()] = TreeProxy { user_data: user_data, category_bits: category_bits }
+    t.count = t.count + 1
+    insert_leaf(mut t, box, proxy, moved, true)
+    proxy
+}
+
+/// Takes a box out. Its number will be used again.
+pub fn DynamicTree.destroy_proxy(mut t: DynamicTree, proxy: i32) {
+    remove_leaf(mut t, proxy)
+    t.proxies[proxy.to_u64()].node = -1
+    t.proxies[proxy.to_u64()].next = t.free_proxy
+    t.free_proxy = proxy
+    t.count = t.count - 1
+}
+
+/// Gives a proxy another box, wherever that is.
+pub fn DynamicTree.move_proxy(mut t: DynamicTree, proxy: i32, box: AABB, moved: bool) {
+    remove_leaf(mut t, proxy)
+    insert_leaf(mut t, box, proxy, moved, false)
+}
+
+/// Gives a proxy a larger box where it is, and marks it as moved. The boxes around grow as they must.
+pub fn DynamicTree.enlarge_proxy(mut t: DynamicTree, proxy: i32, box: AABB) {
+    let index = t.proxies[proxy.to_u64()].node.to_u64()
+    t.nodes[index].aabb = box
+    t.nodes[index].flag_index = t.nodes[index].flag_index | MOVED_NODE
+    let at = t.parents[index]
+    let growing = true
+    while at != -1 {
+        let i = at.to_u64()
+        if growing {
+            growing = AABB.enlarge(mut t.nodes[i].aabb, box)
+        } else if t.nodes[i].is_moved() {
+            break
+        }
+        t.nodes[i].flag_index = t.nodes[i].flag_index | MOVED_NODE
+        at = t.parents[i]
+    }
+}
+
+/// Gives a proxy another box where it is, and marks it as moved. The boxes around are wrong until `refit`.
+pub fn DynamicTree.mark_moved(mut t: DynamicTree, proxy: i32, box: AABB) {
+    let index = t.proxies[proxy.to_u64()].node.to_u64()
+    t.nodes[index].aabb = box
+    t.nodes[index].flag_index = t.nodes[index].flag_index | MOVED_NODE
+    let at = t.parents[index]
+    while at != -1 && !t.nodes[at.to_u64()].is_moved() {
+        t.nodes[at.to_u64()].flag_index = t.nodes[at.to_u64()].flag_index | MOVED_NODE
+        at = t.parents[at.to_u64()]
+    }
+}
+
+/// Marks a proxy as moved though its box is the same.
+pub fn DynamicTree.touch_proxy(mut t: DynamicTree, proxy: i32) {
+    let at = t.proxies[proxy.to_u64()].node
+    while at != -1 {
+        t.nodes[at.to_u64()].flag_index = t.nodes[at.to_u64()].flag_index | MOVED_NODE
+        at = t.parents[at.to_u64()]
+    }
+}
+
+pub fn DynamicTree.set_category_bits(mut t: DynamicTree, proxy: i32, bits: u64) { t.proxies[proxy.to_u64()].category_bits = bits }
+pub fn DynamicTree.category_bits(t: DynamicTree, proxy: i32) -> u64 { t.proxies[proxy.to_u64()].category_bits }
+pub fn DynamicTree.user_data(t: DynamicTree, proxy: i32) -> u64 { t.proxies[proxy.to_u64()].user_data }
+
+/// The box of a proxy.
+@inline
+pub fn DynamicTree.aabb(t: DynamicTree, proxy: i32) -> AABB { t.nodes[t.proxies[proxy.to_u64()].node.to_u64()].aabb }
+
+pub fn DynamicTree.proxy_count(t: DynamicTree) -> i32 { t.count }
+
+/// Every node in use is at a lower index. Those between that are free are empty.
+pub fn DynamicTree.node_end(t: DynamicTree) -> i32 { t.node_end }
+
+/// Whether something in the tree is marked as moved.
+@inline
+pub fn DynamicTree.has_moved(t: DynamicTree) -> bool { t.nodes[0].is_moved() }
+
+/// Whether `rebuild` would do anything.
+@inline
+pub fn DynamicTree.needs_rebuild(t: DynamicTree) -> bool { t.nodes[0].is_moved() || !t.ordered }
+
+/// How many levels there are below the root.
+pub fn DynamicTree.height(t: DynamicTree) -> i32 { node_height(t.nodes[0]) }
+
+/// The areas of all the boxes that hold others, over that of the root: how well made the tree is. Less is better.
+pub fn DynamicTree.area_ratio(t: DynamicTree) -> f32 {
+    if t.count == 0 { return 0.0 }
+    let root_area = t.nodes[0].aabb.perimeter()
+    if root_area <= 0.0 { return 0.0 }
+    let area: f32 = 0.0
+    for i in 2..t.node_end.to_u64() {
+        if !t.nodes[i].is_leaf() { area = area + t.nodes[i].aabb.perimeter() }
+    }
+    area / root_area
+}
+
+/// The box around everything, or zero for an empty tree.
+pub fn DynamicTree.root_bounds(t: DynamicTree) -> AABB { if t.count == 0 { AABB {} } else { t.nodes[0].aabb } }

@@ -1,0 +1,113 @@
+/// Moves eight numbers between registers by whole bytes, which compiles to the instructions made for it. Going through
+/// arrays gives the same numbers, but as a long chain of single moves.
+namespace bbox3d
+
+priv const LO_A: [u8; 32] = [
+    0, 1, 2, 3, 255, 255, 255, 255, 4, 5, 6, 7, 255, 255, 255, 255, 0, 1, 2, 3, 255, 255, 255, 255, 4, 5, 6, 7, 255, 255, 255, 255,
+]
+priv const LO_B: [u8; 32] = [
+    255, 255, 255, 255, 0, 1, 2, 3, 255, 255, 255, 255, 4, 5, 6, 7, 255, 255, 255, 255, 0, 1, 2, 3, 255, 255, 255, 255, 4, 5, 6, 7,
+]
+priv const HI_A: [u8; 32] = [
+    8, 9, 10, 11, 255, 255, 255, 255, 12, 13, 14, 15, 255, 255, 255, 255, 8, 9, 10, 11, 255, 255, 255, 255, 12, 13, 14, 15, 255, 255, 255, 255,
+]
+priv const HI_B: [u8; 32] = [
+    255, 255, 255, 255, 8, 9, 10, 11, 255, 255, 255, 255, 12, 13, 14, 15, 255, 255, 255, 255, 8, 9, 10, 11, 255, 255, 255, 255, 12, 13, 14, 15,
+]
+priv const PAIR_LO_A: [u8; 32] = [
+    0, 1, 2, 3, 4, 5, 6, 7, 255, 255, 255, 255, 255, 255, 255, 255, 0, 1, 2, 3, 4, 5, 6, 7, 255, 255, 255, 255, 255, 255, 255, 255,
+]
+priv const PAIR_LO_B: [u8; 32] = [
+    255, 255, 255, 255, 255, 255, 255, 255, 0, 1, 2, 3, 4, 5, 6, 7, 255, 255, 255, 255, 255, 255, 255, 255, 0, 1, 2, 3, 4, 5, 6, 7,
+]
+priv const PAIR_HI_A: [u8; 32] = [
+    8, 9, 10, 11, 12, 13, 14, 15, 255, 255, 255, 255, 255, 255, 255, 255, 8, 9, 10, 11, 12, 13, 14, 15, 255, 255, 255, 255, 255, 255, 255, 255,
+]
+priv const PAIR_HI_B: [u8; 32] = [
+    255, 255, 255, 255, 255, 255, 255, 255, 8, 9, 10, 11, 12, 13, 14, 15, 255, 255, 255, 255, 255, 255, 255, 255, 8, 9, 10, 11, 12, 13, 14, 15,
+]
+priv const FIRST_HALF: [bool; 32] = [
+    true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true,
+    false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false,
+]
+
+@inline(always)
+priv fn bytes_x8(v: simd<f32, 8>) -> simd<u8, 32> {
+    let b: [u8; 32] = [0; 32]
+    std.simd.f32x8.store(v, mut b, 0)
+    std.simd.u8x32.load(b, 0)
+}
+
+@inline(always)
+priv fn floats_x8(v: simd<u8, 32>) -> simd<f32, 8> {
+    let b: [u8; 32] = [0; 32]
+    std.simd.u8x32.store(v, mut b, 0)
+    std.simd.f32x8.load(b, 0)
+}
+
+/// The bits of eight numbers.
+@inline(always)
+pub fn to_bits_x8(v: simd<f32, 8>) -> simd<u32, 8> {
+    let b: [u8; 32] = [0; 32]
+    std.simd.f32x8.store(v, mut b, 0)
+    std.simd.u32x8.load(b, 0)
+}
+
+/// The eight numbers with these bits.
+@inline(always)
+pub fn from_bits_x8(v: simd<u32, 8>) -> simd<f32, 8> {
+    let b: [u8; 32] = [0; 32]
+    std.simd.u32x8.store(v, mut b, 0)
+    std.simd.f32x8.load(b, 0)
+}
+
+/// The bytes that `from_a` picks from `a` and `from_b` from `b`, in each half. 255 picks none.
+@inline(always)
+priv fn weave(a: simd<u8, 32>, b: simd<u8, 32>, from_a: [u8; 32], from_b: [u8; 32]) -> simd<u8, 32> {
+    std.simd.u8x32.swizzle(a, std.simd.u8x32.from_array(from_a)) | std.simd.u8x32.swizzle(b, std.simd.u8x32.from_array(from_b))
+}
+
+/// The first halves of both.
+@inline(always)
+priv fn first_halves(a: simd<u8, 32>, b: simd<u8, 32>) -> simd<f32, 8> {
+    floats_x8(std.simd.u8x32.select(std.simd.boolx32.from_array(FIRST_HALF), a, std.simd.u8x32.alignr(b, b, 16)))
+}
+
+/// The second halves of both.
+@inline(always)
+priv fn second_halves(a: simd<u8, 32>, b: simd<u8, 32>) -> simd<f32, 8> {
+    floats_x8(std.simd.u8x32.select(std.simd.boolx32.from_array(FIRST_HALF), std.simd.u8x32.alignr(a, a, 16), b))
+}
+
+/// Rows into columns.
+@inline(always)
+pub fn transpose_x8(rows: [simd<f32, 8>; 8]) -> [simd<f32, 8>; 8] {
+    let r0 = bytes_x8(rows[0])
+    let r1 = bytes_x8(rows[1])
+    let r2 = bytes_x8(rows[2])
+    let r3 = bytes_x8(rows[3])
+    let r4 = bytes_x8(rows[4])
+    let r5 = bytes_x8(rows[5])
+    let r6 = bytes_x8(rows[6])
+    let r7 = bytes_x8(rows[7])
+    let t0 = weave(r0, r1, LO_A, LO_B)
+    let t1 = weave(r0, r1, HI_A, HI_B)
+    let t2 = weave(r2, r3, LO_A, LO_B)
+    let t3 = weave(r2, r3, HI_A, HI_B)
+    let t4 = weave(r4, r5, LO_A, LO_B)
+    let t5 = weave(r4, r5, HI_A, HI_B)
+    let t6 = weave(r6, r7, LO_A, LO_B)
+    let t7 = weave(r6, r7, HI_A, HI_B)
+    let u0 = weave(t0, t2, PAIR_LO_A, PAIR_LO_B)
+    let u1 = weave(t0, t2, PAIR_HI_A, PAIR_HI_B)
+    let u2 = weave(t1, t3, PAIR_LO_A, PAIR_LO_B)
+    let u3 = weave(t1, t3, PAIR_HI_A, PAIR_HI_B)
+    let u4 = weave(t4, t6, PAIR_LO_A, PAIR_LO_B)
+    let u5 = weave(t4, t6, PAIR_HI_A, PAIR_HI_B)
+    let u6 = weave(t5, t7, PAIR_LO_A, PAIR_LO_B)
+    let u7 = weave(t5, t7, PAIR_HI_A, PAIR_HI_B)
+    [
+        first_halves(u0, u4), first_halves(u1, u5), first_halves(u2, u6), first_halves(u3, u7),
+        second_halves(u0, u4), second_halves(u1, u5), second_halves(u2, u6), second_halves(u3, u7),
+    ]
+}

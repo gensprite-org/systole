@@ -1,0 +1,166 @@
+/// Worlds and entities as JSON. A game's own components are written next to the built-in ones, which takes two steps here:
+/// Blood reads and writes each half by itself.
+namespace systole
+
+/// An entity without the game's own components: the same fields as [[Entity]], which a test checks.
+@derive(std.Json, Part) @std.Json(deny_unknown_fields)
+struct Core {
+    id: str
+    @std.Json(omit_empty) parent: str = ""
+    @std.Json(omit_empty) tags: Vec<str> = []
+    visible: bool = true
+    @std.Json(omit_empty) keep: Option<bool> = .None
+    @std.Json(omit_empty) transform: Option<Transform> = .None
+    @std.Json(omit_empty) transform_2d: Option<Transform2d> = .None
+    @std.Json(omit_empty) mesh: Option<Mesh> = .None
+    @std.Json(omit_empty) sprite: Option<Sprite> = .None
+    @std.Json(omit_empty) text: Option<Text> = .None
+    @std.Json(omit_empty) camera: Option<Camera> = .None
+    @std.Json(omit_empty) ui: Option<Ui> = .None
+    @std.Json(omit_empty) light: Option<Light> = .None
+    @std.Json(omit_empty) collider: Option<Collider> = .None
+    @std.Json(omit_empty) body: Option<Body> = .None
+}
+
+/// A world without its prefabs and entities.
+@derive(std.Json, Part) @std.Json(deny_unknown_fields)
+struct Head {
+    version: u32
+    tick: u64 = 0
+    seed: u64 = 1
+    next_id: u64 = 1
+    random: Random = Random {}
+    @std.Json(omit_empty) held: Vec<Hold> = []
+    @std.Json(omit_empty) pointer: Option<Pointer> = .None
+    @std.Json(omit_empty) typed: Vec<str> = []
+    @std.Json(omit_empty) ui: Option<UiState> = .None
+    @std.Json(omit_empty) contacts: Vec<Contact> = []
+}
+
+/// Two JSON objects as one.
+fn joined(a: str, b: str) -> str {
+    if b == "{}" { return a.clone() }
+    let first = a.strip_suffix("}") ?? a
+    let rest = b.strip_prefix("{") ?? b
+    if first == "{" { "{$rest" } else { "$first,$rest" }
+}
+
+/// An entity as JSON.
+pub fn Entity.text_of<G: std.Json>(e: Entity<G>) -> str {
+    let core = Core {
+        id: e.id.clone(), parent: e.parent.clone(), tags: e.tags.clone(), visible: e.visible, keep: if e.keep { .Some(true) } else { .None }
+        transform: e.transform, transform_2d: e.transform_2d, mesh: e.mesh.clone(), sprite: e.sprite.clone(), text: e.text.clone()
+        camera: e.camera.clone(), ui: e.ui.clone(), light: e.light.clone(), collider: e.collider, body: e.body
+    }
+    joined(std.json.encode(core), std.json.encode(e.game))
+}
+
+/// The same as JSON whose shape isn't known.
+fn Entity.value_of<G: std.Json>(e: Entity<G>) -> std.json.Value { std.json.decode<std.json.Value>(e.text_of()) ?? .Null }
+
+/// An entity from JSON that has been checked.
+fn entity_of<G: std.Json>(v: std.json.Value) -> Entity<G> fails { std.json.Bad } {
+    let mine = core_names()
+    let core = empty_object()
+    let game = empty_object()
+    if v is .Object { keys, values } {
+        for i in 0..keys.len() { if mine.contains(keys[i]) { core = with_field(core, keys[i], values[i].clone()) } else { game = with_field(game, keys[i], values[i].clone()) } }
+    }
+    let c = std.json.decode<Core>(std.json.encode(core))?
+    let g = std.json.decode<G>(std.json.encode(game))?
+    Entity {
+        id: c.id.clone(), parent: c.parent.clone(), tags: c.tags.clone(), visible: c.visible, keep: c.keep ?? false
+        transform: c.transform, transform_2d: c.transform_2d, mesh: c.mesh.clone(), sprite: c.sprite.clone(), text: c.text.clone()
+        camera: c.camera.clone(), ui: c.ui.clone(), light: c.light.clone(), collider: c.collider, body: c.body, game: g
+    }
+}
+
+/// A world as JSON, unchecked: [[save]] checks it first.
+pub fn World.text_of<G: std.Json>(w: World<G>) -> str {
+    let head = Head {
+        version: w.version, tick: w.tick, seed: w.seed, next_id: w.next_id, random: w.random, held: w.held.clone(), pointer: w.pointer
+        typed: w.typed.clone(), ui: w.ui.clone(), contacts: w.contacts.clone()
+    }
+    let entities = std.text.join([e.text_of() for e in w.entities], ",")
+    joined(std.json.encode(head), "{\"prefabs\":${std.json.encode(w.prefabs)},\"entities\":[$entities]}")
+}
+
+/// A world from JSON that has been checked.
+fn world_of<G: std.Json>(v: std.json.Value) -> World<G> fails { std.json.Bad } {
+    let h = std.json.decode<Head>(std.json.encode(without_field(without_field(v, "prefabs"), "entities")))?
+    let entities: Vec<Entity<G>> = []
+    if field(v, "entities") is .Some(.List { items }) { for i in 0..items.len() { entities.push(entity_of<G>(items[i])?) } }
+    World {
+        version: h.version, tick: h.tick, seed: h.seed, next_id: h.next_id, random: h.random, held: h.held.clone(), pointer: h.pointer
+        typed: h.typed.clone(), ui: h.ui.clone(), contacts: h.contacts.clone(), prefabs: field(v, "prefabs") ?? empty_object(), entities
+    }
+}
+
+fn field_names_of(o: Outline) -> Vec<str> { if o is .Object { fields, .. } { [f.name.clone() for f in fields] } else { [] } }
+fn core_names() -> Vec<str> { field_names_of(Core.outline()) }
+
+/// The fields of an entity in this game: the built-in ones, and next to them its own components.
+fn entity_outline<G: Part>() -> Outline {
+    let .Object { name: _, fields } = Core.outline() else { return .Any }
+    let all: Vec<OutlineField> = []
+    for f in fields { all.push(if f.name == "keep" { OutlineField { name: "keep", required: false, outline: .Bool } } else { f.clone() }) }
+    if G.outline() is .Object { name: _, fields: own } { for f in own { all.push(f.clone()) } }
+    .Object { name: "Entity", fields: all }
+}
+
+/// Names of the game's own components that can't be used, because they are taken.
+fn taken_names<G: Part>() -> Vec<str> {
+    let taken = core_names()
+    for more in ["at", "prefab"] { taken.push(more.clone()) }
+    [n.clone() for n in field_names_of(G.outline()) if taken.contains(n)]
+}
+
+/// Where the names of things in a scene used to be, so that an old one, or an old habit, gets an answer that helps.
+fn moved_name(name: str) -> Option<(str, str)> {
+    match name {
+        "pos" | "rot" | "scale" => .Some(("`$name` is inside `transform`, or inside `transform_2d` in a flat game", if name == "pos" { "write \"transform\": { \"pos\": { \"y\": 2 } }" } else if name == "rot" { "write \"transform\": { \"rot\": { \"y\": 90 } }" } else { "write \"transform\": { \"scale\": { \"x\": 2, \"y\": 2, \"z\": 2 } }" }))
+        "game" => .Some(("a game's own components aren't inside `game`", "write them next to the built-in ones, like \"mesh\": {}, \"health\": { \"hp\": 10 }"))
+        _ => .None
+    }
+}
+
+const NO_STATE: str = "there is no `state`: all data is in components, and components are on entities"
+const INSTEAD_OF_STATE: str = "add an entity for it, like { \"id\": \"match\", \"keep\": true, \"score\": { \"points\": 0 } }, and use `match.score.points`"
+
+/// `own` without fields that have moved, each of them reported.
+fn without_moved(shape: Outline, own: std.json.Value, at: str, mut out: Vec<Problem>) -> std.json.Value {
+    let names = field_names_of(shape)
+    let left = own.clone()
+    for name in field_names(own) {
+        if names.contains(name) { continue }
+        if moved_name(name) is .Some((message, hint)) {
+            out.push(problem("unknown_field", inside(at, name), message, hint))
+            left = without_field(left, name)
+        }
+    }
+    left
+}
+
+/// Components that have to be somewhere. An entity with one of them gets a `transform` if it has neither kind.
+const PLACED: [str; 7] = ["mesh", "sprite", "text", "camera", "light", "collider", "body"]
+
+fn is_flat_value(v: std.json.Value) -> bool { if field(v, "transform_2d") is .Some(t) { !(t is .Null) } else { false } }
+fn has_place(v: std.json.Value) -> bool { if is_flat_value(v) { return true }; if field(v, "transform") is .Some(t) { !(t is .Null) } else { false } }
+
+/// Reports an entity that is in 2D and in 3D, and gives a `transform` to one that has to be somewhere.
+fn settled(whole: std.json.Value, at: str, mut out: Vec<Problem>) -> std.json.Value {
+    if has_place(whole) {
+        if is_flat_value(whole) { if field(whole, "transform") is .Some(t) { if !(t is .Null) { out.push(both_places(at)); return without_field(whole, "transform_2d") } } }
+        return whole.clone()
+    }
+    for name in PLACED { if field(whole, name) is .Some(part) { if !(part is .Null) { return with_field(without_field(whole, "transform"), "transform", empty_object()) } } }
+    whole.clone()
+}
+
+fn both_places(at: str) -> Problem { problem("conflict", at, "an entity can't have both `transform` and `transform_2d`", "use `transform` in 3D and `transform_2d` in a flat game; \"transform\": null takes away the one that a prefab brings") }
+
+/// `whole` at another position. In 2D the layer stays as it was.
+fn placed_at(whole: std.json.Value, pos: std.json.Value) -> std.json.Value {
+    let kind = if is_flat_value(whole) { "transform_2d" } else { "transform" }
+    with_field(whole, kind, with_field(field(whole, kind) ?? empty_object(), "pos", pos.clone()))
+}

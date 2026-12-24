@@ -1,0 +1,295 @@
+/// Contact points, from `test/test_manifold.c` of Box3D.
+namespace bbox3d
+
+priv const HALF_ROOT2: f32 = 0.70710678
+
+priv fn slide_y(y: f32) -> Transform { Transform { p: Vec3.new(0.0, y, 0.0), q: Quat.IDENTITY } }
+
+priv fn least_separation(m: LocalManifold) -> f32 {
+    let least = std.f32.MAX
+    for i in 0..m.point_count.to_u64() { least = min_f32(least, m.points[i].separation) }
+    least
+}
+
+/// Two cubes that meet edge to edge along x: one with an edge along y, and the other with one along z.
+priv fn crossed_edges(half: f32) -> (Hull, Hull) {
+    (
+        Hull.from_transformed_box(half, half, half, exact_rotation(Vec3.AXIS_Y, 0.25 * PI)),
+        Hull.from_transformed_box(half, half, half, exact_rotation(Vec3.AXIS_Z, 0.25 * PI)),
+    )
+}
+
+/// The contact of two hulls that have not met before, and what it leaves in the cache.
+priv fn collide_anew(a: Hull, b: Hull, xf: Transform, kind: SeparatingFeature) -> (LocalManifold, SatCache) {
+    let s = CollideScratch.new()
+    let cache = SatCache { kind: kind }
+    let m = collide_hulls(mut cache, mut s, a, b, xf)
+    (m, cache)
+}
+
+test "two edges that cross make one point between them" {
+    for size in [1.0f32, 100.0, 0.2] {
+        let (a, b) = crossed_edges(0.5 * size)
+        for overlap in [-0.005f32, 0.0, 0.002, 0.1] {
+            let d = size * ROOT2 - overlap * min_f32(size, 1.0)
+            let expected = d - size * ROOT2
+            let tolerance: f32 = 1.0e-5 * size + 1.0e-6
+            let (m, cache) = collide_anew(a, b, slide_x(d), .Invalid)
+            assert m.point_count == 1 && cache.kind == .EdgePair && small3(m.normal, Vec3.AXIS_X, 1.0e-6)
+            assert small(m.points[0].separation - expected, tolerance)
+            assert small3(m.points[0].point, Vec3.new(0.5 * d, 0.0, 0.0), tolerance)
+            let (by_hand, _) = collide_anew(a, b, slide_x(d), .ManualEdgePair)
+            assert by_hand.point_count == 1 && small(by_hand.points[0].separation - expected, tolerance)
+        }
+    }
+    let (a, b) = crossed_edges(0.5)
+    let (m, cache) = collide_anew(a, b, slide_x(1.5), .Invalid)
+    assert m.point_count == 0 && cache.kind == .EdgePair && small(cache.separation - (1.5 - ROOT2), 1.0e-5)
+}
+
+test "the axis of the last step serves again while little changes" {
+    let (a, b) = crossed_edges(0.5)
+    let s = CollideScratch.new()
+    let cache = SatCache {}
+    let m = collide_hulls(mut cache, mut s, a, b, slide_x(1.41))
+    assert m.point_count == 1 && cache.kind == .EdgePair && !cache.hit && cache.index_a & 1 == 0 && cache.index_b & 1 == 0
+    let first = cache.separation
+    m = collide_hulls(mut cache, mut s, a, b, slide_x(1.4105))
+    assert m.point_count == 1 && cache.hit && cache.separation == first
+    assert small(m.points[0].separation - (1.4105 - ROOT2), 1.0e-5) && small(m.normal.x - 1.0, 1.0e-6)
+    m = collide_hulls(mut cache, mut s, a, b, slide_x(1.5))
+    assert m.point_count == 0 && cache.hit && cache.separation == first
+}
+
+test "past the end of an edge there is no point" {
+    let (a, b) = crossed_edges(0.5)
+    let near = Transform { p: Vec3.new(1.41, 0.49, 0.0), q: Quat.IDENTITY }
+    let (m, _) = collide_anew(a, b, near, .ManualEdgePair)
+    assert m.point_count == 1 && small(m.points[0].separation - (1.41 - ROOT2), 1.0e-5) && small(m.points[0].point.y - 0.49, 1.0e-5)
+    let past = Transform { p: Vec3.new(1.41, 0.55, 0.0), q: Quat.IDENTITY }
+    let (none, emptied) = collide_anew(a, b, past, .ManualEdgePair)
+    assert none.point_count == 0 && emptied.kind == .Invalid
+    let (still_none, cache) = collide_anew(a, b, past, .Invalid)
+    assert still_none.point_count == 0 && cache.separation > 0.0
+}
+
+test "cubes on each other keep four points however little they are tipped" {
+    let a = Hull.from_cube(0.5)
+    for axis in [Vec3.splat(0.57735027), Vec3.new(HALF_ROOT2, 0.0, HALF_ROOT2), Vec3.new(0.26726124, 0.53452248, 0.80178373), Vec3.new(-0.48507125, 0.72760688, -0.48507125)] {
+        for angle in [0.0f32, 1.0e-7, 1.0e-6, 1.0e-5, 1.0e-4, 1.0e-3, 0.004, 0.005, 0.006, 0.01, 0.05] {
+            let xf = Transform { p: Vec3.new(0.0, 0.99, 0.0), q: exact_quat(axis, angle) }
+            let (m, cache) = collide_anew(a, a, xf, .Invalid)
+            assert m.point_count == 4 && (cache.kind == .FaceA || cache.kind == .FaceB) && m.normal.y > 0.998
+            for p in m.points { assert small(p.separation + 0.01, 0.87 * angle + 1.0e-5) }
+
+            let (edge, edge_cache) = collide_anew(a, a, xf, .ManualEdgePair)
+            if angle == 0.0 { assert edge.point_count == 0 && edge_cache.kind == .ManualEdgePair }
+            if edge.point_count == 1 {
+                let separation = edge.points[0].separation
+                assert edge.normal.y > 0.99 && separation <= 0.0 && separation >= -0.01 - 0.87 * angle - 1.0e-4
+            }
+        }
+    }
+}
+
+test "hulls that overlap always touch" {
+    let a = Hull.from_cube(0.5)
+    let b = Hull.from_box(0.4, 0.6, 0.5)
+    let r = AxisRandom { state: 12345 }
+    let s = CollideScratch.new()
+    for i in 0..2000 {
+        let axis = next_direction(mut r)
+        let angle = if i % 2 == 1 { next_in(mut r, -0.01, 0.01) } else { next_in(mut r, -PI, PI) }
+        let xf = Transform { p: next_direction(mut r).scale(0.4), q: exact_quat(axis, angle) }
+        let cache = SatCache {}
+        let m = collide_hulls(mut cache, mut s, a, b, xf)
+        assert m.point_count > 0 && small(m.normal.length() - 1.0, 1.0e-5) && least_separation(m) < 0.0
+    }
+}
+
+test "two ridges across each other touch with a face, or with an edge if that is clearly better" {
+    let a = Hull.from_transformed_box(1.5, 0.1, 0.1, exact_rotation(Vec3.AXIS_X, 0.25 * PI))
+    let ridge = 0.1 * ROOT2
+    let cases = [
+        (0.01f32, 0.0f32, false), (0.01, 1.0e-3, false), (0.01, 0.02, false), (0.01, 0.1, false), (0.01, 0.5, false),
+        (0.05, 0.05, true), (0.05, 0.1, true), (0.05, 0.2, true), (0.05, 0.5, true),
+        (0.05, 0.0, false), (0.05, 1.0e-4, false), (0.05, 1.0e-3, false), (0.05, 0.003, false),
+    ]
+    for c in cases {
+        let overlap = c.0
+        let xf = Transform { p: Vec3.new(0.0, 2.0 * ridge - overlap, 0.0), q: exact_quat(Vec3.AXIS_Y, c.1) }
+        let (m, cache) = collide_anew(a, a, xf, .Invalid)
+        if c.2 {
+            assert m.point_count == 1 && cache.kind == .EdgePair && small3(m.normal, Vec3.AXIS_Y, 1.0e-4)
+            assert small(m.points[0].separation + overlap, 1.0e-4) && small(m.points[0].point.y - (ridge - 0.5 * overlap), 1.0e-4)
+            assert small(m.points[0].point.x, 0.01) && small(m.points[0].point.z, 0.01)
+        } else {
+            assert m.point_count == 4 && (cache.kind == .FaceA || cache.kind == .FaceB) && small(m.normal.y - HALF_ROOT2, 1.0e-4)
+            let least = least_separation(m)
+            assert least < -HALF_ROOT2 * overlap + 1.0e-4 && least > -ROOT2 * overlap - 1.0e-4
+        }
+    }
+}
+
+/// Checks a contact of two edges against their cross product and the nearest points of their lines.
+priv fn check_edge_contact(
+    m: LocalManifold, p1: Vec3, e1: Vec3, p2: Vec3, e2: Vec3, toward: Vec3, radius: f32, tolerance: f32, point_tolerance: f32,
+) needs { std.test.Asserts } {
+    let axis = e1.cross(e2).normalize()
+    if axis.dot(toward) < 0.0 { axis = axis.neg() }
+    assert small3(m.normal, axis, tolerance)
+    let nearest = line_distance(p1, e1, p2, e2)
+    assert small(m.points[0].separation - (axis.dot(nearest.point2.sub(nearest.point1)) - radius), tolerance)
+    assert small3(m.points[0].point, nearest.point1.mul_sub(radius, axis).add(nearest.point2).scale(0.5), point_tolerance)
+}
+
+priv fn edge_segment(h: Hull, edge: u8, xf: Transform) -> (Vec3, Vec3) {
+    let e = h.edges[edge.to_u64()]
+    let tail = xf.point(h.points[e.origin.to_u64()])
+    (tail, xf.point(h.points[h.edges[e.twin.to_u64()].origin.to_u64()]).sub(tail))
+}
+
+test "the contact of two edges is where their lines are nearest" {
+    let r = AxisRandom { state: 246813579 }
+    let edges: u32 = 0
+    let b = Hull.from_cube(0.5)
+    for _ in 0..2000 {
+        let angle_a = next_in(mut r, 0.2, 0.5) * PI
+        let angle_b = next_in(mut r, 0.2, 0.5) * PI
+        let a = Hull.from_transformed_box(0.5, 0.5, 0.5, exact_rotation(next_direction(mut r), angle_a))
+        let p = next_direction(mut r).scale(next_in(mut r, 1.2, 1.55))
+        let xf = Transform { p: p, q: exact_quat(next_direction(mut r), angle_b) }
+        let (m, cache) = collide_anew(a, b, xf, .Invalid)
+        if cache.kind != .EdgePair || m.point_count != 1 { continue }
+        let (p1, e1) = edge_segment(a, cache.index_a, Transform.IDENTITY)
+        let (p2, e2) = edge_segment(b, cache.index_b, xf)
+        if e1.normalize().cross(e2.normalize()).length() < 0.1 { continue }
+        check_edge_contact(m, p1, e1, p2, e2, xf.point(b.center).sub(a.center), 0.0, 1.0e-3, 5.0e-3)
+        edges = edges + 1
+    }
+    assert edges >= 100
+}
+
+test "a capsule through the edge of a box" {
+    let box = Hull.from_cube(0.5)
+    let corner = Vec3.new(0.5, 0.5, 0.0)
+    let outward = Vec3.new(1.0, 1.0, 0.0).normalize()
+    for depth in [0.12f32, 0.18, 0.25] {
+        for radius in [0.05f32, 0.1, 0.2] {
+            for tilt in [0.0f32, 0.25, -0.25] {
+                let direction = Vec3.new(1.0, -1.0, tilt).normalize()
+                let middle = corner.mul_add(-depth, outward)
+                let c = Capsule { center1: middle.mul_add(-0.5, direction), center2: middle.mul_add(0.5, direction), radius: radius }
+                let cache = SimplexCache {}
+                let m = collide_hull_and_capsule(mut cache, box, c, Transform.IDENTITY)
+                assert m.point_count == 1 && m.points[0].separation < 0.0
+                check_edge_contact(m, corner, Vec3.AXIS_Z, c.center1, c.center2.sub(c.center1), outward, radius, 1.0e-4, 1.0e-4)
+            }
+        }
+    }
+}
+
+test "a capsule lying in a box touches its top with two points" {
+    let box = Hull.from_cube(0.5)
+    for y in [0.1f32, 0.2, 0.3, 0.4, 0.45] {
+        for yaw in [0.0f32, 0.4, 0.8, 1.2] {
+            for radius in [0.1f32, 0.15, 0.2] {
+                for x in [-0.1f32, 0.0, 0.1] {
+                    let direction = Vec3.new(std.f32.cos(yaw), 0.0, std.f32.sin(yaw))
+                    let center = Vec3.new(x, y, 0.0)
+                    let c = Capsule { center1: center.mul_add(-0.3, direction), center2: center.mul_add(0.3, direction), radius: radius }
+                    let cache = SimplexCache {}
+                    let m = collide_hull_and_capsule(mut cache, box, c, Transform.IDENTITY)
+                    assert m.point_count == 2 && small3(m.normal, Vec3.AXIS_Y, 1.0e-5)
+                    assert small(m.points[0].separation - (y - 0.5 - radius), 1.0e-5)
+                    assert small(m.points[1].separation - (y - 0.5 - radius), 1.0e-5)
+                }
+            }
+        }
+    }
+}
+
+test "nothing jumps when a sphere or a capsule goes into a box" {
+    let box = Hull.from_cube(0.5)
+    let radius: f32 = 0.15
+    let top: f32 = 0.5 + radius + 0.4 * SPECULATIVE_DISTANCE
+    let step: f32 = (top - 0.1) / 400.0
+    let last_sphere: f32 = 0.0
+    let last_capsule: f32 = 0.0
+    for i in 0u32..401 {
+        let y = top - i.to_f32() * step
+        let cache = SimplexCache {}
+        let sphere = collide_hull_and_sphere(mut cache, box, Sphere { center: Vec3.new(0.0, y, 0.0), radius: radius }, Transform.IDENTITY)
+        let other_cache = SimplexCache {}
+        let lying = Capsule { center1: Vec3.new(-0.3, y, 0.0), center2: Vec3.new(0.3, y, 0.0), radius: radius }
+        let capsule = collide_hull_and_capsule(mut other_cache, box, lying, Transform.IDENTITY)
+        assert sphere.point_count == 1 && capsule.point_count >= 1
+        for m in [sphere, capsule] {
+            assert small3(m.normal, Vec3.AXIS_Y, 1.0e-5)
+            for k in 0..m.point_count.to_u64() { assert small(m.points[k].separation - (y - 0.5 - radius), 1.0e-5) }
+        }
+        if i > 0 {
+            assert small(last_sphere - sphere.points[0].separation - step, 1.0e-5)
+            assert small(last_capsule - least_separation(capsule) - step, 1.0e-5)
+        }
+        last_sphere = sphere.points[0].separation
+        last_capsule = least_separation(capsule)
+    }
+}
+
+test "every pair of shapes tells of a contact before it touches" {
+    let small_ball = Sphere { radius: 0.25 }
+    let ball = Sphere { radius: 0.5 }
+    let along_x = Capsule { center1: Vec3.new(-0.5, 0.0, 0.0), center2: Vec3.new(0.5, 0.0, 0.0), radius: 0.25 }
+    let along_z = Capsule { center1: Vec3.new(0.0, 0.0, -0.5), center2: Vec3.new(0.0, 0.0, 0.5), radius: 0.25 }
+    let box = Hull.from_cube(0.5)
+    for share in [0.0f32, 0.25, 0.75] {
+        let gap = share * SPECULATIVE_DISTANCE
+        let c1 = SimplexCache {}
+        let c2 = SimplexCache {}
+        let (hulls, _) = collide_anew(box, box, slide_y(1.0 + gap), .Invalid)
+        for m in [
+            collide_spheres(ball, small_ball, slide_y(0.75 + gap)), collide_capsule_and_sphere(along_x, small_ball, slide_y(0.5 + gap)),
+            collide_capsules(along_x, along_z, slide_y(0.5 + gap)), collide_hull_and_sphere(mut c1, box, small_ball, slide_y(0.75 + gap)),
+            collide_hull_and_capsule(mut c2, box, along_x, slide_y(0.75 + gap)), hulls,
+        ] {
+            assert m.point_count > 0 && small(least_separation(m) - gap, 1.0e-4)
+        }
+    }
+    let far: f32 = 1.5 * SPECULATIVE_DISTANCE
+    assert collide_spheres(ball, small_ball, slide_y(0.75 + far)).point_count == 0
+    assert collide_capsule_and_sphere(along_x, small_ball, slide_y(0.5 + far)).point_count == 0
+}
+
+test "shapes that are nowhere or infinitely far do no harm" {
+    let box = Hull.from_cube(0.5)
+    let .Some(rock) = Hull.from_rock(0.5) else { assert false; return }
+    let ball = Sphere { radius: 0.5 }
+    let rod = Capsule { center1: Vec3.new(-0.5, 0.0, 0.0), center2: Vec3.new(0.5, 0.0, 0.0), radius: 0.25 }
+    let s = CollideScratch.new()
+    let odd = [std.f32.NAN, std.f32.INFINITY, std.f32.NEG_INFINITY, std.f32.MAX, 1.0e30, 1.0e-40, 0.0]
+    for x in odd {
+        for y in odd {
+            for q in [Quat.IDENTITY, Quat.new(x, 0.0, 0.0, 1.0), Quat.new(0.0, y, x, 0.0), Quat.new(0.0, 0.0, 0.0, 0.0)] {
+                let xf = Transform { p: Vec3.new(x, y, 0.0), q: q }
+                let axes = SatCache {}
+                for _ in 0..2 {
+                    assert collide_hulls(mut axes, mut s, box, rock, xf).point_count <= 4
+                    let near = SimplexCache {}
+                    assert collide_hull_and_sphere(mut near, rock, ball, xf).point_count <= 1
+                    near = SimplexCache {}
+                    assert collide_hull_and_capsule(mut near, rock, rod, xf).point_count <= 2
+                    assert collide_capsules(rod, rod, xf).point_count <= 2 && collide_capsule_and_sphere(rod, ball, xf).point_count <= 1
+                }
+                let a = ShapeProxy.new(box.points, 0.0)
+                let b = ShapeProxy.new(rock.points, 0.0)
+                let cast = shape_cast(ShapeCastPairInput { proxy_a: a, proxy_b: b, transform: xf, translation_b: Vec3.new(y, x, 1.0) })
+                assert cast.iterations <= 20
+                let sweep = Sweep { c1: xf.p, c2: Vec3.new(y, 0.0, x), q1: q }
+                assert time_of_impact(ToiInput { proxy_a: a, proxy_b: b, sweep_a: Sweep {}, sweep_b: sweep }).distance_iterations <= 25
+            }
+            let cloud = [Vec3.new(x, 0.0, 0.0), Vec3.new(0.0, y, 0.0), Vec3.AXIS_Z, Vec3.ZERO, Vec3.ONE, Vec3.new(y, x, 1.0)]
+            if Hull.from_points(cloud, 8) is .Some(h) { assert h.vertex_count() >= 4 }
+        }
+    }
+}

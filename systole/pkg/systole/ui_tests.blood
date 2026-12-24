@@ -1,0 +1,145 @@
+namespace systole
+
+@derive(std.Json, Part) @std.Json(deny_unknown_fields) struct TMenu { volume: f64 = 0.5, count: u64 = 3, name: str = "Ann", on: bool = false, page: str = "main", picked: str = "", things: Vec<str> = ["a", "b"], color: str = "red" }
+
+fn menu(items: str) -> World<TParts> fails { Refusal } {
+    load<TParts>("{\"version\":1,\"entities\":[{\"id\":\"data\",\"menu\":{}},{\"id\":\"menu\",\"ui\":{\"class\":\"left-[10px] top-[20px] w-[400px]\",\"items\":[$items]}}]}")?
+}
+
+fn World.menu(w: World<TParts>) -> TMenu { if w.entities[w.only("menu")].game.menu is .Some(m) { m.clone() } else { TMenu {} } }
+
+fn nothing(mut w: World<TParts>, input: Input, mut cmd: Commands) { for a in input.acts { cmd.log("${a.id} ${std.json.encode(a.value)} ${a.stroke}") } }
+
+/// Runs one tick, and answers what was done as text.
+fn heard(mut w: World<TParts>) -> Vec<str> fails { Refusal } {
+    let log: Vec<LogLine> = []
+    provide { Outside.None } { advance(mut w, mut log, 1000, 800, nothing)? }
+    [l.text.clone() for l in log]
+}
+
+fn click(mut w: World<TParts>, x: f64, y: f64) -> Vec<str> fails { Refusal } { w.point(x, y, true, true, false, 0.0); heard(mut w)? }
+
+test "an element's fields are all described" {
+    let u = Ui { class: "a", id: "a", text: "a", value: "a", items: [Ui {}], show: "a", each: "a", options: ["a"], options_from: "a", min: .Some(1.0), max: .Some(1.0), step: .Some(1.0), length: .Some(1.0), length_from: "a", marks: "a", image: "a", target: "a", mode: "a" }
+    let .Object { fields, .. } = element_outline() else { assert false; return }
+    assert field_names(to_value(u)) == [f.name.clone() for f in fields]
+}
+
+test "flexbox layout" {
+    let w = menu("{\"kind\":\"text\",\"text\":\"hi {data.menu.count}\"},{\"class\":\"flex gap-2 p-1\",\"items\":[{\"kind\":\"button\",\"id\":\"a\",\"class\":\"flex-1\"},{\"kind\":\"button\",\"id\":\"b\",\"class\":\"w-[92px]\"}]},{\"class\":\"absolute right-0 top-0 w-1/2 h-4\"}")?
+    let flat = w.interface(1000.0, 800.0)
+    assert flat.len() == 6 && flat[1].ui.text == "hi 3" && flat[1].box == ScreenBox { x: 10.0, y: 20.0, width: 400.0, height: 18.0 }
+    // 400 less 8 of padding, 8 of gap and 92 for the second button.
+    assert flat[3].box.x == 14.0 && flat[3].box.width == 292.0 && flat[4].box.x == 314.0 && flat[4].box.width == 92.0
+    assert flat[5].box == ScreenBox { x: 210.0, y: 20.0, width: 200.0, height: 16.0 }
+}
+
+test "the mouse uses controls" {
+    let w = menu("{\"kind\":\"button\",\"id\":\"go\",\"text\":\"Go\",\"class\":\"h-10\"},{\"kind\":\"checkbox\",\"value\":\"data.menu.on\",\"class\":\"h-10\"},{\"kind\":\"slider\",\"value\":\"data.menu.volume\",\"step\":0.1,\"class\":\"h-10\"},{\"kind\":\"list\",\"value\":\"data.menu.picked\",\"options_from\":\"data.menu.things\",\"class\":\"h-20\"},{\"kind\":\"button\",\"id\":\"next\",\"value\":\"data.menu.page\",\"options\":[\"other\"],\"class\":\"h-10\"}")?
+    assert click(mut w, 50.0, 40.0)? == ["go null 1"]
+    // Letting go somewhere else is no press.
+    w.point(50.0, 40.0, true, false, false, 0.0)
+    heard(mut w)?
+    w.point(500.0, 40.0, false, true, false, 0.0)
+    assert heard(mut w)?.len() == 0
+    click(mut w, 20.0, 80.0)?
+    assert w.menu().on
+    w.point(18.0, 120.0, true, false, false, 0.0)
+    assert heard(mut w)? == ["data.menu.volume 0 4"] && w.menu().volume == 0.0
+    w.point(2000.0, 120.0, false, false, false, 0.0)
+    assert heard(mut w)? == ["data.menu.volume 1 4"]
+    w.point(2000.0, 120.0, false, true, false, 0.0)
+    assert heard(mut w)?.len() == 0
+    click(mut w, 50.0, 180.0)?
+    assert w.menu().picked == "b"
+    click(mut w, 50.0, 240.0)?
+    assert w.menu().page == "other"
+}
+
+test "typing, and choosing from what opens" {
+    let w = menu("{\"kind\":\"number\",\"value\":\"data.menu.count\",\"max\":50,\"class\":\"h-10\"},{\"kind\":\"input\",\"value\":\"data.menu.name\",\"class\":\"h-10\"},{\"kind\":\"choice\",\"value\":\"data.menu.page\",\"options\":[\"main\",\"help\"],\"class\":\"h-10\"}")?
+    click(mut w, 50.0, 40.0)?
+    w.typed = ["4", "2", "enter"]
+    assert heard(mut w)? == ["data.menu.count 42 2"] && w.menu().count == 42
+    // What doesn't fit changes nothing.
+    click(mut w, 50.0, 40.0)?
+    w.typed = ["-", "5", "enter"]
+    assert heard(mut w)?.len() == 0 && w.menu().count == 42
+    click(mut w, 50.0, 80.0)?
+    click(mut w, 50.0, 80.0)?
+    w.typed = ["backspace", "a"]
+    heard(mut w)?
+    // A click elsewhere finishes it.
+    assert click(mut w, 900.0, 700.0)? == ["data.menu.name \"Ana\" 7"] && w.menu().name == "Ana"
+    click(mut w, 50.0, 120.0)?
+    click(mut w, 50.0, 180.0)?
+    assert w.menu().page == "help"
+}
+
+test "commands do the same as the mouse, and say what they need" {
+    let w = menu("{\"kind\":\"slider\",\"id\":\"loud\",\"value\":\"data.menu.volume\"},{\"kind\":\"button\",\"id\":\"go\"},{\"kind\":\"choice\",\"id\":\"page\",\"value\":\"data.menu.page\",\"options\":[\"main\",\"help\"]},{\"kind\":\"button\",\"id\":\"later\",\"show\":\"data.menu.volume > 0.9\"}")?
+    let why = (try w.act("load", .Null, 1000.0, 800.0)).err()
+    if why is .Some(r) { assert r.code == "unknown_control" && r.hint == "did you mean `loud`?" } else { assert false }
+    assert (try w.act("loud", number_value(3.0), 1000.0, 800.0)).is_err() && (try w.act("page", text_value("hlep"), 1000.0, 800.0)).is_err()
+    assert (try w.act("later", .Null, 1000.0, 800.0)).is_err()
+    w.act("loud", number_value(1.0), 1000.0, 800.0)?
+    w.act("go", .Null, 1000.0, 800.0)?
+    assert heard(mut w)? == ["loud 1 1", "go null 2"] && w.menu().volume == 1.0
+    w.act("later", .Null, 1000.0, 800.0)?
+}
+
+test "mistakes in an interface are found" {
+    let e = expand<TParts>("{\"version\":1,\"entities\":[{\"id\":\"a\",\"ui\":{\"class\":\"flx p-4\",\"items\":[{\"kind\":\"buton\"},{\"kind\":\"slider\",\"value\":\"data.menu.volum\"},{\"kind\":\"text\",\"text\":\"{data.menu.nme}\",\"show\":\"data.menu.count = 3\"},{\"kind\":\"button\"}]}}]}")
+    assert ["${p.code} ${p.at}" for p in e.problems] == ["wrong_value a.ui.items.0.kind"]
+    let f = expand<TParts>("{\"version\":1,\"entities\":[{\"id\":\"a\",\"ui\":{\"class\":\"flx p-4\",\"items\":[{\"kind\":\"slider\",\"value\":\"data.menu.volum\"},{\"kind\":\"text\",\"text\":\"{data.menu.nme}\",\"show\":\"data.menu.count = 3\"},{\"kind\":\"button\"}]}}]}")
+    assert ["${p.code} ${p.at}" for p in f.problems] == ["unknown_class a.ui.class", "unknown_field a.ui.items.0.value", "bad_condition a.ui.items.1.show", "unknown_field a.ui.items.1.text", "missing_field a.ui.items.2.id"]
+    assert f.problems[1].hint == "did you mean `volume`?"
+}
+
+test "a scene is shown and changed without losing how it was written" {
+    let text = "{\"version\":1,\"prefabs\":{\"coin\":{\"mesh\":{\"shape\":\"cube\"},\"body\":{},\"spin\":3}},\"entities\":[{\"id\":\"eye\",\"camera\":{}},{\"id\":\"coin\",\"prefab\":\"coin\",\"at\":[{\"x\":2},{\"x\":4}]}]}"
+    let d = Doc { path: "scenes/a.json", value: std.json.decode<std.json.Value>(text)? }
+    let w = load<TParts>("{\"version\":1,\"entities\":[{\"id\":\"editor-eye\",\"camera\":{}}]}")?
+    assert w.show_scene(d.value).len() == 0
+    assert [e.id.clone() for e in w.entities] == ["editor-eye", "eye", "coin-1", "coin-2"]
+    assert w.entities[1].camera is .None && w.entities[1].mesh is .Some(_) && w.entities[3].body is .None && w.entities[3].pos().x == 4.0
+    change(mut w.entities[3].transform) { t => t.pos.x = 5.0 }
+    let input = Input { held: [], pressed: [], acts: [Act { id: "x", value: number_value(5.0), path: "coin-2.transform.pos.x", stroke: 3 }] }
+    assert d.learn(w, input) && std.json.encode(d.get("entities.1.at")) == "[{\"x\":2},{\"x\":5}]"
+    assert d.put_in("coin", vec3(1.0, 0.0, 0.0), 4) == "coin-new" && d.prefabs() == ["coin"]
+    assert d.take_out("coin-1", 5) && d.take_out("coin-1", 6) && !d.take_out("coin-1", 7)
+    assert [p.id.clone() for p in placed(d.value)] == ["eye", "coin-new"]
+    for i in 0..4u64 { assert d.undo() }
+    assert std.json.encode(d.value) == text
+}
+
+test "handles move and turn something flat along its plane" {
+    let w = load<TParts>("{\"version\":1,\"entities\":[{\"id\":\"eye\",\"transform\":{\"pos\":{\"z\":10}},\"camera\":{\"kind\":\"orthographic\",\"height\":8}},{\"id\":\"tile\",\"transform_2d\":{\"layer\":2},\"sprite\":{\"image\":\"a.png\"}},{\"id\":\"tools\",\"ui\":{\"items\":[{\"kind\":\"handles\",\"id\":\"move\",\"target\":\"tile\"},{\"kind\":\"handles\",\"id\":\"turn\",\"mode\":\"turn\",\"target\":\"tile\"},{\"kind\":\"handles\",\"id\":\"none\",\"target\":\"tools\"}]}}]}")?
+    // 100 pixels are one meter. The handle in the middle goes both ways.
+    w.point(500.0, 400.0, true, false, false, 0.0)
+    heard(mut w)?
+    w.point(700.0, 300.0, false, true, false, 0.0)
+    w.pointer = .Some(Pointer { x: 700.0, y: 300.0, down: true })
+    assert heard(mut w)?.len() == 1 && w.entities[1].pos() == vec3(2.0, 1.0, 2.0)
+    w.act("move", std.json.decode<std.json.Value>("{\"x\":4}")?, 1000.0, 800.0)?
+    w.act("turn", number_value(30.0), 1000.0, 800.0)?
+    heard(mut w)?
+    assert w.entities[1].pos() == vec3(4.0, 1.0, 2.0) && w.entities[1].rot().z == 30.0
+    assert (try w.act("move", std.json.decode<std.json.Value>("{\"z\":4}")?, 1000.0, 800.0)).is_err()
+    if (try w.act("none", std.json.decode<std.json.Value>("{\"x\":4}")?, 1000.0, 800.0)) is .Err(why) { assert why.code == "nowhere" } else { assert false }
+}
+
+test "a flat scene, and what is nowhere, can be edited" {
+    let text = "{\"version\":1,\"prefabs\":{\"leaf\":{\"transform_2d\":{\"layer\":4},\"sprite\":{\"image\":\"a.png\"}}},\"entities\":[{\"id\":\"match\",\"keep\":true,\"points\":{\"n\":1}},{\"id\":\"a\",\"prefab\":\"leaf\"}]}"
+    let d = Doc { path: "scenes/a.json", value: std.json.decode<std.json.Value>(text)? }
+    let w = load<TParts>("{\"version\":1,\"entities\":[]}")?
+    assert w.show_scene(d.value).len() == 0
+    assert !w.entities[0].is_somewhere() && w.entities[0].mesh is .None && w.entities[1].pos().z == 4.0
+    w.entities[1].set_pos(vec3(3.0, 0.0, 0.0))
+    w.entities[1].set_rot(vec3(0.0, 0.0, 45.0))
+    let input = Input { held: [], pressed: [], acts: [Act { id: "x", path: "a.transform_2d.pos", stroke: 1 }, Act { id: "x", path: "a.transform_2d.rot", stroke: 1 }] }
+    assert d.learn(w, input) && std.json.encode(d.get("entities.1.transform_2d")) == "{\"pos\":{\"x\":3},\"rot\":45}"
+    d.put_in("leaf", vec3(1.0, 2.0, 0.0), 2)
+    assert std.json.encode(d.get("entities.2")) == "{\"id\":\"leaf-new\",\"prefab\":\"leaf\",\"transform_2d\":{\"pos\":{\"x\":1,\"y\":2}}}"
+    assert d.undo() && d.undo() && std.json.encode(d.value) == text
+}

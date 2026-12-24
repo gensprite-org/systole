@@ -1,0 +1,256 @@
+/// Reading the world by name: paths such as `player.transform.pos.x`, and conditions such as `match.score.points >= 3`.
+namespace systole
+
+/// What a path leads to. `Absent` means the path makes sense but there is nothing there now.
+pub enum Found { Here { value: std.json.Value }, Absent { why: str, hint: str } }
+
+/// The types that paths go through. In `one` entity's own paths, such as `transform.pos.x`, there is no ID in front.
+struct Shapes { entity: Outline, one: bool }
+
+fn shapes<G: Part>(one: bool) -> Shapes { Shapes { entity: entity_outline<G>(), one } }
+
+/// The type of what a path leads to, or a refusal if there could never be such a field.
+fn Shapes.at(s: Shapes, path: str) -> Outline fails { Refusal } {
+    let parts = path.split(".")
+    if parts[0] == "" || path.contains(" ") { fail Refusal { code: "bad_path", at: path.clone(), message: "`$path` isn't a path", hint: "write an ID, then fields, like `player.transform.pos.x`" } }
+    let first: u64 = if s.one { 0 } else { 1 }
+    if parts.len() > first && !field_names_of(s.entity).contains(parts[first]) {
+        if parts[0] == "state" { fail Refusal { code: "unknown_field", at: path.clone(), message: NO_STATE, hint: INSTEAD_OF_STATE } }
+        if moved_name(parts[first]) is .Some((message, _)) {
+            let kind = if parts[first] == "game" { "" } else { "transform." }
+            let rest = std.text.join([parts[i].clone() for i in (if parts[first] == "game" { first + 1 } else { first })..parts.len()], ".")
+            let front = if s.one { "" } else { "${parts[0]}." }
+            fail Refusal { code: "unknown_field", at: path.clone(), message, hint: if rest == "" { "" } else { "write `$front$kind$rest`" } }
+        }
+    }
+    if s.one { return walk_outline(s.entity, "entity.$path".split("."), 1)? }
+    walk_outline(s.entity, parts, 1)?
+}
+
+fn walk_outline(from: Outline, parts: Vec<str>, start: u64) -> Outline fails { Refusal } {
+    let o = from.clone()
+    for i in start..parts.len() {
+        if o is .Maybe { inner } { let next = inner[0].clone(); o = next }
+        o = o.open()
+        let next: Option<Outline> = .None
+        let names: Vec<str> = []
+        match o {
+            .Any => { return .Any }
+            .List { item } => { let n: Option<u64> = try std.num.parse_u64(parts[i]); if n is .Some(_) { next = .Some(item[0].clone()) } }
+            .Object { name: _, fields } => { for f in fields { names.push(f.name.clone()); if f.name == parts[i] { next = .Some(f.outline.clone()) } } }
+            _ => {}
+        }
+        if next is .Some(n) { o = n.clone() } else {
+            let before = parts[i - 1].clone()
+            let hint = if o is .List { .. } { "use a position in the list, starting at 0" } else if names.len() == 0 { "`$before` is ${o.accepts()}, so nothing can follow it" } else { hint_for(parts[i], names) }
+            fail Refusal { code: "unknown_field", at: std.text.join(parts, "."), message: "there is no field `${parts[i]}` in `$before`", hint }
+        }
+    }
+    o
+}
+
+fn walk_value(from: std.json.Value, parts: Vec<str>, start: u64) -> Found {
+    let v = from.clone()
+    for i in start..parts.len() {
+        let next: Option<std.json.Value> = .None
+        if v is .List { items } {
+            let n: Option<u64> = try std.num.parse_u64(parts[i])
+            if n is .Some(k) { if k < items.len() { next = .Some(items[k].clone()) } }
+        } else { next = field(v, parts[i]) }
+        if next is .Some(n) { if !(n is .Null) { v = n.clone(); continue } }
+        return .Absent { why: if i == 0 { "there is no `${parts[0]}` right now" } else { "`${parts[i - 1]}` has no `${parts[i]}` right now" }, hint: "" }
+    }
+    .Here { value: v }
+}
+
+/// What is at `path` now.
+pub fn World.look<G: std.Json + Part>(w: World<G>, path: str) -> Found fails { Refusal } {
+    shapes<G>(false).at(path)?
+    let parts = path.split(".")
+    let .Some(i) = w.index_of(parts[0]) else {
+        if parts[0] == "state" { return .Absent { why: NO_STATE, hint: INSTEAD_OF_STATE } }
+        return .Absent { why: "there is no entity `${parts[0]}`", hint: hint_for(parts[0], [e.id.clone() for e in w.entities]) }
+    }
+    walk_value(w.entities[i].value_of(), parts, 1)
+}
+
+@derive(Copy, Eq) pub enum Op { Equal, NotEqual, Less, LessEqual, More, MoreEqual }
+
+/// Something that is true or false about the world.
+pub enum Condition { Compare { path: str, op: Op, value: std.json.Value }, Exists { id: str }, Missing { id: str } }
+
+/// `actual` is what was found, so a check that fails says why.
+pub struct Verdict { met: bool, actual: std.json.Value, why: str }
+
+/// Reads `PATH OP VALUE`, `exists ID` or `missing ID`.
+fn parse_condition(text: str, kinds: Shapes) -> Condition fails { Refusal } {
+    let t = text.trim()
+    let how = "write PATH OP VALUE, like `match.score.points >= 3`, or `exists ID`, or `missing ID`"
+    for word in ["exists", "missing"] {
+        if t == word || t.starts_with("$word ") {
+            let id = t.strip_prefix(word) ?? ""
+            id = id.trim()
+            if id == "" || id.contains(" ") { fail Refusal { code: "bad_condition", at: text.clone(), message: "`$word` needs one ID", hint: how } }
+            return if word == "exists" { .Exists { id } } else { .Missing { id } }
+        }
+    }
+    let path = ""
+    let rest = ""
+    let op: Option<Op> = .None
+    for i in 0..t.len() {
+        let c = std.text.byte(t, i)
+        if c != '=' && c != '!' && c != '<' && c != '>' { continue }
+        let two = i + 1 < t.len() && std.text.byte(t, i + 1) == '='
+        op = match c {
+            '=' => if two { .Some(.Equal) } else { .None }
+            '!' => if two { .Some(.NotEqual) } else { .None }
+            '<' => if two { .Some(.LessEqual) } else { .Some(.Less) }
+            _ => if two { .Some(.MoreEqual) } else { .Some(.More) }
+        }
+        let bytes = std.bytes.of_str(t)
+        path = std.text.from_utf8_lossy(bytes[0..i]).trim()
+        rest = std.text.from_utf8_lossy(bytes[i + (if two { 2 } else { 1 })..t.len()]).trim()
+        break
+    }
+    let .Some(cmp) = op else { fail Refusal { code: "bad_condition", at: text.clone(), message: "`$text` isn't a condition", hint: if t.contains("=") { "to compare, use `==`" } else { how } } }
+    if path == "" || rest == "" { fail Refusal { code: "bad_condition", at: text.clone(), message: "`$text` needs something on both sides", hint: how } }
+
+    let o = kinds.at(path)?
+    let maybe = false
+    if o is .Maybe { inner } { let next = inner[0].clone(); o = next; maybe = true }
+    let ordered = cmp is .Less || cmp is .LessEqual || cmp is .More || cmp is .MoreEqual
+    if rest == "null" {
+        if ordered || !maybe { fail Refusal { code: "bad_condition", at: path, message: if maybe { "`null` can only be compared with `==` or `!=`" } else { "`$path` is never null" }, hint: how } }
+        return .Compare { path, op: cmp, value: .Null }
+    }
+    let bare = rest.clone()
+    if rest.len() >= 2 && rest.starts_with("\"") && rest.ends_with("\"") { bare = std.json.decode<str>(rest) ?? rest }
+    let value: std.json.Value = match o {
+        .Number | .Integer { .. } => {
+            let n: Option<f64> = try std.num.parse_f64(rest)
+            if n is .None { fail Refusal { code: "bad_condition", at: path, message: "`$path` is a number, so it can't be compared with `$rest`", hint: how } }
+            .Number { value: std.json.Number { text: rest } }
+        }
+        .Bool => {
+            if ordered || (rest != "true" && rest != "false") { fail Refusal { code: "bad_condition", at: path, message: "`$path` is true or false, so use `== true` or `== false`", hint: how } }
+            .Bool { value: rest == "true" }
+        }
+        .Text | .Choice { .. } => {
+            if ordered { fail Refusal { code: "bad_condition", at: path, message: "`$path` is text, so use `==` or `!=`", hint: how } }
+            if o is .Choice { options } { if !options.contains(bare) { fail Refusal { code: "bad_condition", at: path, message: "`$bare` is not ${o.accepts()}", hint: hint_for(bare, options) } } }
+            .Str { value: bare }
+        }
+        _ => if !kinds.one && path.starts_with("state.") { fail Refusal { code: "unknown_field", at: path, message: NO_STATE, hint: INSTEAD_OF_STATE } } else { fail Refusal { code: "bad_condition", at: path, message: "`$path` holds several values, so it can't be compared as a whole", hint: "pick one of its fields" } }
+    }
+    .Compare { path, op: cmp, value }
+}
+
+pub fn condition<G: Part>(text: str) -> Condition fails { Refusal } {
+    parse_condition(text, shapes<G>(false))?
+}
+
+fn compare(op: Op, found: std.json.Value, wanted: std.json.Value) -> bool {
+    if found is .Number { value: a } {
+        if wanted is .Number { value: b } {
+            let x = std.num.parse_f64(a.text) ?? 0.0
+            let y = std.num.parse_f64(b.text) ?? 0.0
+            return match op { .Equal => x == y, .NotEqual => x != y, .Less => x < y, .LessEqual => x <= y, .More => x > y, .MoreEqual => x >= y }
+        }
+    }
+    if op is .NotEqual { found != wanted } else { op is .Equal && found == wanted }
+}
+
+fn verdict_of(op: Op, wanted: std.json.Value, found: Found) -> Verdict {
+    match found {
+        .Here { value } => Verdict { met: compare(op, value, wanted), actual: value.clone(), why: "" }
+        .Absent { why, hint } => {
+            // Something that isn't there is `null`. It is neither above nor below anything.
+            let met = wanted is .Null && op is .Equal
+            Verdict { met, actual: .Null, why: if met || hint == "" { why.clone() } else { "$why; $hint" } }
+        }
+    }
+}
+
+pub fn World.judge<G: std.Json + Part>(w: World<G>, c: Condition) -> Verdict fails { Refusal } {
+    match c {
+        .Exists { id } => {
+            let met = w.index_of(id) is .Some(_)
+            Verdict { met, actual: .Bool { value: met }, why: if met { "" } else { "there is no entity `$id`" } }
+        }
+        .Missing { id } => {
+            let there = w.index_of(id) is .Some(_)
+            Verdict { met: !there, actual: .Bool { value: !there }, why: if there { "`$id` still exists" } else { "" } }
+        }
+        .Compare { path, op, value } => verdict_of(op, value, w.look(path)?)
+    }
+}
+
+/// Which entities to list. Every filter that is given has to match.
+@derive(std.Json) @std.Json(deny_unknown_fields)
+pub struct Filter {
+    has: Vec<str> = []
+    tag: Vec<str> = []
+    near: str = ""
+    within: f64 = 0.0
+    where: Vec<str> = []
+    fields: Vec<str> = []
+    limit: u64 = 50
+}
+
+/// The entities that match, as JSON: a short summary of each, or just `fields` if given.
+pub fn World.list<G: std.Json + Part>(w: World<G>, f: Filter) -> std.json.Value fails { Refusal } {
+    let own = shapes<G>(true)
+    for name in f.has { own.at(name)? }
+    for name in f.fields { own.at(name)? }
+    let wheres: Vec<Condition> = []
+    for text in f.where { wheres.push(parse_condition(text, own)?) }
+    let center: u64 = 0
+    if f.near != "" {
+        let .Some(i) = w.index_of(f.near) else { fail Refusal { code: "not_found", at: f.near.clone(), message: "there is no entity `${f.near}`", hint: hint_for(f.near, [e.id.clone() for e in w.entities]) } }
+        if !w.entities[i].is_somewhere() { fail Refusal { code: "nowhere", at: f.near.clone(), message: "`${f.near}` isn't anywhere, because it has no `transform`" } }
+        center = i
+    }
+
+    let count: u64 = 0
+    let shown: Vec<std.json.Value> = []
+    for i in 0..w.entities.len() {
+        let tags_match = true
+        for t in f.tag { if !w.entities[i].tags.contains(t) { tags_match = false } }
+        if !tags_match { continue }
+        let away = 0.0
+        if f.near != "" {
+            if i == center || !w.entities[i].is_somewhere() { continue }
+            away = w.distance(i, center)
+            if away > f.within { continue }
+        }
+        let e = w.entities[i].value_of()
+        let ok = true
+        for name in f.has { if !(walk_value(e, "entity.$name".split("."), 1) is .Here { .. }) { ok = false } }
+        for c in wheres {
+            if c is .Compare { path, op, value } { if !verdict_of(op, value, walk_value(e, "entity.$path".split("."), 1)).met { ok = false } }
+            else { fail Refusal { code: "bad_condition", at: "where", message: "`where` compares a field of each entity", hint: "for example `health.hp < 5`" } }
+        }
+        if !ok { continue }
+        count += 1
+        if shown.len() >= f.limit { continue }
+        let one = with_field(empty_object(), "id", text_value(w.entities[i].id))
+        if f.fields.len() > 0 {
+            for name in f.fields { if walk_value(e, "entity.$name".split("."), 1) is .Here { value } { one = with_field(one, name, value.clone()) } }
+        } else {
+            if field(e, if w.entities[i].is_flat() { "transform_2d" } else { "transform" }) is .Some(t) { one = with_field(one, "pos", field(t, "pos") ?? .Null) }
+            if w.entities[i].tags.len() > 0 { one = with_field(one, "tags", field(e, "tags") ?? .Null) }
+            let parts: Vec<str> = []
+            let common: Vec<str> = ["id", "parent", "tags", "visible", "keep"]
+            for name in field_names(e) { if !common.contains(name) { parts.push(name.clone()) } }
+            one = with_field(one, "has", to_value(parts))
+        }
+        if f.near != "" { one = with_field(one, "distance", to_value(round(away, 1000.0))) }
+        shown.push(one)
+    }
+    let all = with_field(empty_object(), "count", to_value(count))
+    if count > shown.len() { all = with_field(all, "shown", to_value(shown.len())) }
+    with_field(all, "entities", .List { items: shown.items })
+}
+
+/// `x` with less detail: `round(x, 10.0)` keeps one decimal.
+pub fn round(x: f64, parts: f64) -> f64 { std.f64.round(x * parts) / parts }

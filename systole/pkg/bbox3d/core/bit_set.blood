@@ -1,0 +1,76 @@
+/// A list of bits that is fast to clear and to walk through.
+namespace bbox3d
+
+/// `words` can be longer than what is in use, which is `word_count`. What lies past it is what was last there.
+pub struct BitSet {
+    priv words: Vec<u64>
+    priv word_count: u64
+}
+
+/// Room for `bit_capacity` bits, none of them in use.
+pub fn BitSet.new(bit_capacity: u64) -> BitSet { BitSet { words: Vec.filled((bit_capacity + 63) / 64, 0), word_count: 0 } }
+
+/// Uses `bit_count` bits, all zero.
+pub fn BitSet.reset(mut set: BitSet, bit_count: u64) {
+    let word_count = (bit_count + 63) / 64
+    if set.words.len() < word_count {
+        let grown = BitSet.new(bit_count + (bit_count >> 1))
+        set.words = move grown.words
+    }
+    set.word_count = word_count
+    for i in 0..word_count { set.words[i] = 0 }
+}
+
+@cold
+priv fn grow_words(mut set: BitSet, word_count: u64) {
+    if word_count > set.words.len() {
+        let target = word_count + word_count / 2
+        set.words.reserve(target - set.words.len())
+        while set.words.len() < target { set.words.push(0) }
+    }
+    set.word_count = word_count
+}
+
+/// Sets a bit that is in use.
+@inline
+pub fn BitSet.set(mut set: BitSet, bit: i32) {
+    let b = bit.to_u64()
+    set.words[b / 64] = set.words[b / 64] | (1u64 << (b % 64))
+}
+
+/// Sets a bit, and uses as many as that takes.
+@inline
+pub fn BitSet.set_grow(mut set: BitSet, bit: i32) {
+    let b = bit.to_u64()
+    if b / 64 >= set.word_count { grow_words(mut set, b / 64 + 1) }
+    set.words[b / 64] = set.words[b / 64] | (1u64 << (b % 64))
+}
+
+@inline
+pub fn BitSet.clear(mut set: BitSet, bit: i32) {
+    let b = bit.to_u64()
+    if b / 64 >= set.word_count { return }
+    set.words[b / 64] = set.words[b / 64] & ~(1u64 << (b % 64))
+}
+
+@inline
+pub fn BitSet.get(set: BitSet, bit: i32) -> bool {
+    let b = bit.to_u64()
+    if b / 64 >= set.word_count { return false }
+    (set.words[b / 64] >> (b % 64)) & 1 != 0
+}
+
+/// How many words are in use, to walk through them with `word`.
+@inline
+pub fn BitSet.word_len(set: BitSet) -> u64 { set.word_count }
+
+/// Bits `64 * i` to `64 * i + 63`.
+@inline
+pub fn BitSet.word(set: BitSet, i: u64) -> u64 { set.words[i] }
+
+/// How many bits are set.
+pub fn BitSet.count(set: BitSet) -> u64 {
+    let n: u64 = 0
+    for i in 0..set.word_count { n += set.words[i].popcount() }
+    n
+}

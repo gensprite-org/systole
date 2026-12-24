@@ -1,0 +1,74 @@
+/// One tick of physics for boxes and balls. Nothing is kept in between, so what a game saves is all there is.
+namespace systole_box
+
+pub const BODY: u32 = 1
+pub const ROUND: u32 = 2
+pub const TRIGGER: u32 = 4
+pub const UPRIGHT: u32 = 8
+
+/// How many small steps each tick has. More makes piles steadier and slower.
+const SMALL_STEPS: u64 = 6
+/// In meters per second. Anything faster could get through a thin wall.
+const FASTEST: f32 = 600.0
+/// How hard it is for a ball to roll. Without this it would roll on flat ground forever.
+const ROLL: f32 = 0.02
+
+/// Something that takes up space. In 2D only x and y count, and `rot` is `[0, 0, sine, cosine]` of its angle.
+@derive(Copy)
+pub struct Thing {
+    pos: [f32; 3]
+    rot: [f32; 4]
+    vel: [f32; 3]
+    /// In radians per second.
+    spin: [f32; 3]
+    /// Half its size. A round one has its radius in the first.
+    half: [f32; 3]
+    gravity: f32
+    bounce: f32
+    friction: f32
+    density: f32
+    flags: u32
+}
+
+/// Two things that touch, with `a < b`. `normal` points from `a` to `b`. A trigger has no forces, and `count` 0.
+@derive(Copy)
+pub struct Touch {
+    a: u32
+    b: u32
+    trigger: u32
+    count: u32 = 0
+    normal: [f32; 3] = [0.0, 0.0, 0.0]
+    /// Rubbing and twisting. In 2D it is the rubbing at each of the two points.
+    rub: [f32; 3] = [0.0, 0.0, 0.0]
+    twist: f32 = 0.0
+    /// The points: which corners or edges they are of, and how hard they press.
+    point: [u32; 4] = [0, 0, 0, 0]
+    push: [f32; 4] = [0.0, 0.0, 0.0, 0.0]
+}
+
+fn Thing.is(t: Thing, flag: u32) -> bool { t.flags & flag != 0 }
+
+/// Whether all its numbers are ones that physics can work with.
+pub fn Thing.is_finite(t: Thing) -> bool {
+    for k in 0..3u64 { if !(t.pos[k].is_finite() && t.vel[k].is_finite() && t.spin[k].is_finite() && t.half[k].is_finite()) { return false } }
+    for k in 0..4u64 { if !t.rot[k].is_finite() { return false } }
+    t.gravity.is_finite() && t.bounce.is_finite() && t.friction.is_finite() && t.density.is_finite()
+}
+
+/// How `a` and `b` touched in the last tick, if they pressed on each other with no more than `points` points.
+fn find(old: Vec<Touch>, a: u32, b: u32, points: u32) -> Option<Touch> {
+    let low: u64 = 0
+    let high = old.len()
+    while low < high {
+        let middle = (low + high) / 2
+        let t = old[middle]
+        if t.a < a || t.a == a && t.b < b { low = middle + 1 } else { high = middle }
+    }
+    if low < old.len() && old[low].a == a && old[low].b == b && old[low].count > 0 && old[low].count <= points { .Some(old[low]) } else { .None }
+}
+
+/// Moves `things` on by one tick and answers what touches. `old` is the last answer, sorted by `a` and then `b`. All numbers
+/// have to be finite.
+pub fn step(mut things: Vec<Thing>, old: Vec<Touch>, flat: bool, dt: f32, gravity: f32) -> Vec<Touch> {
+    if flat { flat_step(mut things, old, dt, gravity) } else { solid_step(mut things, old, dt, gravity) }
+}

@@ -1,0 +1,64 @@
+/// Walk right and pick up the coins.
+namespace coins
+
+@derive(Copy, std.Json, systole.Part) @std.Json(deny_unknown_fields)
+pub struct Health { hp: i64 }
+
+/// Turns the entity by this many degrees every tick.
+@derive(Copy, std.Json, systole.Part) @std.Json(deny_unknown_fields)
+pub struct Spin { speed: f64 }
+
+/// Can walk and jump.
+@derive(Copy, std.Json, systole.Part) @std.Json(deny_unknown_fields)
+pub struct Walker { on_ground: bool = false }
+
+/// How the match is going. One entity has it.
+@derive(std.Json, systole.Part) @std.Json(deny_unknown_fields)
+pub struct Score { points: u64 = 0 }
+
+/// The components this game adds. In a scene they are next to the built-in ones.
+@derive(std.Json, systole.Part) @std.Json(deny_unknown_fields)
+pub struct Parts {
+    @std.Json(omit_empty) health: Option<Health> = .None
+    @std.Json(omit_empty) spin: Option<Spin> = .None
+    @std.Json(omit_empty) walker: Option<Walker> = .None
+    @std.Json(omit_empty) score: Option<Score> = .None
+}
+
+/// How fast the player walks and jumps, in meters per second.
+const WALK: f64 = 6.0
+const JUMP: f64 = 6.0
+
+pub fn tick(mut w: systole.World<Parts>, input: systole.Input, mut cmd: systole.Commands) {
+    for i in 0..w.entities.len() { if w.entities[i].game.spin is .Some(s) { systole.change(mut w.entities[i].transform) { t => t.rot.y += s.speed } } }
+    let match_ = w.only("score")
+    let points: u64 = 0
+    let on_ground = false
+    if w.index_of("player") is .Some(player) {
+        let vel = w.entities[player].vel()
+        vel.x = 0.0
+        if input.is_held("right") { vel.x += WALK }
+        if input.is_held("left") { vel.x -= WALK }
+        if input.was_pressed("jump") && (w.entities[player].game.walker ?? Walker {}).on_ground { vel.y = JUMP }
+        w.entities[player].set_vel(vel)
+    }
+    for hit in systole.physics(mut w) {
+        if hit.is_between("player", "coin") {
+            cmd.delete(hit.other)
+            cmd.log("picked up ${hit.other}")
+            points += 1
+        }
+        if hit.id == "player" && hit.is_ground() {
+            on_ground = true
+        }
+    }
+    systole.change(mut w.entities[match_].game.score) { s => s.points += points }
+    if w.index_of("player") is .Some(player) { systole.change(mut w.entities[player].game.walker) { p => p.on_ground = on_ground } }
+}
+
+/// Drawn on top of what the camera sees.
+pub fn draw(w: systole.World<Parts>, mut d: systole.Draw) {
+    if w.entities[w.only("score")].game.score is .Some(s) { d.label("Coins: ${s.points}", 24.0, 20.0) }
+}
+
+pub fn main() -> u8 needs { std.sys.Stdio } { systole.run_drawn<Parts>(tick, draw) }

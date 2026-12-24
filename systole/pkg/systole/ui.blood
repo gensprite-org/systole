@@ -1,0 +1,451 @@
+/// Interfaces that a scene describes, the way HTML describes a page: elements inside elements, laid out by themselves.
+///
+/// An entity with a `ui` component puts one element on the screen, with everything inside it. Elements show values of the
+/// world, and controls change them, without any code. A game hears about what was done through `input.acts`.
+namespace systole
+
+@derive(Copy, Eq, std.Json, Part) @std.Json(rename_all: "snake_case")
+pub enum UiKind {
+    /// Holds other elements, one below the other, or next to each other with the class `flex`.
+    Div
+    Text, Image
+    Button, Checkbox, Slider, Number, Input, Choice, List, Color
+    /// Things that happen over time: `timeline` has a time to drag and marks on it, and `curve` shows how a value changes.
+    Timeline, Curve
+    /// Tools that work in the world behind the interface: click to select, handles to move, turn and size something, a line
+    /// around it, and a camera to fly with.
+    Pick, Handles, Outline, Fly
+}
+
+/// One element. In every text and class, `{match.score.points}` shows a value of the world.
+@derive(std.Json) @std.Json(deny_unknown_fields)
+pub struct Ui {
+    kind: UiKind = .Div
+    /// Tailwind classes, which say where it is and how it looks.
+    @std.Json(omit_empty) class: str = ""
+    /// The name that a control's acts have, and the one for `systole act`.
+    @std.Json(omit_empty) id: str = ""
+    @std.Json(omit_empty) text: str = ""
+    /// The path of the value that a control shows and changes, like `match.settings.volume`. A button puts its first option there.
+    @std.Json(omit_empty) value: str = ""
+    @std.Json(omit_empty) items: Vec<Ui> = []
+    /// A condition. While it is false, the element isn't there.
+    @std.Json(omit_empty) show: str = ""
+    /// The path of a list. What is in `items` is repeated for each thing in it, which is `item` in paths and texts. `{index}`
+    /// is its position.
+    @std.Json(omit_empty) each: str = ""
+    /// What a `choice` or `list` offers: words, or the path of a list of words.
+    @std.Json(omit_empty) options: Vec<str> = []
+    @std.Json(omit_empty) options_from: str = ""
+    @std.Json(omit_empty) min: Option<f64> = .None
+    @std.Json(omit_empty) max: Option<f64> = .None
+    @std.Json(omit_empty) step: Option<f64> = .None
+    /// For `timeline` and `curve`: how many seconds they show, and the path of a list of marks, each with a `t`, and for curves
+    /// a `value` and an `ease`.
+    @std.Json(omit_empty) length: Option<f64> = .None
+    @std.Json(omit_empty) length_from: str = ""
+    @std.Json(omit_empty) marks: str = ""
+    /// A picture in `assets/`.
+    @std.Json(omit_empty) image: str = ""
+    /// The entity that a tool works on, or for `pick` the tag that things need. `mode` is what `handles` do: `move`, `turn` or
+    /// `size`.
+    @std.Json(omit_empty) target: str = ""
+    @std.Json(omit_empty) mode: str = ""
+}
+
+impl Part for Ui { fn outline() -> Outline { .Element } fn has(x: Ui, name: str) -> bool { false } fn is_there(x: Ui) -> bool { true } }
+
+/// The fields of an element. They have to be the same as in `Ui`, which a test checks.
+fn element_outline() -> Outline {
+    let o = outline_object("Ui")
+    o = outline_add(move o, "kind", false, UiKind.outline())
+    for name in ["class", "id", "text", "value"] { o = outline_add(move o, name, false, .Text) }
+    o = outline_add(move o, "items", false, .List { item: [.Element] })
+    for name in ["show", "each"] { o = outline_add(move o, name, false, .Text) }
+    o = outline_add(move o, "options", false, .List { item: [.Text] })
+    o = outline_add(move o, "options_from", false, .Text)
+    for name in ["min", "max", "step", "length"] { o = outline_add(move o, name, false, .Maybe { inner: [.Number] }) }
+    for name in ["length_from", "marks", "image", "target", "mode"] { o = outline_add(move o, name, false, .Text) }
+    o
+}
+
+/// Something that was done to a control, by hand or with `systole act`. Everything done between pressing the mouse and letting
+/// go of it has the same `stroke`, so that it can be undone at once. `path` is where the value was put, if anywhere.
+@derive(std.Json, Part) @std.Json(deny_unknown_fields)
+pub struct Act { id: str, value: std.json.Value = .Null, @std.Json(omit_empty) path: str = "", stroke: u64 = 0 }
+
+/// What the interface has to remember from one tick to the next.
+@derive(std.Json, Part) @std.Json(deny_unknown_fields)
+pub struct UiState {
+    /// The control that the mouse holds, the one that is being typed in with the words so far, and the one that is open.
+    @std.Json(omit_empty) grab: str = ""
+    @std.Json(omit_empty) focus: str = ""
+    @std.Json(omit_empty) draft: str = ""
+    /// Nothing was typed yet, so the next letter replaces everything.
+    whole: bool = false
+    @std.Json(omit_empty) open: str = ""
+    stroke: u64 = 0
+    /// How far lists are scrolled, by the name of the list.
+    @std.Json(omit_empty) scrolled: Vec<Scrolled> = []
+    /// Where the mouse and the thing were when a handle was taken.
+    @std.Json(omit_empty) from: Vec<f64> = []
+    /// Where the mouse was one tick ago, while its right button turns the camera.
+    @std.Json(omit_empty) last: Vec<f64> = []
+    /// Acts that the next tick gets.
+    @std.Json(omit_empty) acts: Vec<Act> = []
+}
+
+@derive(std.Json, Part) @std.Json(deny_unknown_fields)
+pub struct Scrolled { id: str, by: f64 }
+
+/// Reads values for the interface. The world is turned into JSON at most once for each entity.
+struct Reader { seen: Map<str, std.json.Value> }
+
+fn World.reader<G>(w: World<G>) -> Reader { Reader { seen: Map.new() } }
+
+fn Reader.find<G: std.Json>(mut r: Reader, w: World<G>, path: str) -> std.json.Value {
+    let parts = path.split(".")
+    if !r.seen.contains(parts[0]) {
+        let e: std.json.Value = if w.index_of(parts[0]) is .Some(i) { w.entities[i].value_of() } else { .Null }
+        r.seen.insert(parts[0].clone(), e)
+    }
+    let whole: std.json.Value = r.seen.get_str(parts[0]) ?? .Null
+    if whole is .Null { return .Null }
+    if walk_value(whole, parts, 1) is .Here { value } { value.clone() } else { .Null }
+}
+
+/// What `item` and `index` stand for inside of an `each`.
+struct Inside { item: str, index: u64, deep: bool }
+
+/// A path with `item` replaced by the thing that is being repeated.
+fn Inside.path(c: Inside, path: str) -> str {
+    if !c.deep { return path.clone() }
+    if path == "item" { return c.item.clone() }
+    if path.starts_with("item.") { "${c.item}.${path.strip_prefix("item.") ?? ""}" } else { path.clone() }
+}
+
+/// A value as words.
+fn shown(v: std.json.Value) -> str {
+    match v {
+        .Null => ""
+        .Str { value } => value.clone()
+        .Number { value } => {
+            let x = std.num.parse_f64(value.text) ?? 0.0
+            let n = round(x, 1000.0)
+            if std.f64.abs(n) < 1000000000000.0 && n == std.f64.round(n) { "${n.to_i64()}" } else { "$n" }
+        }
+        _ => std.json.encode(v)
+    }
+}
+
+/// A text with the values that it names filled in.
+fn Reader.fill<G: std.Json>(mut r: Reader, w: World<G>, c: Inside, text: str) -> str {
+    if !text.contains("{") { return text.clone() }
+    let out = ""
+    let rest = text.clone()
+    while (try rest.split_once("{")).ok() is .Some(p) {
+        out = out.concat(p.before)
+        let q = p.after.split_once("}") ?? std.text.Pair { before: "", after: p.after.clone() }
+        out = out.concat(if q.before == "index" { "${c.index}" } else { shown(r.find(w, c.path(q.before))) })
+        rest = q.after.clone()
+    }
+    out.concat(rest)
+}
+
+/// An element as it is right now: values filled in, repeated ones copied out, and its place on the screen.
+struct Laid {
+    /// The path in the interface, which names the element even if it has no `id`.
+    key: str
+    ui: Ui
+    style: Style
+    /// The lines of its text, once it is known how wide they may be.
+    lines: Vec<str>
+    /// Where its value is, and what it is.
+    path: str
+    value: std.json.Value
+    options: Vec<str>
+    marks: Vec<Mark>
+    items: Vec<Laid>
+    box: ScreenBox
+    /// What can be seen of it, and how far it can be scrolled.
+    cut: ScreenBox
+    over: f64
+    /// How much space it wants.
+    wants: (f64, f64)
+}
+
+@derive(Copy) struct Mark { t: f64, value: f64, ease: Ease }
+
+const NOWHERE: ScreenBox = ScreenBox { x: 0.0, y: 0.0, width: 0.0, height: 0.0 }
+/// Between a control and its caption.
+const GAP: f64 = 8.0
+
+fn Ui.is_holder(u: Ui) -> bool { u.kind is .Div }
+fn Ui.is_tool(u: Ui) -> bool { u.kind is .Pick | .Handles | .Outline | .Fly }
+fn Ui.is_control(u: Ui) -> bool { u.kind is .Timeline | .Curve | .Button | .Checkbox | .Slider | .Number | .Input | .Choice | .List | .Color }
+
+/// The name that a control's acts have: its `id`, or else the path of its value.
+fn Laid.name(l: Laid) -> str { if l.ui.id != "" { l.ui.id.clone() } else { l.path.clone() } }
+
+fn World.lay<G: std.Json + Part>(w: World<G>, mut r: Reader, u: Ui, key: str, c: Inside, state: UiState, mut out: Vec<Laid>) {
+    if u.show != "" {
+        let met = false
+        let text = r.fill(w, c, u.show)
+        if c.deep && text.starts_with("item") { text = c.path(text) }
+        if (try condition<G>(text)).ok() is .Some(q) { if (try w.judge(q)).ok() is .Some(v) { met = v.met } }
+        if !met { return }
+    }
+    let style = style_of(u.kind, r.fill(w, c, u.class), Moment { active: state.grab == key || state.open == key, focus: state.focus == key })
+    if style.hidden { return }
+    let l = Laid { key: key.clone(), ui: u.clone(), style, lines: [], path: c.path(r.fill(w, c, u.value)), value: .Null, options: u.options.clone(), marks: [], items: [], box: NOWHERE, cut: NOWHERE, over: 0.0, wants: (0.0, 0.0) }
+    l.ui.items = []
+    l.ui.id = r.fill(w, c, u.id)
+    l.ui.text = r.fill(w, c, u.text)
+    l.ui.image = r.fill(w, c, u.image)
+    l.ui.target = r.fill(w, c, u.target)
+    l.ui.mode = r.fill(w, c, u.mode)
+    l.ui.class = r.fill(w, c, u.class)
+    match l.style.case { .Upper => { l.ui.text = std.text.ascii_upper_str(l.ui.text) }, .Lower => { l.ui.text = std.text.ascii_lower_str(l.ui.text) }, .AsIs => {} }
+    if l.path != "" { l.value = r.find(w, l.path) }
+    if u.options_from != "" { if r.find(w, c.path(r.fill(w, c, u.options_from))) is .List { items } { l.options = []; for k in 0..items.len() { l.options.push(shown(items[k])) } } }
+    if u.length_from != "" { l.ui.length = number_of(r.find(w, c.path(r.fill(w, c, u.length_from)))) }
+    if u.marks != "" { if r.find(w, c.path(r.fill(w, c, u.marks))) is .List { items } { for k in 0..items.len() {
+        let ease = std.json.decode<Ease>(std.json.encode(field(items[k], "ease") ?? .Null)) ?? Ease.Linear
+        l.marks.push(Mark { t: number_of(field(items[k], "t") ?? .Null) ?? 0.0, value: number_of(field(items[k], "value") ?? .Null) ?? 0.0, ease })
+    } } }
+    if u.kind is .Handles && w.index_of(l.ui.target) is .Some(i) { l.path = w.entities[i].handle_path(l.ui.mode); if l.path != "" { l.value = r.find(w, l.path) } }
+    if u.kind is .Fly { l.path = l.ui.target.clone() }
+    if l.options.len() == 0 && u.kind is .Choice | .List && l.path != "" { l.options = choices<G>(l.path) }
+    if u.each == "" {
+        for i in 0..u.items.len() { w.lay(mut r, u.items[i], "$key.$i", c, state, mut l.items) }
+    } else {
+        let from_ = c.path(r.fill(w, c, u.each))
+        if r.find(w, from_) is .List { items } {
+            for n in 0..items.len() { for i in 0..u.items.len() { w.lay(mut r, u.items[i], "$key.$n.$i", Inside { item: "$from_.$n", index: n, deep: true }, state, mut l.items) } }
+        }
+    }
+    out.push(move l)
+}
+
+fn number_of(v: std.json.Value) -> Option<f64> { if v is .Number { value } { (try std.num.parse_f64(value.text)).ok() } else { .None } }
+
+/// The path of what a handle changes in this entity. There is none if it isn't anywhere.
+fn Entity.handle_path<G>(e: Entity<G>, mode: str) -> str {
+    if !e.is_somewhere() { return "" }
+    "${e.id}.${if e.is_flat() { "transform_2d" } else { "transform" }}.${match mode { "turn" => "rot", "size" => "scale", _ => "pos" }}"
+}
+
+/// What a handle changes, as three numbers, and such numbers as the value that belongs at its path.
+fn Entity.handled<G>(e: Entity<G>, mode: str) -> Vec3 { match mode { "turn" => e.rot(), "size" => e.scale(), _ => e.pos() } }
+fn handle_value(v: Vec3, mode: str, flat: bool) -> std.json.Value {
+    if !flat { return to_value(v) }
+    if mode == "turn" { number_value(v.z) } else { to_value(Vec2 { x: v.x, y: v.y }) }
+}
+
+/// The words that fit at a path, if only a few do.
+fn choices<G: Part>(path: str) -> Vec<str> {
+    let o = (try shapes<G>(false).at(path)).ok() ?? Outline.Any
+    if o is .Maybe { inner } { if inner[0] is .Choice { options } { return options.clone() } }
+    if o is .Choice { options } { options.clone() } else { [] }
+}
+
+fn Length.of(l: Length, whole: Option<f64>) -> Option<f64> { match l { .Auto => .None, .Pixels(x) => .Some(x), .Part(x) => if whole is .Some(w) { .Some(w * x) } else { .None } } }
+fn Length.or(l: Length, whole: f64, otherwise: f64) -> f64 { l.of(.Some(whole)) ?? otherwise }
+
+fn limited(x: f64, low: Length, high: Length, whole: Option<f64>) -> f64 {
+    let v = x
+    if high.of(whole) is .Some(h) { v = std.f64.min(v, h) }
+    if low.of(whole) is .Some(h) { v = std.f64.max(v, h) }
+    v
+}
+
+/// The space that padding and borders take, across and down.
+fn Style.around(s: Style) -> (f64, f64) { (s.pad.left + s.pad.right + s.border * 2.0, s.pad.top + s.pad.bottom + s.border * 2.0) }
+
+/// Breaks a text into lines that fit, at spaces.
+fn broken(text: str, size: f64, room: Option<f64>) -> Vec<str> {
+    let out: Vec<str> = []
+    for paragraph in text.split("\n") {
+        let .Some(most) = room else { out.push(paragraph.clone()); continue }
+        let line = ""
+        for word in paragraph.split(" ") {
+            let longer = if line == "" { word.clone() } else { "$line $word" }
+            if line != "" && text_width(longer, size) > most + 0.5 { out.push(line); line = word.clone() } else { line = longer }
+        }
+        out.push(line)
+    }
+    out
+}
+
+/// Finds out how much space an element wants, from the inside out. `room` is how wide it may be, if that is known already.
+fn Laid.measure(mut l: Laid, room: Option<f64>) {
+    let s = l.style.clone()
+    let line = s.size
+    let words = text_width(l.ui.text, line)
+    let (more_x, more_y) = s.around()
+    let row = line + more_y
+    let caption = if l.ui.text == "" { 0.0 } else { words + GAP }
+    let given = s.width.of(room)
+    let most = if given is .Some(_) { given } else { room }
+    if s.max_width.of(room) is .Some(m) { most = .Some(std.f64.min(most ?? m, m)) }
+    let inner: Option<f64> = if most is .Some(m) { .Some(std.f64.max(m - more_x, 0.0)) } else { .None }
+    let want = match l.ui.kind {
+        .Div => {
+            let along: f64 = 0.0
+            let across: f64 = 0.0
+            let n: u64 = 0
+            for i in 0..l.items.len() {
+                if s.row { l.items[i].measure(.None) } else { l.items[i].measure(inner) }
+                if l.items[i].ui.is_tool() || l.items[i].style.absolute { continue }
+                let (iw, ih) = l.items[i].wants
+                let m = l.items[i].style.margin
+                let (w, h) = (iw + m.left + m.right, ih + m.top + m.bottom)
+                along += (if s.row { w } else { h }) + (if n > 0 { if s.row { s.gap_x } else { s.gap_y } } else { 0.0 })
+                across = std.f64.max(across, if s.row { h } else { w })
+                n += 1
+            }
+            if s.row { (along + more_x, across + more_y) } else { (across + more_x, along + more_y) }
+        }
+        .Text => {
+            l.lines = broken(l.ui.text, line, if s.one_line { .None } else { inner })
+            let wide: f64 = 0.0
+            for t in l.lines { wide = std.f64.max(wide, text_width(t, line)) }
+            (wide + more_x, l.lines.len().to_f64() * line * 1.25 - line * 0.25 + more_y)
+        }
+        .Image => (64.0 + more_x, 64.0 + more_y)
+        .Button => (words + more_x, row)
+        .Checkbox => (words + line + 10.0, row)
+        .Slider => (with_caption(caption, 150.0), row)
+        .Number => (with_caption(caption, 130.0), row)
+        .Input | .Color => (with_caption(caption, 150.0), row)
+        .Timeline => (with_caption(caption, 300.0), row)
+        .Curve => (300.0f64, 120.0f64)
+        .Choice => {
+            let widest = 60.0
+            for o in l.options { widest = std.f64.max(widest, text_width(o, line)) }
+            (with_caption(caption, widest + 40.0), row)
+        }
+        .List => {
+            let widest = 100.0
+            for o in l.options { widest = std.f64.max(widest, text_width(o, line)) }
+            (widest + 32.0, std.num.max(std.num.min(l.options.len(), 10), 1).to_f64() * l.list_row() + 4.0)
+        }
+        .Pick | .Handles | .Outline | .Fly => (0.0f64, 0.0f64)
+    }
+    l.wants = (limited(given ?? want.0, s.min_width, s.max_width, room), limited(s.height.of(.None) ?? want.1, s.min_height, s.max_height, .None))
+}
+
+/// Captions take the left two fifths, so that controls below each other line up.
+fn with_caption(caption: f64, control: f64) -> f64 { if caption == 0.0 { control } else { std.f64.max(caption + control, control / 0.6) } }
+
+/// Gives an element its place, and then what is inside of it, by the rules of CSS flexbox.
+fn Laid.place(mut l: Laid, box: ScreenBox, state: UiState) {
+    l.box = box
+    if l.ui.kind is .List { l.over = std.f64.max(l.options.len().to_f64() * l.list_row() + 4.0 - box.height, 0.0) }
+    if !l.ui.is_holder() { return }
+    let s = l.style.clone()
+    let room = ScreenBox { x: box.x + s.border + s.pad.left, y: box.y + s.border + s.pad.top, width: std.f64.max(box.width - s.around().0, 0.0), height: std.f64.max(box.height - s.around().1, 0.0) }
+    let (long, across) = if s.row { (room.width, room.height) } else { (room.height, room.width) }
+    let gap = if s.row { s.gap_x } else { s.gap_y }
+    let used: f64 = 0.0
+    let shares: f64 = 0.0
+    let n: u64 = 0
+    let sizes: Vec<f64> = []
+    for i in l.items {
+        let m = i.style.margin
+        let own = if s.row { limited(i.style.width.or(long, i.wants.0), i.style.min_width, i.style.max_width, .Some(long)) } else { limited(i.style.height.or(long, i.wants.1), i.style.min_height, i.style.max_height, .Some(long)) }
+        if i.style.from_nothing { own = 0.0 }
+        sizes.push(own)
+        if i.ui.is_tool() || i.style.absolute { continue }
+        used += own + (if s.row { m.left + m.right } else { m.top + m.bottom })
+        shares += i.style.grow
+        n += 1
+    }
+    if n > 1 { used += (n - 1).to_f64() * gap }
+    let left_over = std.f64.max(long - used, 0.0)
+    if s.scroll && !s.row { l.over = std.f64.max(used - long, 0.0) }
+    let at = 0.0 - std.f64.min(state.scroll_of(l.key), l.over)
+    if shares == 0.0 { match s.justify { .Center => { at += left_over * 0.5 }, .End => { at += left_over }, .Between => { if n > 1 { gap += left_over / (n - 1).to_f64() } }, .Start => {} } }
+    for k in 0..l.items.len() {
+        if l.items[k].ui.is_tool() { continue }
+        let t = l.items[k].style.clone()
+        if t.absolute { l.items[k].place_free(ScreenBox { x: box.x + s.border, y: box.y + s.border, width: box.width - s.border * 2.0, height: box.height - s.border * 2.0 }, state); continue }
+        let m = t.margin
+        let (before, after) = if s.row { (m.left, m.right) } else { (m.top, m.bottom) }
+        let (over, under) = if s.row { (m.top, m.bottom) } else { (m.left, m.right) }
+        let own = sizes[k] + (if shares > 0.0 { left_over * t.grow / shares } else { 0.0 })
+        let align = t.own ?? s.items
+        let free = std.f64.max(across - over - under, 0.0)
+        let set = if s.row { t.height.of(.Some(across)) } else { t.width.of(.Some(across)) }
+        let wanted = if s.row { l.items[k].wants.1 } else { l.items[k].wants.0 }
+        let thick = set ?? (if align is .Stretch { free } else { std.f64.min(wanted, free) })
+        thick = if s.row { limited(thick, t.min_height, t.max_height, .Some(across)) } else { limited(thick, t.min_width, t.max_width, .Some(across)) }
+        let shift = over + (match align { .Start | .Stretch => 0.0, .Center => (free - thick) * 0.5, .End => free - thick })
+        at += before
+        l.items[k].place(if s.row { ScreenBox { x: room.x + at, y: room.y + shift, width: own, height: thick } } else { ScreenBox { x: room.x + shift, y: room.y + at, width: thick, height: own } }, state)
+        at += own + after + gap
+    }
+}
+
+/// Puts an element where `left`, `top`, `right` and `bottom` say. The outermost elements are placed on the screen like this.
+fn Laid.place_free(mut l: Laid, on: ScreenBox, state: UiState) {
+    let s = l.style.clone()
+    let wide = s.width.or(on.width, l.wants.0)
+    let high = s.height.or(on.height, l.wants.1)
+    let (left, right) = (s.left.of(.Some(on.width)), s.right.of(.Some(on.width)))
+    let (top, bottom) = (s.top.of(.Some(on.height)), s.bottom.of(.Some(on.height)))
+    if left is .Some(a) { if right is .Some(b) { if s.width is .Auto { wide = on.width - a - b } } }
+    if top is .Some(a) { if bottom is .Some(b) { if s.height is .Auto { high = on.height - a - b } } }
+    wide = std.f64.max(limited(wide, s.min_width, s.max_width, .Some(on.width)), 0.0)
+    high = std.f64.max(limited(high, s.min_height, s.max_height, .Some(on.height)), 0.0)
+    let x = if left is .Some(a) { a } else if right is .Some(b) { on.width - wide - b } else { 0.0 }
+    let y = if top is .Some(a) { a } else if bottom is .Some(b) { on.height - high - b } else { 0.0 }
+    x += s.margin.left + s.shift_x * wide
+    y += s.margin.top + s.shift_y * high
+    l.place(ScreenBox { x: std.f64.round(on.x + x), y: std.f64.round(on.y + y), width: wide, height: high }, state)
+}
+
+fn UiState.scroll_of(s: UiState, key: str) -> f64 { for x in s.scrolled { if x.id == key { return x.by } }; 0.0 }
+
+fn Laid.list_row(l: Laid) -> f64 { l.style.size + 8.0 }
+
+/// Lists an element and everything in it, those on top last.
+fn Laid.flatten(move l: Laid, cut: ScreenBox, mut out: Vec<Laid>) {
+    let inner = if l.style.clip { cut.both(l.box.within(l.style.border)) } else { cut }
+    if l.style.opacity < 1.0 { for i in 0..l.items.len() { l.items[i].style.opacity *= l.style.opacity } }
+    l.cut = cut
+    let items = l.items.clone()
+    l.items = []
+    out.push(move l)
+    for i in items { i.clone().flatten(inner, mut out) }
+}
+
+/// The whole interface as it is now, on a screen of this size. Nothing has `items` any more, and the last ones are on top.
+fn World.interface<G: std.Json + Part>(w: World<G>, width: f64, height: f64) -> Vec<Laid> {
+    let out: Vec<Laid> = []
+    let any = false
+    for e in w.entities { if e.ui is .Some(_) { any = true } }
+    if !any { return out }
+    let r = w.reader()
+    let state = w.ui.clone() ?? UiState {}
+    for i in 0..w.entities.len() {
+        let .Some(u) = w.entities[i].ui else { continue }
+        if !w.is_shown(i) { continue }
+        w.lay(mut r, u, w.entities[i].id, Inside { item: "", index: 0, deep: false }, state, mut out)
+    }
+    for i in 0..out.len() {
+        out[i].measure(.Some(width))
+        out[i].place_free(ScreenBox { x: 0.0, y: 0.0, width, height }, state)
+    }
+    let flat: Vec<Laid> = []
+    for l in out { l.clone().flatten(ScreenBox { x: 0.0, y: 0.0, width, height }, mut flat) }
+    flat
+}
+
+fn ScreenBox.holds(b: ScreenBox, x: f64, y: f64) -> bool { x >= b.x && y >= b.y && x < b.x + b.width && y < b.y + b.height }
+fn ScreenBox.within(b: ScreenBox, by: f64) -> ScreenBox { ScreenBox { x: b.x + by, y: b.y + by, width: b.width - by * 2.0, height: b.height - by * 2.0 } }
+/// The part that two boxes share.
+fn ScreenBox.both(a: ScreenBox, b: ScreenBox) -> ScreenBox {
+    let (x, y) = (std.f64.max(a.x, b.x), std.f64.max(a.y, b.y))
+    ScreenBox { x, y, width: std.f64.max(std.f64.min(a.x + a.width, b.x + b.width) - x, 0.0), height: std.f64.max(std.f64.min(a.y + a.height, b.y + b.height) - y, 0.0) }
+}

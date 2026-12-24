@@ -1,0 +1,143 @@
+/// A tree as bytes, in the format of the files that Box3D saves, and whether a tree is sound.
+namespace bbox3d
+
+/// What the bytes of a tree begin with. It changes when what they mean does.
+pub const DYNAMIC_TREE_VERSION: u64 = 0x1D6F4C2A73B80E91
+
+priv const TREE_HEADER: u64 = 112
+
+/// Appends the tree in little endian: the numbers, with zeros where Box3D has pointers, the nodes, their parents and the proxies.
+pub fn DynamicTree.write_bytes(t: DynamicTree, mut out: std.bytes.Bytes) {
+    let end = t.node_end.to_u64()
+    out.push_u64_le(DYNAMIC_TREE_VERSION)
+    for _ in 0..3 { out.push_u64_le(0) }
+    for n in [t.node_end, t.node_end, t.free_pair, t.count, t.proxies.len().to_i32(), t.free_proxy] { out.push_u32_le(n.to_u32()) }
+    for _ in 0..6 { out.push_u64_le(0) }
+    out.push_u32_le(0)
+    out.push_u32_le(if t.ordered { 1 } else { 0 })
+    for i in 0..end {
+        let n = t.nodes[i]
+        push_vec3(mut out, n.aabb.lower_bound)
+        push_vec3(mut out, n.aabb.upper_bound)
+        out.push_u32_le(n.flag_index)
+        out.push_u32_le(n.height.to_u32())
+    }
+    for i in 0..end { out.push_u32_le(t.parents[i].to_u32()) }
+    for p in t.proxies {
+        out.push_u64_le(p.user_data)
+        out.push_u64_le(p.category_bits)
+        out.push_u32_le(p.node.to_u32())
+        out.push_u32_le(p.next.to_u32())
+    }
+}
+
+@inline
+priv fn read_i32(data: [u8], at: u64) -> i32 { std.bytes.load_u32_le(data, at).to_i32() }
+
+@inline
+priv fn read_vec3(data: [u8], at: u64) -> Vec3 {
+    Vec3.new(
+        std.f32.from_bits(std.bytes.load_u32_le(data, at)), std.f32.from_bits(std.bytes.load_u32_le(data, at + 4)),
+        std.f32.from_bits(std.bytes.load_u32_le(data, at + 8)),
+    )
+}
+
+/// The tree that `write_bytes` wrote, with all its boxes scaled. `.None` for bytes of another version, for too few of them, and for what is
+/// not a sound tree.
+pub fn DynamicTree.from_bytes(data: [u8], scale: f32) -> Option<DynamicTree> {
+    if data.len() < TREE_HEADER || std.bytes.load_u64_le(data, 0) != DYNAMIC_TREE_VERSION { return .None }
+    let node_end = read_i32(data, 32)
+    let node_capacity = read_i32(data, 36)
+    let proxy_capacity = read_i32(data, 48)
+    if node_end < 2 || node_end & 1 != 0 || node_capacity < node_end || proxy_capacity < 0 { return .None }
+    let nodes = node_capacity.to_u64()
+    let parent_at = TREE_HEADER + 32 * nodes
+    let proxy_at = parent_at + 4 * nodes
+    if data.len() < proxy_at + 24 * proxy_capacity.to_u64() { return .None }
+
+    let t = DynamicTree {
+        nodes: Vec.with_capacity<TreeNode>(nodes)
+        parents: Vec.with_capacity<i32>(nodes)
+        node_end: node_end
+        free_pair: read_i32(data, 40)
+        count: read_i32(data, 44)
+        free_proxy: read_i32(data, 52)
+        ordered: data[108] != 0
+    }
+    for i in 0..node_end.to_u64() {
+        let at = TREE_HEADER + 32 * i
+        let node = TreeNode {
+            aabb: AABB { lower_bound: read_vec3(data, at), upper_bound: read_vec3(data, at + 12) }
+            flag_index: std.bytes.load_u32_le(data, at + 24)
+            height: read_i32(data, at + 28)
+        }
+        if !node.is_empty() {
+            node.aabb = AABB { lower_bound: node.aabb.lower_bound.scale(scale), upper_bound: node.aabb.upper_bound.scale(scale) }
+        }
+        t.nodes.push(node)
+        t.parents.push(read_i32(data, parent_at + 4 * i))
+    }
+    for i in 0..proxy_capacity.to_u64() {
+        let at = proxy_at + 24 * i
+        t.proxies.push(TreeProxy {
+            user_data: std.bytes.load_u64_le(data, at)
+            category_bits: std.bytes.load_u64_le(data, at + 8)
+            node: read_i32(data, at + 16)
+            next: read_i32(data, at + 20)
+        })
+    }
+    if t.is_valid() { .Some(move t) } else { .None }
+}
+
+/// Whether the tree is sound: every node is in the one around it and marked if something inside is, every proxy knows its leaf, and
+/// everything else is free. It looks at all of it: for tests, and for trees from outside.
+pub fn DynamicTree.is_valid(t: DynamicTree) -> bool {
+    let end = t.node_end
+    if end < 2 || end & 1 != 0 || t.nodes.len() < end.to_u64() || t.parents.len() < end.to_u64() { return false }
+    if t.parents[0] != -1 || !t.nodes[1].is_empty() { return false }
+
+    let pairs: i32 = 0
+    let pair = t.free_pair
+    while pair != -1 {
+        if pair & 1 != 0 || pair < 2 || pair >= end || pairs >= end { return false }
+        if !t.nodes[pair.to_u64()].is_empty() || !t.nodes[pair.to_u64() + 1].is_empty() { return false }
+        pair = t.parents[pair.to_u64()]
+        pairs = pairs + 1
+    }
+    let proxies = t.proxies.len().to_i32()
+    let free: i32 = 0
+    let proxy = t.free_proxy
+    while proxy != -1 {
+        if proxy < 0 || proxy >= proxies || free >= proxies || t.proxies[proxy.to_u64()].node != -1 { return false }
+        proxy = t.proxies[proxy.to_u64()].next
+        free = free + 1
+    }
+    if t.count + free != proxies || end != 2 * std.num.max(t.count, 1) + 2 * pairs { return false }
+    if t.count == 0 { return t.nodes[0].is_empty() }
+
+    // No node can be met twice, since each has one parent and a pair is looked at only from it.
+    let leaves: i32 = 0
+    let stack = new_tree_stack(0)
+    while stack.count > 0 {
+        let index = pop_node(mut stack)
+        let node = t.nodes[index.to_u64()]
+        let inside = node.index()
+        if node.is_empty() || !node.aabb.is_valid() { return false }
+        if node.is_leaf() {
+            if inside >= proxies || t.proxies[inside.to_u64()].node != index { return false }
+            if t.proxies[inside.to_u64()].user_data.to_u32().to_i32() != node.height { return false }
+            leaves = leaves + 1
+            continue
+        }
+        if inside & 1 != 0 || inside < 2 || inside >= end || (t.ordered && index >= inside) { return false }
+        let c1 = t.nodes[inside.to_u64()]
+        let c2 = t.nodes[inside.to_u64() + 1]
+        if t.parents[inside.to_u64()] != index || t.parents[inside.to_u64() + 1] != index { return false }
+        if !node.aabb.contains(c1.aabb) || !node.aabb.contains(c2.aabb) { return false }
+        if node.is_moved() != (c1.is_moved() || c2.is_moved()) { return false }
+        if node.height != 1 + std.num.max(node_height(c1), node_height(c2)) { return false }
+        push_node(mut stack, inside)
+        push_node(mut stack, inside + 1)
+    }
+    leaves == t.count
+}

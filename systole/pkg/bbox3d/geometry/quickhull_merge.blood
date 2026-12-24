@@ -1,0 +1,367 @@
+/// The second half of quickhull: joins faces until all edges bend outwards, and checks what came out.
+namespace bbox3d
+
+/// How far the middle of the face behind an edge is in front of the face of the edge.
+priv fn edge_bend(b: QuickHull, edge: u64) -> f32 {
+    b.faces[b.edges[edge].face].plane.separation(b.faces[twin_face(b, edge)].centroid)
+}
+
+/// The plane that fits a polygon best, by Newell's method. False if it has no area.
+priv fn fit_plane(mut b: QuickHull, face: u64) -> bool {
+    let count: u32 = 0
+    let centroid = Vec3.ZERO
+    let normal = Vec3.ZERO
+    let first = b.faces[face].edge
+    let edge = first
+    let origin = b.vertices[b.edges[first].origin].position
+    loop {
+        let twin = b.edges[edge].twin
+        let v1 = b.vertices[b.edges[edge].origin].position.sub(origin)
+        let v2 = b.vertices[b.edges[twin].origin].position.sub(origin)
+        count = count + 1
+        centroid = centroid.add(v1)
+        normal.x = normal.x + (v1.y - v2.y) * (v1.z + v2.z)
+        normal.y = normal.y + (v1.z - v2.z) * (v1.x + v2.x)
+        normal.z = normal.z + (v1.x - v2.x) * (v1.y + v2.y)
+        edge = b.edges[edge].next
+        if edge == first { break }
+    }
+    let length = normal.length()
+    if count < 3 || !(length > 0.0) { return false }
+    centroid = centroid.scale(1.0 / count.to_f32()).add(origin)
+    normal = normal.scale(1.0 / length)
+    b.faces[face].centroid = centroid
+    b.faces[face].plane = Plane.from_normal_and_point(normal, centroid)
+    b.faces[face].area = 0.5 * length
+    true
+}
+
+/// Looks again for the farthest vertex in front of a face whose plane has changed.
+priv fn recache_conflicts(mut b: QuickHull, face: u64) {
+    let best = NIL
+    let most = b.min_outside
+    let head = conflict_head(b, face)
+    let plane = b.faces[face].plane
+    let node = b.vertex_links[head].next
+    while node != head {
+        let distance = plane.separation(b.vertices[node].position)
+        if distance > most {
+            most = distance
+            best = node
+        }
+        node = b.vertex_links[node].next
+    }
+    b.faces[face].max_conflict = best
+    b.faces[face].max_conflict_distance = most
+}
+
+/// Retires the edges from `begin` up to `end`.
+priv fn destroy_edges(mut b: QuickHull, begin: u64, end: u64) {
+    let edge = begin
+    while edge != end {
+        let next = b.edges[edge].next
+        retire_edge(mut b, edge)
+        edge = next
+    }
+}
+
+/// Joins two edges of a face that is being merged. When both have the same face behind them the vertex between them goes.
+priv fn connect_edges(mut b: QuickHull, prev: u64, next: u64) {
+    let behind = twin_face(b, prev)
+    if behind != twin_face(b, next) {
+        b.edges[prev].next = next
+        b.edges[next].prev = prev
+        return
+    }
+    let face = b.edges[next].face
+    if b.faces[face].edge == next { b.faces[face].edge = prev }
+    let prev_twin = b.edges[prev].twin
+    let next_twin = b.edges[next].twin
+    let twin = next_twin
+    if vertex_count_of(b, behind) == 3 {
+        // The triangle behind goes too, and what is behind it comes next to the face.
+        let third = b.edges[next_twin].prev
+        twin = b.edges[third].twin
+        if b.edges[twin].face == b.edges[prev].face {
+            b.failed = true
+            return
+        }
+        b.faces[behind].deleted = true
+        b.merged_faces.push(behind)
+        close_gap(mut b, prev, next, twin)
+        retire_edge(mut b, prev_twin)
+        retire_edge(mut b, next_twin)
+        retire_edge(mut b, third)
+    } else {
+        if b.faces[behind].edge == prev_twin { b.faces[behind].edge = twin }
+        let after = b.edges[prev_twin].next
+        b.edges[twin].next = after
+        b.edges[after].prev = twin
+        retire_edge(mut b, prev_twin)
+        close_gap(mut b, prev, next, twin)
+    }
+    let changed = b.edges[twin].face
+    if !fit_plane(mut b, changed) {
+        b.failed = true
+        return
+    }
+    recache_conflicts(mut b, changed)
+}
+
+/// Makes `prev` go as far as `next` did, and takes the vertex between them out of the hull.
+priv fn close_gap(mut b: QuickHull, prev: u64, next: u64, twin: u64) {
+    let after = b.edges[next].next
+    b.edges[prev].next = after
+    b.edges[after].prev = prev
+    link_edges(mut b, prev, twin)
+    ring_remove(mut b.vertex_links, b.edges[next].origin)
+}
+
+/// Gives the vertices in front of the merged faces to the face that took them in, and retires those faces.
+priv fn absorb_faces(mut b: QuickHull, face: u64) {
+    let orphans = orphan_head(b)
+    for i in 0..b.merged_faces.len() {
+        let merged = b.merged_faces[i]
+        let head = conflict_head(b, merged)
+        let node = b.vertex_links[head].next
+        while node != head {
+            let next = b.vertex_links[node].next
+            ring_remove(mut b.vertex_links, node)
+            let distance = b.faces[face].plane.separation(b.vertices[node].position)
+            if distance > b.min_outside {
+                add_conflict(mut b, face, node, distance)
+            } else {
+                ring_push(mut b.vertex_links, orphans, node)
+                b.vertices[node].conflict_face = NIL
+            }
+            node = next
+        }
+        retire_face(mut b, merged)
+    }
+}
+
+/// Joins the face of an edge with the one behind it.
+priv fn connect_faces(mut b: QuickHull, edge: u64) {
+    let face = b.edges[edge].face
+    let twin = b.edges[edge].twin
+    let behind = b.edges[twin].face
+    let edge_prev = b.edges[edge].prev
+    let edge_next = b.edges[edge].next
+    let twin_prev = b.edges[twin].prev
+    let twin_next = b.edges[twin].next
+    // They can have more edges than one between them.
+    while twin_face(b, edge_prev) == behind {
+        edge_prev = b.edges[edge_prev].prev
+        twin_next = b.edges[twin_next].next
+        if edge_prev == edge {
+            b.failed = true
+            return
+        }
+    }
+    while twin_face(b, edge_next) == behind {
+        edge_next = b.edges[edge_next].next
+        twin_prev = b.edges[twin_prev].prev
+        if edge_next == edge {
+            b.failed = true
+            return
+        }
+    }
+
+    b.faces[face].edge = edge_prev
+    b.merged_faces.clear()
+    b.merged_faces.push(behind)
+    b.faces[behind].deleted = true
+    b.faces[behind].edge = NIL
+    let end = b.edges[twin_prev].next
+    let absorbed = twin_next
+    while absorbed != end {
+        b.edges[absorbed].face = face
+        absorbed = b.edges[absorbed].next
+    }
+    let first = b.edges[edge_prev].next
+    destroy_edges(mut b, first, edge_next)
+    destroy_edges(mut b, end, twin_next)
+
+    if twin_next == twin_prev && twin_face(b, edge_prev) == twin_face(b, twin_next) {
+        b.failed = true
+        return
+    }
+    connect_edges(mut b, edge_prev, twin_next)
+    if b.failed { return }
+    connect_edges(mut b, twin_prev, edge_next)
+    if b.failed || !fit_plane(mut b, face) {
+        b.failed = true
+        return
+    }
+    recache_conflicts(mut b, face)
+    absorb_faces(mut b, face)
+}
+
+/// Joins a face with one behind an edge that is not as it should: that bends inwards or, with `flat`, that does not bend
+/// outwards. False if there was none, or it failed.
+priv fn merge_one(mut b: QuickHull, face: u64, flat: bool) -> bool {
+    let first = b.faces[face].edge
+    let edge = first
+    loop {
+        let twin = b.edges[edge].twin
+        let bend = edge_bend(b, edge)
+        let back = edge_bend(b, twin)
+        let bad = if flat { !(bend < -b.min_radius) || !(back < -b.min_radius) } else { bend > b.min_radius || back > b.min_radius }
+        if bad {
+            connect_faces(mut b, edge)
+            return !b.failed
+        }
+        edge = b.edges[edge].next
+        if edge == first { return false }
+    }
+}
+
+/// Merges the new faces: first those that came out inside out, then across edges that bend inwards, then across flat ones.
+priv fn merge_faces(mut b: QuickHull) {
+    for i in 0..b.cone.len() {
+        let face = b.cone[i]
+        if b.faces[face].deleted || !b.faces[face].flipped { continue }
+        b.faces[face].flipped = false
+        // With the largest face around it.
+        let most: f32 = 0.0
+        let best = NIL
+        let first = b.faces[face].edge
+        let edge = first
+        loop {
+            let area = b.faces[twin_face(b, edge)].area
+            if area > most {
+                most = area
+                best = edge
+            }
+            edge = b.edges[edge].next
+            if edge == first { break }
+        }
+        if best == NIL { b.failed = true } else { connect_faces(mut b, best) }
+        if b.failed { return }
+    }
+    for flat in [false, true] {
+        for i in 0..b.cone.len() {
+            let face = b.cone[i]
+            if b.faces[face].deleted { continue }
+            while merge_one(mut b, face, flat) {}
+            if b.failed { return }
+        }
+    }
+}
+
+/// Counts what there is, moves it back to where the points were, and takes out the vertices that no edge has.
+priv fn clean_hull(mut b: QuickHull, origin: Vec3) {
+    let faces: u64 = 0
+    let half_edges: u64 = 0
+    let node = b.face_links[0].next
+    while node != 0 {
+        let face = node - 1
+        let first = b.faces[face].edge
+        let edge = first
+        loop {
+            b.vertices[b.edges[edge].origin].reachable = true
+            half_edges = half_edges + 1
+            edge = b.edges[edge].next
+            if edge == first { break }
+        }
+        let plane = b.faces[face].plane
+        b.faces[face].plane.offset = plane.offset + plane.normal.dot(origin)
+        b.faces[face].centroid = b.faces[face].centroid.add(origin)
+        faces = faces + 1
+        node = b.face_links[node].next
+    }
+    let vertices: u64 = 0
+    let head = hull_head(b)
+    let vertex = b.vertex_links[head].next
+    while vertex != head {
+        let next = b.vertex_links[vertex].next
+        if b.vertices[vertex].reachable {
+            b.vertices[vertex].position = b.vertices[vertex].position.add(origin)
+            vertices = vertices + 1
+        } else {
+            ring_remove(mut b.vertex_links, vertex)
+        }
+        vertex = next
+    }
+    b.interior_point = b.interior_point.add(origin)
+    b.vertex_count = vertices
+    b.half_edge_count = half_edges
+    b.face_count = faces
+}
+
+/// Whether the edges and faces fit together.
+priv fn is_consistent(b: QuickHull) -> bool {
+    if b.vertex_count + b.face_count != b.half_edge_count / 2 + 2 || b.face_count < 4 { return false }
+    let node = b.face_links[0].next
+    while node != 0 {
+        let face = node - 1
+        if b.faces[face].deleted || vertex_count_of(b, face) < 3 { return false }
+        if b.faces[face].plane.separation(b.interior_point) > 0.0 { return false }
+        let first = b.faces[face].edge
+        let edge = first
+        loop {
+            let e = b.edges[edge]
+            if e.twin == NIL || e.face != face { return false }
+            let twin = b.edges[e.twin]
+            if twin.face == NIL || twin.face == face || b.faces[twin.face].deleted || twin.twin != edge { return false }
+            if b.edges[e.next].origin != twin.origin || e.origin != b.edges[twin.next].origin { return false }
+            if b.edges[e.prev].next != edge || b.edges[e.next].prev != edge { return false }
+            if b.vertices[e.origin].position.distance_squared(b.vertices[twin.origin].position) < TINY { return false }
+            edge = e.next
+            if edge == first { break }
+        }
+        node = b.face_links[node].next
+    }
+    true
+}
+
+/// Whether the hull is as thin as a sheet somewhere, for its size.
+priv fn is_thin(b: QuickHull) -> bool {
+    let head = hull_head(b)
+    let start = b.vertex_links[head].next
+    let lower = b.vertices[start].position
+    let upper = lower
+    let vertex = start
+    while vertex != head {
+        lower = lower.min(b.vertices[vertex].position)
+        upper = upper.max(b.vertices[vertex].position)
+        vertex = b.vertex_links[vertex].next
+    }
+    let extent = upper.sub(lower)
+    let max_extent = max_f32(extent.x, max_f32(extent.y, extent.z))
+    let min_width = max_f32(0.001 * max_extent, LINEAR_SLOP)
+    let node = b.face_links[0].next
+    while node != 0 {
+        let plane = b.faces[node - 1].plane
+        let width: f32 = 0.0
+        vertex = start
+        while vertex != head {
+            width = max_f32(width, -plane.separation(b.vertices[vertex].position))
+            if width >= min_width { break }
+            vertex = b.vertex_links[vertex].next
+        }
+        if width < min_width { return true }
+        node = b.face_links[node].next
+    }
+    false
+}
+
+/// The hull of a cloud of four points or more, with at most `max_vertices`. `.None` if it is flat or thin, or it cannot be made.
+priv fn quickhull(points: [Vec3], max_vertices: u64) -> Option<QuickHull> {
+    let origin = points[0]
+    let shifted: Vec<Vec3> = [p.sub(origin) for p in points]
+    let b = new_quickhull(points.len())
+    set_tolerance(mut b, shifted)
+    if !build_initial_hull(mut b, shifted) { return .None }
+    let budget = std.num.clamp(max_vertices - 4, 0, 252)
+    let vertex = next_conflict_vertex(b)
+    while vertex != NIL && budget > 0 {
+        add_to_hull(mut b, vertex)
+        if b.failed { return .None }
+        vertex = next_conflict_vertex(b)
+        budget = budget - 1
+    }
+    if is_thin(b) { return .None }
+    clean_hull(mut b, origin)
+    if is_consistent(b) { .Some(move b) } else { .None }
+}

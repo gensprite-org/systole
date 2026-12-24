@@ -1,0 +1,130 @@
+/// The one shader that everything is drawn with. bgpu translates it for each system.
+namespace systole_view
+
+/// How many lights are used at most. More are left out, the last ones first.
+const MAX_LIGHTS: u64 = 32
+
+const SHADER: str = "
+struct Scene {
+    // Four rows that take a place in the world to the screen, and the place of the camera.
+    eye: array<vec4<f32>, 4>,
+    camera: vec4<f32>,
+    // Width and height in pixels, and the number of lights.
+    size: vec4<f32>,
+    lights: array<vec4<f32>, 64>,
+};
+@group(0) @binding(0) var<uniform> scene: Scene;
+@group(1) @binding(0) var picture: texture_2d<f32>;
+@group(1) @binding(1) var picture_sampler: sampler;
+
+struct Corner {
+    @location(0) position: vec3<f32>,
+    @location(1) normal: vec3<f32>,
+    @location(2) uv: vec2<f32>,
+    @location(3) color: vec4<f32>,
+    @location(4) row_x: vec4<f32>,
+    @location(5) row_y: vec4<f32>,
+    @location(6) row_z: vec4<f32>,
+    @location(7) tint: vec4<f32>,
+    @location(8) part: vec4<f32>,
+};
+
+struct Point {
+    @builtin(position) position: vec4<f32>,
+    @location(0) world: vec3<f32>,
+    @location(1) normal: vec3<f32>,
+    @location(2) uv: vec2<f32>,
+    @location(3) color: vec4<f32>,
+    // For a box with round corners on the screen: half its size, the radius, and how thick its edge is.
+    @location(4) @interpolate(flat) round_box: vec4<f32>,
+};
+
+fn place(c: Corner) -> vec3<f32> {
+    let p = vec4<f32>(c.position, 1.0);
+    return vec3<f32>(dot(c.row_x, p), dot(c.row_y, p), dot(c.row_z, p));
+}
+
+@vertex
+fn in_world(c: Corner) -> Point {
+    var out: Point;
+    out.world = place(c);
+    let p = vec4<f32>(out.world, 1.0);
+    out.position = vec4<f32>(dot(scene.eye[0], p), dot(scene.eye[1], p), dot(scene.eye[2], p), dot(scene.eye[3], p));
+    // Keeps directions right when a thing is stretched.
+    let x = vec3<f32>(c.row_x.x, c.row_y.x, c.row_z.x);
+    let y = vec3<f32>(c.row_x.y, c.row_y.y, c.row_z.y);
+    let z = vec3<f32>(c.row_x.z, c.row_y.z, c.row_z.z);
+    out.normal = cross(y, z) * c.normal.x + cross(z, x) * c.normal.y + cross(x, y) * c.normal.z;
+    out.uv = mix(c.part.xy, c.part.zw, c.uv);
+    out.color = c.color * c.tint;
+    out.round_box = vec4<f32>(0.0);
+    return out;
+}
+
+@vertex
+fn on_screen(c: Corner) -> Point {
+    var out: Point;
+    out.world = place(c);
+    out.position = vec4<f32>(out.world.x / scene.size.x * 2.0 - 1.0, 1.0 - out.world.y / scene.size.y * 2.0, 0.0, 1.0);
+    out.normal = vec3<f32>(0.0, 0.0, 1.0);
+    out.uv = mix(c.part.xy, c.part.zw, c.uv);
+    out.color = c.color * c.tint;
+    out.round_box = vec4<f32>(c.row_x.z, c.row_y.z, c.row_z.z, c.row_z.w);
+    return out;
+}
+
+// Large dots stay sharp, with an edge that is one pixel wide. Small ones are averaged.
+fn look_up(uv: vec2<f32>) -> vec4<f32> {
+    let size = vec2<f32>(textureDimensions(picture));
+    let dx = dpdx(uv);
+    let dy = dpdy(uv);
+    let p = uv * size;
+    let step = clamp((abs(dx) + abs(dy)) * size, vec2<f32>(0.0001), vec2<f32>(1.0));
+    let seam = floor(p + 0.5);
+    let sharp = (seam + clamp((p - seam) / step, vec2<f32>(-0.5), vec2<f32>(0.5))) / size;
+    return textureSampleGrad(picture, picture_sampler, sharp, dx, dy);
+}
+
+@fragment
+fn plain(p: Point) -> @location(0) vec4<f32> {
+    return p.color * look_up(p.uv);
+}
+
+@fragment
+fn flat_thing(p: Point) -> @location(0) vec4<f32> {
+    let seen = look_up(p.uv);
+    let pixel = max(length(dpdx(p.uv)), 0.0001);
+    if (p.round_box.x <= 0.0) { return p.color * seen; }
+    let q = abs(p.uv) - p.round_box.xy + p.round_box.z;
+    let outside = length(max(q, vec2<f32>(0.0))) + min(max(q.x, q.y), 0.0) - p.round_box.z;
+    var cover = clamp(0.5 - outside / pixel, 0.0, 1.0);
+    if (p.round_box.w > 0.0) { cover *= clamp(0.5 + (outside + p.round_box.w) / pixel, 0.0, 1.0); }
+    return vec4<f32>(p.color.rgb, p.color.a * cover);
+}
+
+@fragment
+fn lit(p: Point) -> @location(0) vec4<f32> {
+    let color = p.color * look_up(p.uv);
+    var n = normalize(p.normal);
+    // Both sides of a surface can be seen, so it faces whoever looks at it.
+    let forward = normalize(scene.eye[2].xyz);
+    var to_eye = scene.camera.xyz - p.world;
+    if (scene.camera.w > 0.5) { to_eye = -forward; }
+    if (dot(n, to_eye) < 0.0) { n = -n; }
+    var light = mix(vec3<f32>(0.16, 0.16, 0.19), vec3<f32>(0.30, 0.31, 0.34), n.y * 0.5 + 0.5);
+    let count = u32(scene.size.z);
+    for (var i = 0u; i < count; i += 1u) {
+        let from_ = scene.lights[i * 2u];
+        let shine = scene.lights[i * 2u + 1u];
+        if (from_.w < 0.5) {
+            light += shine.rgb * max(dot(n, from_.xyz), 0.0) * 0.75;
+        } else {
+            let to_light = from_.xyz - p.world;
+            let distance = length(to_light);
+            let near = clamp(1.0 - distance / max(shine.w, 0.0001), 0.0, 1.0);
+            light += shine.rgb * max(dot(n, to_light / max(distance, 0.0001)), 0.0) * near * near;
+        }
+    }
+    return vec4<f32>(color.rgb * light, color.a);
+}
+"

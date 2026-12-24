@@ -1,0 +1,38 @@
+/// Added for Systole, which makes a new world in every tick. The forces that things pressed on each other with are taken out of
+/// one world and put into the next.
+namespace bbox3d
+
+/// How two bodies touch. `a` and `b` are the `user_data` of the bodies.
+@derive(Copy)
+pub struct Kept { pub contact: i32, pub a: u64, pub b: u64, pub manifold: Manifold }
+
+/// Finds the shapes near each other, which a step would do first. Their contacts have no points yet.
+pub fn World.find_pairs<H: StepHooks>(mut w: World, mut hooks: H) -> Vec<Kept> {
+    update_pairs(mut w, mut hooks)
+    w.kept(0)
+}
+
+/// Lets a contact without points start from these, as if they had been there in the last step.
+pub fn World.start_from(mut w: World, contact: i32, m: Manifold) {
+    let at = contact.to_u64()
+    if w.contacts[at].manifold_count != 0 { return }
+    let start = w.manifolds.alloc(1)
+    w.manifolds.runs[0][start.to_u64()] = m
+    w.contacts[at].manifold_start = start
+    w.contacts[at].manifold_count = 1
+}
+
+/// The contacts that have points.
+pub fn World.touching(w: World) -> Vec<Kept> { w.kept(1) }
+
+priv fn World.kept(w: World, count: i32) -> Vec<Kept> {
+    let all: Vec<Kept> = []
+    for c in 0..w.contacts.len() {
+        let contact = w.contacts[c]
+        // A free place has no id.
+        if contact.id != c.to_i32() || contact.manifold_count != count { continue }
+        let m = if count == 0 { Manifold {} } else { w.manifolds.runs[0][contact.manifold_start.to_u64()] }
+        all.push(Kept { contact: contact.id, a: w.bodies[contact.edges[0].body.to_u64()].user_data, b: w.bodies[contact.edges[1].body.to_u64()].user_data, manifold: m })
+    }
+    all
+}

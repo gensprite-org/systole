@@ -1,0 +1,242 @@
+/// Contact points of spheres and capsules with each other and with hulls. `xf` takes points of B to the frame of A.
+namespace bbox3d
+
+/// Between two centers that are `offset` apart, or up when they are on one place.
+@inline
+priv fn normal_between(offset: Vec3, distance: f32) -> Vec3 {
+    if distance * distance > TINY { offset.scale(1.0 / distance) } else { Vec3.AXIS_Y }
+}
+
+pub fn collide_spheres(a: Sphere, b: Sphere, xf: Transform) -> LocalManifold {
+    let center = xf.point(b.center)
+    let total_radius = a.radius + b.radius
+    let max_distance = total_radius + SPECULATIVE_DISTANCE
+    let offset = center.sub(a.center)
+    let distance_sq = offset.length_squared()
+    if distance_sq > max_distance * max_distance { return LocalManifold {} }
+    let distance = distance_sq.sqrt()
+    let normal = normal_between(offset, distance)
+    let point = a.center.mul_add(a.radius, normal).add(center).mul_sub(b.radius, normal).scale(0.5)
+    one_point(normal, point, distance - total_radius, FeaturePair {})
+}
+
+pub fn collide_capsule_and_sphere(a: Capsule, b: Sphere, xf: Transform) -> LocalManifold {
+    let center = xf.point(b.center)
+    let total_radius = b.radius + a.radius
+    let max_distance = total_radius + SPECULATIVE_DISTANCE
+    let closest = point_to_segment_distance(a.center1, a.center2, center)
+    let offset = center.sub(closest)
+    let distance_sq = offset.length_squared()
+    if distance_sq > max_distance * max_distance { return LocalManifold {} }
+    let distance = distance_sq.sqrt()
+    let normal = normal_between(offset, distance)
+    let point = center.mul_sub(b.radius, normal).add(closest).mul_add(a.radius, normal).scale(0.5)
+    one_point(normal, point, distance - total_radius, FeaturePair {})
+}
+
+/// The cache is that of the last step for the same two shapes.
+pub fn collide_hull_and_sphere(mut cache: SimplexCache, a: Hull, b: Sphere, xf: Transform) -> LocalManifold {
+    let center = xf.point(b.center)
+    let points: [Vec3; 1] = [center]
+    let d = shape_distance(ShapeProxy.new(a.points, 0.0), ShapeProxy.new(points, 0.0), Transform.IDENTITY, false, mut cache)
+    if d.distance > b.radius + SPECULATIVE_DISTANCE {
+        cache = SimplexCache {}
+        return LocalManifold {}
+    }
+    let distance = d.distance
+    let normal = Vec3.ZERO
+    if distance > 100.0 * std.f32.EPSILON {
+        normal = d.point_b.sub(d.point_a).normalize()
+    } else {
+        // The center is inside: the nearest face.
+        distance = -std.f32.MAX
+        for plane in a.planes {
+            let separation = plane.separation(center)
+            if separation > distance {
+                distance = separation
+                normal = plane.normal
+            }
+        }
+    }
+    let on_a = center.mul_add(0.0 - center.sub(d.point_a).dot(normal), normal)
+    let on_b = center.mul_sub(b.radius, normal)
+    one_point(normal, on_a.lerp(on_b, 0.5), distance - b.radius, FeaturePair {})
+}
+
+/// The two ends of a capsule, as a segment to clip.
+@inline
+priv fn capsule_segment(center1: Vec3, center2: Vec3) -> [ClipVertex; 2] {
+    [ClipVertex { position: center1 }, ClipVertex { position: center2, pair: FeaturePair { index1: 1, index2: 1 } }]
+}
+
+pub fn collide_capsules(a: Capsule, b: Capsule, xf: Transform) -> LocalManifold {
+    let b1 = xf.point(b.center1)
+    let b2 = xf.point(b.center2)
+    let radius = a.radius + b.radius
+    let max_distance = radius + SPECULATIVE_DISTANCE
+    let nearest = segment_distance(a.center1, a.center2, b1, b2)
+    let offset = nearest.point2.sub(nearest.point1)
+    let distance_sq = offset.length_squared()
+    let min_distance: f32 = 0.01 * LINEAR_SLOP
+    if distance_sq > max_distance * max_distance || distance_sq < min_distance * min_distance { return LocalManifold {} }
+    let (length_a, edge_a) = a.center2.sub(a.center1).length_and_normal()
+    if length_a < MIN_CAPSULE_LENGTH { return LocalManifold {} }
+    let (length_b, edge_b) = b2.sub(b1).length_and_normal()
+    if length_b < MIN_CAPSULE_LENGTH { return LocalManifold {} }
+
+    if edge_a.cross(edge_b).length_squared() < 0.05 * 0.05 {
+        // Nearly parallel: a point at each end of where they are side by side.
+        let segment = capsule_segment(b1, b2)
+        let side1 = Plane { normal: edge_a.neg(), offset: -edge_a.dot(a.center1) }
+        let side2 = Plane { normal: edge_a, offset: edge_a.dot(a.center2) }
+        if clip_segment(mut segment, side1) && clip_segment(mut segment, side2) {
+            let p1 = segment[0].position
+            let p2 = segment[1].position
+            let closest1 = point_to_segment_distance(a.center1, a.center2, p1)
+            let closest2 = point_to_segment_distance(a.center1, a.center2, p2)
+            let distance1 = closest1.distance(p1)
+            let distance2 = closest2.distance(p2)
+            if distance1 <= radius && distance2 <= radius {
+                if distance1 < min_distance || distance2 < min_distance { return LocalManifold {} }
+                let normal1 = p1.sub(closest1).scale(1.0 / distance1)
+                let normal2 = p2.sub(closest2).scale(1.0 / distance2)
+                let normal = normal1.add(normal2).normalize()
+                let m = LocalManifold { normal: normal, point_count: 2 }
+                m.points[0] = LocalManifoldPoint {
+                    point: p1.mul_add(a.radius, normal1).add(closest1).mul_sub(b.radius, normal).scale(0.5)
+                    separation: distance1 - radius
+                    pair: segment[0].pair
+                }
+                m.points[1] = LocalManifoldPoint {
+                    point: p2.mul_add(a.radius, normal2).add(closest2).mul_sub(b.radius, normal).scale(0.5)
+                    separation: distance2 - radius
+                    pair: segment[1].pair
+                }
+                return m
+            }
+        }
+    }
+
+    let (distance, normal) = offset.length_and_normal()
+    let point = nearest.point1.mul_add(a.radius, normal).add(nearest.point2).mul_sub(b.radius, normal).scale(0.5)
+    one_point(normal, point, distance - radius, FeaturePair {})
+}
+
+/// An axis that may part two shapes, how far it does, and the features it comes from: -1 for none.
+@derive(Copy)
+pub struct SeparatingAxis {
+    pub normal: Vec3 = Vec3 {}
+    pub separation: f32 = std.f32.NEG_INFINITY
+    pub index_a: i32 = -1
+    pub index_b: i32 = -1
+}
+
+/// The face of a hull that a segment is farthest in front of.
+priv fn deepest_face_for_segment(hull: Hull, p: Vec3, q: Vec3) -> SeparatingAxis {
+    let ends: [Vec3; 2] = [p, q]
+    let best = SeparatingAxis { separation: -std.f32.MAX }
+    for i in 0..hull.planes.len() {
+        let plane = hull.planes[i]
+        let vertex = point_support(ends, plane.normal.neg())
+        let separation = plane.separation(ends[vertex])
+        if separation > best.separation {
+            best = SeparatingAxis { normal: plane.normal, separation: separation, index_a: i.to_i32(), index_b: vertex.to_i32() }
+        }
+    }
+    best
+}
+
+/// The edge of a hull that, crossed with a segment, parts them most. Only edges whose faces the segment goes between can.
+priv fn deepest_edge_for_segment(hull: Hull, p: Vec3, q: Vec3) -> SeparatingAxis {
+    let e = q.sub(p)
+    let best = SeparatingAxis { separation: -std.f32.MAX }
+    let tolerance: f32 = PARALLEL_EDGE_TOL * PARALLEL_EDGE_TOL
+    let i: u64 = 0
+    while i < hull.edges.len() {
+        let edge = hull.edges[i]
+        let twin = hull.edges[i + 1]
+        let u = hull.planes[edge.face.to_u64()].normal
+        let v = hull.planes[twin.face.to_u64()].normal
+        let cba = u.dot(e)
+        let dba = v.dot(e)
+        if cba * dba < 0.0 && !(max_f32(cba * cba, dba * dba) < tolerance * e.length_squared()) {
+            let axis = u.lerp(v, cba / (cba - dba)).normalize()
+            let separation = axis.dot(q.sub(hull.points[twin.origin.to_u64()]))
+            if separation > best.separation {
+                best = SeparatingAxis { normal: axis, separation: separation, index_a: 0, index_b: i.to_i32() }
+            }
+        }
+        i = i + 2
+    }
+    best
+}
+
+/// The two points of a segment over a face, where the segment has a radius. `.None` if it is not over it or not near.
+priv fn segment_on_face(hull: Hull, face: u64, p: Vec3, q: Vec3, radius: f32, reach: f32) -> Option<LocalManifold> {
+    let plane = hull.planes[face]
+    let segment = capsule_segment(p, q)
+    if !clip_segment_to_face(mut segment, hull, face) { return .None }
+    let distance1 = plane.separation(segment[0].position)
+    let distance2 = plane.separation(segment[1].position)
+    if !(distance1 <= reach || distance2 <= reach) { return .None }
+    let m = LocalManifold { normal: plane.normal, point_count: 2 }
+    m.points[0] = LocalManifoldPoint {
+        point: segment[0].position.mul_sub(0.5 * (distance1 + radius), plane.normal)
+        separation: distance1 - radius
+        pair: segment[0].pair
+    }
+    m.points[1] = LocalManifoldPoint {
+        point: segment[1].position.mul_sub(0.5 * (distance2 + radius), plane.normal)
+        separation: distance2 - radius
+        pair: segment[1].pair
+    }
+    .Some(m)
+}
+
+/// The cache is that of the last step for the same two shapes.
+pub fn collide_hull_and_capsule(mut cache: SimplexCache, a: Hull, b: Capsule, xf: Transform) -> LocalManifold {
+    let centers: [Vec3; 2] = [b.center1, b.center2]
+    let d = shape_distance(ShapeProxy.new(a.points, 0.0), ShapeProxy.new(centers, 0.0), xf, false, mut cache)
+    if d.distance > b.radius + SPECULATIVE_DISTANCE {
+        cache = SimplexCache {}
+        return LocalManifold {}
+    }
+    let p = xf.point(b.center1)
+    let q = xf.point(b.center2)
+    if d.distance > 100.0 * std.f32.EPSILON {
+        // Two points if it lies on a face, and one otherwise.
+        let face = a.support_face(d.normal)
+        if abs_f32(a.planes[face].normal.dot(d.normal)) > 0.998 {
+            if segment_on_face(a, face, p, q, b.radius, b.radius + SPECULATIVE_DISTANCE) is .Some(m) { return m }
+        }
+        let point = d.point_a.mul_sub(b.radius, d.normal).add(d.point_b).scale(0.5)
+        return one_point(d.normal, point, d.distance - b.radius, FeaturePair {})
+    }
+
+    // The segment itself is in the hull.
+    let face_axis = deepest_face_for_segment(a, p, q)
+    if face_axis.index_a == -1 || face_axis.separation > b.radius { return LocalManifold {} }
+    let edge_axis = deepest_edge_for_segment(a, p, q)
+    if edge_axis.separation > b.radius { return LocalManifold {} }
+    let m = LocalManifold {}
+    let face_separation = face_axis.separation - b.radius
+    if segment_on_face(a, face_axis.index_a.to_u64(), p, q, b.radius, SPECULATIVE_DISTANCE) is .Some(on_face) {
+        m = on_face
+        face_separation = min_f32(m.points[0].separation, m.points[1].separation)
+    }
+    if edge_axis.index_a == -1 { return m }
+    let edge_separation = edge_axis.separation - b.radius
+    if m.point_count == 0 || edge_separation > face_separation + LINEAR_SLOP {
+        let edge = a.edges[edge_axis.index_b.to_u64()]
+        let ph = a.points[edge.origin.to_u64()]
+        let qh = a.points[a.edges[edge.twin.to_u64()].origin.to_u64()]
+        let normal = edge_axis.normal
+        let nearest = line_distance(ph, qh.sub(ph), p, q.sub(p))
+        if !nearest.is_within_segments() { return m }
+        let point = nearest.point1.mul_sub(b.radius, normal).add(nearest.point2).scale(0.5)
+        let separation = normal.dot(nearest.point2.sub(nearest.point1))
+        let pair = FeaturePair { index1: edge_axis.index_a.to_u8(), owner2: 1, index2: edge_axis.index_b.to_u8() }
+        return one_point(normal, point, separation - b.radius, pair)
+    }
+    m
+}

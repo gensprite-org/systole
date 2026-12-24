@@ -1,0 +1,37 @@
+/// Rigid transforms between local frames.
+namespace bbox3d
+
+/// A rotation `q`, then a translation `p`.
+@derive(Copy, Eq)
+pub struct Transform { pub p: Vec3 = Vec3 {}, pub q: Quat = Quat {} }
+
+pub const Transform.IDENTITY: Transform = Transform { p: Vec3.ZERO, q: Quat.IDENTITY }
+
+/// `a * b`: from frame b to frame a, then out of a.
+@inline
+pub fn Transform.mul(a: Transform, b: Transform) -> Transform {
+    Transform { p: a.q.rotate(b.p).add(a.p), q: a.q.mul(b.q) }
+}
+
+/// `inv(a) * b`: takes points local to b to points local to a.
+@inline(always)
+pub fn Transform.inv_mul(a: Transform, b: Transform) -> Transform {
+    Transform { p: a.q.inv_rotate(b.p.sub(a.p)), q: a.q.inv_mul(b.q) }
+}
+
+@inline
+pub fn Transform.invert(t: Transform) -> Transform {
+    Transform { p: t.q.inv_rotate(t.p.neg()), q: t.q.conjugate() }
+}
+
+/// Out of the frame.
+@inline(always)
+pub fn Transform.point(t: Transform, v: Vec3) -> Vec3 { t.q.rotate(v).add(t.p) }
+
+/// Into the frame.
+@inline(always)
+pub fn Transform.inv_point(t: Transform, v: Vec3) -> Vec3 { t.q.inv_rotate(v.sub(t.p)) }
+
+/// No NaN, no infinity, and a rotation of unit length.
+@inline
+pub fn Transform.is_valid(a: Transform) -> bool { a.p.is_valid() && a.q.is_valid() }

@@ -1,0 +1,85 @@
+/// Moves awake bodies by their velocities, and changes these by gravity, forces and damping, in each sub-step.
+namespace bbox3d
+
+/// Adds gravity, forces, torques and damping to the velocities.
+pub fn integrate_velocities(mut states: [BodyState], sims: [BodySim], gravity: Vec3, h: f32) {
+    for i in 0..std.num.min(states.len, sims.len) {
+        let sim = sims[i]
+        let v = states[i].linear_velocity()
+        let w = states[i].angular_velocity()
+
+        let linear_damping = 1.0 / (1.0 + h * sim.linear_damping)
+        let angular_damping = 1.0 / (1.0 + h * sim.angular_damping)
+        // A kinematic body does not fall.
+        let gravity_scale = if sim.inv_mass > 0.0 { sim.gravity_scale } else { 0.0 }
+
+        let dv = blend2(h * sim.inv_mass, sim.force, h * gravity_scale, gravity)
+        v = dv.mul_add(linear_damping, v)
+        let dw = sim.inv_inertia_world.mul_vec(sim.torque).scale(h)
+        w = dw.mul_add(angular_damping, w)
+
+        if sim.flags & BODY_GYROSCOPIC_TORQUE != 0 {
+            w = turn_gyroscope(sim.inertia, states[i].delta_rotation().mul(sim.transform.q), w, h)
+        }
+        states[i].set_velocities(v, w)
+    }
+}
+
+/// How a body that is not the same about every axis turns by itself: solves `I * (w2 - w1) + h * cross(w2, I * w2) = 0` for `w2`
+/// by Newton's method, in the frame of the body.
+priv fn turn_gyroscope(inertia: Matrix3, q: Quat, w: Vec3, h: f32) -> Vec3 {
+    let omega1 = q.inv_rotate(w)
+    let omega2 = omega1
+    let i00 = inertia.cx.x
+    let i01 = inertia.cy.x
+    let i02 = inertia.cz.x
+    let i11 = inertia.cy.y
+    let i12 = inertia.cz.y
+    let i22 = inertia.cz.z
+
+    for _i in 0..GYROSCOPIC_ITERATIONS {
+        let w1 = omega2.x
+        let w2 = omega2.y
+        let w3 = omega2.z
+        let iw1 = i00 * w1 + i01 * w2 + i02 * w3
+        let iw2 = i01 * w1 + i11 * w2 + i12 * w3
+        let iw3 = i02 * w1 + i12 * w2 + i22 * w3
+
+        let dw = omega2.sub(omega1)
+        let b = Vec3 {
+            x: i00 * dw.x + i01 * dw.y + i02 * dw.z + h * (w2 * iw3 - w3 * iw2),
+            y: i01 * dw.x + i11 * dw.y + i12 * dw.z + h * (w3 * iw1 - w1 * iw3),
+            z: i02 * dw.x + i12 * dw.y + i22 * dw.z + h * (w1 * iw2 - w2 * iw1),
+        }
+        // I + h * (skew(w) * I - skew(I * w))
+        let j = Matrix3 {
+            cx: Vec3 { x: i00 + h * (w2 * i02 - w3 * i01), y: i01 + h * (w3 * i00 - w1 * i02 - iw3), z: i02 + h * (w1 * i01 - w2 * i00 + iw2) },
+            cy: Vec3 { x: i01 + h * (w2 * i12 - w3 * i11 + iw3), y: i11 + h * (w3 * i01 - w1 * i12), z: i12 + h * (w1 * i11 - w2 * i01 - iw1) },
+            cz: Vec3 { x: i02 + h * (w2 * i22 - w3 * i12 - iw2), y: i12 + h * (w3 * i02 - w1 * i22 + iw1), z: i22 + h * (w1 * i12 - w2 * i02) },
+        }
+        omega2 = omega2.sub(j.solve(b))
+    }
+    q.rotate(omega2)
+}
+
+/// Adds the velocities to the deltas, and cuts those that are too fast.
+pub fn integrate_positions(mut states: [BodyState], h: f32, max_linear_speed: f32, inv_dt: f32) {
+    let max_angular_speed = MAX_ROTATION * inv_dt
+    let max_linear_squared = max_linear_speed * max_linear_speed
+    let max_angular_squared = max_angular_speed * max_angular_speed
+    for state in mut states {
+        let v = state.linear_velocity()
+        let w = state.angular_velocity()
+        let flags = state.flags()
+        if v.dot(v) > max_linear_squared {
+            v = v.scale(max_linear_speed / v.length())
+            flags = flags | BODY_IS_SPEED_CAPPED
+        }
+        if w.dot(w) > max_angular_squared && flags & BODY_ALLOW_FAST_ROTATION == 0 {
+            w = w.scale(max_angular_speed / w.length())
+            flags = flags | BODY_IS_SPEED_CAPPED
+        }
+        state.set_velocities(v, w)
+        state.set_deltas(state.delta_position().mul_add(h, v), state.delta_rotation().integrate(w.scale(h)), flags)
+    }
+}

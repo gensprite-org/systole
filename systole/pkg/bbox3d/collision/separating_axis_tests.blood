@@ -1,0 +1,174 @@
+/// The separating axis of two hulls against trying all of them, from `test/test_sat.c` of Box3D.
+namespace bbox3d
+
+priv const ROOT2: f32 = 1.41421356
+
+/// The rotation from the real sine and cosine, for places that must be exact.
+priv fn exact_quat(axis: Vec3, radians: f32) -> Quat {
+    Quat { v: axis.scale(std.f32.sin(0.5 * radians)), s: std.f32.cos(0.5 * radians) }
+}
+
+priv fn exact_rotation(axis: Vec3, radians: f32) -> Transform { Transform { p: Vec3.ZERO, q: exact_quat(axis, radians) } }
+
+priv fn slide_x(x: f32) -> Transform { Transform { p: Vec3.new(x, 0.0, 0.0), q: Quat.IDENTITY } }
+
+/// The numbers that these tests of Box3D draw.
+@derive(Copy)
+priv struct AxisRandom { state: u32 }
+
+@overflow(wrap)
+priv fn next_in(mut r: AxisRandom, lower: f32, upper: f32) -> f32 {
+    r.state = 1664525 * r.state + 1013904223
+    lower + (r.state >> 8).to_f32() / 16777216.0 * (upper - lower)
+}
+
+priv fn next_direction(mut r: AxisRandom) -> Vec3 {
+    let x = next_in(mut r, -1.0, 1.0)
+    let y = next_in(mut r, -1.0, 1.0)
+    let z = next_in(mut r, -1.0, 1.0)
+    Vec3.new(x, y, z).normalize()
+}
+
+priv fn next_quat(mut r: AxisRandom) -> Quat {
+    let axis = next_direction(mut r)
+    exact_quat(axis, next_in(mut r, 0.0, PI))
+}
+
+priv fn next_half(mut r: AxisRandom, lower: f32, upper: f32) -> Vec3 {
+    let x = next_in(mut r, lower, upper)
+    let y = next_in(mut r, lower, upper)
+    let z = next_in(mut r, lower, upper)
+    Vec3.new(x, y, z)
+}
+
+/// How far two hulls are apart along a unit vector from A to B.
+priv fn gap_along(a: Hull, b: Hull, xf: Transform, n: Vec3) -> f32 {
+    let most = -std.f32.MAX
+    for p in a.points { most = max_f32(most, n.dot(p)) }
+    let least = std.f32.MAX
+    for p in b.points { least = min_f32(least, n.dot(xf.point(p))) }
+    least - most
+}
+
+/// The best gap along any normal, and along any axis across two edges.
+priv fn best_gap(a: Hull, b: Hull, xf: Transform) -> f32 {
+    let axes: Vec<Vec3> = [p.normal for p in a.planes]
+    for p in b.planes { axes.push(xf.q.rotate(p.normal)) }
+    for i in 0..a.edges.len() / 2 {
+        let da = a.points[a.edges[2 * i + 1].origin.to_u64()].sub(a.points[a.edges[2 * i].origin.to_u64()])
+        for j in 0..b.edges.len() / 2 {
+            let db = xf.q.rotate(b.points[b.edges[2 * j + 1].origin.to_u64()].sub(b.points[b.edges[2 * j].origin.to_u64()]))
+            let axis = da.cross(db)
+            if axis.dot(axis) >= 1.0e-10 { axes.push(axis.normalize()) }
+        }
+    }
+    let best = -std.f32.MAX
+    for n in axes { best = max_f32(best, max_f32(gap_along(a, b, xf, n), gap_along(a, b, xf, n.neg()))) }
+    best
+}
+
+test "two cubes apart are parted by a face of the first" {
+    let a = Hull.from_cube(0.5)
+    let s = CollideScratch.new()
+    let (q, kind) = separating_axis(mut s, a, a, slide_x(1.2), true).best()
+    assert kind == .FaceA && small(q.separation - 0.2, 1.0e-5) && small3(q.normal, Vec3.AXIS_X, 1.0e-6)
+    assert small(a.planes[q.index_a.to_u64()].normal.x - 1.0, 1.0e-6) && small(a.points[q.index_b.to_u64()].x + 0.5, 1.0e-6)
+    let (far, far_kind) = separating_axis(mut s, a, a, slide_x(3.0), true).best()
+    assert far_kind == .FaceA && small(far.separation - 2.0, 1.0e-5) && small(far.separation - best_gap(a, a, slide_x(3.0)), 1.0e-5)
+}
+
+test "a turned cube leaves the axis to a face of the second" {
+    let s = CollideScratch.new()
+    // Also far from its own origin.
+    for center in [0.0f32, 5.0] {
+        let place = Transform { p: Vec3.new(center, 0.0, 0.0), q: exact_quat(Vec3.AXIS_Z, 0.25 * PI) }
+        let a = Hull.from_transformed_box(0.5, 0.5, 0.5, place)
+        let b = Hull.from_cube(0.5)
+        let extent = center + 0.5 * ROOT2
+        let xf = slide_x(extent + 0.5 + 0.2)
+        let (q, kind) = separating_axis(mut s, a, b, xf, true).best()
+        assert kind == .FaceB && small(q.separation - 0.2, 1.0e-4) && small3(q.normal, Vec3.AXIS_X, 1.0e-5)
+        assert small(b.planes[q.index_b.to_u64()].normal.x + 1.0, 1.0e-5) && small(a.points[q.index_a.to_u64()].x - extent, 1.0e-4)
+        assert small(gap_along(a, b, xf, q.normal) - q.separation, 1.0e-4) && small(q.separation - best_gap(a, b, xf), 1.0e-4)
+    }
+}
+
+test "two edges across each other are the axis" {
+    let a = Hull.from_transformed_box(0.5, 0.5, 0.5, exact_rotation(Vec3.AXIS_Y, 0.25 * PI))
+    let b = Hull.from_transformed_box(0.5, 0.5, 0.5, exact_rotation(Vec3.AXIS_Z, 0.25 * PI))
+    let s = CollideScratch.new()
+    for d in [1.43f32, 1.42, ROOT2, 1.40, 1.38, 1.35, 1.30] {
+        let (q, kind) = separating_axis(mut s, a, b, slide_x(d), true).best()
+        assert kind == .EdgePair && small(q.separation - (d - ROOT2), 1.0e-4) && small3(q.normal, Vec3.AXIS_X, 1.0e-4)
+        assert q.index_a & 1 == 0 && q.index_b & 1 == 0
+        assert small(q.separation - best_gap(a, b, slide_x(d)), 1.0e-4)
+        assert small(gap_along(a, b, slide_x(d), q.normal) - q.separation, 1.0e-4)
+    }
+}
+
+/// Counts how a pair came out, after comparing it with the best gap of all.
+@derive(Copy)
+priv struct AxisTally { separated: u32 = 0, penetrating: u32 = 0, edges: u32 = 0 }
+
+priv fn check_pair(mut tally: AxisTally, mut s: CollideScratch, a: Hull, b: Hull, xf: Transform, slack: f32) needs { std.test.Asserts } {
+    let (q, kind) = separating_axis(mut s, a, b, xf, true).best()
+    let best = best_gap(a, b, xf)
+    assert small(q.normal.length() - 1.0, 1.0e-3)
+    assert small(gap_along(a, b, xf, q.normal) - q.separation, 2.0e-3)
+    assert q.separation <= best + slack
+    // Farther apart than this the first axis that parts them is good enough.
+    if q.separation <= SPECULATIVE_DISTANCE { assert q.separation >= best - 2.0 * slack }
+    if best > 0.0 { tally.separated = tally.separated + 1 } else { tally.penetrating = tally.penetrating + 1 }
+    if kind == .EdgePair { tally.edges = tally.edges + 1 }
+}
+
+test "the axis is the best of all for boxes at random" {
+    let r = AxisRandom { state: 987654321 }
+    let s = CollideScratch.new()
+    let tally = AxisTally {}
+    for i in 0..1000 {
+        let half_a = Vec3.ZERO
+        let half_b = Vec3.ZERO
+        let reach: f32 = 0.0
+        if i % 2 == 1 {
+            // Thin beams across each other, deep inside.
+            half_a = next_half(mut r, 0.08, 0.15)
+            half_a.x = next_in(mut r, 1.0, 1.6)
+            half_b = next_half(mut r, 0.08, 0.15)
+            half_b.x = next_in(mut r, 1.0, 1.6)
+            reach = next_in(mut r, 0.0, 0.4)
+        } else {
+            half_a = next_half(mut r, 0.3, 0.8)
+            half_b = next_half(mut r, 0.3, 0.8)
+            reach = next_in(mut r, 0.0, 1.7)
+        }
+        let a = Hull.from_transformed_box(half_a.x, half_a.y, half_a.z, Transform { p: Vec3.ZERO, q: next_quat(mut r) })
+        let b = Hull.from_box(half_b.x, half_b.y, half_b.z)
+        let p = next_direction(mut r).scale(reach)
+        check_pair(mut tally, mut s, a, b, Transform { p: p, q: next_quat(mut r) }, 2.0e-3)
+    }
+    assert tally.separated > 50 && tally.penetrating > 50 && tally.edges > 20
+}
+
+test "the axis is the best of all for boxes far from their origin" {
+    let r = AxisRandom { state: 24681012 }
+    let s = CollideScratch.new()
+    let tally = AxisTally {}
+    for i in 0..1000 {
+        let half_a = next_half(mut r, 0.3, 0.8)
+        let half_b = next_half(mut r, 0.3, 0.8)
+        let offset = next_direction(mut r).scale(next_in(mut r, 2.0, 6.0))
+        let away = next_direction(mut r).scale(next_in(mut r, 0.0, 1.7))
+        let q = next_quat(mut r)
+        if i % 2 == 1 {
+            let a = Hull.from_transformed_box(half_a.x, half_a.y, half_a.z, Transform { p: offset, q: next_quat(mut r) })
+            let b = Hull.from_box(half_b.x, half_b.y, half_b.z)
+            check_pair(mut tally, mut s, a, b, Transform { p: offset.add(away), q: q }, 4.0e-3)
+        } else {
+            let a = Hull.from_box(half_a.x, half_a.y, half_a.z)
+            let b = Hull.from_offset_box(half_b.x, half_b.y, half_b.z, offset)
+            check_pair(mut tally, mut s, a, b, Transform { p: away.sub(q.rotate(offset)), q: q }, 4.0e-3)
+        }
+    }
+    assert tally.separated > 50 && tally.penetrating > 50 && tally.edges > 20
+}

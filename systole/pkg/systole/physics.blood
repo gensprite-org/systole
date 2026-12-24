@@ -1,0 +1,221 @@
+/// Falling, landing, tipping over and touching. `systole_box` does the work; this hands it the world and takes it back.
+namespace systole
+
+/// How long one tick lasts, in seconds.
+pub const TICK: f64 = 0.016666666666666666
+const GRAVITY: f64 = 9.81
+const DEGREES: f64 = 57.29577951308232
+
+/// Two things that touched during a tick. Every touch is reported twice, once from each side.
+pub struct Hit {
+    id: str
+    other: str
+    id_tags: Vec<str>
+    other_tags: Vec<str>
+    /// Points from `other` to `id`. Something that stands on a floor has a normal that points up.
+    normal: Vec3
+    /// Whether one of the two is a trigger, so that they didn't block each other.
+    trigger: bool
+}
+
+/// Whether `id` is or is tagged `a`, and `other` is or is tagged `b`.
+pub fn Hit.is_between(h: Hit, a: str, b: str) -> bool {
+    (h.id == a || h.id_tags.contains(a)) && (h.other == b || h.other_tags.contains(b))
+}
+
+/// Whether `id` stands on `other`.
+pub fn Hit.is_ground(h: Hit) -> bool { !h.trigger && h.normal.y > 0.5 }
+
+/// Its speed in meters per second, or zero without a `body`.
+pub fn Entity.vel<G>(e: Entity<G>) -> Vec3 { if e.body is .Some(b) { b.vel } else { Vec3 {} } }
+
+/// Changes its speed. Does nothing without a `body`.
+pub fn Entity.set_vel<G>(mut e: Entity<G>, vel: Vec3) {
+    if e.body is .Some(b) {
+        let changed = b
+        changed.vel = vel
+        e.body = .Some(changed)
+    }
+}
+
+/// Moves everything in 3D that has a `body` by one tick, and answers what touched. Things without a body stay where they
+/// are, but touches between a trigger and something solid are reported even if neither has one. Things with a `transform_2d`
+/// are left alone: [[physics_2d]] moves those.
+pub fn physics<G>(mut w: World<G>) -> Vec<Hit> { w.simulate(false) }
+
+/// The same for flat games, for things with a `transform_2d`: boxes and balls are rectangles and circles, and things touch
+/// whatever their layers are.
+pub fn physics_2d<G>(mut w: World<G>) -> Vec<Hit> { w.simulate(true) }
+
+fn World.simulate<G>(mut w: World<G>, flat: bool) -> Vec<Hit> {
+    let things: Vec<systole_box.Thing> = []
+    // Which entity each thing is, and the other way around.
+    let who: Vec<u64> = []
+    let others = false
+    w.settle()
+    for i in 0..w.entities.len() {
+        if w.entities[i].is_flat() != flat { others = true; continue }
+        if w.entities[i].collider is .Some(c) {
+            // Infinity stops the tick with a message that names it, once the game's code is done.
+            let t = w.thing(i, c, flat)
+            if !t.is_finite() { continue }
+            things.push(t)
+            who.push(i)
+        } else if w.entities[i].body is .Some(b) {
+            // Without a collider there is nothing to run into.
+            let v = b.vel.sub(vec3(0.0, GRAVITY * b.gravity * TICK, 0.0))
+            w.entities[i].set_vel(v)
+            w.entities[i].set_pos(w.entities[i].pos().add(v.times(TICK)))
+        }
+    }
+    let before = things.clone()
+    let old = w.old_touches(who)
+    let touches = systole_box.step(mut things, old, flat, TICK.to_f32(), GRAVITY.to_f32())
+    for k in 0..things.len() {
+        if things[k].flags & systole_box.BODY != 0 { w.entities[who[k]].take(before[k], things[k], flat) }
+    }
+
+    let hits: Vec<Hit> = []
+    // A world can have things in 2D and in 3D, which don't know of each other.
+    let theirs: Vec<Contact> = []
+    if others { for c in w.contacts { if w.index_of(c.a) is .Some(i) { if w.entities[i].is_flat() != flat { theirs.push(c.clone()) } } } }
+    w.contacts = theirs
+    for t in touches {
+        let a = who[t.a.to_u64()]
+        let b = who[t.b.to_u64()]
+        let normal = vec3(tidy(t.normal[0]), tidy(t.normal[1]), tidy(t.normal[2]))
+        let trigger = t.trigger != 0
+        hits.push(Hit { id: w.entities[a].id.clone(), other: w.entities[b].id.clone(), id_tags: w.entities[a].tags.clone(), other_tags: w.entities[b].tags.clone(), normal: normal.times(-1.0), trigger })
+        hits.push(Hit { id: w.entities[b].id.clone(), other: w.entities[a].id.clone(), id_tags: w.entities[b].tags.clone(), other_tags: w.entities[a].tags.clone(), normal, trigger })
+        if t.count > 0 {
+            let c = Contact { a: w.entities[a].id.clone(), b: w.entities[b].id.clone(), points: [], push: [], rub: vec3(tidy(t.rub[0]), tidy(t.rub[1]), tidy(t.rub[2])), twist: tidy(t.twist) }
+            for p in 0..t.count.to_u64() {
+                c.points.push(t.point[p])
+                c.push.push(tidy(t.push[p]))
+            }
+            w.contacts.push(c)
+        }
+    }
+    hits
+}
+
+/// The shortest number that is still exactly this one to the physics libraries, so that saved worlds stay readable.
+fn tidy(x: f32) -> f64 {
+    let whole = x.to_f64()
+    let by = 1.0
+    for digits in 0..10u64 {
+        let short = std.f64.round(whole * by) / by
+        if short.to_f32() == x { return short + 0.0 }
+        by *= 10.0
+    }
+    whole
+}
+
+/// The nearest number that physics can still multiply with itself. Infinity stays what it is.
+fn narrow(x: f64) -> f32 { if std.f64.is_finite(x) { std.f64.max(-1e15, std.f64.min(1e15, x)).to_f32() } else { x.to_f32() } }
+
+/// Half a size, which can't be nothing.
+fn half(x: f64) -> f32 { narrow(std.f64.max(std.f64.abs(x) * 0.5, 0.005)) }
+
+fn World.thing<G>(w: World<G>, index: u64, c: Collider, flat: bool) -> systole_box.Thing {
+    let p = w.place(index)
+    let size = vec3(c.size.x * p.x.length(), c.size.y * p.y.length(), c.size.z * p.z.length())
+    let round = c.shape is .Sphere
+    let b = w.entities[index].body ?? Body {}
+    let flags: u32 = 0
+    if w.entities[index].body is .Some(_) { flags |= systole_box.BODY }
+    if round { flags |= systole_box.ROUND }
+    if c.trigger { flags |= systole_box.TRIGGER }
+    if !b.turns { flags |= systole_box.UPRIGHT }
+    systole_box.Thing {
+        pos: [narrow(p.at.x), narrow(p.at.y), if flat { 0.0 } else { narrow(p.at.z) }]
+        rot: if flat { flat_turn(p) } else { turn_of(p) }
+        vel: [narrow(b.vel.x), narrow(b.vel.y), if flat { 0.0 } else { narrow(b.vel.z) }]
+        spin: [if flat { 0.0 } else { narrow(b.spin.x / DEGREES) }, if flat { 0.0 } else { narrow(b.spin.y / DEGREES) }, narrow(b.spin.z / DEGREES)]
+        half: [half(size.x), half(if round { size.x } else { size.y }), half(if round || flat { size.x } else { size.z })]
+        gravity: narrow(b.gravity)
+        bounce: narrow(std.f64.max(b.bounce, 0.0))
+        friction: narrow(std.f64.max(b.friction, 0.0))
+        density: narrow(std.f64.max(b.density, 0.001))
+        flags
+    }
+}
+
+/// Takes over what has changed. What hasn't keeps the numbers it had.
+fn Entity.take<G>(mut e: Entity<G>, old: systole_box.Thing, new: systole_box.Thing, flat: bool) {
+    let b = e.body ?? Body {}
+    let pos = e.pos()
+    if new.pos[0] != old.pos[0] { pos.x = tidy(new.pos[0]) }
+    if new.pos[1] != old.pos[1] { pos.y = tidy(new.pos[1]) }
+    if new.vel[0] != old.vel[0] { b.vel.x = tidy(new.vel[0]) }
+    if new.vel[1] != old.vel[1] { b.vel.y = tidy(new.vel[1]) }
+    if !flat && new.pos[2] != old.pos[2] { pos.z = tidy(new.pos[2]) }
+    if !flat && new.vel[2] != old.vel[2] { b.vel.z = tidy(new.vel[2]) }
+    if new.spin[2] != old.spin[2] { b.spin.z = fine(new.spin[2].to_f64() * DEGREES) }
+    if !flat && new.spin[0] != old.spin[0] { b.spin.x = fine(new.spin[0].to_f64() * DEGREES) }
+    if !flat && new.spin[1] != old.spin[1] { b.spin.y = fine(new.spin[1].to_f64() * DEGREES) }
+    if new.rot[0] != old.rot[0] || new.rot[1] != old.rot[1] || new.rot[2] != old.rot[2] || new.rot[3] != old.rot[3] {
+        if flat { e.set_rot(vec3(0.0, 0.0, fine(std.f64.atan2(new.rot[2].to_f64(), new.rot[3].to_f64()) * DEGREES))) }
+        else { e.set_rot(angles_of([new.rot[0].to_f64(), new.rot[1].to_f64(), new.rot[2].to_f64(), new.rot[3].to_f64()])) }
+    }
+    e.set_pos(pos)
+    e.body = .Some(b)
+}
+
+/// Angles are kept to a hundred-thousandth of a degree.
+fn fine(degrees: f64) -> f64 { std.f64.round(degrees * 100000.0) / 100000.0 + 0.0 }
+
+/// Its angle around z, as a sine and a cosine.
+fn flat_turn(p: Place) -> [f32; 4] {
+    let n = std.f64.sqrt(p.x.x * p.x.x + p.x.y * p.x.y)
+    if n > 0.0 { [0.0, 0.0, (p.x.y / n).to_f32(), (p.x.x / n).to_f32()] } else { [0.0, 0.0, 0.0, 1.0] }
+}
+
+/// A place's turning as a quaternion: x, y, z and then the real part.
+fn turn_of(p: Place) -> [f32; 4] {
+    let x = p.x.unit()
+    let z = x.cross(p.y).unit()
+    let y = z.cross(x)
+    let q = if x.x + y.y + z.z > 0.0 { [y.z - z.y, z.x - x.z, x.y - y.x, 1.0 + x.x + y.y + z.z] }
+        else if x.x >= y.y && x.x >= z.z { [1.0 + x.x - y.y - z.z, x.y + y.x, z.x + x.z, y.z - z.y] }
+        else if y.y >= z.z { [x.y + y.x, 1.0 + y.y - x.x - z.z, y.z + z.y, z.x - x.z] }
+        else { [z.x + x.z, y.z + z.y, 1.0 + z.z - x.x - y.y, x.y - y.x] }
+    let n = std.f64.sqrt(q[0] * q[0] + q[1] * q[1] + q[2] * q[2] + q[3] * q[3])
+    if n > 0.0 { [(q[0] / n).to_f32(), (q[1] / n).to_f32(), (q[2] / n).to_f32(), (q[3] / n).to_f32()] } else { [0.0, 0.0, 0.0, 1.0] }
+}
+
+/// The angles that [[turned]] makes the same turning from.
+fn angles_of(q: [f64; 4]) -> Vec3 {
+    let (x, y, z, r) = (q[0], q[1], q[2], q[3])
+    let up = std.f64.max(-1.0, std.f64.min(1.0, 2.0 * (y * z - x * r)))
+    if std.f64.abs(up) > 0.9999999 {
+        // Looking straight up or down, turning around y and around z are the same thing.
+        return vec3(fine(0.0 - std.f64.asin(up) * DEGREES), fine(std.f64.atan2(0.0 - 2.0 * (x * z - y * r), 1.0 - 2.0 * (y * y + z * z)) * DEGREES), 0.0)
+    }
+    vec3(
+        fine(0.0 - std.f64.asin(up) * DEGREES),
+        fine(std.f64.atan2(2.0 * (x * z + y * r), 1.0 - 2.0 * (x * x + y * y)) * DEGREES),
+        fine(std.f64.atan2(2.0 * (x * y + z * r), 1.0 - 2.0 * (x * x + z * z)) * DEGREES),
+    )
+}
+
+/// The last tick's contacts, for things that are still there, in the order that the libraries look them up in.
+fn World.old_touches<G>(w: World<G>, who: Vec<u64>) -> Vec<systole_box.Touch> {
+    let found: Vec<systole_box.Touch> = []
+    if w.contacts.len() == 0 { return found }
+    let thing: Map<str, u32> = Map.new()
+    for k in 0..who.len() { thing.insert(w.entities[who[k]].id.clone(), k.to_u32()) }
+    for c in w.contacts {
+        let .Ok(a) = try thing.get_str(c.a) else { continue }
+        let .Ok(b) = try thing.get_str(c.b) else { continue }
+        if a >= b || c.points.len() > 4 || c.push.len() != c.points.len() { continue }
+        let t = systole_box.Touch { a, b, trigger: 0, count: c.points.len().to_u32(), rub: [c.rub.x.to_f32(), c.rub.y.to_f32(), c.rub.z.to_f32()], twist: c.twist.to_f32() }
+        for p in 0..c.points.len() {
+            t.point[p] = c.points[p]
+            t.push[p] = c.push[p].to_f32()
+        }
+        found.push(t)
+    }
+    found.sort_by { l, r => if l.a != r.a { l.a.cmp(r.a) } else { l.b.cmp(r.b) } }
+    found
+}

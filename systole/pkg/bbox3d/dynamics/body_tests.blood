@@ -1,0 +1,251 @@
+/// The tests of Box3D for bodies: `test_body.c`.
+namespace bbox3d
+
+priv fn near(a: f32, b: f32, tolerance: f32) -> bool { abs_f32(a - b) < tolerance }
+priv fn near_vec(a: Vec3, b: Vec3, tolerance: f32) -> bool { near(a.x, b.x, tolerance) && near(a.y, b.y, tolerance) && near(a.z, b.z, tolerance) }
+priv fn near_matrix(a: Matrix3, b: Matrix3, tolerance: f32) -> bool {
+    near_vec(a.cx, b.cx, tolerance) && near_vec(a.cy, b.cy, tolerance) && near_vec(a.cz, b.cz, tolerance)
+}
+priv fn has_gyroscopic_torque(w: World, id: BodyId) -> bool fails { WorldError } { w.bodies[w.body_index(id)?.to_u64()].flags & BODY_GYROSCOPIC_TORQUE != 0 }
+
+priv const DIAGONAL: Matrix3 = Matrix3 { cx: Vec3 { x: 2.0, y: 0.0, z: 0.0 }, cy: Vec3 { x: 0.0, y: 4.0, z: 0.0 }, cz: Vec3 { x: 0.0, y: 0.0, z: 8.0 } }
+
+/// The mass of a body of equal spheres.
+priv fn spheres_mass(centers: [Vec3], radius: f32, density: f32) -> MassData fails { WorldError } {
+    let w = World.new(WorldDef {})?
+    let body = w.create_body(BodyDef { body_type: .Dynamic })?
+    for center in centers { let _ = w.create_sphere(body, ShapeDef { density: density }, Sphere { center: center, radius: radius })? }
+    w.apply_mass_from_shapes(body)?
+    w.body_mass_data(body)?
+}
+
+test "a sphere far from the origin of its body keeps its inertia" {
+    let center = Vec3.new(100.0, -50.0, 75.0)
+    let m = spheres_mass([center], 0.5, 1.0)?
+    let mass = (4.0 / 3.0) * PI * 0.125
+    let central: f32 = 0.4 * mass * 0.25
+    assert near(m.mass, mass, 1.0e-4) && near_vec(m.center, center, 1.0e-3)
+    assert near_matrix(m.inertia, Matrix3.diagonal(central, central, central), 1.0e-3)
+}
+
+test "eight spheres on the corners of a far cube" {
+    let centers: Vec<Vec3> = []
+    for x in 0..2i32 { for y in 0..2i32 { for z in 0..2i32 {
+        centers.push(Vec3.new(99.0 + 2.0 * x.to_f32(), 99.0 + 2.0 * y.to_f32(), 99.0 + 2.0 * z.to_f32()))
+    } } }
+    let m = spheres_mass(centers, 0.5, 1.0)?
+    let mass = (4.0 / 3.0) * PI * 0.125
+    let diagonal: f32 = 8.0 * 0.4 * mass * 0.25 + 16.0 * mass
+    assert near(m.mass, 8.0 * mass, 1.0e-3) && near_vec(m.center, Vec3.splat(100.0), 1.0e-2)
+    assert near_matrix(m.inertia, Matrix3.diagonal(diagonal, diagonal, diagonal), 1.0e-2)
+}
+
+test "extents come with the mass, however it is given" {
+    let w = World.new(WorldDef {})?
+    let def = ShapeDef { density: 1.0, update_body_mass: false }
+    let a = w.create_body(BodyDef { body_type: .Dynamic })?
+    let _ = w.create_sphere(a, def, Sphere { radius: 0.5 })?
+    assert w.bodies[w.body_index(a)?.to_u64()].flags & BODY_DIRTY_MASS != 0 && w.body_extent(a)?.min_extent == HUGE
+    w.apply_mass_from_shapes(a)?
+    assert w.bodies[w.body_index(a)?.to_u64()].flags & BODY_DIRTY_MASS == 0 && w.body_extent(a)?.min_extent < HUGE
+
+    let b = w.create_body(BodyDef { body_type: .Dynamic })?
+    let _ = w.create_sphere(b, def, Sphere { radius: 0.5 })?
+    assert w.bodies[w.body_index(b)?.to_u64()].flags & BODY_DIRTY_MASS != 0
+    w.set_mass_data(b, MassData { mass: 2.0, inertia: Matrix3.diagonal(0.2, 0.2, 0.2) })?
+    assert w.bodies[w.body_index(b)?.to_u64()].flags & BODY_DIRTY_MASS == 0 && w.body_extent(b)?.min_extent < HUGE
+}
+
+test "a mass that is given comes back" {
+    let w = World.new(WorldDef {})?
+    let id = w.create_body(BodyDef { body_type: .Dynamic, position: Pos.new(5.0, -3.0, 2.0) })?
+    let center = Vec3.new(0.1, 0.2, 0.3)
+    w.set_mass_data(id, MassData { mass: 3.0, center: center, inertia: DIAGONAL })?
+    assert near(w.body_mass(id)?, 3.0, 1.0e-6) && near(w.body_inverse_mass(id)?, 1.0 / 3.0, 1.0e-6)
+    let m = w.body_mass_data(id)?
+    assert near(m.mass, 3.0, 1.0e-6) && near_vec(m.center, center, 1.0e-6) && near_matrix(m.inertia, DIAGONAL, 1.0e-6)
+    assert near_vec(w.body_local_center(id)?, center, 1.0e-6) && near_matrix(w.body_local_inertia(id)?, DIAGONAL, 1.0e-6)
+    assert near_matrix(w.body_world_inverse_inertia(id)?, Matrix3.diagonal(0.5, 0.25, 0.125), 1.0e-5)
+    assert near_vec(w.body_world_center(id)?.to_vec3(), Vec3.new(5.1, -2.8, 2.3), 1.0e-5)
+}
+
+test "the inverse inertia turns with the body" {
+    let w = World.new(WorldDef {})?
+    let id = w.create_body(BodyDef { body_type: .Dynamic, rotation: Quat.from_axis_angle(Vec3.AXIS_Z, 0.5 * PI) })?
+    w.set_mass_data(id, MassData { mass: 1.0, inertia: DIAGONAL })?
+    assert near_matrix(w.body_local_inertia(id)?, DIAGONAL, 1.0e-6)
+    assert near_matrix(w.body_world_inverse_inertia(id)?, Matrix3.diagonal(0.25, 0.5, 0.125), 1.0e-4)
+}
+
+test "a fixed rotation keeps the inertia for later" {
+    let w = World.new(WorldDef {})?
+    let id = w.create_body(BodyDef { body_type: .Dynamic, fixed_rotation: true })?
+    w.set_mass_data(id, MassData { mass: 5.0, inertia: DIAGONAL })?
+    assert near(w.body_mass(id)?, 5.0, 1.0e-6) && near(w.body_inverse_mass(id)?, 0.2, 1.0e-6)
+    assert near_matrix(w.body_local_inertia(id)?, DIAGONAL, 1.0e-6)
+    assert near_matrix(w.body_world_inverse_inertia(id)?, Matrix3.ZERO, 1.0e-6)
+    assert !has_gyroscopic_torque(w, id)?
+
+    w.set_fixed_rotation(id, false)?
+    assert !w.is_fixed_rotation(id)? && near(w.body_mass(id)?, 5.0, 1.0e-6)
+    assert near_matrix(w.body_world_inverse_inertia(id)?, Matrix3.diagonal(0.5, 0.25, 0.125), 1.0e-6)
+    assert near_matrix(w.body_mass_data(id)?.inertia, DIAGONAL, 1.0e-6) && has_gyroscopic_torque(w, id)?
+
+    w.set_fixed_rotation(id, true)?
+    assert w.is_fixed_rotation(id)? && near_matrix(w.body_world_inverse_inertia(id)?, Matrix3.ZERO, 1.0e-6)
+    assert !has_gyroscopic_torque(w, id)?
+}
+
+test "a body with a fixed rotation never spins" {
+    let w = World.new(WorldDef { gravity: Vec3.ZERO })?
+    let box = Hull.from_cube(0.5)
+    let a = w.create_body(BodyDef { body_type: .Dynamic, fixed_rotation: true, angular_velocity: Vec3.new(0.0, 5.0, 0.0) })?
+    let _ = w.create_hull(a, ShapeDef {}, box)?
+    assert w.body_angular_velocity(a)?.length() == 0.0
+
+    let b = w.create_body(BodyDef { body_type: .Kinematic, fixed_rotation: true, position: Pos.new(4.0, 0.0, 0.0) })?
+    let _ = w.create_hull(b, ShapeDef {}, box)?
+    w.set_target_transform(b, WorldTransform { p: Pos.new(4.0, 1.0, 0.0), q: Quat.from_axis_angle(Vec3.AXIS_Y, 1.0) }, 1.0 / 60.0, true)?
+    assert w.body_angular_velocity(b)?.length() == 0.0 && w.body_linear_velocity(b)?.length() > 0.0
+    w.set_body_type(b, .Dynamic)?
+    assert w.body_angular_velocity(b)?.length() == 0.0
+    for _i in 0..10 { w.step(1.0 / 60.0, 4)? }
+    assert w.body_rotation(a)?.v.length() == 0.0 && w.body_rotation(b)?.v.length() == 0.0
+}
+
+test "no mass has no inverse" {
+    let w = World.new(WorldDef {})?
+    let id = w.create_body(BodyDef { body_type: .Dynamic })?
+    w.set_mass_data(id, MassData {})?
+    assert w.body_inverse_mass(id)? == 0.0 && near_matrix(w.body_local_inertia(id)?, Matrix3.ZERO, 1.0e-6)
+    assert near_matrix(w.body_world_inverse_inertia(id)?, Matrix3.ZERO, 1.0e-6)
+}
+
+test "moving the center of mass does not change how a body moves" {
+    let w = World.new(WorldDef {})?
+    let id = w.create_body(BodyDef { body_type: .Dynamic, position: Pos.new(7.0, 1.0, -4.0) })?
+    let omega = Vec3.new(1.0, 2.0, 4.0)
+    w.set_linear_velocity(id, Vec3.new(1.0, -2.0, 3.0))?
+    w.set_angular_velocity(id, omega)?
+    w.set_mass_data(id, MassData { mass: 3.0, center: Vec3.new(0.5, 0.25, 0.125), inertia: DIAGONAL })?
+    assert near_vec(w.body_linear_velocity(id)?, Vec3.new(0.25, -0.125, 2.25), 1.0e-6)
+    assert near_vec(w.body_angular_velocity(id)?, omega, 1.0e-6)
+}
+
+test "extents count where a shape is on its body" {
+    let w = World.new(WorldDef {})?
+    let def = ShapeDef { density: 1.0 }
+    let a = w.create_body(BodyDef { body_type: .Kinematic })?
+    let _ = w.create_capsule(a, def, Capsule { center1: Vec3.new(-2.0, 0.0, 0.0), center2: Vec3.new(-1.0, 0.0, 0.0), radius: 0.2 })?
+    let e = w.body_extent(a)?
+    assert near_vec(e.max_extent, Vec3.new(2.2, 0.2, 0.2), 1.0e-5) && near(e.min_extent, 0.2, 1.0e-5)
+
+    let b = w.create_body(BodyDef { body_type: .Kinematic })?
+    let _ = w.create_sphere(b, def, Sphere { center: Vec3.new(1.0, 2.0, 3.0), radius: 0.5 })?
+    e = w.body_extent(b)?
+    assert near_vec(e.max_extent, Vec3.new(1.5, 2.5, 3.5), 1.0e-5) && near(e.min_extent, 0.5, 1.0e-5)
+
+    // A dynamic body measures from its center of mass, which the sphere pulls to its side.
+    let c = w.create_body(BodyDef { body_type: .Dynamic })?
+    let _ = w.create_hull(c, def, Hull.from_cube(0.5))?
+    let _ = w.create_sphere(c, def, Sphere { center: Vec3.AXIS_X, radius: 0.2 })?
+    let center = w.body_local_center(c)?
+    e = w.body_extent(c)?
+    assert 0.0 < center.x && center.x < 0.5
+    assert near_vec(e.max_extent, Vec3.new(1.2 - center.x, 0.5, 0.5), 1.0e-5) && near(e.min_extent, 0.2, 1.0e-5)
+}
+
+test "the inverse inertia of two boxes undoes their inertia" {
+    let w = World.new(WorldDef {})?
+    let q = Quat.from_axis_angle(Vec3.new(0.3, -0.8, 0.5).normalize(), 1.3)
+    let id = w.create_body(BodyDef { body_type: .Dynamic, rotation: q })?
+    let _ = w.create_hull(id, ShapeDef {}, Hull.from_offset_box(0.5, 0.25, 0.5, Vec3.new(1.0, 1.0, 0.0)))?
+    let _ = w.create_hull(id, ShapeDef {}, Hull.from_offset_box(0.3, 0.6, 0.2, Vec3.new(-0.8, -0.4, 0.3)))?
+    w.apply_mass_from_shapes(id)?
+    let local = w.body_local_inertia(id)?
+    assert abs_f32(local.cy.x) > 0.1
+    let r = Matrix3.from_quat(q)
+    assert near_matrix(w.body_world_inverse_inertia(id)?.mul(r.mul(local).mul(r.transpose())), Matrix3.IDENTITY, 1.0e-4)
+
+    let q2 = Quat.from_axis_angle(Vec3.new(-1.0, 0.2, 0.4).normalize(), -2.1)
+    w.set_transform(id, w.body_position(id)?, q2)?
+    r = Matrix3.from_quat(q2)
+    assert near_matrix(w.body_world_inverse_inertia(id)?.mul(r.mul(local).mul(r.transpose())), Matrix3.IDENTITY, 1.0e-4)
+}
+
+priv const SPIN: Vec3 = Vec3 { x: 1.0, y: -2.0, z: 3.0 }
+
+priv fn spinning(mut w: World, x: f32, hull: Hull) -> BodyId fails { WorldError } {
+    let q = Quat.from_axis_angle(Vec3.new(0.3, -0.8, 0.5).normalize(), 1.3)
+    let id = w.create_body(BodyDef { body_type: .Dynamic, position: Pos.new(x, 0.0, 0.0), rotation: q, angular_velocity: SPIN })?
+    let _ = w.create_hull(id, ShapeDef {}, hull)?
+    id
+}
+
+test "a body that is nearly the same about every axis keeps its spin" {
+    let .Some(rock) = Hull.from_rock(0.5) else { assert false; return }
+    let .Some(complex) = Hull.from_complex(0.5) else { assert false; return }
+    let cube = Hull.from_cube(0.5)
+    let turned = Hull.from_transformed_box(0.5, 0.5, 0.5, Transform { q: Quat.from_axis_angle(Vec3.new(1.0, 2.0, 3.0).normalize(), 0.7) })
+    let plank = Hull.from_box(0.5, 1.0, 0.25)
+
+    let w = World.new(WorldDef { gravity: Vec3.ZERO })?
+    let a = spinning(mut w, 0.0, rock)?
+    let b = spinning(mut w, 5.0, complex)?
+    let c = spinning(mut w, 10.0, cube)?
+    let d = spinning(mut w, 15.0, turned)?
+    let e = spinning(mut w, 20.0, plank)?
+    assert !has_gyroscopic_torque(w, a)? && !has_gyroscopic_torque(w, b)? && !has_gyroscopic_torque(w, c)? && !has_gyroscopic_torque(w, d)?
+    assert has_gyroscopic_torque(w, e)?
+    for _i in 0..10 { w.step(1.0 / 60.0, 4)? }
+    assert w.body_angular_velocity(a)? == SPIN && w.body_angular_velocity(b)? == SPIN && w.body_angular_velocity(d)? == SPIN
+    assert w.body_angular_velocity(e)?.sub(SPIN).length() > 0.01
+    w.set_fixed_rotation(e, true)?
+    assert !has_gyroscopic_torque(w, e)?
+
+    // It takes a mass to know.
+    let f = w.create_body(BodyDef { body_type: .Dynamic, position: Pos.new(30.0, 0.0, 0.0), angular_velocity: SPIN })?
+    assert !has_gyroscopic_torque(w, f)?
+    let _ = w.create_hull(f, ShapeDef { update_body_mass: false }, plank)?
+    assert !has_gyroscopic_torque(w, f)?
+    w.apply_mass_from_shapes(f)?
+    assert has_gyroscopic_torque(w, f)?
+
+    let strict = World.new(WorldDef { gravity: Vec3.ZERO, isotropic_inertia_tolerance: 0.0 })?
+    let g = spinning(mut strict, 0.0, rock)?
+    let h = spinning(mut strict, 10.0, cube)?
+    assert has_gyroscopic_torque(strict, g)? && !has_gyroscopic_torque(strict, h)?
+    for _i in 0..10 { strict.step(1.0 / 60.0, 4)? }
+    assert strict.body_angular_velocity(g)?.sub(SPIN).length() > 0.001
+}
+
+test "a body put to sleep does not touch the event of another" {
+    let w = World.new(WorldDef {})?
+    let ids: Vec<BodyId> = []
+    for i in 0..16i32 {
+        let id = w.create_body(BodyDef { body_type: .Dynamic, position: Pos.new(2.0 * i.to_f32(), 10.0, 0.0) })?
+        let _ = w.create_sphere(id, ShapeDef {}, Sphere { radius: 0.5 })?
+        ids.push(id)
+    }
+    w.step(1.0 / 60.0, 4)?
+
+    // Turning it off and on leaves it with an index that is of another now.
+    w.disable_body(ids[0])?
+    w.step(1.0 / 60.0, 4)?
+    w.enable_body(ids[0])?
+    w.set_awake(ids[0], false)?
+    assert !w.is_body_awake(ids[0])? && w.body_events().len == 15
+    for e in w.body_events() { assert !e.fell_asleep }
+
+    // And here with one past the end.
+    w.disable_body(ids[15])?
+    w.step(1.0 / 60.0, 4)?
+    w.enable_body(ids[15])?
+    w.set_awake(ids[15], false)?
+    assert !w.is_body_awake(ids[15])?
+
+    w.step(1.0 / 60.0, 4)?
+    w.step(0.0, 4)?
+    w.set_awake(ids[1], false)?
+    assert !w.is_body_awake(ids[1])? && w.body_events().len == 0
+}

@@ -1,0 +1,271 @@
+/// Contacts that fit no color, done one by one. From `contact_solver.c` of Box2D v3.2.0, under the MIT licence in `LICENSE-Box2D`.
+///
+/// It works out the same as `contact.blood`, but like in the C code the sums are in another order, so it can't share that code.
+namespace systole_box
+
+@derive(Copy)
+struct Spot {
+    a: Vec2 = ZERO
+    b: Vec2 = ZERO
+    gap: f32 = 0.0
+    push: f32 = 0.0
+    rub: f32 = 0.0
+    pushed: f32 = 0.0
+    met: f32 = 0.0
+    bounced: f32 = 0.0
+    normal_mass: f32 = 0.0
+    tangent_mass: f32 = 0.0
+}
+
+@derive(Copy)
+struct Leftover {
+    a: u64
+    b: u64
+    mass_a: f32
+    mass_b: f32
+    turn_a: f32
+    turn_b: f32
+    roll_mass: f32
+    normal: Vec2
+    friction: f32
+    bounce: f32
+    roll: f32
+    twist: f32
+    soft: Soft
+    count: u64
+    spots: [Spot; 2]
+}
+
+/// The speeds of two bodies, and how far they have gone.
+@derive(Copy)
+struct Two { va: Vec2, wa: f32, vb: Vec2, wb: f32, way: Vec2, qa: Turn, qb: Turn }
+
+fn Leftover.two(c: Leftover, all: [Motion]) -> Two {
+    let a = all[c.a]
+    let b = all[c.b]
+    Two {
+        va: vec2(a.speed.lane(0), a.speed.lane(1))
+        wa: a.speed.lane(2)
+        vb: vec2(b.speed.lane(0), b.speed.lane(1))
+        wb: b.speed.lane(2)
+        way: vec2(b.gone.lane(0) - a.gone.lane(0), b.gone.lane(1) - a.gone.lane(1))
+        qa: Turn { c: a.gone.lane(2), s: a.gone.lane(3) }
+        qb: Turn { c: b.gone.lane(2), s: b.gone.lane(3) }
+    }
+}
+
+fn Leftover.give(c: Leftover, mut all: [Motion], t: Two) {
+    if c.a != 0 { all[c.a].speed = std.simd.f32x4.from_array([t.va.x, t.va.y, t.wa, 0.0]) }
+    if c.b != 0 { all[c.b].speed = std.simd.f32x4.from_array([t.vb.x, t.vb.y, t.wb, 0.0]) }
+}
+
+fn leftover(c: Contact, all: [Motion], pace: Pace) -> Leftover {
+    let (ma, mb, ia, ib) = (c.mass_a, c.mass_b, c.turn_a, c.turn_b)
+    let k = ia + ib
+    let l = Leftover {
+        a: c.a.to_u64()
+        b: c.b.to_u64()
+        mass_a: ma
+        mass_b: mb
+        turn_a: ia
+        turn_b: ib
+        roll_mass: if k > 0.0 { 1.0 / k } else { 0.0 }
+        normal: c.m.normal
+        friction: c.friction
+        bounce: c.bounce
+        roll: c.roll
+        twist: c.m.twist
+        soft: if c.a == 0 || c.b == 0 { pace.still } else { pace.moving }
+        count: c.m.count.to_u64()
+        spots: [Spot {}, Spot {}]
+    }
+    let n = l.normal
+    let tangent = n.right()
+    let t = l.two(all)
+    for j in 0..l.count {
+        let p = c.m.points[j]
+        let na = p.a.cross(n)
+        let nb = p.b.cross(n)
+        let kn = ma + mb + ia * na * na + ib * nb * nb
+        let ta = p.a.cross(tangent)
+        let tb = p.b.cross(tangent)
+        let kt = ma + mb + ia * ta * ta + ib * tb * tb
+        let met = if c.bounce > 0.0 { n.dot(t.vb.plus(p.b.left(t.wb)).minus(t.va.plus(p.a.left(t.wa)))) } else { 0.0 }
+        l.spots[j] = Spot {
+            a: p.a
+            b: p.b
+            gap: p.gap - p.b.minus(p.a).dot(n)
+            push: p.push
+            rub: p.rub
+            met
+            normal_mass: if kn > 0.0 { 1.0 / kn } else { 0.0 }
+            tangent_mass: if kt > 0.0 { 1.0 / kt } else { 0.0 }
+        }
+    }
+    l
+}
+
+fn Leftover.start(mut c: Leftover, mut all: [Motion]) {
+    let t = c.two(all)
+    let tangent = c.normal.right()
+    for j in 0..c.count {
+        let s = c.spots[j]
+        let p = c.normal.times(s.push).plus(tangent.times(s.rub))
+        c.spots[j].pushed = s.pushed + s.push
+        t.wa -= c.turn_a * s.a.cross(p)
+        t.va = t.va.go(-c.mass_a, p)
+        t.wb += c.turn_b * s.b.cross(p)
+        t.vb = t.vb.go(c.mass_b, p)
+    }
+    t.wa -= c.turn_a * c.twist
+    t.wb += c.turn_b * c.twist
+    c.give(mut all, t)
+}
+
+fn Spot.gap_now(s: Spot, normal: Vec2, t: Two) -> f32 { s.gap + t.way.plus(t.qb.turn(s.b).minus(t.qa.turn(s.a))).dot(normal) }
+
+/// `a - s * b`.
+fn Vec2.back(a: Vec2, s: f32, b: Vec2) -> Vec2 { vec2(a.x - s * b.x, a.y - s * b.y) }
+
+fn Leftover.push_apart(mut c: Leftover, mut all: [Motion], pace: Pace) {
+    let t = c.two(all)
+    let n = c.normal
+    let closing = t.vb.minus(t.va).dot(n)
+    let na: [f32; 2] = [0.0, 0.0]
+    let nb: [f32; 2] = [0.0, 0.0]
+    let pushes: [f32; 2] = [0.0, 0.0]
+    let push: f32 = 0.0
+    let around_a: f32 = 0.0
+    let around_b: f32 = 0.0
+    for j in 0..c.count {
+        let s = c.spots[j]
+        let gap = s.gap_now(n, t)
+        let bias = gap * pace.inv_h
+        let mass: f32 = 1.0
+        let keep: f32 = 0.0
+        if gap <= 0.0 {
+            bias = most(c.soft.mass * c.soft.bias * gap, -PUSH_SPEED)
+            mass = c.soft.mass
+            keep = c.soft.push
+        }
+        na[j] = s.a.cross(n)
+        nb[j] = s.b.cross(n)
+        let v = closing + t.wb * nb[j] - t.wa * na[j]
+        for k in 0..j { v += (c.mass_a + c.mass_b + c.turn_a * na[k] * na[j] + c.turn_b * nb[k] * nb[j]) * pushes[k] }
+        let more = most(-s.normal_mass * (mass * v + bias) - keep * s.push, -s.push)
+        c.spots[j].push = s.push + more
+        c.spots[j].pushed = s.pushed + more
+        pushes[j] = more
+        push += more
+        around_a += more * na[j]
+        around_b += more * nb[j]
+    }
+    let p = n.times(push)
+    t.va = t.va.back(c.mass_a, p)
+    t.wa -= c.turn_a * around_a
+    t.vb = t.vb.go(c.mass_b, p)
+    t.wb += c.turn_b * around_b
+    c.give(mut all, t)
+}
+
+fn Leftover.settle(mut c: Leftover, mut all: [Motion], pace: Pace) {
+    let t = c.two(all)
+    let (ma, mb, ia, ib) = (c.mass_a, c.mass_b, c.turn_a, c.turn_b)
+    let n = c.normal
+    let tangent = n.right()
+    let dv = t.vb.minus(t.va)
+    let closing = dv.dot(n)
+    let sliding = dv.dot(tangent) - 0.0
+    let na: [f32; 2] = [0.0, 0.0]
+    let nb: [f32; 2] = [0.0, 0.0]
+    let ta: [f32; 2] = [0.0, 0.0]
+    let tb: [f32; 2] = [0.0, 0.0]
+    for j in 0..c.count {
+        na[j] = c.spots[j].a.cross(n)
+        nb[j] = c.spots[j].b.cross(n)
+        ta[j] = c.spots[j].a.cross(tangent)
+        tb[j] = c.spots[j].b.cross(tangent)
+    }
+    let pushes: [f32; 2] = [0.0, 0.0]
+    let rubs: [f32; 2] = [0.0, 0.0]
+    let total: f32 = 0.0
+    for j in 0..c.count {
+        let s = c.spots[j]
+        let gap = s.gap_now(n, t)
+        let bias = if gap > 0.0 { gap * pace.inv_h } else { 0.0 }
+        let v = closing + t.wb * nb[j] - t.wa * na[j]
+        for k in 0..j { v += (ma + mb + ia * na[k] * na[j] + ib * nb[k] * nb[j]) * pushes[k] }
+        let more = most(-s.normal_mass * (v + bias), -s.push)
+        c.spots[j].push = s.push + more
+        c.spots[j].pushed = s.pushed + more
+        pushes[j] = more
+        total += c.spots[j].push
+    }
+    let turning = t.wb - t.wa
+    for j in 0..c.count { turning += (ia * na[j] + ib * nb[j]) * pushes[j] }
+    let before = c.twist
+    let limit = c.roll * total
+    c.twist = within(before - c.roll_mass * turning, -limit, limit)
+    let twist = c.twist - before
+    for j in 0..c.count {
+        let s = c.spots[j]
+        let v = sliding + t.wb * tb[j] - t.wa * ta[j] + (ia * ta[j] + ib * tb[j]) * twist
+        for k in 0..c.count { v += (ia * ta[j] * na[k] + ib * tb[j] * nb[k]) * pushes[k] }
+        for k in 0..j { v += (ma + mb + ia * ta[k] * ta[j] + ib * tb[k] * tb[j]) * rubs[k] }
+        let most_rub = c.friction * s.push
+        let more = within(-s.tangent_mass * v, -most_rub - s.rub, most_rub - s.rub)
+        c.spots[j].rub = s.rub + more
+        rubs[j] = more
+    }
+    let push: f32 = 0.0
+    let rub: f32 = 0.0
+    let around_a = twist
+    let around_b = twist
+    for j in 0..c.count {
+        push += pushes[j]
+        rub += rubs[j]
+        around_a += pushes[j] * na[j] + rubs[j] * ta[j]
+        around_b += pushes[j] * nb[j] + rubs[j] * tb[j]
+    }
+    let p = n.times(push).plus(tangent.times(rub))
+    t.va = t.va.back(ma, p)
+    t.wa -= ia * around_a
+    t.vb = t.vb.go(mb, p)
+    t.wb += ib * around_b
+    c.give(mut all, t)
+}
+
+fn Leftover.bounce_off(mut c: Leftover, mut all: [Motion], pace: Pace) {
+    if c.bounce == 0.0 { return }
+    let t = c.two(all)
+    let n = c.normal
+    for j in 0..c.count {
+        let s = c.spots[j]
+        let pressed = s.pushed - s.bounced
+        let bounces = c.bounce > 0.0 && s.met < -BOUNCE_SPEED && pressed > 0.0
+        let gap = s.gap_now(n, t)
+        let bias = if bounces { c.bounce * s.met } else if gap > 0.0 { gap * pace.inv_h } else { 0.0 }
+        let v = t.vb.plus(s.b.left(t.wb)).minus(t.va.plus(s.a.left(t.wa))).dot(n)
+        let push = most(s.push + -s.normal_mass * (v + bias), 0.0) - s.push
+        let stops = least(most(-s.normal_mass * v, 0.0), most(push, 0.0))
+        if bounces { push = least(push, stops + most(c.bounce * (pressed + stops) - s.bounced, 0.0)) }
+        c.spots[j].push = s.push + push
+        c.spots[j].bounced = s.bounced + (push - stops)
+        c.spots[j].pushed = s.pushed + push
+        let p = n.times(push)
+        t.va = t.va.back(c.mass_a, p)
+        t.wa -= c.turn_a * s.a.cross(p)
+        t.vb = t.vb.go(c.mass_b, p)
+        t.wb += c.turn_b * s.b.cross(p)
+    }
+    c.give(mut all, t)
+}
+
+fn Leftover.keep(c: Leftover, mut m: Meeting) {
+    for j in 0..c.count {
+        m.points[j].push = c.spots[j].push
+        m.points[j].rub = c.spots[j].rub
+        m.points[j].pushed = c.spots[j].pushed
+    }
+    m.twist = c.twist
+}

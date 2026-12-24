@@ -1,0 +1,48 @@
+{
+  "version": 1,
+  "entities": [
+    { "id": "data", "menu": {
+      "maps": ["Forest", "Desert", "Ice cave", "Castle", "Harbor", "Volcano", "Moon"],
+      "shop": [{ "name": "Sword", "price": 12 }, { "name": "Shield", "price": 9 }, { "name": "Potion", "price": 3 }],
+      "keys": [{ "t": 0, "value": 0, "ease": "smooth" }, { "t": 0.5, "value": 40, "ease": "linear" }, { "t": 1.2, "value": -10 }]
+    } },
+    { "id": "top", "ui": { "class": "inset-x-0 top-0 h-16 px-6 flex items-center justify-between bg-slate-900 border border-slate-800", "items": [
+      { "kind": "text", "text": "Coin Quest", "class": "text-2xl font-bold text-amber-400" },
+      { "class": "flex gap-2", "items": [
+        { "kind": "button", "id": "settings", "text": "Settings", "value": "data.menu.page", "options": ["settings"], "class": "rounded-full px-4" },
+        { "kind": "button", "id": "shop", "text": "Shop", "value": "data.menu.page", "options": ["shop"], "class": "rounded-full px-4" }
+      ] },
+      { "kind": "text", "text": "{data.menu.coins} coins", "class": "px-3 py-1.5 rounded-full bg-amber-400/20 text-amber-300" }
+    ] } },
+    { "id": "settings", "ui": { "show": "data.menu.page == settings", "class": "left-1/2 top-24 -translate-x-1/2 w-[900px] flex gap-6 p-6 rounded-2xl bg-slate-900/95 border border-slate-700", "items": [
+      { "class": "flex-1 gap-3", "items": [
+        { "kind": "text", "text": "Player", "class": "text-slate-400 uppercase" },
+        { "kind": "input", "text": "Name", "value": "data.menu.name" },
+        { "kind": "number", "text": "Lives", "value": "data.menu.lives", "min": 1, "max": 9 },
+        { "kind": "choice", "id": "level", "text": "Level", "value": "data.menu.level", "options": ["easy", "normal", "hard"] },
+        { "kind": "color", "text": "Color", "value": "data.menu.color" },
+        { "kind": "slider", "id": "volume", "text": "Volume", "value": "data.menu.volume", "step": 0.05 },
+        { "kind": "checkbox", "text": "Play music", "value": "data.menu.music" },
+        { "kind": "button", "id": "save", "text": "Save", "class": "mt-2 bg-blue-600 hover:bg-blue-500 border-blue-500 rounded-lg font-bold py-2.5" }
+      ] },
+      { "class": "w-[380px] gap-3", "items": [
+        { "kind": "text", "text": "Map", "class": "text-slate-400 uppercase" },
+        { "kind": "list", "id": "map", "value": "data.menu.map", "options_from": "data.menu.maps", "class": "h-32" },
+        { "kind": "timeline", "id": "time", "value": "data.menu.time", "length": 1.5, "marks": "data.menu.keys" },
+        { "kind": "curve", "id": "curve", "text": "turn", "value": "data.menu.time", "length": 1.5, "marks": "data.menu.keys" },
+        { "kind": "text", "class": "text-slate-300 text-right", "text": "This text is longer than one line, so it is broken where it has to be." }
+      ] }
+    ] } },
+    { "id": "shop", "ui": { "show": "data.menu.page == shop", "class": "inset-0 flex items-center justify-center", "items": [
+      { "class": "w-96 p-4 gap-2 rounded-xl bg-slate-900 border-2 border-amber-500/60", "items": [
+        { "kind": "text", "text": "Shop", "class": "text-3xl text-center" },
+        { "each": "data.menu.shop", "items": [
+          { "class": "flex items-center justify-between p-2 mt-2 rounded-lg bg-slate-800 hover:bg-slate-700", "items": [
+            { "kind": "text", "text": "{index}. {item.name}" },
+            { "kind": "button", "id": "buy-{index}", "text": "{item.price} coins", "class": "bg-emerald-700 hover:bg-emerald-600 border-emerald-500" }
+          ] }
+        ] }
+      ] }
+    ] } }
+  ]
+}

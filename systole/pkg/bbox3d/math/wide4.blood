@@ -1,0 +1,141 @@
+/// Four vectors at once, one in each lane, and what the solver and the manifolds do with four numbers at once.
+namespace bbox3d
+
+/// Four vectors: their x, their y and their z.
+@derive(Copy)
+pub struct Vec3x4 { pub x: simd<f32, 4>, pub y: simd<f32, 4>, pub z: simd<f32, 4> }
+
+/// Reads the vectors from `i` on out of three lists.
+@inline(always)
+pub fn Vec3x4.load(xs: [f32], ys: [f32], zs: [f32], i: u64) -> Vec3x4 {
+    Vec3x4 { x: std.simd.f32x4.load_slice(xs, i), y: std.simd.f32x4.load_slice(ys, i), z: std.simd.f32x4.load_slice(zs, i) }
+}
+
+/// Writes the vectors from `i` on into three lists.
+@inline(always)
+pub fn Vec3x4.store(v: Vec3x4, mut xs: [f32], mut ys: [f32], mut zs: [f32], i: u64) {
+    std.simd.f32x4.store_slice(v.x, mut xs, i)
+    std.simd.f32x4.store_slice(v.y, mut ys, i)
+    std.simd.f32x4.store_slice(v.z, mut zs, i)
+}
+
+/// The same vector in every lane.
+@inline(always)
+pub fn Vec3x4.splat(v: Vec3) -> Vec3x4 { Vec3x4 { x: std.simd.f32x4.splat(v.x), y: std.simd.f32x4.splat(v.y), z: std.simd.f32x4.splat(v.z) } }
+
+/// Zero in every lane.
+@inline(always)
+pub fn Vec3x4.zero() -> Vec3x4 { Vec3x4.splat(Vec3.ZERO) }
+
+/// The vector in one lane.
+@inline(always)
+pub fn Vec3x4.lane(v: Vec3x4, i: u64) -> Vec3 { Vec3 { x: v.x.lane(i), y: v.y.lane(i), z: v.z.lane(i) } }
+
+@inline(always)
+pub fn Vec3x4.neg(a: Vec3x4) -> Vec3x4 { Vec3x4 { x: -a.x, y: -a.y, z: -a.z } }
+
+@inline(always)
+pub fn Vec3x4.add(a: Vec3x4, b: Vec3x4) -> Vec3x4 { Vec3x4 { x: a.x + b.x, y: a.y + b.y, z: a.z + b.z } }
+
+@inline(always)
+pub fn Vec3x4.sub(a: Vec3x4, b: Vec3x4) -> Vec3x4 { Vec3x4 { x: a.x - b.x, y: a.y - b.y, z: a.z - b.z } }
+
+/// `s * a`
+@inline(always)
+pub fn Vec3x4.scale(a: Vec3x4, s: simd<f32, 4>) -> Vec3x4 { Vec3x4 { x: s * a.x, y: s * a.y, z: s * a.z } }
+
+/// `a + s * b`
+@inline(always)
+pub fn Vec3x4.mul_add(a: Vec3x4, s: simd<f32, 4>, b: Vec3x4) -> Vec3x4 {
+    Vec3x4 { x: a.x + s * b.x, y: a.y + s * b.y, z: a.z + s * b.z }
+}
+
+/// `a - s * b`
+@inline(always)
+pub fn Vec3x4.mul_sub(a: Vec3x4, s: simd<f32, 4>, b: Vec3x4) -> Vec3x4 {
+    Vec3x4 { x: a.x - s * b.x, y: a.y - s * b.y, z: a.z - s * b.z }
+}
+
+@inline(always)
+pub fn Vec3x4.dot(a: Vec3x4, b: Vec3x4) -> simd<f32, 4> { a.x * b.x + a.y * b.y + a.z * b.z }
+
+@inline(always)
+pub fn Vec3x4.cross(a: Vec3x4, b: Vec3x4) -> Vec3x4 {
+    Vec3x4 { x: a.y * b.z - a.z * b.y, y: a.z * b.x - a.x * b.z, z: a.x * b.y - a.y * b.x }
+}
+
+/// `a` where the mask is set, and zero elsewhere.
+@inline(always)
+pub fn keep_x4(a: simd<f32, 4>, mask: simd<bool, 4>) -> simd<f32, 4> { std.simd.f32x4.select(mask, a, std.simd.f32x4.splat(0.0)) }
+
+/// `b` where the mask is set, and `a` elsewhere.
+@inline(always)
+pub fn blend_x4(a: simd<f32, 4>, b: simd<f32, 4>, mask: simd<bool, 4>) -> simd<f32, 4> { std.simd.f32x4.select(mask, b, a) }
+
+/// Set where either index is zero: the lanes whose contact has a side that does not move.
+@inline(always)
+pub fn soft_mask_x4(index_a: [i32], index_b: [i32], i: u64) -> simd<bool, 4> {
+    let zero = std.simd.i32x4.splat(0)
+    (std.simd.i32x4.load_slice(index_a, i) == zero) | (std.simd.i32x4.load_slice(index_b, i) == zero)
+}
+
+/// Each number with `base` and its lane in its lowest `bits` bits, so that the least of them says where it was. For
+/// numbers that are not negative: they keep their order, and of two that were alike the first is the least.
+@inline(always)
+pub fn embed_index_x4(value: simd<f32, 4>, base: u32, bits: u32) -> simd<f32, 4> {
+    let clear: u32 = ~((1u32 << bits) - 1)
+    let v: [f32; 4] = std.simd.f32x4.to_array(value)
+    std.simd.f32x4.from_array([
+        std.f32.from_bits((v[0].to_bits() & clear) | (base + 0)),
+        std.f32.from_bits((v[1].to_bits() & clear) | (base + 1)),
+        std.f32.from_bits((v[2].to_bits() & clear) | (base + 2)),
+        std.f32.from_bits((v[3].to_bits() & clear) | (base + 3)),
+    ])
+}
+
+/// The index that `embed_index_x4` put in the least of the lanes.
+@inline(always)
+pub fn min_index_x4(a: simd<f32, 4>, bits: u32) -> u32 {
+    let v: [f32; 4] = std.simd.f32x4.to_array(a)
+    let least = min_f32(min_f32(v[0], v[1]), min_f32(v[2], v[3]))
+    least.to_bits() & ((1u32 << bits) - 1)
+}
+
+/// Rows into columns.
+@inline(always)
+pub fn transpose_x4(rows: [simd<f32, 4>; 4]) -> [simd<f32, 4>; 4] {
+    let r0: [f32; 4] = std.simd.f32x4.to_array(rows[0])
+    let r1: [f32; 4] = std.simd.f32x4.to_array(rows[1])
+    let r2: [f32; 4] = std.simd.f32x4.to_array(rows[2])
+    let r3: [f32; 4] = std.simd.f32x4.to_array(rows[3])
+    [
+        std.simd.f32x4.from_array([r0[0], r1[0], r2[0], r3[0]]),
+        std.simd.f32x4.from_array([r0[1], r1[1], r2[1], r3[1]]),
+        std.simd.f32x4.from_array([r0[2], r1[2], r2[2], r3[2]]),
+        std.simd.f32x4.from_array([r0[3], r1[3], r2[3], r3[3]]),
+    ]
+}
+
+/// The angle of each point `(x, y)`, the same as `atan2`.
+@inline
+pub fn atan2_x4(y: simd<f32, 4>, x: simd<f32, 4>) -> simd<f32, 4> {
+    let zero = std.simd.f32x4.splat(0.0)
+    let ax = std.simd.f32x4.abs(x)
+    let ay = std.simd.f32x4.abs(y)
+    let mx = std.simd.f32x4.max(ay, ax)
+    let mn = std.simd.f32x4.min(ay, ax)
+    let a = mn / mx
+
+    let s = a * a
+    let c = s * a
+    let q = s * s
+    let r = std.simd.f32x4.splat(0.18681418) + std.simd.f32x4.splat(0.024840285) * q
+    let t = std.simd.f32x4.splat(-0.094097948) * q - std.simd.f32x4.splat(0.33213072)
+    r = t + r * s
+    r = a + r * c
+
+    r = blend_x4(r, std.simd.f32x4.splat(1.57079637) - r, ay > ax)
+    r = blend_x4(r, std.simd.f32x4.splat(3.14159274) - r, x < zero)
+    r = blend_x4(r, -r, y < zero)
+    blend_x4(r, zero, ax + ay == zero)
+}

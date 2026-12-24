@@ -1,0 +1,333 @@
+/// When two moving shapes first touch.
+namespace bbox3d
+
+/// How a body goes from one place to another, by the center of its mass.
+@derive(Copy, Eq)
+pub struct Sweep {
+    /// The center of mass in the frame of the body.
+    pub local_center: Vec3 = Vec3 {}
+    pub c1: Vec3 = Vec3 {}
+    pub c2: Vec3 = Vec3 {}
+    pub q1: Quat = Quat {}
+    pub q2: Quat = Quat {}
+}
+
+/// Where the body is at a time in [0, 1].
+@inline
+pub fn Sweep.transform(sweep: Sweep, time: f32) -> Transform {
+    let q = sweep.q1.nlerp(sweep.q2, time)
+    Transform { p: sweep.c1.lerp(sweep.c2, time).sub(q.rotate(sweep.local_center)), q: q }
+}
+
+@inline
+priv fn final_transform(sweep: Sweep) -> Transform {
+    Transform { p: sweep.c2.sub(sweep.q2.rotate(sweep.local_center)), q: sweep.q2 }
+}
+
+@derive(Copy)
+pub struct ToiInput {
+    pub proxy_a: ShapeProxy
+    pub proxy_b: ShapeProxy
+    pub sweep_a: Sweep
+    pub sweep_b: Sweep
+    /// The time to stop looking at, up to 1.
+    pub max_fraction: f32 = 1.0
+}
+
+@derive(Copy, Eq)
+pub enum ToiState { Unknown, Failed, Overlapped, Hit, Separated }
+
+@derive(Copy, Eq)
+pub struct ToiOutput {
+    pub state: ToiState = .Unknown
+    /// Where they touch, or a point of both if they overlap from the start.
+    pub point: Vec3 = Vec3 {}
+    pub normal: Vec3 = Vec3 {}
+    /// The time.
+    pub fraction: f32 = -1.0
+    pub distance: f32 = 0.0
+    pub distance_iterations: u32 = 0
+    pub push_back_iterations: u32 = 0
+    pub root_iterations: u32 = 0
+    /// Set by who falls back to a small sphere when the shapes overlap from the start.
+    pub used_fallback: bool = false
+}
+
+/// What the axis that parts the shapes is fixed to, in the frames of the bodies.
+@derive(Copy, Eq)
+priv enum Separation {
+    /// To the world: `witness1`.
+    Vertices
+    /// To an edge of each: `witness1` and `witness2`.
+    Edges
+    /// To a face of A: its normal `witness1` and its point `witness2`.
+    FaceA
+    /// To a face of B, likewise.
+    FaceB
+}
+
+@derive(Copy)
+priv struct SeparationFunction {
+    proxy_a: ShapeProxy
+    proxy_b: ShapeProxy
+    sweep_a: Sweep
+    sweep_b: Sweep
+    witness1: Vec3 = Vec3 {}
+    witness2: Vec3 = Vec3 {}
+    kind: Separation = .Vertices
+}
+
+/// How many of the first `count` are different.
+priv fn unique_count(count: u32, v: [u64; 3]) -> u32 {
+    if count == 1 { return 1 }
+    if count == 2 { return if v[0] != v[1] { 2 } else { 1 } }
+    if v[0] != v[1] && v[0] != v[2] && v[1] != v[2] { return 3 }
+    if v[0] == v[1] && v[0] == v[2] && v[1] == v[2] { 1 } else { 2 }
+}
+
+/// Fixes the axis to what the nearest points at `t1` are on.
+priv fn make_separation(f: SeparationFunction, cache: SimplexCache, world_normal: Vec3, t1: f32) -> SeparationFunction {
+    let points_a = f.proxy_a.points[..]
+    let points_b = f.proxy_b.points[..]
+    let ia: [u64; 3] = [cache.index_a[0].to_u64(), cache.index_a[1].to_u64(), cache.index_a[2].to_u64()]
+    let ib: [u64; 3] = [cache.index_b[0].to_u64(), cache.index_b[1].to_u64(), cache.index_b[2].to_u64()]
+    let unique_a = unique_count(cache.count, ia)
+    let unique_b = unique_count(cache.count, ib)
+    let xf_a = f.sweep_a.transform(t1)
+    let xf_b = f.sweep_b.transform(t1)
+    let qa = xf_a.q
+    let qb = xf_b.q
+    let delta_p = xf_b.p.sub(xf_a.p)
+
+    if cache.count < 2 { return SeparationFunction { kind: .Vertices, witness1: world_normal, ..f } }
+    if cache.count == 2 {
+        if unique_a == 2 && unique_b == 2 {
+            return make_edge_separation(f, points_a[ia[0]], points_a[ia[1]], points_b[ib[0]], points_b[ib[1]], xf_a, xf_b, world_normal, 0.05 * 0.05)
+        }
+        return SeparationFunction { kind: .Vertices, witness1: world_normal, ..f }
+    }
+    if unique_a == 3 {
+        let v1 = points_a[ia[0]]
+        let v2 = points_a[ia[1]]
+        let v3 = points_a[ia[2]]
+        let axis = v2.sub(v1).cross(v3.sub(v1)).normalize()
+        let world_axis = qa.rotate(axis)
+        let point_a = v1.add(v2).add(v3).scale(1.0 / 3.0)
+        let point_b = points_b[ib[0]]
+        let delta = qb.rotate(point_b).sub(qa.rotate(point_a)).add(delta_p)
+        if delta.dot(world_axis) < 0.0 { axis = axis.neg() }
+        return SeparationFunction { kind: .FaceA, witness1: axis, witness2: point_a, ..f }
+    }
+    if unique_b == 3 {
+        let v1 = points_b[ib[0]]
+        let v2 = points_b[ib[1]]
+        let v3 = points_b[ib[2]]
+        let axis = v2.sub(v1).cross(v3.sub(v1)).normalize()
+        let world_axis = qb.rotate(axis)
+        let point_a = points_a[ia[0]]
+        let point_b = v1.add(v2).add(v3).scale(1.0 / 3.0)
+        let delta = qa.rotate(point_a).sub(qb.rotate(point_b)).sub(delta_p)
+        if delta.dot(world_axis) < 0.0 { axis = axis.neg() }
+        return SeparationFunction { kind: .FaceB, witness1: axis, witness2: point_b, ..f }
+    }
+    // An edge of each, with one end of either twice.
+    if ia[0] == ia[1] { ia[1] = ia[2] }
+    if ib[0] == ib[1] { ib[1] = ib[2] }
+    make_edge_separation(f, points_a[ia[0]], points_a[ia[1]], points_b[ib[0]], points_b[ib[1]], xf_a, xf_b, world_normal, 0.005 * 0.005)
+}
+
+/// Fixes the axis to two edges, unless they are nearly parallel or turn past each other on the way.
+priv fn make_edge_separation(
+    f: SeparationFunction, a1: Vec3, a2: Vec3, b1: Vec3, b2: Vec3, xf_a: Transform, xf_b: Transform, world_normal: Vec3,
+    tolerance_squared: f32,
+) -> SeparationFunction {
+    let local_edge_a = a2.sub(a1).normalize()
+    let local_edge_b = b2.sub(b1).normalize()
+    let axis = xf_a.q.rotate(local_edge_a).cross(xf_b.q.rotate(local_edge_b))
+    if axis.length_squared() < tolerance_squared { return SeparationFunction { kind: .Vertices, witness1: world_normal, ..f } }
+    let delta = xf_b.q.rotate(b1).sub(xf_a.q.rotate(a1)).add(xf_b.p.sub(xf_a.p))
+    if delta.dot(axis) < 0.0 {
+        axis = axis.neg()
+        local_edge_b = local_edge_b.neg()
+    }
+    let end_a = final_transform(f.sweep_a).q.rotate(local_edge_a)
+    let end_b = final_transform(f.sweep_b).q.rotate(local_edge_b)
+    if end_a.cross(end_b).dot(axis) < 0.0 { return SeparationFunction { kind: .Vertices, witness1: axis.normalize(), ..f } }
+    SeparationFunction { kind: .Edges, witness1: local_edge_a, witness2: local_edge_b, ..f }
+}
+
+/// The separation at time `t`, and the points of both that are deepest then. A face has no point.
+priv fn find_min_separation(f: SeparationFunction, t: f32) -> (f32, u64, u64) {
+    let points_a = f.proxy_a.points[..]
+    let points_b = f.proxy_b.points[..]
+    let xf_a = f.sweep_a.transform(t)
+    let xf_b = f.sweep_b.transform(t)
+    match f.kind {
+        .Vertices | .Edges => {
+            let axis = f.witness1
+            if f.kind == .Edges { axis = xf_a.q.rotate(f.witness1).cross(xf_b.q.rotate(f.witness2)).normalize() }
+            let index_a = point_support(points_a, xf_a.q.inv_rotate(axis))
+            let axis_b = if f.kind == .Edges { xf_b.q.inv_rotate(axis).neg() } else { xf_b.q.inv_rotate(axis.neg()) }
+            let index_b = point_support(points_b, axis_b)
+            let delta = xf_b.q.rotate(points_b[index_b]).sub(xf_a.q.rotate(points_a[index_a])).add(xf_b.p.sub(xf_a.p))
+            (delta.dot(axis), index_a, index_b)
+        }
+        .FaceA => {
+            let normal = xf_a.q.rotate(f.witness1)
+            let point_a = xf_a.point(f.witness2)
+            let index_b = point_support(points_b, xf_b.q.inv_rotate(normal).neg())
+            let point_b = xf_b.point(points_b[index_b])
+            (point_b.sub(point_a).dot(normal), 0, index_b)
+        }
+        .FaceB => {
+            let normal = xf_b.q.rotate(f.witness1)
+            let index_a = point_support(points_a, xf_a.q.inv_rotate(normal).neg())
+            let point_a = xf_a.point(points_a[index_a])
+            let point_b = xf_b.point(f.witness2)
+            (point_a.sub(point_b).dot(normal), index_a, 0)
+        }
+    }
+}
+
+/// The separation of two given points at time `t`.
+priv fn evaluate_separation(f: SeparationFunction, index_a: u64, index_b: u64, t: f32) -> f32 {
+    let points_a = f.proxy_a.points[..]
+    let points_b = f.proxy_b.points[..]
+    let xf_a = f.sweep_a.transform(t)
+    let xf_b = f.sweep_b.transform(t)
+    match f.kind {
+        .Vertices => xf_b.point(points_b[index_b]).sub(xf_a.point(points_a[index_a])).dot(f.witness1)
+        .Edges => {
+            let axis = xf_a.q.rotate(f.witness1).cross(xf_b.q.rotate(f.witness2)).normalize()
+            xf_b.point(points_b[index_b]).sub(xf_a.point(points_a[index_a])).dot(axis)
+        }
+        .FaceA => xf_b.point(points_b[index_b]).sub(xf_a.point(f.witness2)).dot(xf_a.q.rotate(f.witness1))
+        .FaceB => xf_a.point(points_a[index_a]).sub(xf_b.point(f.witness2)).dot(xf_b.q.rotate(f.witness1))
+    }
+}
+
+/// When two moving shapes first come as near as their radii, by advancing to the root of one separating axis after another.
+pub fn time_of_impact(input: ToiInput) -> ToiOutput {
+    let output = ToiOutput {}
+    let a = input.proxy_a
+    let b = input.proxy_b
+    let sweep_a = input.sweep_a
+    let sweep_b = input.sweep_b
+    // From where A starts, which keeps what precision there is.
+    let origin = sweep_a.c1
+    sweep_a.c1 = Vec3.ZERO
+    sweep_a.c2 = sweep_a.c2.sub(origin)
+    sweep_b.c1 = sweep_b.c1.sub(origin)
+    sweep_b.c2 = sweep_b.c2.sub(origin)
+
+    let max_push_backs = (a.points[..].len() + b.points[..].len()).to_u32()
+    let t_max = input.max_fraction
+    let slop = LINEAR_SLOP
+    let target = max_f32(slop, a.radius + b.radius)
+    let tolerance: f32 = 0.25 * slop
+    let t1: f32 = 0.0
+    let cache = SimplexCache {}
+    loop {
+        let xf_a = sweep_a.transform(t1)
+        let xf_b = sweep_b.transform(t1)
+        let d = shape_distance(a, b, xf_a.inv_mul(xf_b), false, mut cache)
+        output.distance = d.distance
+        output.distance_iterations = output.distance_iterations + 1
+
+        let normal = xf_a.q.rotate(d.normal)
+        let on_a = xf_a.point(d.point_a).mul_add(a.radius, normal)
+        let on_b = xf_a.point(d.point_b).mul_add(-b.radius, normal)
+        let point = on_a.lerp(on_b, 0.5).add(origin)
+        let done = true
+        if d.distance <= 0.0 {
+            output.state = .Overlapped
+            output.fraction = 0.0
+        } else if d.distance <= target + tolerance {
+            output.state = .Hit
+            output.fraction = t1
+        } else if output.distance_iterations == 25 {
+            output.state = .Failed
+            output.fraction = t1
+        } else {
+            done = false
+        }
+        if !done {
+            let f = make_separation(
+                SeparationFunction { proxy_a: a, proxy_b: b, sweep_a: sweep_a, sweep_b: sweep_b }, cache, normal, t1,
+            )
+            done = push_back(mut output, mut f, mut t1, t_max, target, tolerance, max_push_backs)
+        }
+        if done {
+            output.point = point
+            output.normal = normal
+            return output
+        }
+    }
+}
+
+/// Moves `t1` on to where no point is nearer than the target along the axis, one deepest pair of points after another. True
+/// when the search is over.
+priv fn push_back(
+    mut output: ToiOutput, mut f: SeparationFunction, mut t1: f32, t_max: f32, target: f32, tolerance: f32, max_push_backs: u32,
+) -> bool {
+    let t2 = t_max
+    let push_backs: u32 = 0
+    loop {
+        let (s2, index_a, index_b) = find_min_separation(f, t2)
+        if s2 - target > tolerance {
+            output.state = .Separated
+            output.fraction = t_max
+            return true
+        }
+        if s2 >= target - tolerance {
+            t1 = t2
+            return false
+        }
+        let s1 = evaluate_separation(f, index_a, index_b, t1)
+        if s1 < target - tolerance {
+            output.state = .Failed
+            output.fraction = t1
+            return true
+        }
+        if s1 <= target + tolerance {
+            output.state = .Hit
+            output.fraction = t1
+            return true
+        }
+
+        // The root of the separation of these two points: false position and bisection by turns.
+        let roots: u32 = 0
+        let a1 = t1
+        let a2 = t2
+        loop {
+            let t = if roots & 1 == 1 { a1 + (target - s1) * (a2 - a1) / (s2 - s1) } else { 0.5 * (a1 + a2) }
+            output.root_iterations = output.root_iterations + 1
+            roots = roots + 1
+            let s = evaluate_separation(f, index_a, index_b, t)
+            if abs_f32(s - target) <= tolerance {
+                t2 = t
+                break
+            }
+            if s > target {
+                a1 = t
+                s1 = s
+            } else {
+                a2 = t
+                s2 = s
+            }
+            if roots == 50 { break }
+        }
+        if roots == 49 && f.kind == .Edges {
+            // The edges turn too much for this: go on with the axis as it is now.
+            t2 = t_max
+            let qa = f.sweep_a.transform(t1).q
+            let qb = f.sweep_b.transform(t1).q
+            f.witness1 = qa.rotate(f.witness1).cross(qb.rotate(f.witness2)).normalize()
+            f.witness2 = Vec3.ZERO
+            f.kind = .Vertices
+        }
+        output.push_back_iterations = output.push_back_iterations + 1
+        push_backs = push_backs + 1
+        if push_backs == max_push_backs { return false }
+    }
+}

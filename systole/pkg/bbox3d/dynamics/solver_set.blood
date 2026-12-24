@@ -1,0 +1,25 @@
+/// Bodies, contacts and islands that are stepped, or not stepped, together.
+namespace bbox3d
+
+/// Bodies that never move.
+pub const STATIC_SET: i32 = 0
+/// Bodies that are disabled, and contacts that do not touch between bodies that sleep.
+pub const DISABLED_SET: i32 = 1
+/// Bodies that move, and the contacts of theirs that do not touch.
+pub const AWAKE_SET: i32 = 2
+/// From here on each set is an island that sleeps, or more if joints tie them, with its contacts that touch.
+pub const FIRST_SLEEPING_SET: i32 = 3
+
+pub struct SolverSet {
+    pub sims: Vec<BodySim>,
+    /// Goes with `sims`. Only in the awake set.
+    pub states: Vec<BodyState>,
+    /// Ids of contacts.
+    pub contacts: Vec<i32>,
+    /// Ids of islands.
+    pub islands: Vec<i32>,
+    /// Its own place, or `NONE` if it is free.
+    pub set_index: i32 = NONE,
+}
+
+pub fn SolverSet.new(set_index: i32) -> SolverSet { SolverSet { sims: [], states: [], contacts: [], islands: [], set_index: set_index } }

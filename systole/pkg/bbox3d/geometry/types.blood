@@ -1,0 +1,95 @@
+/// What shapes, casts and queries are described with.
+namespace bbox3d
+
+/// An index of nothing.
+pub const NULL_INDEX: u32 = 4294967295
+
+/// The mass of a shape, its center and its inertia about that center.
+@derive(Copy, Eq)
+pub struct MassData { pub mass: f32 = 0.0, pub center: Vec3 = Vec3 {}, pub inertia: Matrix3 = Matrix3 {} }
+
+/// How far a shape is from a point of it at least and, along each axis, at most.
+@derive(Copy, Eq)
+pub struct ShapeExtent { pub min_extent: f32 = 0.0, pub max_extent: Vec3 = Vec3 {} }
+
+/// A cloud of points, wrapped as a rubber sheet would and then grown by a radius: any convex shape. One to
+/// `MAX_SHAPE_CAST_POINTS` points.
+@derive(Copy)
+pub struct ShapeProxy { pub points: view [Vec3], pub radius: f32 }
+
+@inline(always)
+pub fn ShapeProxy.new(points: [Vec3], radius: f32) -> ShapeProxy from { points } {
+    ShapeProxy { points: points, radius: radius }
+}
+
+/// A ray from `origin` to `origin + max_fraction * translation`.
+@derive(Copy, Eq)
+pub struct RayCastInput { pub origin: Vec3 = Vec3 {}, pub translation: Vec3 = Vec3 {}, pub max_fraction: f32 = 1.0 }
+
+/// No NaN, no infinity, and a fraction between zero and `HUGE`.
+pub fn RayCastInput.is_valid(input: RayCastInput) -> bool {
+    input.origin.is_valid() && input.translation.is_valid() && input.max_fraction.is_finite() && 0.0 <= input.max_fraction &&
+        input.max_fraction < HUGE
+}
+
+/// A shape that moves along `translation`, without turning, against another.
+@derive(Copy)
+pub struct ShapeCastInput {
+    pub proxy: ShapeProxy
+    pub translation: Vec3
+    pub max_fraction: f32 = 1.0
+    /// Lets a shape that touches from the start go on a little. Only for shapes with a radius.
+    pub can_encroach: bool = false
+}
+
+/// A box that moves through a tree of boxes.
+@derive(Copy, Eq)
+pub struct BoxCastInput { pub box: AABB = AABB {}, pub translation: Vec3 = Vec3 {}, pub max_fraction: f32 = 1.0 }
+
+/// Where a ray or a moving shape first meets a shape. With `hit` false the rest means nothing.
+@derive(Copy, Eq)
+pub struct CastOutput {
+    /// The normal of the surface there. Zero when it began inside.
+    pub normal: Vec3 = Vec3 {}
+    pub point: Vec3 = Vec3 {}
+    /// How much of the translation was done.
+    pub fraction: f32 = 0.0
+    pub iterations: u32 = 0
+    /// The triangle of a mesh or of a height field.
+    pub triangle_index: i32 = 0
+    /// The part of a compound.
+    pub child_index: i32 = 0
+    pub material_index: i32 = 0
+    pub hit: bool = false
+}
+
+/// The plane between the capsule of a character and a shape that it touches.
+@derive(Copy, Eq)
+pub struct PlaneResult {
+    /// It faces the capsule.
+    pub plane: Plane = Plane {}
+    /// The nearest point of the shape, or one of them.
+    pub point: Vec3 = Vec3 {}
+    pub triangle_index: i32 = 0
+    pub child_index: i32 = 0
+    pub material_index: i32 = 0
+}
+
+/// Whether a shape and a proxy overlap, or almost.
+priv fn proxies_overlap(shape: ShapeProxy, shape_transform: Transform, proxy: ShapeProxy) -> bool {
+    let cache = SimplexCache {}
+    let output = shape_distance(shape, proxy, shape_transform.inv_mul(Transform.IDENTITY), true, mut cache)
+    output.distance < OVERLAP_SLOP
+}
+
+/// Casts a shape against another in the frame of the latter.
+priv fn cast_at_proxy(shape: ShapeProxy, input: ShapeCastInput) -> CastOutput {
+    shape_cast(ShapeCastPairInput {
+        proxy_a: shape
+        proxy_b: input.proxy
+        transform: Transform.IDENTITY
+        translation_b: input.translation
+        max_fraction: input.max_fraction
+        can_encroach: input.can_encroach
+    })
+}

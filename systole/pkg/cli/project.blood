@@ -1,0 +1,164 @@
+/// A game's folder: its settings, its scene files, and the program built from its code.
+namespace systole_cli
+
+@derive(std.Json, systole.Part) @std.Json(deny_unknown_fields)
+struct Settings { title: str = "", width: u64 = 1280, height: u64 = 720, scene: str = "scenes/main.json", actions: std.json.Value = .Null }
+
+pub struct Project { dir: str, title: str, width: u64, height: u64, scene: str, actions: Vec<Action>, edits: Option<Edited> = .None }
+
+/// The game whose files an editor opens and saves, and its program, which knows what a scene of that game may contain.
+pub struct Edited { dir: str, program: str }
+
+/// Something the player can do, and the keys for it.
+pub struct Action { name: str, keys: Vec<str> }
+
+pub fn Project.action_names(p: Project) -> Vec<str> { [a.name.clone() for a in p.actions] }
+
+/// The names of keys besides letters, digits and `, . / - =`.
+const KEYS: [str; 12] = ["left", "right", "up", "down", "space", "enter", "escape", "tab", "backspace", "shift", "control", "alt"]
+
+fn is_key(name: str) -> bool {
+    for k in KEYS { if k == name { return true } }
+    if name.len() != 1 { return false }
+    let c = std.text.byte(name, 0)
+    std.text.is_ascii_lower(c) || std.text.is_ascii_digit(c) || ",./-=".contains(name)
+}
+
+pub fn refuse(code: str, at: str, message: str, hint: str) -> systole.Refusal {
+    systole.Refusal { code: code.clone(), at: at.clone(), message: message.clone(), hint: hint.clone() }
+}
+
+/// What went wrong with a file, in words.
+pub fn io_words(e: std.sys.IoError) -> str {
+    match e.kind {
+        .NotFound => "there is no such file"
+        .Denied => "it may not be read or written"
+        .IsDir => "it is a folder"
+        .NotDir => "part of the path is not a folder"
+        .Exists => "it already exists"
+        .Other(code) => "the system answered with error $code"
+        _ => "the file couldn't be used"
+    }
+}
+
+pub fn read_text(path: str, shown: str) -> str needs { std.sys.Fs } fails { systole.Refusal } {
+    try { std.sys.Fs.read_text(path)? } catch {
+        std.sys.IoError { path: p, kind } => fail refuse("no_file", shown, "can't read `$shown`: ${io_words(std.sys.IoError { path: p, kind })}", "")
+        std.Malformed { .. } => fail refuse("no_file", shown, "`$shown` isn't a text file", "")
+    }
+}
+
+/// Reads `project.json` in `dir`.
+pub fn Project.open(dir: str) -> Project needs { std.sys.Fs } fails { systole.Refusal } {
+    let path = std.path.join(dir, "project.json")
+    let found = std.sys.Fs.exists(path) ?? false
+    if !found { fail refuse("no_project", dir, "there is no project.json in `$dir`", "name the game's folder, like `systole start my-game`") }
+    let text = read_text(path, "project.json")?
+    let doc = match try std.json.decode<std.json.Value>(text) {
+        .Ok(v) => v
+        .Err(b) => {
+            let where = b.location(std.bytes.of_str(text))
+            fail refuse("not_json", "project.json line ${where.line}, column ${where.column}", "this isn't valid JSON: expected ${b.expected}", "")
+        }
+    }
+    let problems: Vec<systole.Problem> = []
+    systole.check_fields(Settings.outline(), doc, "", false, mut problems)
+    let known: Vec<Action> = []
+    let actions = systole.field(doc, "actions") ?? systole.empty_object()
+    if actions is .Object { keys, values } {
+        for i in 0..keys.len() { systole.check_fields(.List { item: [.Text] }, values[i], "actions.${keys[i]}", false, mut problems) }
+        for i in 0..keys.len() {
+            let .List { items } = values[i] else { continue }
+            let used: Vec<str> = []
+            for k in 0..items.len() {
+                let .Str { value } = items[k] else { continue }
+                used.push(value.clone())
+                if !is_key(value) { problems.push(systole.Problem { code: "wrong_value", at: "actions.${keys[i]}.$k", message: "there is no key `$value`", hint: systole.hint_for(value, [n.clone() for n in KEYS]).concat("; letters are lowercase, like `a`") }) }
+            }
+            known.push(Action { name: keys[i].clone(), keys: used })
+        }
+    } else { problems.push(systole.Problem { code: "wrong_type", at: "actions", message: "this must be an object, not ${systole.describe(actions)}", hint: "for example {\"jump\": [\"space\"]}" }) }
+    if problems.len() > 0 { fail systole.Refusal.of_all("bad_project", "project.json", problems) }
+    let s = match try std.json.decode<Settings>(text) { .Ok(s) => s, .Err(b) => fail refuse("bad_project", "project.json", b.format(), "") }
+    if s.width == 0 || s.height == 0 { fail refuse("bad_project", "project.json", "`width` and `height` must be at least 1", "") }
+    Project { dir: dir.clone(), title: s.title.clone(), width: s.width, height: s.height, scene: s.scene.clone(), actions: known }
+}
+
+/// The nearest folder above `path` that has a project.json.
+pub fn project_above(path: str) -> str needs { std.sys.Fs } fails { systole.Refusal } {
+    let dir = path.clone()
+    for step in 0..64u64 {
+        let up = std.path.parent(dir) ?? ""
+        if up == "" || up == dir { break }
+        dir = up
+        if std.sys.Fs.exists(std.path.join(dir, "project.json")) ?? false { return dir }
+    }
+    fail refuse("no_project", path, "no folder above `$path` has a project.json", "a scene has to be inside its game's folder")
+}
+
+/// The full path of a file inside the game's folder. A path that leads out of it is refused.
+pub fn Project.file(p: Project, path: str) -> str fails { systole.Refusal } {
+    if path == "" || std.path.is_abs(path) || path.split("/").contains("..") { fail refuse("bad_path", path, "`$path` isn't inside the game's folder", "write it from the game's folder, like scenes/main.json") }
+    std.path.join(p.dir, path)
+}
+
+pub fn Project.scene_text(p: Project, path: str) -> str needs { std.sys.Fs } fails { systole.Refusal } { read_text(p.file(path)?, path)? }
+
+/// A problem for each picture that a scene uses and that isn't there.
+pub fn Project.missing_pictures(p: Project, pictures: Vec<systole.Picture>) -> Vec<systole.Problem> needs { std.sys.Fs } {
+    let problems: Vec<systole.Problem> = []
+    for picture in pictures {
+        let path = (try p.file("assets/${picture.file}")).ok() ?? ""
+        if path == "" || !(std.sys.Fs.exists(path) ?? false) {
+            problems.push(systole.Problem { code: "no_picture", at: picture.at.clone(), message: "there is no picture `assets/${picture.file}`", hint: "" })
+        }
+    }
+    problems
+}
+
+pub fn command_in(dir: str, program: str, args: Vec<str>) -> std.sys.Command {
+    let cmd = std.sys.command(program)
+    cmd.args = args.clone()
+    cmd.cwd = dir.clone()
+    cmd
+}
+
+/// Removes programs that `systole reload` built for a session that was killed.
+pub fn Project.tidy(p: Project, name: str) needs { std.sys.Fs } {
+    let work = std.path.join(p.dir, ".systole")
+    let entries: Vec<std.sys.DirEntry> = std.sys.Fs.list(work) ?? []
+    for e in entries { if e.name.starts_with("game-$name.") { let _gone = try std.sys.Fs.remove(std.path.join(work, e.name)) } }
+}
+
+/// Builds the game's code. `name` keeps programs of different sessions apart. Answers the program's path.
+pub fn Project.build(p: Project, name: str) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Env } fails { systole.Refusal } {
+    let work = std.path.join(p.dir, ".systole")
+    if (try std.sys.Fs.make_dir_all(work)) is .Err(e) { fail refuse("build_failed", work, "can't make the folder for the built game: ${io_words(e)}", "") }
+    // The compiler gives up on a build when another one of the same code starts, so they take turns.
+    let turn = match try std.sys.Fs.open(std.path.join(work, ".building"), .ReadWriteCreateNoFollow) { .Ok(fd) => fd, .Err(e) => fail refuse("build_failed", work, "can't write in the folder for the built game: ${io_words(e)}", "") }
+    let _waited = try std.sys.Fs.lock(turn, .Exclusive)
+    let built = try p.build_now(work, name)
+    let _closed = try std.sys.Fs.close(move turn)
+    match built { .Ok(program) => program.clone(), .Err(why) => fail why.clone() }
+}
+
+fn Project.build_now(p: Project, work: str, name: str) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Env } fails { systole.Refusal } {
+    let program = std.path.join(work, "game-$name")
+    // The compiler takes the old program away while it writes, and another command may be starting it. So it writes beside it.
+    let fresh = std.path.join(work, "new-$name")
+    let _kept = try std.sys.write_text(std.path.join(work, ".gitignore"), "*\n")
+    let compiler = std.sys.Env.var("SYSTOLE_BLOOD") ?? "blood"
+    // Without `--opt 1` physics is about ten times slower.
+    let cmd = command_in(p.dir, compiler, ["build", "--dev", "--opt", "1", "-o", fresh.clone()])
+    match try std.sys.Process.run_status(cmd) {
+        .Ok(out) => {
+            if out.status is .Code(0) {
+                if (try std.sys.Fs.rename(fresh, program)) is .Err(e) { fail refuse("build_failed", work, "can't put the built game in its place: ${io_words(e)}", "") }
+                return program
+            }
+            let words = "${out.stdout}\n${out.stderr}".trim()
+            fail refuse("build_failed", p.dir, words, "fix the game's code and try again")
+        }
+        .Err(e) => fail refuse("build_failed", compiler, "can't run the Blood compiler `$compiler`: ${io_words(e)}", "put `blood` on your PATH, or set SYSTOLE_BLOOD to its full path")
+    }
+}

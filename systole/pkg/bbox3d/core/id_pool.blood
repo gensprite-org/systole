@@ -1,0 +1,31 @@
+/// Hands out small numbers, and hands them out again once they are given back, the last one first.
+namespace bbox3d
+
+pub struct IdPool {
+    priv free: Vec<i32>
+    priv next: i32
+}
+
+pub fn IdPool.new() -> IdPool { IdPool { free: Vec.with_capacity<i32>(32), next: 0 } }
+
+@inline
+pub fn IdPool.alloc(mut pool: IdPool) -> i32 {
+    if pool.free.try_pop() is .Some(id) { return id }
+    let id = pool.next
+    pool.next += 1
+    id
+}
+
+@inline
+pub fn IdPool.release(mut pool: IdPool, id: i32) requires id >= 0 { pool.free.push(id) }
+
+/// How many ids are in use.
+@inline
+pub fn IdPool.count(pool: IdPool) -> i32 { pool.next - count_of(pool.free) }
+
+/// One more than the greatest id there has been.
+@inline
+pub fn IdPool.capacity(pool: IdPool) -> i32 { pool.next }
+
+/// Whether an id was given back and not handed out again.
+pub fn IdPool.is_free(pool: IdPool, id: i32) -> bool { pool.free.contains(id) }

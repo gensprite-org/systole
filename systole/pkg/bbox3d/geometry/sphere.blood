@@ -1,0 +1,109 @@
+/// Spheres.
+namespace bbox3d
+
+/// A solid ball.
+@derive(Copy, Eq)
+pub struct Sphere { pub center: Vec3 = Vec3 {}, pub radius: f32 = 0.0 }
+
+pub fn Sphere.mass(shape: Sphere, density: f32) -> MassData {
+    let radius = shape.radius
+    let volume = 4.0 / 3.0 * PI * radius * radius * radius
+    let mass = volume * density
+    let ixx = 0.4 * mass * radius * radius
+    MassData { mass: mass, center: shape.center, inertia: Matrix3.diagonal(ixx, ixx, ixx) }
+}
+
+@inline
+pub fn Sphere.aabb(shape: Sphere, transform: Transform) -> AABB {
+    let center = transform.point(shape.center)
+    let extent = Vec3.splat(shape.radius)
+    AABB { lower_bound: center.sub(extent), upper_bound: center.add(extent) }
+}
+
+/// The box around the sphere at both transforms.
+pub fn Sphere.swept_aabb(shape: Sphere, xf1: Transform, xf2: Transform) -> AABB {
+    let r = Vec3.splat(shape.radius)
+    let center1 = xf1.point(shape.center)
+    let center2 = xf2.point(shape.center)
+    AABB { lower_bound: center1.min(center2).sub(r), upper_bound: center1.max(center2).add(r) }
+}
+
+/// Whether the sphere, at a transform, and a proxy overlap.
+pub fn Sphere.overlap(shape: Sphere, transform: Transform, proxy: ShapeProxy) -> bool {
+    let points: [Vec3; 1] = [shape.center]
+    proxies_overlap(ShapeProxy.new(points, shape.radius), transform, proxy)
+}
+
+/// A ray that begins inside hits at once.
+pub fn Sphere.ray_cast(shape: Sphere, input: RayCastInput) -> CastOutput {
+    let p = shape.center
+    // From the center of the sphere, which keeps what precision there is.
+    let s = input.origin.sub(p)
+    let rr = shape.radius * shape.radius
+    let (length, d) = input.translation.length_and_normal()
+    let inside = CastOutput { point: input.origin, hit: true }
+    if length == 0.0 { return if s.length_squared() < rr { inside } else { CastOutput {} } }
+
+    // The point of the line nearest to the center.
+    let t = -s.dot(d)
+    let c = s.mul_add(t, d)
+    let cc = c.dot(c)
+    if cc > rr { return CastOutput {} }
+
+    let h = (rr - cc).sqrt()
+    let fraction = t - h
+    if fraction < 0.0 || input.max_fraction * length < fraction {
+        return if s.length_squared() < rr { inside } else { CastOutput {} }
+    }
+    let hit_point = s.mul_add(fraction, d)
+    let output = CastOutput { fraction: fraction / length, hit: true }
+    // The division can round up past the end.
+    if output.fraction > input.max_fraction { output.fraction = input.max_fraction }
+    output.normal = hit_point.normalize()
+    output.point = p.mul_add(shape.radius, output.normal)
+    output
+}
+
+/// A ray against the surface alone, from outside or from inside. The fraction is a distance here, and `max_fraction` too.
+pub fn Sphere.ray_cast_hollow(shape: Sphere, input: RayCastInput) -> CastOutput {
+    let p = shape.center
+    let s = input.origin.sub(p)
+    let d = input.translation.normalize()
+    let t = -s.dot(d)
+    let c = s.mul_add(t, d)
+    let cc = c.dot(c)
+    let rr = shape.radius * shape.radius
+    if cc > rr { return CastOutput {} }
+
+    let h = (rr - cc).sqrt()
+    let fraction = t - h
+    if fraction < 0.0 { fraction = t + h }
+    if fraction < 0.0 || fraction > input.max_fraction { return CastOutput {} }
+    let normal = s.mul_add(fraction, d).normalize()
+    CastOutput { fraction: fraction, normal: normal, point: p.mul_add(shape.radius, normal), hit: true }
+}
+
+pub fn Sphere.shape_cast(shape: Sphere, input: ShapeCastInput) -> CastOutput {
+    let points: [Vec3; 1] = [shape.center]
+    cast_at_proxy(ShapeProxy.new(points, shape.radius), input)
+}
+
+/// The plane between the sphere and a character, if they touch.
+pub fn Sphere.collide_mover(shape: Sphere, mover: Capsule) -> Option<PlaneResult> {
+    let closest = point_to_segment_distance(mover.center1, mover.center2, shape.center)
+    mover_plane(shape.center, closest, shape.radius, mover)
+}
+
+/// The plane between a point of a shape with a radius and the point of a character nearest to it.
+priv fn mover_plane(on_shape: Vec3, on_mover: Vec3, radius: f32, mover: Capsule) -> Option<PlaneResult> {
+    let total_radius = mover.radius + radius
+    let (distance, normal) = on_mover.sub(on_shape).length_and_normal()
+    if distance > total_radius { return .None }
+    if distance < LINEAR_SLOP {
+        // One is in the middle of the other: any way out across the character will do.
+        let (length, axis) = mover.center2.sub(mover.center1).length_and_normal()
+        normal = if length > LINEAR_SLOP { axis.perp() } else { Vec3.AXIS_Y }
+        distance = 0.0
+    }
+    .Some(PlaneResult { plane: Plane { normal: normal, offset: total_radius - distance }, point: on_shape })
+}

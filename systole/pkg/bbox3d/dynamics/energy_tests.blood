@@ -1,0 +1,186 @@
+/// The tests of Box3D for the energy and the impulse of a bounce, of `test_restitution.c`.
+namespace bbox3d
+
+/// The energy of a body, as steps keep it: they change the velocity before the position, so half a sub-step of the work of gravity goes with
+/// it.
+priv fn energy(w: World, id: BodyId) -> f32 fails { WorldError } {
+    let m = w.body_mass_data(id)?
+    let v = w.body_linear_velocity(id)?
+    let gravity = w.gravity().scale(w.body_gravity_scale(id)?)
+    let omega = w.body_rotation(id)?.inv_rotate(w.body_angular_velocity(id)?)
+    let kinetic = 0.5 * m.mass * v.dot(v) + 0.5 * omega.dot(m.inertia.mul_vec(omega))
+    let potential = -m.mass * gravity.dot(w.body_world_center(id)?.to_vec3())
+    kinetic + potential + 0.5 * (DT / 4.0) * m.mass * v.dot(gravity)
+}
+
+@derive(Copy)
+priv struct Overshoot { first_apex: f32 = 0.0, first_energy: f32 = 0.0, peak_energy: f32 = 0.0, speed_ratio: f32 = 0.0, bounces: i32 = 0 }
+
+/// Drops a perfect cube on a floor smaller than it.
+priv fn overshoot(continuous: bool) -> Overshoot fails { WorldError } {
+    let w = awake_world(-10.0, 4)?
+    let floor = w.create_body(BodyDef { position: Pos.new(0.0, -0.25, 0.0) })?
+    let _ = w.create_hull(floor, ShapeDef {}, Hull.from_box(0.375, 0.25, 0.375))?
+    let id = w.create_body(BodyDef { body_type: .Dynamic, position: Pos.new(0.0, 10.0, 0.0), safety_factor: if continuous { 0.1 } else { 0.5 } })?
+    let _ = w.create_hull(id, ShapeDef { material: SurfaceMaterial { restitution: 1.0 } }, Hull.from_cube(0.5))?
+
+    let result = Overshoot {}
+    let start = energy(w, id)?
+    let previous: f32 = 0.0
+    for _ in 0..600 {
+        if result.bounces == 2 { break }
+        let before = w.body_linear_velocity(id)?.y
+        w.step(DT, 4)?
+        let speed = w.body_linear_velocity(id)?.y
+        if result.speed_ratio == 0.0 && before < 0.0 && speed > 0.0 { result.speed_ratio = speed / -before }
+        if result.speed_ratio == 0.0 { continue }
+        let ratio = energy(w, id)? / start
+        result.peak_energy = max_f32(result.peak_energy, ratio)
+        if previous > 0.0 && speed <= 0.0 {
+            if result.bounces == 0 {
+                result.first_apex = w.body_position(id)?.y
+                result.first_energy = ratio
+            }
+            result.bounces += 1
+        }
+        previous = speed
+    }
+    result
+}
+
+test "a perfect bounce gives back no more speed than came" {
+    let discrete = overshoot(false)?
+    let continuous = overshoot(true)?
+    assert discrete.speed_ratio <= 1.0 + 1.0e-5 && continuous.speed_ratio <= 1.0 + 1.0e-5
+    assert continuous.first_apex <= 10.0 && continuous.peak_energy <= 1.001
+    // Without continuous collision the cube begins its way up from inside the floor.
+    assert discrete.first_apex <= 10.15 && discrete.first_energy <= 1.02
+    assert discrete.bounces == 2 && continuous.bounces >= 1
+}
+
+/// A box that falls on the ground, or on another that lies there.
+@derive(Copy)
+priv struct Fall {
+    height: f32, half_width: f32 = 0.5, half_height: f32 = 0.5, angle: f32 = 0.0, spin: f32 = 0.0, velocity: f32 = 0.0, friction: f32 = 0.6,
+    safety_factor: f32 = 0.01, on_another: bool = false, bullet: bool = false, steps: i32,
+}
+
+/// The most energy that there ever is, as a part of that at the start.
+priv fn peak_energy(fall: Fall) -> f32 fails { WorldError } {
+    let w = awake_world(-10.0, 2)?
+    add_ground(mut w, bouncy(fall.friction, 0.0))?
+    let ids: Vec<BodyId> = []
+    let hull = Hull.from_box(fall.half_width, fall.half_height, fall.half_width)
+    let def = ShapeDef { density: 1.0, material: bouncy(fall.friction, 1.0) }
+    if fall.on_another {
+        ids.push(w.create_body(BodyDef { body_type: .Dynamic, position: Pos.new(0.0, fall.half_height, 0.0), safety_factor: fall.safety_factor })?)
+    }
+    ids.push(w.create_body(BodyDef {
+        body_type: .Dynamic, position: Pos.new(0.0, fall.height, 0.0), rotation: Quat.from_axis_angle(Vec3.AXIS_Z, fall.angle),
+        angular_velocity: Vec3.new(0.0, 0.0, fall.spin), linear_velocity: Vec3.new(0.0, fall.velocity, 0.0), safety_factor: fall.safety_factor,
+        is_bullet: fall.bullet,
+    })?)
+    let start: f32 = 0.0
+    for id in ids {
+        let _ = w.create_hull(id, def, hull)?
+        start = start + energy(w, id)?
+    }
+    let peak = start
+    for _ in 0..fall.steps {
+        w.step(DT, 4)?
+        let now: f32 = 0.0
+        for id in ids { now = now + energy(w, id)? }
+        peak = max_f32(peak, now)
+    }
+    peak / start
+}
+
+test "no perfect bounce makes energy" {
+    let falls = [
+        Fall { height: 0.7, angle: -1.43, spin: 7.9, velocity: -1.9, steps: 300 },
+        Fall { height: 3.0, angle: -0.8, spin: 12.0, velocity: -8.0, steps: 300 },
+        Fall { height: 8.0, angle: -0.3, spin: 3.0, steps: 600 },
+        Fall { height: 8.0, angle: -0.3, spin: 3.0, safety_factor: 0.5, steps: 600 },
+        Fall { height: 2.0, spin: 2.0, velocity: -5.0, steps: 300 },
+        Fall { height: 10.0, friction: 0.0, steps: 1200 },
+        Fall { height: 5.0, angle: -0.2, steps: 600 },
+        Fall { height: 4.0, safety_factor: 0.02, on_another: true, bullet: true, steps: 1500 },
+        Fall { height: 4.0, safety_factor: 0.5, on_another: true, steps: 1500 },
+    ]
+    for fall in falls { assert peak_energy(fall)? <= 1.0 + (if fall.safety_factor < 0.1 { 5.0e-3 } else { 2.0e-2 }) }
+}
+
+test "no perfect bounce of a tall box makes energy" {
+    for half_width in [0.5f32, 0.25] {
+        for friction in [0.0f32, 0.6] {
+            assert peak_energy(Fall { height: 10.0, half_width: half_width, half_height: 1.0, friction: friction, steps: 1200 })? <= 1.005
+        }
+    }
+}
+
+@derive(Copy)
+priv struct DropImpulse {
+    worst_error: f32 = 0.0, approach: f32 = 0.0, bounce: f32 = 0.0, contact_steps: i32 = 0, toi_steps: i32 = 0, toi_impulse_steps: i32 = 0
+}
+
+/// Drops a ball, and holds the impulse that its contact tells against how its momentum changed.
+priv fn drop_impulse(restitution: f32, height: f32) -> DropImpulse fails { WorldError } {
+    let w = awake_world(-10.0, 2)?
+    add_ground(mut w, bouncy(0.0, 0.0))?
+    let ball = add_ball(mut w, 0.5 + height, 0.0, restitution)?
+    let mass = w.body_mass(ball)?
+    let result = DropImpulse {}
+    let touched = false
+    let bouncing = false
+    for _ in 0..240 {
+        let before = w.body_linear_velocity(ball)?.y
+        w.step(DT, 4)?
+        let after = w.body_linear_velocity(ball)?.y
+        let told: f32 = 0.0
+        let contacts = w.body_contacts(ball)?
+        for c in contacts {
+            for m in w.contact_manifolds(c.id)? { for i in 0..m.point_count.to_u64() { told = told + m.points[i].total_normal_impulse } }
+        }
+        if w.sim_at(w.body_index(ball)?).flags & BODY_HAD_TIME_OF_IMPACT != 0 {
+            // The sweep put it on the floor, and no contact was solved.
+            result.toi_steps += 1
+            if told != 0.0 { result.toi_impulse_steps += 1 }
+            continue
+        }
+        result.worst_error = max_f32(result.worst_error, abs_f32(told - (mass * (after - before) + mass * 10.0 * DT)))
+        if contacts.len() == 0 {
+            bouncing = false
+            continue
+        }
+        if !touched {
+            touched = true
+            bouncing = true
+            result.approach = -before
+        }
+        if bouncing {
+            result.bounce = result.bounce + told
+            result.contact_steps += 1
+        }
+    }
+    result
+}
+
+test "the impulse of a contact is what changed the momentum" {
+    let probe = awake_world(-10.0, 2)?
+    let ball = add_ball(mut probe, 0.5, 0.0, 0.0)?
+    let mass = probe.body_mass(ball)?
+    let fast = probe.body_safety_factor(ball)? * probe.body_extent(ball)?.min_extent / DT
+    let weight = mass * 10.0 * DT
+    for height in [1.0f32, 5.0, 20.0, 45.0] {
+        let impact = (20.0 * height).sqrt()
+        let tolerance = 1.0e-5 * mass * (10.0 + impact)
+        for restitution in [0.0f32, 0.25, 0.5, 0.75, 1.0] {
+            let r = drop_impulse(restitution, height)?
+            assert r.worst_error <= tolerance && r.contact_steps > 0 && r.toi_impulse_steps == 0
+            let reversal = (1.0 + restitution) * mass * r.approach
+            let slack = r.contact_steps.to_f32() * tolerance
+            assert r.bounce >= reversal - weight - slack && r.bounce <= reversal + weight * r.contact_steps.to_f32() + slack
+            assert (r.toi_steps > 0) == (impact > fast)
+        }
+    }
+}

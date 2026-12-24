@@ -1,0 +1,154 @@
+/// One vector in a register, for boxes and rays. The fourth lane means nothing.
+namespace bbox3d
+
+@derive(Copy)
+pub struct Vec3V { pub v: simd<f32, 4> }
+
+@inline(always)
+pub fn Vec3V.from_vec3(a: Vec3) -> Vec3V { Vec3V { v: std.simd.f32x4.from_array([a.x, a.y, a.z, 0.0]) } }
+
+@inline(always)
+pub fn Vec3V.splat(s: f32) -> Vec3V { Vec3V { v: std.simd.f32x4.splat(s) } }
+
+@inline(always)
+pub fn Vec3V.to_vec3(a: Vec3V) -> Vec3 { Vec3 { x: a.v.lane(0), y: a.v.lane(1), z: a.v.lane(2) } }
+
+@inline(always)
+pub fn Vec3V.add(a: Vec3V, b: Vec3V) -> Vec3V { Vec3V { v: a.v + b.v } }
+
+@inline(always)
+pub fn Vec3V.sub(a: Vec3V, b: Vec3V) -> Vec3V { Vec3V { v: a.v - b.v } }
+
+@inline(always)
+pub fn Vec3V.mul(a: Vec3V, b: Vec3V) -> Vec3V { Vec3V { v: a.v * b.v } }
+
+@inline(always)
+pub fn Vec3V.div(a: Vec3V, b: Vec3V) -> Vec3V { Vec3V { v: a.v / b.v } }
+
+/// `0 - a`: a zero comes out without a sign.
+@inline(always)
+pub fn Vec3V.neg(a: Vec3V) -> Vec3V { Vec3V { v: std.simd.f32x4.splat(0.0) - a.v } }
+
+@inline(always)
+pub fn Vec3V.abs(a: Vec3V) -> Vec3V { Vec3V { v: std.simd.f32x4.max(std.simd.f32x4.splat(0.0) - a.v, a.v) } }
+
+@inline(always)
+pub fn Vec3V.min(a: Vec3V, b: Vec3V) -> Vec3V { Vec3V { v: std.simd.f32x4.min(a.v, b.v) } }
+
+@inline(always)
+pub fn Vec3V.max(a: Vec3V, b: Vec3V) -> Vec3V { Vec3V { v: std.simd.f32x4.max(a.v, b.v) } }
+
+/// (y, z, x)
+@inline(always)
+priv fn yzx(a: simd<f32, 4>) -> simd<f32, 4> {
+    let v: [f32; 4] = std.simd.f32x4.to_array(a)
+    std.simd.f32x4.from_array([v[1], v[2], v[0], v[3]])
+}
+
+/// (z, x, y)
+@inline(always)
+priv fn zxy(a: simd<f32, 4>) -> simd<f32, 4> {
+    let v: [f32; 4] = std.simd.f32x4.to_array(a)
+    std.simd.f32x4.from_array([v[2], v[0], v[1], v[3]])
+}
+
+@inline(always)
+pub fn Vec3V.cross(a: Vec3V, b: Vec3V) -> Vec3V { Vec3V { v: yzx(a.v) * zxy(b.v) - zxy(a.v) * yzx(b.v) } }
+
+/// The cross product with sums where it has differences.
+@inline(always)
+pub fn Vec3V.modified_cross(a: Vec3V, b: Vec3V) -> Vec3V { Vec3V { v: yzx(a.v) * zxy(b.v) + zxy(a.v) * yzx(b.v) } }
+
+/// The dot product, in every lane.
+@inline(always)
+pub fn Vec3V.dot(a: Vec3V, b: Vec3V) -> Vec3V {
+    let m: [f32; 4] = std.simd.f32x4.to_array(a.v * b.v)
+    Vec3V.splat(m[0] + m[1] + m[2])
+}
+
+@inline(always)
+pub fn Vec3V.any_less(a: Vec3V, b: Vec3V) -> bool { (a.v < b.v).bitmask() & 7 != 0 }
+
+@inline(always)
+pub fn Vec3V.any_less_eq(a: Vec3V, b: Vec3V) -> bool { (a.v <= b.v).bitmask() & 7 != 0 }
+
+@inline(always)
+pub fn Vec3V.any_greater(a: Vec3V, b: Vec3V) -> bool { (a.v > b.v).bitmask() & 7 != 0 }
+
+@inline(always)
+pub fn Vec3V.any_greater_eq(a: Vec3V, b: Vec3V) -> bool { (a.v >= b.v).bitmask() & 7 != 0 }
+
+@inline(always)
+pub fn Vec3V.all_less_eq(a: Vec3V, b: Vec3V) -> bool { (a.v <= b.v).bitmask() & 7 == 7 }
+
+/// Whether two boxes overlap, given their corners.
+@inline(always)
+pub fn test_bounds_overlap(min1: Vec3V, max1: Vec3V, min2: Vec3V, max2: Vec3V) -> bool {
+    min2.sub(max1).max(min1.sub(max2)).all_less_eq(Vec3V.splat(0.0))
+}
+
+/// Whether no edge of a box parts it from a ray. The ends of the ray and the faces of the box are for others to test.
+@inline(always)
+pub fn test_bounds_ray_overlap(node_min: Vec3V, node_max: Vec3V, ray_start: Vec3V, ray_delta: Vec3V) -> bool {
+    let center = Vec3V.splat(0.5).mul(node_min.add(node_max))
+    let extent = node_max.sub(center)
+    let start = ray_start.sub(center)
+    let separation = ray_delta.cross(start).abs().sub(ray_delta.abs().modified_cross(extent))
+    separation.all_less_eq(Vec3V.splat(0.0))
+}
+
+/// Whether a box and a triangle overlap, by all their separating axes.
+pub fn test_bounds_triangle_overlap(center: Vec3V, extent: Vec3V, vertex1: Vec3V, vertex2: Vec3V, vertex3: Vec3V) -> bool {
+    let zero = Vec3V.splat(0.0)
+    let v1 = vertex1.sub(center)
+    let v2 = vertex2.sub(center)
+    let v3 = vertex3.sub(center)
+
+    let lower = v1.min(v2.min(v3))
+    let upper = v1.max(v2.max(v3))
+    if lower.sub(extent).max(upper.add(extent).neg()).any_greater(zero) { return false }
+
+    let edge1 = v2.sub(v1)
+    let edge2 = v3.sub(v2)
+    let edge3 = v1.sub(v3)
+    let normal = edge1.cross(edge2)
+    if normal.dot(v1).abs().sub(normal.abs().dot(extent)).any_greater(zero) { return false }
+
+    edge_overlaps(edge1, v1.add(v3), edge3, extent) && edge_overlaps(edge2, v1.add(v2), edge1, extent) &&
+        edge_overlaps(edge3, v2.add(v3), edge2, extent)
+}
+
+/// Whether no axis across an edge of a triangle and one of the box parts them. `sum` is of the edge's end and of the
+/// corner in front of it, and `other` another edge.
+@inline(always)
+priv fn edge_overlaps(edge: Vec3V, sum: Vec3V, other: Vec3V, extent: Vec3V) -> bool {
+    let separation = edge.cross(sum).abs().sub(edge.cross(other).abs())
+        .sub(Vec3V.splat(2.0).mul(edge.abs().modified_cross(extent)))
+    !separation.any_greater(Vec3V.splat(0.0))
+}
+
+/// How far along a ray it meets the front of a triangle, as a fraction, or 1 if it does not.
+pub fn intersect_ray_triangle(start: Vec3V, delta: Vec3V, vertex1: Vec3V, vertex2: Vec3V, vertex3: Vec3V) -> f32 {
+    let zero = Vec3V.splat(0.0)
+    let half = Vec3V.splat(0.5)
+    // On which side of each edge the ray passes. A shared edge gives two triangles the same number.
+    let n1 = vertex3.sub(vertex2).cross(half.mul(vertex2.add(vertex3)).sub(start))
+    let n2 = vertex1.sub(vertex3).cross(half.mul(vertex3.add(vertex1)).sub(start))
+    let n3 = vertex2.sub(vertex1).cross(half.mul(vertex1.add(vertex2)).sub(start))
+    let c1: [f32; 4] = std.simd.f32x4.to_array(n1.v)
+    let c2: [f32; 4] = std.simd.f32x4.to_array(n2.v)
+    let c3: [f32; 4] = std.simd.f32x4.to_array(n3.v)
+    let d: [f32; 4] = std.simd.f32x4.to_array(delta.v)
+    let xs = std.simd.f32x4.from_array([c1[0], c2[0], c3[0], 0.0])
+    let ys = std.simd.f32x4.from_array([c1[1], c2[1], c3[1], 0.0])
+    let zs = std.simd.f32x4.from_array([c1[2], c2[2], c3[2], 0.0])
+    let volumes = xs * std.simd.f32x4.splat(d[0]) + ys * std.simd.f32x4.splat(d[1]) + zs * std.simd.f32x4.splat(d[2])
+    if (Vec3V { v: volumes }).any_less(zero) { return 1.0 }
+
+    let normal = vertex2.sub(vertex1).cross(vertex3.sub(vertex1))
+    let denominator = normal.dot(delta)
+    if denominator.any_greater_eq(zero) { return 1.0 }
+    let lambda = normal.dot(vertex1.sub(start)).div(denominator)
+    if lambda.any_less_eq(zero) { return 1.0 }
+    lambda.min(Vec3V.splat(1.0)).v.lane(0)
+}

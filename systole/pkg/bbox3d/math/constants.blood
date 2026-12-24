@@ -1,0 +1,89 @@
+/// The constants of the engine: tolerances, limits and margins. Lengths are in meters.
+namespace bbox3d
+
+/// How many units of length make a meter. Every tolerance that is a length follows from it.
+pub const LENGTH_UNITS_PER_METER: f32 = 1.0
+
+/// Positions farther than this from the origin are taken for bad input.
+pub const HUGE: f32 = 1.0e5 * LENGTH_UNITS_PER_METER
+
+/// The most workers a step can use.
+pub const MAX_WORKERS: u32 = 32
+
+/// The most tasks a step can put in the queue.
+pub const MAX_TASKS: u32 = 256
+
+/// How many colors the constraint graph has. What fits in no color is solved apart, in order.
+pub const GRAPH_COLOR_COUNT: u32 = 24
+
+/// A length too small to see but not too small to compute with, the tolerance of collision and constraints.
+pub const LINEAR_SLOP: f32 = 0.005 * LENGTH_UNITS_PER_METER
+
+/// A capsule shorter than this should be a sphere.
+pub const MIN_CAPSULE_LENGTH: f32 = LINEAR_SLOP
+
+/// The least friction weight of a contact point, the one of a point that does not touch yet.
+pub const MIN_FRICTION_WEIGHT: f32 = 1.0e-10
+
+/// Shapes nearer than this count as overlapping, since the distance of two that just touch can come out above zero.
+pub const OVERLAP_SLOP: f32 = 0.1 * LINEAR_SLOP
+
+/// The most a body turns in a step, in radians. Continuous collision needs it below a quarter of a turn.
+pub const MAX_ROTATION: f32 = 0.25 * PI
+
+/// Contact points are made from this distance on, before the shapes touch.
+pub const SPECULATIVE_DISTANCE: f32 = 4.0 * LINEAR_SLOP
+
+/// How far from a mesh a shape comes to rest. Between `LINEAR_SLOP` and `SPECULATIVE_DISTANCE`.
+pub const MESH_REST_OFFSET: f32 = 1.0 * LINEAR_SLOP
+
+/// A contact is used again as it was if its shapes moved less than this.
+pub const CONTACT_RECYCLE_DISTANCE: f32 = 10.0 * LINEAR_SLOP
+
+/// The same for turning: the squared cosine of half of 10 degrees.
+pub const CONTACT_RECYCLE_ANGULAR_DISTANCE: f32 = 0.99240388
+
+/// The most that a box in the dynamic tree is grown, so that small moves do not change the tree.
+pub const MAX_AABB_MARGIN: f32 = 0.05 * LENGTH_UNITS_PER_METER
+
+/// The margin of a shape as a fraction of its size, up to `MAX_AABB_MARGIN`.
+pub const AABB_MARGIN_FRACTION: f32 = 0.125
+
+/// How long a body must be still before it sleeps, in seconds.
+pub const TIME_TO_SLEEP: f32 = 0.5
+
+/// The most rounds of restitution in a step.
+pub const MAX_RESTITUTION_ITERATIONS: u32 = 63
+
+/// The most manifolds between two shapes.
+pub const MAX_MANIFOLDS: u32 = 8
+
+/// The most points of a manifold.
+pub const MAX_MANIFOLD_POINTS: u32 = 4
+
+/// Rounds of the solver for gyroscopic torque.
+pub const GYROSCOPIC_ITERATIONS: u32 = 1
+
+/// The most vertices of a hull.
+pub const MAX_HULL_VERTICES: u32 = 128
+
+/// The most faces of a hull.
+pub const MAX_HULL_FACES: u32 = 128
+
+/// The most edges of a hull. Whole edges, not half edges.
+pub const MAX_HULL_EDGES: u32 = 128
+
+/// Two edges are taken for parallel under this, relative to their lengths.
+pub const PARALLEL_EDGE_TOL: f32 = 0.005
+
+/// The most points of a shape that is cast.
+pub const MAX_SHAPE_CAST_POINTS: u32 = MAX_HULL_VERTICES
+
+/// Bits of a shape's index in the key of a pair of shapes.
+pub const SHAPE_POWER: u32 = 22
+
+/// Bits left in that key for the index of a child.
+pub const CHILD_POWER: u32 = 64 - 2 * SHAPE_POWER
+
+pub const MAX_SHAPES: u32 = 1 << SHAPE_POWER
+pub const MAX_CHILD_SHAPES: u32 = 1 << CHILD_POWER

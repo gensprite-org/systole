@@ -1,0 +1,195 @@
+/// What the world keeps of a shape, and what can be asked of any shape whatever it is made of.
+namespace bbox3d
+
+/// Bits of `Shape.flags`.
+pub const SHAPE_CONTACT_EVENTS: u32 = 0x2
+pub const SHAPE_CUSTOM_FILTERING: u32 = 0x4
+pub const SHAPE_HIT_EVENTS: u32 = 0x8
+pub const SHAPE_PRE_SOLVE_EVENTS: u32 = 0x10
+pub const SHAPE_SPECULATIVE: u32 = 0x40
+
+@derive(Copy)
+pub enum Geometry {
+    Sphere { sphere: Sphere },
+    Capsule { capsule: Capsule },
+    /// A place in the hulls of the world.
+    Hull { hull: i32 },
+}
+
+/// Its place in `World.shapes` never changes.
+@derive(Copy)
+pub struct Shape {
+    /// Its own place, or `NONE` if it is free.
+    pub id: i32 = NONE,
+    pub body: i32 = NONE,
+    pub prev_shape: i32 = NONE,
+    pub next_shape: i32 = NONE,
+    /// Its leaf in the trees: four times its place there, plus which tree. `NONE` if the body is disabled.
+    pub proxy_key: i32 = NONE,
+    pub flags: u32 = 0,
+    pub density: f32 = 0.0,
+    pub explosion_scale: f32 = 0.0,
+    /// How much its box in the tree is grown.
+    pub aabb_margin: f32 = 0.0,
+    pub aabb: AABB = AABB {},
+    pub local_centroid: Vec3 = Vec3 {},
+    pub filter: Filter = Filter {},
+    pub material: SurfaceMaterial = SurfaceMaterial {},
+    pub geometry: Geometry = .Sphere { sphere: Sphere {} },
+    pub user_data: u64 = 0,
+    /// Counts how many shapes have had this place.
+    pub generation: u16 = 0,
+}
+
+@inline
+pub fn Geometry.aabb(g: Geometry, hulls: [Hull], transform: Transform) -> AABB {
+    match g {
+        .Sphere { sphere } => sphere.aabb(transform),
+        .Capsule { capsule } => capsule.aabb(transform),
+        .Hull { hull } => hulls[hull.to_u64()].world_aabb(transform),
+    }
+}
+
+/// The box of a shape grown on every side.
+@inline
+pub fn Geometry.fat_aabb(g: Geometry, hulls: [Hull], transform: WorldTransform, extra: f32) -> AABB {
+    let r = Vec3.splat(extra)
+    let local = g.aabb(hulls, Transform { p: transform.p.to_vec3(), q: transform.q })
+    AABB { lower_bound: local.lower_bound.sub(r), upper_bound: local.upper_bound.add(r) }
+}
+
+pub fn Geometry.centroid(g: Geometry, hulls: [Hull]) -> Vec3 {
+    match g {
+        .Sphere { sphere } => sphere.center,
+        .Capsule { capsule } => capsule.center1.lerp(capsule.center2, 0.5),
+        .Hull { hull } => hulls[hull.to_u64()].center,
+    }
+}
+
+/// How much the box in the tree is grown: more for larger shapes, up to a limit.
+pub fn Geometry.aabb_margin(g: Geometry, hulls: [Hull]) -> f32 {
+    let margin: f32 = match g {
+        .Sphere { sphere } => sphere.radius,
+        .Capsule { capsule } => 0.5 * capsule.center2.distance(capsule.center1) + capsule.radius,
+        .Hull { hull } => {
+            let h = hulls[hull.to_u64()]
+            let most: f32 = 0.0
+            for p in h.points { most = max_f32(most, p.distance_squared(h.center)) }
+            most.sqrt()
+        }
+    }
+    min_f32(MAX_AABB_MARGIN, AABB_MARGIN_FRACTION * margin)
+}
+
+pub fn Geometry.mass(g: Geometry, hulls: [Hull], density: f32) -> MassData {
+    match g {
+        .Sphere { sphere } => sphere.mass(density),
+        .Capsule { capsule } => capsule.mass(density),
+        .Hull { hull } => hulls[hull.to_u64()].mass(density),
+    }
+}
+
+/// How far the shape reaches from a point, at least and at most.
+pub fn Geometry.extent(g: Geometry, hulls: [Hull], from: Vec3) -> ShapeExtent {
+    match g {
+        .Sphere { sphere } => ShapeExtent { min_extent: sphere.radius, max_extent: sphere.center.sub(from).abs().add(Vec3.splat(sphere.radius)) },
+        .Capsule { capsule } => {
+            let c1 = capsule.center1.sub(from)
+            let c2 = capsule.center2.sub(from)
+            ShapeExtent { min_extent: capsule.radius, max_extent: c1.abs().max(c2.abs()).add(Vec3.splat(capsule.radius)) }
+        }
+        .Hull { hull } => hulls[hull.to_u64()].extent(from),
+    }
+}
+
+/// The least that it takes to go through the shape.
+@inline
+pub fn Geometry.min_extent(g: Geometry, hulls: [Hull]) -> f32 {
+    match g {
+        .Sphere { sphere } => sphere.radius,
+        .Capsule { capsule } => capsule.radius,
+        .Hull { hull } => hulls[hull.to_u64()].inner_radius,
+    }
+}
+
+/// The area of its shadow on a plane.
+pub fn Geometry.projected_area(g: Geometry, hulls: [Hull], normal: Vec3) -> f32 {
+    match g {
+        .Sphere { sphere } => PI * sphere.radius * sphere.radius,
+        .Capsule { capsule } => {
+            let length = capsule.center2.sub(capsule.center1).cross(normal).length()
+            PI * capsule.radius * capsule.radius + 2.0 * capsule.radius * length
+        }
+        .Hull { hull } => hulls[hull.to_u64()].projected_area(normal),
+    }
+}
+
+/// The points of a sphere or a capsule, for `Geometry.cloud`. They have to be somewhere while it looks at them.
+@inline
+pub fn Geometry.core_points(g: Geometry) -> [Vec3; 2] {
+    match g {
+        .Sphere { sphere } => [sphere.center, sphere.center],
+        .Capsule { capsule } => [capsule.center1, capsule.center2],
+        .Hull { hull: _ } => [Vec3.ZERO; 2],
+    }
+}
+
+/// The points that the shape is wrapped around, for a `ShapeProxy`. `core` is what `core_points` gave.
+@inline
+pub fn Geometry.cloud(g: Geometry, hulls: [Hull], core: [Vec3]) -> [Vec3] from { hulls, core } {
+    if g is .Hull { hull } { return hulls[hull.to_u64()].points[..] }
+    if g is .Sphere { sphere: _ } { return core[0..1] }
+    core[0..2]
+}
+
+/// How much that cloud is grown.
+@inline
+pub fn Geometry.radius(g: Geometry) -> f32 {
+    match g {
+        .Sphere { sphere } => sphere.radius,
+        .Capsule { capsule } => capsule.radius,
+        .Hull { hull: _ } => 0.0,
+    }
+}
+
+/// Casts a ray, in the frame where the shape has the transform.
+pub fn Geometry.ray_cast(g: Geometry, hulls: [Hull], transform: Transform, input: RayCastInput) -> CastOutput {
+    let local = RayCastInput {
+        origin: transform.inv_point(input.origin),
+        translation: transform.q.inv_rotate(input.translation),
+        max_fraction: input.max_fraction,
+    }
+    let out = match g {
+        .Sphere { sphere } => sphere.ray_cast(local),
+        .Capsule { capsule } => capsule.ray_cast(local),
+        .Hull { hull } => hulls[hull.to_u64()].ray_cast(local),
+    }
+    CastOutput { point: transform.point(out.point), normal: transform.q.rotate(out.normal), ..out }
+}
+
+/// Casts another shape against this one.
+pub fn Geometry.shape_cast(g: Geometry, hulls: [Hull], transform: Transform, input: ShapeCastInput) -> CastOutput {
+    let points: [Vec3; 128] = [Vec3.ZERO; 128]
+    let n = std.num.min(input.proxy.points[..].len(), 128)
+    for i in 0..n { points[i] = transform.inv_point(input.proxy.points[i]) }
+    let local = ShapeCastInput {
+        proxy: ShapeProxy.new(points[0..n], input.proxy.radius),
+        translation: transform.q.inv_rotate(input.translation),
+        max_fraction: input.max_fraction,
+        can_encroach: input.can_encroach,
+    }
+    let out = match g {
+        .Sphere { sphere } => sphere.shape_cast(local),
+        .Capsule { capsule } => capsule.shape_cast(local),
+        .Hull { hull } => hulls[hull.to_u64()].shape_cast(local),
+    }
+    CastOutput { point: transform.point(out.point), normal: transform.q.rotate(out.normal), ..out }
+}
+
+pub fn Geometry.overlaps(g: Geometry, hulls: [Hull], transform: Transform, proxy: ShapeProxy) -> bool {
+    match g {
+        .Sphere { sphere } => sphere.overlap(transform, proxy),
+        .Capsule { capsule } => capsule.overlap(transform, proxy),
+        .Hull { hull } => hulls[hull.to_u64()].overlap(transform, proxy),
+    }
+}

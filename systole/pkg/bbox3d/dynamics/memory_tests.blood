@@ -1,0 +1,63 @@
+/// A step asks for no memory, once the lists of a world have grown to what it needs.
+namespace bbox3d
+
+/// Boxes, balls and capsules in a basin.
+priv fn basin() -> (World, Vec<BodyId>) fails { WorldError } {
+    let w = World.new(WorldDef { enable_sleep: false })?
+    let ground = w.create_body(BodyDef {})?
+    let _ = w.create_hull(ground, ShapeDef {}, Hull.from_offset_box(8.0, 0.5, 8.0, Vec3.new(0.0, -0.5, 0.0)))?
+    for side in [-1.0f32, 1.0] {
+        let _ = w.create_hull(ground, ShapeDef {}, Hull.from_offset_box(0.5, 4.0, 8.0, Vec3.new(4.5 * side, 4.0, 0.0)))?
+        let _ = w.create_hull(ground, ShapeDef {}, Hull.from_offset_box(8.0, 4.0, 0.5, Vec3.new(0.0, 4.0, 4.5 * side)))?
+    }
+    let ids: Vec<BodyId> = []
+    let def = ShapeDef { enable_contact_events: true, enable_hit_events: true }
+    for i in 0..180 {
+        let at = Pos.new(-2.8 + 1.1 * (i % 6).to_f32() + 0.01 * (i % 7).to_f32(), 0.6 + 1.1 * (i / 36).to_f32(), -2.8 + 1.1 * ((i / 6) % 6).to_f32())
+        let id = w.create_body(BodyDef { body_type: .Dynamic, position: at, is_bullet: i % 10 == 0 })?
+        match i % 3 {
+            0 => { let _ = w.create_hull(id, def, Hull.from_cube(0.4))? }
+            1 => { let _ = w.create_sphere(id, def, Sphere { radius: 0.45 })? }
+            _ => { let _ = w.create_capsule(id, def, Capsule { center1: Vec3.new(-0.2, 0.0, 0.0), center2: Vec3.new(0.2, 0.0, 0.0), radius: 0.3 })? }
+        }
+        ids.push(id)
+    }
+    (w, ids)
+}
+
+/// Throws the bodies about, each time the same way, and steps for a while.
+priv fn shake(mut w: World, ids: [BodyId], n: i32) fails { WorldError } {
+    for i in 0..ids.len() {
+        let up = 6.0 + (i % 5).to_f32()
+        w.set_linear_velocity(ids[i], Vec3.new((i % 3).to_f32() - 1.0, if i % 20 == 0 { 40.0 } else { up }, (i % 4).to_f32() - 1.5))?
+    }
+    for _ in 0..n { w.step(DT, 4)? }
+}
+
+test "a pile that is thrown about and comes to lie steps without asking for memory" {
+    let (w, ids) = basin()?
+    for _ in 0..8 { shake(mut w, ids, 150)? }
+    let before = std.perf.heap_allocs()
+    for _ in 0..4 { shake(mut w, ids, 150)? }
+    assert std.perf.heap_allocs() == before
+    assert w.counters().contact_count > 200 && w.awake_body_count() == 180
+}
+
+test "stacks that fall asleep, wake and fall apart ask for no memory" {
+    let w = World.new(WorldDef {})?
+    let ground = w.create_body(BodyDef { position: Pos.new(0.0, -1.0, 0.0) })?
+    let _ = w.create_hull(ground, ShapeDef {}, Hull.from_box(40.0, 1.0, 40.0))?
+    let ids: Vec<BodyId> = []
+    for i in 0..24 { ids.push(box_body(mut w, .Dynamic, 3.0 * (i / 4).to_f32(), 0.5 + (i % 4).to_f32(), 0.0, Vec3.splat(0.5))?) }
+    let before: u64 = 0
+    let slept: i32 = 0
+    for cycle in 0..12 {
+        if cycle == 6 { before = std.perf.heap_allocs() }
+        for i in 0..24 { w.set_transform(ids[i], Pos.new(3.0 * (i / 4).to_f32(), 0.5 + (i % 4).to_f32(), 0.0), Quat.IDENTITY)? }
+        // The top one is pushed off its stack, and comes to lie beside it.
+        for i in 0..6 { w.set_linear_velocity(ids[4 * i + 3], Vec3.new(0.0, 0.0, 2.0))? }
+        for _ in 0..240 { w.step(DT, 4)? }
+        if w.awake_body_count() == 0 { slept += 1 }
+    }
+    assert slept > 6 && std.perf.heap_allocs() == before
+}

@@ -1,0 +1,226 @@
+/// One tick of 3D physics, worked out by bbox3d. It makes a world, gives it the forces of the last tick, lets it take one step
+/// and reads the answer. Triggers are not in that world: they are looked at afterwards.
+namespace systole_box
+
+/// Marks what isn't a body, for `mix_friction`.
+const STILL: u64 = 1
+
+fn vec_of(v: [f32; 3]) -> bbox3d.Vec3 { bbox3d.Vec3 { x: v[0], y: v[1], z: v[2] } }
+fn quat_of(q: [f32; 4]) -> bbox3d.Quat { bbox3d.Quat.new(q[0], q[1], q[2], q[3]).normalize() }
+fn list(v: bbox3d.Vec3) -> [f32; 3] { [v.x, v.y, v.z] }
+
+/// A box around one of the things.
+@derive(Copy)
+struct Around { low: [f32; 3], high: [f32; 3], index: u64 }
+
+/// The box around a thing, grown by how far it goes to `by` and by `margin`.
+fn around(t: Thing, index: u64, by: [f32; 3], margin: f32) -> Around {
+    let (x, y, z, w) = (t.rot[0], t.rot[1], t.rot[2], t.rot[3])
+    let m: [[f32; 3]; 3] = [
+        [1.0 - 2.0 * (y * y + z * z), 2.0 * (x * y - z * w), 2.0 * (x * z + y * w)]
+        [2.0 * (x * y + z * w), 1.0 - 2.0 * (x * x + z * z), 2.0 * (y * z - x * w)]
+        [2.0 * (x * z - y * w), 2.0 * (y * z + x * w), 1.0 - 2.0 * (x * x + y * y)]
+    ]
+    let b = Around { low: [0.0, 0.0, 0.0], high: [0.0, 0.0, 0.0], index }
+    for i in 0..3u64 {
+        let e = if t.is(ROUND) { t.half[0] } else { m[i][0].abs() * t.half[0] + m[i][1].abs() * t.half[1] + m[i][2].abs() * t.half[2] }
+        b.low[i] = t.pos[i] - e - margin + (if by[i] < 0.0 { by[i] } else { 0.0 })
+        b.high[i] = t.pos[i] + e + margin + (if by[i] > 0.0 { by[i] } else { 0.0 })
+    }
+    b
+}
+
+fn sort_around(mut all: Vec<Around>) {
+    all.sort_unstable_by { a, b => if a.low[0] < b.low[0] { .Less } else if a.low[0] > b.low[0] { .Greater } else { a.index.cmp(b.index) } }
+}
+
+fn arounds_meet(a: Around, b: Around) -> bool {
+    for i in 0..3u64 { if a.low[i] > b.high[i] || b.low[i] > a.high[i] { return false } }
+    true
+}
+
+/// All pairs of one of `l` and one of `r` whose boxes meet. `r` has to be sorted from left to right.
+fn meetings(l: Vec<Around>, r: Vec<Around>) -> Vec<(u64, u64)> {
+    let found: Vec<(u64, u64)> = []
+    let widest: f32 = 0.0
+    for b in r { widest = most(widest, b.high[0] - b.low[0]) }
+    for a in l {
+        let low: u64 = 0
+        let high = r.len()
+        while low < high {
+            let middle = (low + high) / 2
+            if r[middle].low[0] < a.low[0] - widest { low = middle + 1 } else { high = middle }
+        }
+        while low < r.len() && r[low].low[0] <= a.high[0] {
+            if arounds_meet(a, r[low]) { found.push((a.index, r[low].index)) }
+            low += 1
+        }
+    }
+    found
+}
+
+/// Which things have to be in the world in this tick: all bodies, and the solids that one of them could reach.
+fn solid_reachable(things: Vec<Thing>, dt: f32) -> Vec<bool> {
+    let near = Vec.filled(things.len(), false)
+    let fastest: f32 = 0.0
+    for t in things { if t.is(BODY) && !t.is(TRIGGER) { fastest = most(fastest, std.f32.sqrt(t.vel[0] * t.vel[0] + t.vel[1] * t.vel[1] + t.vel[2] * t.vel[2])) } }
+    let movers: Vec<Around> = []
+    let still: Vec<Around> = []
+    for i in 0..things.len() {
+        let t = things[i]
+        if t.is(TRIGGER) { continue }
+        if t.is(BODY) { near[i] = true; movers.push(around(t, i, [0.0, 0.0, 0.0], 0.25 + 2.0 * fastest * dt)) } else { still.push(around(t, i, [0.0, 0.0, 0.0], 0.0)) }
+    }
+    sort_around(mut still)
+    for (_, s) in meetings(movers, still) { near[s] = true }
+    near
+}
+
+/// Whether two things only seem to touch. See `is_seam` for flat things.
+fn is_solid_seam(a: Thing, b: Thing, normal: [f32; 3]) -> bool {
+    let l = around(a, 0, [0.0, 0.0, 0.0], 0.0)
+    let r = around(b, 0, [0.0, 0.0, 0.0], 0.0)
+    for i in 0..3u64 {
+        if normal[i].abs() > 0.5 { continue }
+        let overlap = least(l.high[i], r.high[i]) - most(l.low[i], r.low[i])
+        if overlap < least(0.01, least(l.high[i] - l.low[i], r.high[i] - r.low[i]) * 0.25) { return true }
+    }
+    false
+}
+
+/// What Systole decides while the world takes its step. `whose` tells which thing a shape is of.
+struct Rules { things: Vec<Thing>, whose: Vec<u64> }
+impl bbox3d.StepHooks for Rules {
+    /// Only bodies say how rough they are. Against anything else that is all that counts.
+    fn mix_friction(mut self_: Rules, friction_a: f32, material_a: u64, friction_b: f32, material_b: u64) -> f32 {
+        if material_a == STILL { friction_b } else if material_b == STILL { friction_a } else { std.f32.sqrt(friction_a * friction_b) }
+    }
+    fn pre_solve(mut self_: Rules, shape_a: bbox3d.ShapeId, shape_b: bbox3d.ShapeId, point: bbox3d.Pos, normal: bbox3d.Vec3) -> bool {
+        !is_solid_seam(self_.things[self_.whose[(shape_a.index1 - 1).to_u64()]], self_.things[self_.whose[(shape_b.index1 - 1).to_u64()]], list(normal))
+    }
+}
+
+fn solid_corners(t: Thing) -> Vec<bbox3d.Vec3> {
+    if t.is(ROUND) { return [bbox3d.Vec3 {}] }
+    let all: Vec<bbox3d.Vec3> = []
+    for i in 0..8u64 { all.push(bbox3d.Vec3 { x: if i & 1 != 0 { t.half[0] } else { -t.half[0] }, y: if i & 2 != 0 { t.half[1] } else { -t.half[1] }, z: if i & 4 != 0 { t.half[2] } else { -t.half[2] } }) }
+    all
+}
+
+/// Whether a solid touched a trigger on its way, so that nothing is too fast for one.
+fn look_at_trigger(before: Vec<Thing>, after: Vec<Thing>, trigger: u64, solid: u64, mut found: Vec<Touch>) {
+    let (t0, t1, s0, s1) = (before[trigger], after[trigger], before[solid], after[solid])
+    let qt = quat_of(t1.rot)
+    let from = vec_of(s0.pos).sub(vec_of(t0.pos))
+    let goal = vec_of(s1.pos).sub(vec_of(t1.pos))
+    let ct = solid_corners(t1)
+    let cs = solid_corners(s1)
+    let a = bbox3d.ShapeProxy.new(ct[..], if t1.is(ROUND) { t1.half[0] } else { 0.0 })
+    let b = bbox3d.ShapeProxy.new(cs[..], if s1.is(ROUND) { s1.half[0] } else { 0.0 })
+    let at = bbox3d.Transform { p: qt.inv_rotate(from), q: qt.inv_mul(quat_of(s1.rot)) }
+    let way = qt.inv_rotate(goal.sub(from))
+    if way.length() < 0.0001 {
+        let cache = bbox3d.SimplexCache {}
+        if bbox3d.shape_distance(a, b, at, true, mut cache).distance > 0.0 { return }
+    } else if !bbox3d.shape_cast(bbox3d.ShapeCastPairInput { proxy_a: a, proxy_b: b, transform: at, translation_b: way, max_fraction: 1.0 }).hit { return }
+    let first = trigger < solid
+    let n = (if first { goal } else { goal.neg() }).normalize()
+    if !(n.length_squared() > 0.0) { n = bbox3d.Vec3 { x: 0.0, y: 1.0, z: 0.0 } }
+    found.push(Touch { a: std.num.min(trigger, solid).to_u32(), b: std.num.max(trigger, solid).to_u32(), trigger: 1, normal: list(n) })
+}
+
+/// The same as `flat_step`, for 3D.
+fn solid_step(mut things: Vec<Thing>, old: Vec<Touch>, dt: f32, gravity: f32) -> Vec<Touch> {
+    match try solid_steps(mut things, old, dt, gravity) {
+        .Ok(found) => found
+        .Err(_) => {
+            dbg("systole stopped the tick: there are too many things for physics in 3D; use fewer colliders")
+            assert false
+            old.clone()
+        }
+    }
+}
+
+fn solid_steps(mut things: Vec<Thing>, old: Vec<Touch>, dt: f32, gravity: f32) -> Vec<Touch> fails { bbox3d.WorldError } {
+    let near = solid_reachable(things, dt)
+    let w = bbox3d.World.new(bbox3d.WorldDef { gravity: bbox3d.Vec3 { x: 0.0, y: -gravity, z: 0.0 }, enable_sleep: false, maximum_linear_speed: FASTEST })?
+    let ids: Vec<bbox3d.BodyId> = Vec.filled(things.len(), bbox3d.BodyId {})
+    let rules = Rules { things: things.clone(), whose: [] }
+    for i in 0..things.len() {
+        if !near[i] { continue }
+        let t = things[i]
+        ids[i] = w.create_body(bbox3d.BodyDef {
+            body_type: if t.is(BODY) { .Dynamic } else { .Static }, position: bbox3d.Pos.from_vec3(vec_of(t.pos)), rotation: quat_of(t.rot), linear_velocity: vec_of(t.vel)
+            angular_velocity: vec_of(t.spin), gravity_scale: t.gravity, enable_contact_recycling: false, fixed_rotation: t.is(UPRIGHT), user_data: i
+        })?
+        let def = bbox3d.ShapeDef {
+            density: t.density, enable_pre_solve_events: !t.is(ROUND) && t.is(BODY)
+            material: bbox3d.SurfaceMaterial { friction: t.friction, restitution: t.bounce, user_material_id: if t.is(BODY) { 0 } else { STILL }, rolling_resistance: if t.is(ROUND) { ROLL } else { 0.0 } }
+        }
+        if t.is(ROUND) { w.create_sphere(ids[i], def, bbox3d.Sphere { center: bbox3d.Vec3 {}, radius: t.half[0] })? } else { w.create_hull(ids[i], def, bbox3d.Hull.from_box(t.half[0], t.half[1], t.half[2]))? }
+        rules.whose.push(i)
+    }
+    // The world is new, so the forces of the last tick are put into its contacts before it takes its step.
+    for pair in w.find_pairs(mut rules) {
+        let (a, b) = (pair.a.to_u32(), pair.b.to_u32())
+        let .Some(t) = find(old, std.num.min(a, b), std.num.max(a, b), 4) else { continue }
+        let m = pair.manifold
+        m.friction_impulse = vec_of(t.rub).scale(if a < b { 1.0 } else { -1.0 })
+        m.twist_impulse = t.twist
+        m.point_count = t.count.to_i32()
+        for p in 0..t.count.to_u64() {
+            m.points[p].feature_id = t.point[p]
+            m.points[p].normal_impulse = t.push[p]
+        }
+        w.start_from(pair.contact, m)
+    }
+    w.step_with(mut rules, dt, SMALL_STEPS.to_i32())?
+
+    let after = things.clone()
+    // Bodies that are triggers fall through everything.
+    for i in 0..after.len() {
+        let t = after[i]
+        if !t.is(BODY) { continue }
+        if t.is(TRIGGER) {
+            t.vel[1] -= gravity * t.gravity * dt
+            for k in 0..3u64 { t.pos[k] += t.vel[k] * dt }
+            if !t.is(UPRIGHT) {
+                let q = quat_of(t.rot).integrate(vec_of(t.spin).scale(dt))
+                t.rot = [q.v.x, q.v.y, q.v.z, q.s]
+            }
+        } else {
+            let at = w.body_transform(ids[i])?
+            t.pos = [at.p.x, at.p.y, at.p.z]
+            t.rot = [at.q.v.x, at.q.v.y, at.q.v.z, at.q.s]
+            t.vel = list(w.body_linear_velocity(ids[i])?)
+            t.spin = list(w.body_angular_velocity(ids[i])?)
+        }
+        after[i] = t
+    }
+    let found: Vec<Touch> = []
+    for pair in w.touching() {
+        let m = pair.manifold
+        let (a, b) = (pair.a.to_u32(), pair.b.to_u32())
+        let side: f32 = if a < b { 1.0 } else { -1.0 }
+        let t = Touch { a: std.num.min(a, b), b: std.num.max(a, b), trigger: 0, twist: m.twist_impulse, count: m.point_count.to_u32(), normal: list(m.normal.scale(side)), rub: list(m.friction_impulse.scale(side)) }
+        // Those that are only about to touch don't count.
+        let close = false
+        for p in 0..m.point_count.to_u64() {
+            t.point[p] = m.points[p].feature_id
+            t.push[p] = m.points[p].normal_impulse
+            if m.points[p].separation < SLOP || m.points[p].total_normal_impulse > 0.0 { close = true }
+        }
+        if close { found.push(t) }
+    }
+    let triggers: Vec<Around> = []
+    let solids: Vec<Around> = []
+    for i in 0..after.len() {
+        let by: [f32; 3] = [things[i].pos[0] - after[i].pos[0], things[i].pos[1] - after[i].pos[1], things[i].pos[2] - after[i].pos[2]]
+        if after[i].is(TRIGGER) { triggers.push(around(after[i], i, by, 0.001)) } else { solids.push(around(after[i], i, by, 0.001)) }
+    }
+    sort_around(mut solids)
+    for (trigger, solid) in meetings(triggers, solids) { look_at_trigger(things, after, trigger, solid, mut found) }
+    found.sort_unstable_by { a, b => if a.a != b.a { a.a.cmp(b.a) } else { a.b.cmp(b.b) } }
+    things = after
+    found
+}

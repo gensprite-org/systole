@@ -1,0 +1,376 @@
+/// The stages of the contact solver, for contacts of convex shapes, eight at a time. All contacts of a call have the same
+/// color, so no dynamic body is in two of them.
+namespace bbox3d
+
+/// How a contact gives way: how fast it corrects an overlap, and how much of the mass and of the last impulse it uses.
+@derive(Copy)
+pub struct Softness { pub bias_rate: f32 = 0.0, pub mass_scale: f32 = 0.0, pub impulse_scale: f32 = 0.0 }
+
+/// The softness of a spring of `hertz` cycles per second, damped by `zeta`, in sub-steps of `h` seconds.
+pub fn Softness.new(hertz: f32, zeta: f32, h: f32) -> Softness {
+    if hertz == 0.0 { return Softness {} }
+    let omega = 2.0 * PI * hertz
+    let a1 = 2.0 * zeta + h * omega
+    let a2 = h * omega * a1
+    let a3 = 1.0 / (1.0 + a2)
+    Softness { bias_rate: omega / a1, mass_scale: a2 * a3, impulse_scale: a3 }
+}
+
+/// What the stages need to know of the step.
+@derive(Copy)
+pub struct ContactStep {
+    /// Of a sub-step.
+    pub inv_h: f32 = 0.0,
+    pub contact_speed: f32 = 0.0,
+    pub contact_softness: Softness = Softness {},
+    /// Stiffer, so that bodies are not pushed through the ground.
+    pub static_softness: Softness = Softness {},
+    pub restitution_threshold: f32 = 0.0,
+    pub propagate_restitution: bool = false,
+}
+
+/// The same numbers in every lane.
+@derive(Copy)
+priv struct PushStep {
+    inv_h: simd<f32, 8>,
+    contact_speed: simd<f32, 8>,
+    dynamic_bias: simd<f32, 8>, dynamic_mass: simd<f32, 8>, dynamic_impulse: simd<f32, 8>,
+    static_bias: simd<f32, 8>, static_mass: simd<f32, 8>, static_impulse: simd<f32, 8>,
+}
+
+/// Applies the impulses of the last step.
+pub fn warm_start_wide(mut states: [BodyState], cs: [WideContact]) {
+    for i in 0..cs.len { warm_start_one(mut states, cs[i].base, cs[i].manifold) }
+}
+
+/// Keeps shapes from overlapping, softly. No friction yet.
+pub fn push_wide(mut states: [BodyState], mut cs: [WideContact], step: ContactStep) {
+    let soft = step.contact_softness
+    let hard = step.static_softness
+    let k = PushStep {
+        inv_h: splat_x8(step.inv_h),
+        contact_speed: splat_x8(-step.contact_speed),
+        dynamic_bias: splat_x8(soft.mass_scale * soft.bias_rate), dynamic_mass: splat_x8(soft.mass_scale), dynamic_impulse: splat_x8(soft.impulse_scale),
+        static_bias: splat_x8(hard.mass_scale * hard.bias_rate), static_mass: splat_x8(hard.mass_scale), static_impulse: splat_x8(hard.impulse_scale),
+    }
+    for c in mut cs { push_one(mut states, mut c, k) }
+}
+
+/// Takes back the speed that the soft push added, and applies friction and rolling resistance.
+pub fn solve_wide(mut states: [BodyState], mut cs: [WideContact], step: ContactStep) {
+    let inv_h = splat_x8(step.inv_h)
+    for c in mut cs { solve_one(mut states, mut c, inv_h) }
+}
+
+/// One round of bouncing.
+pub fn restitution_wide(mut states: [BodyState], mut cs: [WideContact], step: ContactStep) {
+    let inv_h = splat_x8(step.inv_h)
+    let threshold = splat_x8(-step.restitution_threshold)
+    for c in mut cs {
+        if !step.propagate_restitution && all_zero_x8(c.base.restitution) { continue }
+        restitution_one(mut states, mut c, inv_h, threshold, step.propagate_restitution)
+    }
+}
+
+@inline
+priv fn warm_start_one(mut states: [BodyState], c: WideBase, cm: WideManifold) {
+    let zero = splat_x8(0.0)
+    let total_normal_impulse = zero
+    let moment_a = Vec3x8.zero()
+    let moment_b = Vec3x8.zero()
+    for j in 0..cm.point_count.to_u64() {
+        let impulse = cm.points[j].normal_impulse
+        total_normal_impulse = total_normal_impulse + impulse
+        moment_a = moment_a.mul_add(impulse, cm.points[j].anchor_a)
+        moment_b = moment_b.mul_add(impulse, cm.points[j].anchor_b)
+    }
+
+    let normal = cm.normal
+    let friction_impulse = cm.tangent1.scale(cm.friction_impulse_x).mul_add(cm.friction_impulse_y, cm.tangent2)
+    let linear = friction_impulse.mul_add(total_normal_impulse, normal)
+    let twist = normal.scale(cm.twist_impulse)
+    let angular_a = moment_a.cross(normal).add(cm.center_a.cross(friction_impulse)).add(twist)
+    let angular_b = moment_b.cross(normal).add(cm.center_b.cross(friction_impulse)).add(twist)
+    if !all_zero_x8(c.rolling_resistance) {
+        angular_a = angular_a.add(cm.rolling_impulse)
+        angular_b = angular_b.add(cm.rolling_impulse)
+    }
+    // Several manifolds would be summed from zero, and a sum with zero changes the sign of a zero.
+    linear = Vec3x8.zero().add(linear)
+    angular_a = Vec3x8.zero().add(angular_a)
+    angular_b = Vec3x8.zero().add(angular_b)
+
+    let a = gather_bodies(states, c.index_a)
+    let b = gather_bodies(states, c.index_b)
+    let w_a = a.w.sub(c.inv_inertia_a.mul_vec(angular_a))
+    let v_a = a.v.mul_sub(c.inv_mass_a, linear)
+    let w_b = b.w.add(c.inv_inertia_b.mul_vec(angular_b))
+    let v_b = b.v.mul_add(c.inv_mass_b, linear)
+    scatter_bodies(mut states, c.index_a, v_a, w_a)
+    scatter_bodies(mut states, c.index_b, v_b, w_b)
+}
+
+@inline
+priv fn push_one(mut states: [BodyState], mut c: WideContact, k: PushStep) {
+    let zero = splat_x8(0.0)
+    let one = splat_x8(1.0)
+    let a = gather_bodies(states, c.base.index_a)
+    let b = gather_bodies(states, c.base.index_b)
+    let v_a = a.v
+    let w_a = a.w
+    let v_b = b.v
+    let w_b = b.w
+
+    let still = is_still_x8(c.base.index_a, c.base.index_b)
+    let bias_rate = blend_x8(k.dynamic_bias, k.static_bias, still)
+    let mass_scale = blend_x8(k.dynamic_mass, k.static_mass, still)
+    let impulse_scale = blend_x8(k.dynamic_impulse, k.static_impulse, still)
+
+    let dp = b.dp.sub(a.dp)
+    let inv_mass = c.base.inv_mass_a + c.base.inv_mass_b
+    let normal = c.manifold.normal
+
+    // Turning the normal back costs less than turning every anchor.
+    let normal_separation = normal.dot(dp)
+    let normal_a = inv_rotate_x8(a.dq_v, a.dq_s, normal)
+    let normal_b = inv_rotate_x8(b.dq_v, b.dq_s, normal)
+    let normal_velocity = normal.dot(v_b.sub(v_a))
+    let manifold_impulse = zero
+
+    for j in 0..c.manifold.point_count.to_u64() {
+        let r_a = c.manifold.points[j].anchor_a
+        let r_b = c.manifold.points[j].anchor_b
+        let s = normal_separation + (normal_b.dot(r_b) - normal_a.dot(r_a)) + c.manifold.points[j].base_separation
+        let separated = s > zero
+        let bias = blend_x8(std.simd.f32x8.max(bias_rate * s, k.contact_speed), s * k.inv_h, separated)
+        let point_mass_scale = blend_x8(mass_scale, one, separated)
+        let point_impulse_scale = blend_x8(impulse_scale, zero, separated)
+
+        let u_a = r_a.cross(normal)
+        let u_b = r_b.cross(normal)
+        let g_a = c.base.inv_inertia_a.mul_vec(u_a)
+        let g_b = c.base.inv_inertia_b.mul_vec(u_b)
+        let vn = normal_velocity + (u_b.dot(w_b) - u_a.dot(w_a))
+
+        let old = c.manifold.points[j].normal_impulse
+        let neg_impulse = c.manifold.points[j].normal_mass * (point_mass_scale * vn + bias) + point_impulse_scale * old
+        let impulse = std.simd.f32x8.max(-neg_impulse, -old)
+        c.manifold.points[j].normal_impulse = old + impulse
+
+        normal_velocity = normal_velocity + inv_mass * impulse
+        manifold_impulse = manifold_impulse + impulse
+        w_a = w_a.mul_sub(impulse, g_a)
+        w_b = w_b.mul_add(impulse, g_b)
+    }
+
+    let p = normal.scale(manifold_impulse)
+    v_a = v_a.mul_sub(c.base.inv_mass_a, p)
+    v_b = v_b.mul_add(c.base.inv_mass_b, p)
+    scatter_bodies(mut states, c.base.index_a, v_a, w_a)
+    scatter_bodies(mut states, c.base.index_b, v_b, w_b)
+}
+
+@inline
+priv fn solve_one(mut states: [BodyState], mut c: WideContact, inv_h: simd<f32, 8>) {
+    let zero = splat_x8(0.0)
+    let one = splat_x8(1.0)
+    let epsilon = splat_x8(std.f32.EPSILON)
+    let a = gather_bodies(states, c.base.index_a)
+    let b = gather_bodies(states, c.base.index_b)
+    let v_a = a.v
+    let w_a = a.w
+    let v_b = b.v
+    let w_b = b.w
+
+    let dp = b.dp.sub(a.dp)
+    let inv_mass = c.base.inv_mass_a + c.base.inv_mass_b
+    let normal = c.manifold.normal
+    let normal_separation = normal.dot(dp)
+    let normal_a = inv_rotate_x8(a.dq_v, a.dq_s, normal)
+    let normal_b = inv_rotate_x8(b.dq_v, b.dq_s, normal)
+
+    let dv = v_b.sub(v_a)
+    let normal_velocity = normal.dot(dv)
+    let tangent_velocity1 = c.manifold.tangent1.dot(dv) - c.manifold.tangent_velocity1
+    let tangent_velocity2 = c.manifold.tangent2.dot(dv) - c.manifold.tangent_velocity2
+    let manifold_impulse = zero
+    let total_normal_impulse = zero
+    let total_twist_limit = zero
+
+    for j in 0..c.manifold.point_count.to_u64() {
+        let r_a = c.manifold.points[j].anchor_a
+        let r_b = c.manifold.points[j].anchor_b
+        let s = normal_separation + (normal_b.dot(r_b) - normal_a.dot(r_a)) + c.manifold.points[j].base_separation
+        let bias = std.simd.f32x8.max(zero, s * inv_h)
+
+        let u_a = r_a.cross(normal)
+        let u_b = r_b.cross(normal)
+        let g_a = c.base.inv_inertia_a.mul_vec(u_a)
+        let g_b = c.base.inv_inertia_b.mul_vec(u_b)
+        let vn = normal_velocity + (u_b.dot(w_b) - u_a.dot(w_a))
+
+        let old = c.manifold.points[j].normal_impulse
+        let neg_impulse = c.manifold.points[j].normal_mass * (vn + bias)
+        let impulse = std.simd.f32x8.max(-neg_impulse, -old)
+        let new = old + impulse
+        c.manifold.points[j].normal_impulse = new
+        c.manifold.points[j].total_normal_impulse = c.manifold.points[j].total_normal_impulse + new
+        total_normal_impulse = total_normal_impulse + new
+        total_twist_limit = total_twist_limit + c.manifold.points[j].lever_arm * new
+
+        normal_velocity = normal_velocity + inv_mass * impulse
+        manifold_impulse = manifold_impulse + impulse
+        w_a = w_a.mul_sub(impulse, g_a)
+        w_b = w_b.mul_add(impulse, g_b)
+    }
+
+    // Rolling, which is limited by the normal impulse.
+    if !all_zero_x8(c.base.rolling_resistance) {
+        let old = c.manifold.rolling_impulse
+        let sum = old.add(c.base.rolling_mass.mul_vec(w_a.sub(w_b)))
+        let max_impulse = c.base.rolling_resistance * total_normal_impulse
+        let length_squared = sum.dot(sum)
+        let mask = length_squared > epsilon + max_impulse * max_impulse
+        let normalize = max_impulse / (std.simd.f32x8.sqrt(length_squared) + epsilon)
+        let scaled = sum.scale(blend_x8(one, normalize, mask))
+        let new = Vec3x8 { x: keep_x8(scaled.x, c.manifold.rolling_mask), y: keep_x8(scaled.y, c.manifold.rolling_mask), z: keep_x8(scaled.z, c.manifold.rolling_mask) }
+        c.manifold.rolling_impulse = new
+        let delta = new.sub(old)
+        w_a = w_a.sub(c.base.inv_inertia_a.mul_vec(delta))
+        w_b = w_b.add(c.base.inv_inertia_b.mul_vec(delta))
+    }
+
+    // Turning around the normal. Friction comes last, which keeps stacks still.
+    {
+        let twist_speed = normal.dot(w_b.sub(w_a))
+        let max_impulse = c.base.friction * total_twist_limit
+        let old = c.manifold.twist_impulse
+        let wanted = -(c.manifold.twist_mass * twist_speed)
+        let impulse = std.simd.f32x8.max(-max_impulse - old, std.simd.f32x8.min(wanted, max_impulse - old))
+        c.manifold.twist_impulse = old + impulse
+        w_a = w_a.mul_sub(impulse, c.base.inv_inertia_a.mul_vec(normal))
+        w_b = w_b.mul_add(impulse, c.base.inv_inertia_b.mul_vec(normal))
+    }
+
+    // Sliding.
+    let r_a = c.manifold.center_a
+    let r_b = c.manifold.center_b
+    let turning = w_b.cross(r_b).sub(w_a.cross(r_a))
+    let vt_x = tangent_velocity1 + turning.dot(c.manifold.tangent1)
+    let vt_y = tangent_velocity2 + turning.dot(c.manifold.tangent2)
+    let new_x = c.manifold.friction_impulse_x + -(c.manifold.tangent_mass.cxx * vt_x + c.manifold.tangent_mass.cxy * vt_y)
+    let new_y = c.manifold.friction_impulse_y + -(c.manifold.tangent_mass.cxy * vt_x + c.manifold.tangent_mass.cyy * vt_y)
+    let max_impulse = c.base.friction * total_normal_impulse
+    let length_squared = new_x * new_x + new_y * new_y
+    let mask = length_squared > max_impulse * max_impulse
+    let normalize = max_impulse / (std.simd.f32x8.sqrt(length_squared) + epsilon)
+    let scale = blend_x8(one, normalize, mask)
+    new_x = scale * new_x
+    new_y = scale * new_y
+    let delta_x = new_x - c.manifold.friction_impulse_x
+    let delta_y = new_y - c.manifold.friction_impulse_y
+    c.manifold.friction_impulse_x = new_x
+    c.manifold.friction_impulse_y = new_y
+
+    let p = c.manifold.tangent1.scale(delta_x).add(c.manifold.tangent2.scale(delta_y))
+    w_a = w_a.sub(c.base.inv_inertia_a.mul_vec(r_a.cross(p)))
+    w_b = w_b.add(c.base.inv_inertia_b.mul_vec(r_b.cross(p)))
+    let all = p.mul_add(manifold_impulse, normal)
+    v_a = v_a.mul_sub(c.base.inv_mass_a, all)
+    v_b = v_b.mul_add(c.base.inv_mass_b, all)
+    scatter_bodies(mut states, c.base.index_a, v_a, w_a)
+    scatter_bodies(mut states, c.base.index_b, v_b, w_b)
+}
+
+@inline
+priv fn restitution_one(mut states: [BodyState], mut c: WideContact, inv_h: simd<f32, 8>, threshold: simd<f32, 8>, propagate: bool) {
+    let zero = splat_x8(0.0)
+    let a = gather_bodies(states, c.base.index_a)
+    let b = gather_bodies(states, c.base.index_b)
+    let v_a = a.v
+    let w_a = a.w
+    let v_b = b.v
+    let w_b = b.w
+
+    let bounces = c.base.restitution > zero
+    let dp = b.dp.sub(a.dp)
+    let normal = c.manifold.normal
+    let normal_separation = normal.dot(dp)
+    let normal_a = inv_rotate_x8(a.dq_v, a.dq_s, normal)
+    let normal_b = inv_rotate_x8(b.dq_v, b.dq_s, normal)
+
+    for j in 0..c.manifold.point_count.to_u64() {
+        let r_a = c.manifold.points[j].anchor_a
+        let r_b = c.manifold.points[j].anchor_b
+        let s = normal_separation + (normal_b.dot(r_b) - normal_a.dot(r_a)) + c.manifold.points[j].base_separation
+        let normal_mass = if propagate { c.manifold.points[j].normal_mass } else { keep_x8(c.manifold.points[j].normal_mass, bounces) }
+
+        let compression = c.manifold.points[j].total_normal_impulse - c.manifold.points[j].restitution_impulse
+        let armed = bounces & (c.manifold.points[j].relative_velocity < threshold) & (compression > zero)
+        let bias = blend_x8(std.simd.f32x8.max(zero, s * inv_h), c.base.restitution * c.manifold.points[j].relative_velocity, armed)
+
+        let vr_a = v_a.add(w_a.cross(r_a))
+        let vr_b = v_b.add(w_b.cross(r_b))
+        let vn = vr_b.sub(vr_a).dot(normal)
+        let neg_impulse = normal_mass * (vn + bias)
+        let new = std.simd.f32x8.max(c.manifold.points[j].normal_impulse - neg_impulse, zero)
+        let impulse = new - c.manifold.points[j].normal_impulse
+
+        // Never gives back more than was taken, so no energy is made.
+        let approach = std.simd.f32x8.min(std.simd.f32x8.max(-(normal_mass * vn), zero), std.simd.f32x8.max(impulse, zero))
+        let allowance = c.base.restitution * (compression + approach) - c.manifold.points[j].restitution_impulse
+        let most = approach + std.simd.f32x8.max(allowance, zero)
+        impulse = blend_x8(impulse, std.simd.f32x8.min(impulse, most), armed)
+
+        c.manifold.points[j].normal_impulse = c.manifold.points[j].normal_impulse + impulse
+        c.manifold.points[j].restitution_impulse = c.manifold.points[j].restitution_impulse + (impulse - approach)
+        c.manifold.points[j].total_normal_impulse = c.manifold.points[j].total_normal_impulse + impulse
+
+        let p = normal.scale(impulse)
+        w_a = w_a.sub(c.base.inv_inertia_a.mul_vec(r_a.cross(p)))
+        v_a = v_a.mul_sub(c.base.inv_mass_a, p)
+        w_b = w_b.add(c.base.inv_inertia_b.mul_vec(r_b.cross(p)))
+        v_b = v_b.mul_add(c.base.inv_mass_b, p)
+    }
+    scatter_bodies(mut states, c.base.index_a, v_a, w_a)
+    scatter_bodies(mut states, c.base.index_b, v_b, w_b)
+}
+
+/// Writes the impulses back to the contacts, for the next step and for the user, and marks in `hits` the contacts that met
+/// fast enough for a hit event. Says whether it marked any.
+pub fn store_wide(cs: [WideContact], contacts: [Contact], mut manifolds: [Manifold], hit_threshold: f32, mut hits: BitSet) -> bool {
+    let any = false
+    for i in 0..cs.len {
+        let point_count = cs[i].manifold.point_count.to_u64()
+        let f1: [f32; 8] = std.simd.f32x8.to_array(cs[i].manifold.friction_impulse_x)
+        let f2: [f32; 8] = std.simd.f32x8.to_array(cs[i].manifold.friction_impulse_y)
+        for lane in 0..8u64 {
+            let id = cs[i].base.contacts[lane]
+            if id == NONE { continue }
+            let at = contacts[id.to_u64()].manifold_start.to_u64()
+            let t1 = cs[i].manifold.tangent1.lane(lane)
+            let t2 = cs[i].manifold.tangent2.lane(lane)
+            manifolds[at].friction_impulse = blend2(f1[lane], t1, f2[lane], t2)
+            manifolds[at].twist_impulse = cs[i].manifold.twist_impulse.lane(lane)
+            manifolds[at].rolling_impulse = cs[i].manifold.rolling_impulse.lane(lane)
+            for j in 0..std.num.min(manifolds[at].point_count.to_u64(), point_count) {
+                manifolds[at].points[j].normal_impulse = cs[i].manifold.points[j].normal_impulse.lane(lane)
+                manifolds[at].points[j].total_normal_impulse = cs[i].manifold.points[j].total_normal_impulse.lane(lane)
+            }
+            if contacts[id.to_u64()].flags & SIM_ENABLE_HIT_EVENT != 0 && hits_faster_than(manifolds[at], hit_threshold) {
+                hits.set(id)
+                any = true
+            }
+        }
+    }
+    any
+}
+
+/// Whether a point met faster than the threshold, and really touched.
+@inline
+pub fn hits_faster_than(m: Manifold, threshold: f32) -> bool {
+    for j in 0..m.point_count.to_u64() {
+        if m.points[j].normal_velocity < -threshold && m.points[j].total_normal_impulse > 0.0 { return true }
+    }
+    false
+}

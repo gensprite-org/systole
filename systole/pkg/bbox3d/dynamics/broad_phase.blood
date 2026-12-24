@@ -1,0 +1,55 @@
+/// Finds which shapes came near each other: one tree of boxes for each type of body, and the set of pairs that have a contact.
+namespace bbox3d
+
+pub struct BroadPhase {
+    /// By `body_type_index`.
+    pub trees: [DynamicTree; 3]
+    pub pairs: PairSet
+}
+
+@inline
+pub fn body_type_index(kind: BodyType) -> i32 {
+    match kind {
+        .Static => 0,
+        .Kinematic => 1,
+        .Dynamic => 2,
+    }
+}
+
+/// The leaf of a proxy key, in its tree.
+@inline
+pub fn proxy_index(key: i32) -> i32 { key >> 2 }
+
+/// The tree of a proxy key.
+@inline
+priv fn tree_index(key: i32) -> u64 { (key & 3).to_u64() }
+
+pub fn BroadPhase.new(c: Capacity) -> BroadPhase {
+    BroadPhase {
+        trees: [DynamicTree.new(at_least(16, c.static_shape_count)), DynamicTree.new(16), DynamicTree.new(at_least(16, c.dynamic_shape_count))],
+        pairs: PairSet.new(std.num.max(32i32, c.contact_count.wrapping_add(c.contact_count)).to_u32()),
+    }
+}
+
+/// Puts a shape in a tree, and gives its key there.
+pub fn BroadPhase.create_proxy(mut bp: BroadPhase, kind: BodyType, aabb: AABB, category_bits: u64, shape: i32, find_pairs: bool) -> i32 {
+    let tree = body_type_index(kind)
+    let proxy = bp.trees[tree.to_u64()].create_proxy(aabb, category_bits, shape.to_u64(), kind != .Static || find_pairs)
+    (proxy << 2) | tree
+}
+
+pub fn BroadPhase.destroy_proxy(mut bp: BroadPhase, key: i32) { bp.trees[tree_index(key)].destroy_proxy(proxy_index(key)) }
+
+pub fn BroadPhase.move_proxy(mut bp: BroadPhase, key: i32, aabb: AABB) { bp.trees[tree_index(key)].move_proxy(proxy_index(key), aabb, true) }
+
+/// Gives a shape a larger box, and marks it and what is above it, for `refit` and for the pairs of the next step.
+@inline
+pub fn BroadPhase.mark_moved(mut bp: BroadPhase, key: i32, aabb: AABB) { bp.trees[tree_index(key)].mark_moved(proxy_index(key), aabb) }
+
+/// Makes the boxes of the trees fit what was marked in them.
+pub fn BroadPhase.refit(mut bp: BroadPhase) {
+    bp.trees[1].refit()
+    bp.trees[2].refit()
+}
+
+pub fn BroadPhase.proxy_count(bp: BroadPhase, kind: BodyType) -> i32 { bp.trees[body_type_index(kind).to_u64()].proxy_count() }

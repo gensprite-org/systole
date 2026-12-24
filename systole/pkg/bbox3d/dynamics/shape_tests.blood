@@ -1,0 +1,194 @@
+/// The tests of Box3D for shapes: `test_shape.c`, but for water, which has its own file, and for sensors.
+namespace bbox3d
+
+priv const EPSILON: f32 = std.f32.EPSILON
+priv const TEST_SPHERE: Sphere = Sphere { center: Vec3 { x: 1.0, y: 0.0, z: 0.0 }, radius: 1.0 }
+priv const TEST_CAPSULE: Capsule = Capsule { center1: Vec3 { x: -1.0, y: 0.0, z: 0.0 }, center2: Vec3 { x: 1.0, y: 0.0, z: 0.0 }, radius: 1.0 }
+
+/// As `ENSURE_SMALL`, which allows the tolerance itself.
+priv fn within(a: f32, b: f32, tolerance: f32) -> bool { abs_f32(a - b) <= tolerance }
+priv fn within_vec(a: Vec3, b: Vec3, tolerance: f32) -> bool { within(a.x, b.x, tolerance) && within(a.y, b.y, tolerance) && within(a.z, b.z, tolerance) }
+priv fn within_matrix(a: Matrix3, b: Matrix3, tolerance: f32) -> bool {
+    within_vec(a.cx, b.cx, tolerance) && within_vec(a.cy, b.cy, tolerance) && within_vec(a.cz, b.cz, tolerance)
+}
+
+test "the mass of a sphere and of a box" {
+    let s = TEST_SPHERE.mass(1.0)
+    let mass = 4.0f32 / 3.0 * PI
+    assert within(s.mass, mass, EPSILON) && s.center.x == 1.0 && s.center.y == 0.0
+    let inertia = 2.0f32 / 5.0 * mass
+    assert within(s.inertia.cx.x, inertia, EPSILON) && within(s.inertia.cy.y, inertia, EPSILON) && within(s.inertia.cz.z, inertia, EPSILON)
+
+    let b = Hull.from_box(1.0, 1.0, 1.0).mass(1.0)
+    assert within(b.mass, 8.0, EPSILON) && within_vec(b.center, Vec3.ZERO, EPSILON)
+    let of_box = (1.0f32 / 12.0) * 8.0 * 8.0
+    assert within(b.inertia.cx.x, of_box, 2.0 * EPSILON) && within(b.inertia.cy.y, of_box, 2.0 * EPSILON) && within(b.inertia.cz.z, of_box, 2.0 * EPSILON)
+}
+
+test "the mass of a box that is moved, turned, or both" {
+    let offset = Vec3.new(0.4, -0.7, 0.1)
+    let plain = Hull.from_box(0.25, 0.5, 0.3)
+    let moved = Hull.from_transformed_box(0.25, 0.5, 0.3, Transform { p: offset, q: Quat.IDENTITY })
+    assert within(plain.mass(1.0).mass, moved.mass(1.0).mass, EPSILON)
+    assert within_matrix(plain.central_inertia, moved.central_inertia, EPSILON) && within_vec(moved.mass(1.0).center, offset, EPSILON)
+
+    let q = Quat.between_unit_vectors(Vec3.AXIS_Y, Vec3.AXIS_Z)
+    let same = Hull.from_box(0.25, 0.3, 0.5)
+    for p in [Vec3.ZERO, offset] {
+        let turned = Hull.from_transformed_box(0.25, 0.5, 0.3, Transform { p: p, q: q })
+        assert within(turned.mass(1.0).mass, same.mass(1.0).mass, EPSILON)
+        assert within_matrix(turned.central_inertia, same.central_inertia, EPSILON) && within_vec(turned.mass(1.0).center, p, EPSILON)
+    }
+}
+
+test "the mass of a capsule is between that of a hull inside and of a box around" {
+    let points: Vec<Vec3> = []
+    let d = PI / 3.0
+    let angle1 = -0.5 * PI
+    for end in [1.0f32, -1.0] {
+        angle1 = if end > 0.0 { -0.5 * PI } else { 0.5 * PI }
+        for _ in 0..4 {
+            let angle2 = -0.5 * PI
+            for _ in 0..4 {
+                points.push(Vec3.new(end + angle1.cos(), angle1.sin() * angle2.cos(), angle1.sin() * angle2.sin()))
+                angle2 = angle2 + d
+            }
+            angle1 = angle1 + d
+        }
+    }
+    let .Some(inside) = Hull.from_points(points, 32) else { assert false; return }
+    let lower = inside.mass(1.0)
+    let m = TEST_CAPSULE.mass(1.0)
+    let upper = Hull.from_box(2.0, 1.0, 1.0).mass(1.0)
+    assert lower.mass < m.mass && m.mass < upper.mass
+    assert lower.inertia.cx.x < m.inertia.cx.x && m.inertia.cx.x < upper.inertia.cx.x
+    assert lower.inertia.cy.y < m.inertia.cy.y && m.inertia.cy.y < upper.inertia.cy.y
+    assert lower.inertia.cz.z < m.inertia.cz.z && m.inertia.cz.z < upper.inertia.cz.z
+}
+
+test "the box around each shape" {
+    let s = TEST_SPHERE.aabb(Transform.IDENTITY)
+    assert within_vec(s.lower_bound, Vec3.new(0.0, -1.0, -1.0), EPSILON) && within_vec(s.upper_bound, Vec3.new(2.0, 1.0, 1.0), EPSILON)
+    let c = TEST_CAPSULE.aabb(Transform.IDENTITY)
+    assert within_vec(c.lower_bound, Vec3.new(-2.0, -1.0, -1.0), EPSILON) && within_vec(c.upper_bound, Vec3.new(2.0, 1.0, 1.0), EPSILON)
+    let b = Hull.from_cube(1.0).world_aabb(Transform.IDENTITY)
+    assert within_vec(b.lower_bound, Vec3.splat(-1.0), EPSILON) && within_vec(b.upper_bound, Vec3.splat(1.0), EPSILON)
+}
+
+test "a ray at each shape" {
+    let input = RayCastInput { origin: Vec3.new(-4.0, 0.0, 0.0), translation: Vec3.new(8.0, 0.0, 0.0), max_fraction: 1.0 }
+    let back = Vec3.new(-1.0, 0.0, 0.0)
+    let s = TEST_SPHERE.ray_cast(input)
+    assert s.hit && within_vec(s.normal, back, EPSILON) && within(s.fraction, 0.5, EPSILON)
+    let c = TEST_CAPSULE.ray_cast(input)
+    assert c.hit && within_vec(c.normal, back, EPSILON) && within(c.fraction, 0.25, EPSILON)
+    let b = Hull.from_cube(1.0).ray_cast(input)
+    assert b.hit && within_vec(b.normal, back, EPSILON) && within(b.fraction, 0.375, EPSILON)
+}
+
+/// A world with a body at `at`.
+priv fn world_with_body(gravity: Vec3, at: Pos) -> (World, BodyId) fails { WorldError } {
+    let w = World.new(WorldDef { gravity: gravity })?
+    let id = w.create_body(BodyDef { body_type: .Dynamic, position: at })?
+    (w, id)
+}
+
+test "a shape has a name" {
+    let (w, body) = world_with_body(Vec3.ZERO, Pos.ZERO)?
+    let ball = Sphere { radius: 0.5 }
+    let a = w.create_sphere(body, ShapeDef {}, ball)?
+    let b = w.create_sphere(body, ShapeDef { name: "box" }, ball)?
+    assert w.shape_name(a)? == "" && w.shape_name(b)? == "box"
+    w.set_shape_name(a, "wheel")?
+    assert w.shape_name(a)? == "wheel" && w.shape_name(b)? == "box"
+    w.set_shape_name(a, "")?
+    assert w.shape_name(a)? == ""
+}
+
+test "what a shape tells of is asked for one by one" {
+    let (w, body) = world_with_body(Vec3.ZERO, Pos.ZERO)?
+    let def = ShapeDef { enable_contact_events: true, enable_hit_events: true, enable_pre_solve_events: true }
+    let s = w.create_sphere(body, def, Sphere { radius: 0.5 })?
+    assert w.are_contact_events_enabled(s)? && w.are_hit_events_enabled(s)? && w.are_pre_solve_events_enabled(s)?
+    w.enable_contact_events(s, false)?
+    assert !w.are_contact_events_enabled(s)? && w.are_hit_events_enabled(s)? && w.are_pre_solve_events_enabled(s)?
+    w.enable_contact_events(s, true)?
+    w.enable_hit_events(s, false)?
+    assert w.are_contact_events_enabled(s)? && !w.are_hit_events_enabled(s)? && w.are_pre_solve_events_enabled(s)?
+    w.enable_contact_events(s, false)?
+    w.enable_pre_solve_events(s, false)?
+    assert !w.are_contact_events_enabled(s)? && !w.are_hit_events_enabled(s)? && !w.are_pre_solve_events_enabled(s)?
+}
+
+test "wind wakes a body if it is told to" {
+    let w = World.new(WorldDef { gravity: Vec3.ZERO })?
+    let body = w.create_body(BodyDef { body_type: .Dynamic, is_awake: false })?
+    let s = w.create_hull(body, ShapeDef {}, Hull.from_cube(0.25))?
+    w.step(DT, 4)?
+    assert !w.is_body_awake(body)?
+    let wind = Vec3.new(20.0, 0.0, 0.0)
+    w.apply_wind(s, wind, 1.0, 0.0, false)?
+    assert !w.is_body_awake(body)?
+    w.apply_wind(s, wind, 1.0, 0.0, true)?
+    assert w.is_body_awake(body)?
+    w.step(DT, 4)?
+    assert w.body_linear_velocity(body)?.x > 0.0
+}
+
+test "wind blows nothing faster than itself" {
+    let w = World.new(WorldDef { gravity: Vec3.ZERO })?
+    let thin = Hull.from_box(0.025, 0.125, 0.125)
+    let ball = w.create_body(BodyDef { body_type: .Dynamic })?
+    let of_ball = w.create_sphere(ball, ShapeDef { density: 1.0 }, Sphere { radius: 0.1 })?
+    let card = w.create_body(BodyDef { body_type: .Dynamic, position: Pos.new(0.0, 2.0, 0.0) })?
+    let of_card = w.create_hull(card, ShapeDef { density: 1.0 }, thin)?
+    let spinner = w.create_body(BodyDef { body_type: .Dynamic, position: Pos.new(0.0, 4.0, 0.0), angular_velocity: Vec3.new(100.0, 10.0, 50.0) })?
+    let of_spinner = w.create_hull(spinner, ShapeDef { density: 0.05 }, thin)?
+    w.step(DT, 1)?
+
+    let spin = w.body_angular_velocity(spinner)?.length()
+    let wind = Vec3.new(20.0, 0.0, 0.0)
+    for _ in 0..120 {
+        w.apply_wind(of_ball, wind, 1.0, 0.0, true)?
+        w.apply_wind(of_card, wind, 1.0, 0.0, true)?
+        w.apply_wind(of_spinner, Vec3.ZERO, 1.0, 0.0, true)?
+        w.step(DT, 1)?
+        for id in [ball, card] {
+            let v = w.body_linear_velocity(id)?
+            assert v.x <= 1.0001 * wind.x && within(v.y, 0.0, 0.001) && within(v.z, 0.0, 0.001)
+        }
+        let omega = w.body_angular_velocity(spinner)?
+        assert omega.is_valid() && omega.length() <= 1.001 * spin
+    }
+    assert w.body_linear_velocity(ball)?.x > 19.0 && w.body_linear_velocity(card)?.x > 19.0
+    assert w.body_angular_velocity(spinner)?.length() < 0.9 * spin
+}
+
+test "a shape that becomes another has another middle" {
+    let (w, body) = world_with_body(Vec3.ZERO, Pos.ZERO)?
+    let s = w.create_hull(body, ShapeDef {}, Hull.from_cube(0.5))?
+    let k = w.shape_index(s)?.to_u64()
+    assert w.shapes[k].local_centroid.distance(Vec3.ZERO) < 1.0e-5
+    let offset = Vec3.new(2.0, -1.0, 3.0)
+    w.set_hull(s, Hull.from_offset_box(0.5, 0.5, 0.5, offset))?
+    assert w.shapes[k].local_centroid.distance(offset) < 1.0e-5
+    let ball = Sphere { center: Vec3.new(-3.0, 1.0, 0.5), radius: 0.5 }
+    w.set_sphere(s, ball)?
+    assert w.shapes[k].local_centroid.distance(ball.center) < 1.0e-5
+    w.set_capsule(s, Capsule { center1: Vec3.new(1.0, 2.0, 0.0), center2: Vec3.new(3.0, 2.0, 0.0), radius: 0.25 })?
+    assert w.shapes[k].local_centroid.distance(Vec3.new(2.0, 2.0, 0.0)) < 1.0e-5
+    step_checked(mut w, 1)?
+}
+
+test "a floor that starts to move takes along what lies on it" {
+    let w = World.new(WorldDef {})?
+    let ground = w.create_body(BodyDef {})?
+    let floor = w.create_hull(ground, ShapeDef {}, Hull.from_box(10.0, 0.5, 10.0))?
+    let crate = w.create_body(BodyDef { body_type: .Dynamic, position: Pos.new(0.0, 1.0, 0.0), enable_sleep: false })?
+    let _ = w.create_hull(crate, ShapeDef {}, Hull.from_cube(0.5))?
+    step_checked(mut w, 60)?
+    assert w.counters().recycled_contact_count > 0
+    w.set_material(floor, SurfaceMaterial { tangent_velocity: Vec3.new(1.0, 0.0, 0.0), ..w.shape_material(floor)? })?
+    step_checked(mut w, 60)?
+    assert w.body_linear_velocity(crate)?.x > 0.9
+}

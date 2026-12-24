@@ -1,0 +1,242 @@
+/// What a body is: its type, its settings, whether it is awake, and turning it off and on.
+namespace bbox3d
+
+pub fn World.is_body_valid(w: World, id: BodyId) -> bool { (try { w.body_index(id)? }).is_ok() }
+
+pub fn World.body_type(w: World, id: BodyId) -> BodyType fails { WorldError } { w.bodies[w.body_index(id)?.to_u64()].body_type }
+
+/// Changes what a body is. Its contacts are destroyed, and the next step finds them again.
+pub fn World.set_body_type(mut w: World, id: BodyId, kind: BodyType) fails { WorldError } {
+    let body = w.body_index(id)?
+    let at = body.to_u64()
+    let was = w.bodies[at].body_type
+    if was == kind { return }
+    let flags = if kind == .Dynamic { w.bodies[at].flags | BODY_DYNAMIC } else { w.bodies[at].flags & ~BODY_DYNAMIC }
+
+    if w.bodies[at].set_index == DISABLED_SET {
+        w.bodies[at].body_type = kind
+        w.bodies[at].flags = flags
+        sync_body_flags(mut w, body)
+        update_body_mass(mut w, body)
+        return
+    }
+
+    destroy_contacts_of(mut w, body, NONE, false)
+    wake_body(mut w, body)
+    // Joints leave their islands here, and come back below.
+    w.bodies[at].body_type = kind
+    w.bodies[at].flags = flags
+    transfer_body(mut w, if kind == .Static { STATIC_SET } else { AWAKE_SET }, body)
+    if was == .Static { create_island_for_body(mut w, AWAKE_SET, body) } else if kind == .Static { remove_body_from_island(mut w, body) }
+
+    let shape = w.bodies[at].head_shape
+    while shape != NONE {
+        destroy_proxy(mut w, shape)
+        create_proxy(mut w, shape, kind, true)
+        shape = w.shapes[shape.to_u64()].next_shape
+    }
+    sync_body_flags(mut w, body)
+    update_body_mass(mut w, body)
+}
+
+pub fn World.is_body_awake(w: World, id: BodyId) -> bool fails { WorldError } { w.bodies[w.body_index(id)?.to_u64()].set_index == AWAKE_SET }
+
+/// Wakes a body and all that sleeps with it, or puts it and all that touches it to sleep.
+pub fn World.set_awake(mut w: World, id: BodyId, awake: bool) fails { WorldError } {
+    let body = w.body_index(id)?
+    if awake {
+        wake_body(mut w, body)
+        return
+    }
+    if w.bodies[body.to_u64()].set_index != AWAKE_SET { return }
+    let island = w.bodies[body.to_u64()].island
+    if w.islands[island.to_u64()].removed > 0 { split_island(mut w, island) }
+    try_sleep_island(mut w, w.bodies[body.to_u64()].island)
+}
+
+pub fn World.is_body_enabled(w: World, id: BodyId) -> bool fails { WorldError } { w.bodies[w.body_index(id)?.to_u64()].set_index != DISABLED_SET }
+
+/// Takes a body out of the simulation without destroying it. What touched it wakes up.
+pub fn World.disable_body(mut w: World, id: BodyId) fails { WorldError } {
+    let body = w.body_index(id)?
+    if w.bodies[body.to_u64()].set_index == DISABLED_SET { return }
+    destroy_contacts_of(mut w, body, NONE, true)
+    let shape = w.bodies[body.to_u64()].head_shape
+    while shape != NONE {
+        destroy_proxy(mut w, shape)
+        shape = w.shapes[shape.to_u64()].next_shape
+    }
+    remove_body_from_island(mut w, body)
+    transfer_body(mut w, DISABLED_SET, body)
+}
+
+/// Puts a body back in the simulation.
+pub fn World.enable_body(mut w: World, id: BodyId) fails { WorldError } {
+    let body = w.body_index(id)?
+    if w.bodies[body.to_u64()].set_index != DISABLED_SET { return }
+    let kind = w.bodies[body.to_u64()].body_type
+    transfer_body(mut w, if kind == .Static { STATIC_SET } else { AWAKE_SET }, body)
+    let shape = w.bodies[body.to_u64()].head_shape
+    while shape != NONE {
+        create_proxy(mut w, shape, kind, true)
+        shape = w.shapes[shape.to_u64()].next_shape
+    }
+    if kind != .Static { create_island_for_body(mut w, AWAKE_SET, body) }
+}
+
+/// Changes one flag of a body, and says whether that was a change.
+priv fn change_flag(mut w: World, body: i32, flag: u32, on: bool) -> bool {
+    let at = body.to_u64()
+    let flags = w.bodies[at].flags
+    if (flags & flag != 0) == on { return false }
+    w.bodies[at].flags = if on { flags | flag } else { flags & ~flag }
+    sync_body_flags(mut w, body)
+    true
+}
+
+priv fn World.has_flag(w: World, id: BodyId, flag: u32) -> bool fails { WorldError } { w.bodies[w.body_index(id)?.to_u64()].flags & flag != 0 }
+
+pub fn World.is_sleep_enabled(w: World, id: BodyId) -> bool fails { WorldError } { w.has_flag(id, BODY_ENABLE_SLEEP)? }
+
+/// Lets a body sleep, or keeps it awake.
+pub fn World.enable_body_sleep(mut w: World, id: BodyId, on: bool) fails { WorldError } {
+    let body = w.body_index(id)?
+    if change_flag(mut w, body, BODY_ENABLE_SLEEP, on) && !on { let _ = wake_body(mut w, body) }
+}
+
+pub fn World.is_fixed_rotation(w: World, id: BodyId) -> bool fails { WorldError } { w.has_flag(id, BODY_FIXED_ROTATION)? }
+
+/// Keeps a body from turning.
+pub fn World.set_fixed_rotation(mut w: World, id: BodyId, on: bool) fails { WorldError } {
+    let body = w.body_index(id)?
+    if !change_flag(mut w, body, BODY_FIXED_ROTATION, on) { return }
+    let b = w.bodies[body.to_u64()]
+    let set = b.set_index.to_u64()
+    let i = b.local_index.to_u64()
+    if on && b.set_index == AWAKE_SET { w.sets[set].states[i].set_angular_velocity(Vec3.ZERO) }
+    update_inverse_inertia(mut w.sets[set].sims[i])
+    update_isotropic_inertia(mut w, body)
+}
+
+pub fn World.is_bullet(w: World, id: BodyId) -> bool fails { WorldError } { w.has_flag(id, BODY_IS_BULLET)? }
+pub fn World.set_bullet(mut w: World, id: BodyId, on: bool) fails { WorldError } { let _ = change_flag(mut w, w.body_index(id)?, BODY_IS_BULLET, on) }
+
+pub fn World.is_fast_rotation_allowed(w: World, id: BodyId) -> bool fails { WorldError } { w.has_flag(id, BODY_ALLOW_FAST_ROTATION)? }
+pub fn World.allow_fast_rotation(mut w: World, id: BodyId, on: bool) fails { WorldError } {
+    let _ = change_flag(mut w, w.body_index(id)?, BODY_ALLOW_FAST_ROTATION, on)
+}
+
+pub fn World.is_contact_recycling_enabled(w: World, id: BodyId) -> bool fails { WorldError } { w.has_flag(id, BODY_ENABLE_CONTACT_RECYCLING)? }
+
+/// For the contacts that are made from now on.
+pub fn World.enable_contact_recycling(mut w: World, id: BodyId, on: bool) fails { WorldError } {
+    let _ = change_flag(mut w, w.body_index(id)?, BODY_ENABLE_CONTACT_RECYCLING, on)
+}
+
+pub fn World.body_mass(w: World, id: BodyId) -> f32 fails { WorldError } { w.bodies[w.body_index(id)?.to_u64()].mass }
+pub fn World.body_inverse_mass(w: World, id: BodyId) -> f32 fails { WorldError } { w.sim_at(w.body_index(id)?).inv_mass }
+
+/// The inertia about the center of mass, in the frame of the body.
+pub fn World.body_local_inertia(w: World, id: BodyId) -> Matrix3 fails { WorldError } { w.sim_at(w.body_index(id)?).inertia }
+pub fn World.body_world_inverse_inertia(w: World, id: BodyId) -> Matrix3 fails { WorldError } { w.sim_at(w.body_index(id)?).inv_inertia_world }
+
+/// The center of mass, in the frame of the body.
+pub fn World.body_local_center(w: World, id: BodyId) -> Vec3 fails { WorldError } { w.sim_at(w.body_index(id)?).local_center }
+pub fn World.body_world_center(w: World, id: BodyId) -> Pos fails { WorldError } { w.sim_at(w.body_index(id)?).center }
+
+pub fn World.body_mass_data(w: World, id: BodyId) -> MassData fails { WorldError } {
+    let body = w.body_index(id)?
+    let sim = w.sim_at(body)
+    MassData { mass: w.bodies[body.to_u64()].mass, center: sim.local_center, inertia: sim.inertia }
+}
+
+pub fn World.body_linear_damping(w: World, id: BodyId) -> f32 fails { WorldError } { w.sim_at(w.body_index(id)?).linear_damping }
+pub fn World.body_angular_damping(w: World, id: BodyId) -> f32 fails { WorldError } { w.sim_at(w.body_index(id)?).angular_damping }
+pub fn World.body_gravity_scale(w: World, id: BodyId) -> f32 fails { WorldError } { w.sim_at(w.body_index(id)?).gravity_scale }
+
+/// Where the sim of a body is.
+priv fn World.sim_index(w: World, id: BodyId) -> (u64, u64) fails { WorldError } {
+    let b = w.bodies[w.body_index(id)?.to_u64()]
+    (b.set_index.to_u64(), b.local_index.to_u64())
+}
+
+pub fn World.set_linear_damping(mut w: World, id: BodyId, damping: f32) fails { WorldError } {
+    if !damping.is_finite() || damping < 0.0 { fail .InvalidInput }
+    let (set, i) = w.sim_index(id)?
+    w.sets[set].sims[i].linear_damping = damping
+}
+
+pub fn World.set_angular_damping(mut w: World, id: BodyId, damping: f32) fails { WorldError } {
+    if !damping.is_finite() || damping < 0.0 { fail .InvalidInput }
+    let (set, i) = w.sim_index(id)?
+    w.sets[set].sims[i].angular_damping = damping
+}
+
+pub fn World.set_gravity_scale(mut w: World, id: BodyId, scale: f32) fails { WorldError } {
+    if !scale.is_finite() { fail .InvalidInput }
+    let (set, i) = w.sim_index(id)?
+    w.sets[set].sims[i].gravity_scale = scale
+}
+
+pub fn World.body_sleep_threshold(w: World, id: BodyId) -> f32 fails { WorldError } { w.bodies[w.body_index(id)?.to_u64()].sleep_threshold }
+pub fn World.set_sleep_threshold(mut w: World, id: BodyId, threshold: f32) fails { WorldError } {
+    if !threshold.is_finite() || threshold < 0.0 { fail .InvalidInput }
+    w.bodies[w.body_index(id)?.to_u64()].sleep_threshold = threshold
+}
+
+pub fn World.body_safety_factor(w: World, id: BodyId) -> f32 fails { WorldError } { w.bodies[w.body_index(id)?.to_u64()].safety_factor }
+pub fn World.set_safety_factor(mut w: World, id: BodyId, factor: f32) fails { WorldError } {
+    if !factor.is_finite() || factor < 0.0 { fail .InvalidInput }
+    w.bodies[w.body_index(id)?.to_u64()].safety_factor = factor
+}
+
+pub fn World.body_user_data(w: World, id: BodyId) -> u64 fails { WorldError } { w.bodies[w.body_index(id)?.to_u64()].user_data }
+pub fn World.set_body_user_data(mut w: World, id: BodyId, data: u64) fails { WorldError } { w.bodies[w.body_index(id)?.to_u64()].user_data = data }
+pub fn World.body_name(w: World, id: BodyId) -> str fails { WorldError } { w.body_names[w.body_index(id)?.to_u64()].clone() }
+pub fn World.set_body_name(mut w: World, id: BodyId, name: str) fails { WorldError } { w.body_names[w.body_index(id)?.to_u64()] = name.clone() }
+
+/// How far the body reaches from its center of mass at least, and at most along each of its axes.
+pub fn World.body_extent(w: World, id: BodyId) -> ShapeExtent fails { WorldError } {
+    let sim = w.sim_at(w.body_index(id)?)
+    ShapeExtent { min_extent: sim.min_extent, max_extent: sim.max_extent }
+}
+
+pub fn World.shape_count(w: World, id: BodyId) -> i32 fails { WorldError } { w.bodies[w.body_index(id)?.to_u64()].shape_count }
+
+/// The shapes of a body, the last one first.
+pub fn World.shapes_of(w: World, id: BodyId) -> Vec<ShapeId> fails { WorldError } {
+    let out: Vec<ShapeId> = []
+    let shape = w.bodies[w.body_index(id)?.to_u64()].head_shape
+    while shape != NONE {
+        out.push(w.shape_id(shape))
+        shape = w.shapes[shape.to_u64()].next_shape
+    }
+    out
+}
+
+/// The box around all shapes of a body, a little larger than they are. Its origin if it has none.
+pub fn World.body_aabb(w: World, id: BodyId) -> AABB fails { WorldError } {
+    let body = w.body_index(id)?
+    let shape = w.bodies[body.to_u64()].head_shape
+    if shape == NONE {
+        let p = w.sim_at(body).transform.p.to_vec3()
+        return AABB { lower_bound: p, upper_bound: p }
+    }
+    let box = w.shapes[shape.to_u64()].aabb
+    shape = w.shapes[shape.to_u64()].next_shape
+    while shape != NONE {
+        box = box.union(w.shapes[shape.to_u64()].aabb)
+        shape = w.shapes[shape.to_u64()].next_shape
+    }
+    box
+}
+
+/// Turns hit events of all shapes of a body on or off.
+pub fn World.enable_body_hit_events(mut w: World, id: BodyId, on: bool) fails { WorldError } {
+    let shape = w.bodies[w.body_index(id)?.to_u64()].head_shape
+    while shape != NONE {
+        let at = shape.to_u64()
+        w.shapes[at].flags = if on { w.shapes[at].flags | SHAPE_HIT_EVENTS } else { w.shapes[at].flags & ~SHAPE_HIT_EVENTS }
+        shape = w.shapes[at].next_shape
+    }
+}

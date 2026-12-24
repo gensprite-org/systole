@@ -1,0 +1,599 @@
+/// The program in the background: it owns one game, its snapshots and the list of what was done to it.
+namespace systole_cli
+
+/// What the command line can ask of a session. Whatever only concerns the world is passed on to the game.
+@derive(std.Json) @std.Json(tag: "ask", rename_all: "snake_case")
+pub enum Ask {
+    Game { request: systole.Request }
+    Load { path: str }
+    Snapshot { name: str }
+    Restore { name: str }
+    Record { file: str }
+    Replay { file: str }
+    /// Switches to a program that was just built.
+    Reload { program: str, drop: bool, @std.Json(omit_empty) edited: str = "" }
+    Log
+    Status
+    /// Runs ticks as time goes by, as long as a window watches.
+    Play
+    Pause
+    /// What a window sends many times a second. It gets the next picture back.
+    Beat { beat: Beat }
+    Stop
+}
+
+/// What happened in the window since the last beat. `seen` is the stamp of the picture it shows, `known` are the shapes it
+/// has, and `gone` says that it is being closed.
+@derive(std.Json) pub struct Beat { seen: u64, known: Vec<str>, pressed: Vec<str>, released: Vec<str>, point: Option<Moved>, typed: Vec<str>, gone: bool = false }
+/// The mouse, in pixels of the project.
+@derive(Copy, std.Json) pub struct Moved { x: f64, y: f64, press: bool, release: bool, right: bool, scroll: f64 }
+/// `picture` is null if the window has it already. `code` changes when shapes and pictures have to be loaded again.
+@derive(std.Json) struct BeatData { playing: bool, code: u64, stamp: u64, @std.Json(raw) picture: str }
+
+/// One command that was carried out, and the fingerprint of the world after it. While a game plays, there is one only about
+/// every second.
+@derive(std.Json) struct Done { request: systole.Request, tick: u64, @std.Json(omit_empty) hash: str = "", @std.Json(omit_empty) met: Option<bool> = .None, @std.Json(omit_empty) files: Vec<FileSeen> = [] }
+
+/// A run that can be repeated: a world, and everything that was done to it since.
+@derive(std.Json) struct Recording { systole_recording: u32, scene: str, start: std.json.Value, commands: Vec<Done> }
+
+/// `code` counts reloads: what was done with older code can't be recorded as if the present code had done it.
+struct Snapshot { world: str, scene: str, start: str, history: Vec<Done>, code: u64 }
+
+/// `game` holds the game, or nothing after a crash that couldn't be undone. `now` is the world after the last command,
+/// and `hash` its fingerprint.
+struct Host {
+    name: str
+    project: Project
+    program: str
+    errors: str
+    starts: u64
+    code: u64
+    patience: u64
+    game: Vec<Game>
+    crashed: Option<systole.Refusal>
+    tick: u64
+    now: str
+    hash: str
+    log: Vec<systole.LogEntry>
+    dropped: u64
+    scene: str
+    start: str
+    history: Vec<Done>
+    snapshots: Map<str, Snapshot>
+    /// How much of `history` led to `now`.
+    kept: u64
+    /// Ticks since then.
+    loose: u64
+    live: Live
+}
+
+/// How a game that plays keeps up with the clock and the keyboard.
+struct Live {
+    playing: bool = false
+    /// Why it stopped playing by itself.
+    trouble: Option<systole.Refusal> = .None
+    /// When the window last sent something, and the time that hasn't been turned into ticks, in nanoseconds.
+    watched: u64 = 0
+    owed: u64 = 0
+    /// Goes up with every change that can be seen.
+    stamp: u64 = 1
+    /// Keys that are down, actions that no tick has seen yet, and those among them that were already let go of.
+    keys: Vec<str> = []
+    fresh: Vec<str> = []
+    late: Vec<str> = []
+}
+
+/// Whether a request belongs in a recording: it changes the world, or it checks it.
+fn is_recorded(r: systole.Request) -> bool {
+    r is .Step { .. } | .Until { .. } | .Input { .. } | .Point { .. } | .Type { .. } | .Act { .. } | .Patch { .. } | .Spawn { .. } | .Delete { .. } | .Expect { .. }
+}
+
+fn met_of(data: str) -> Option<bool> {
+    let v = std.json.decode<std.json.Value>(data) ?? .Null
+    if systole.field(v, "met") is .Some(.Bool { value }) { .Some(value) } else { .None }
+}
+
+fn hash_of(data: str) -> str { systole.text_field(std.json.decode<std.json.Value>(data) ?? .Null, "hash") }
+
+/// The most messages that wait for `systole log`.
+const MAX_LOG: u64 = 1000
+
+/// Sends a request to the game. If that ends the game, it is started again with the world as it was before.
+fn Host.data(mut h: Host, request: systole.Request) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env } fails { systole.Refusal } {
+    if h.game.len() == 0 {
+        let why = h.crashed.clone() ?? refuse("crashed", "", "the game isn't running", "")
+        why.hint = "use `systole reload`, `systole load` or `systole restore` to carry on, or `systole stop`"
+        fail why
+    }
+    let line = match try h.game[0].ask(request, h.project) {
+        .Ok(line) => line
+        .Err(why) => {
+            let told = why.clone()
+            h.end_game()
+            h.crashed = .Some(why.clone())
+            if h.recover() { told.hint = "the world is back at tick ${h.tick}, as it was before this command. ${joining(why.hint)} then use `systole reload`" }
+            else { told.hint = "${joining(why.hint)} then use `systole reload`, `systole load` or `systole restore`" }
+            fail told
+        }
+    }
+    let r = read_reply(line)
+    h.tick = r.tick
+    if r.ok { return r.data }
+    let f = std.json.decode<systole.Failure>(r.data) ?? systole.Failure { code: "bad_reply", message: r.data.clone() }
+    fail systole.Refusal { code: f.code.clone(), at: f.at.clone(), message: f.message.clone(), hint: f.hint.clone(), problems: f.problems.clone() }
+}
+
+fn Host.end_game(mut h: Host) needs { std.sys.Fs, std.sys.Process } {
+    if (try h.game.pop_linear()) is .Ok(g) { Game.end(move g) }
+}
+
+/// Each start has its own file for what the game prints, because two games run side by side during a reload.
+fn Host.errors_file(mut h: Host) -> str { h.starts += 1; "${h.errors}-${h.starts}" }
+
+/// Starts the game again after a crash, in the world that was there before the command that crashed it.
+fn Host.recover(mut h: Host) -> bool needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env } {
+    while h.history.len() > h.kept { let _undone = try h.history.pop() }
+    h.loose = 0
+    if h.now == "" { return false }
+    match try Game.start(h.program, h.project, h.errors_file(), h.patience) {
+        .Err(_) => false
+        .Ok(g) => {
+            let loaded = try g.data(.Load { scene: h.now.clone() }, h.project)
+            if loaded.is_ok() { h.game.push(move g); h.crashed = .None; true } else { Game.end(move g); false }
+        }
+    }
+}
+
+/// Starts the game's program again if a crash ended it for good.
+fn Host.revive(mut h: Host) needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env } fails { systole.Refusal } {
+    if h.game.len() > 0 { return }
+    let g = Game.start(h.program, h.project, h.errors_file(), h.patience)?
+    h.game.push(move g)
+    h.crashed = .None
+}
+
+/// Remembers the world as it is now.
+fn Host.keep(mut h: Host) needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env } fails { systole.Refusal } {
+    let text = h.data(.Keep)?
+    try {
+        let c = std.json.Cursor.new(std.bytes.of_str(text))
+        let hash = std.text.from_utf8_lossy(c.field("hash")?.raw()?)
+        h.hash = hash.replace("\"", "")
+        h.now = std.text.from_utf8_lossy(c.field("world")?.raw()?)
+    } catch { std.json.Bad { .. } => fail refuse("bad_reply", "", "the game's world made no sense", "") }
+    h.kept = h.history.len()
+    h.loose = 0
+}
+
+/// Catches up with what was left undone while playing, so that commands find everything in order.
+fn Host.settle(mut h: Host) needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env } fails { systole.Refusal } {
+    if h.history.len() == h.kept && h.loose == 0 { return }
+    h.keep()?
+    let last = h.history.len()
+    if last > 0 { h.history[last - 1].hash = h.hash.clone() }
+}
+
+/// How long a tick takes, in nanoseconds.
+const TICK: u64 = 1000000000 / 60
+/// The most ticks that one picture may be behind. A computer that is too slow for more plays slower.
+const MOST_DUE: u64 = 4
+/// How long an action stays down if nobody lets go of it.
+const FOR_LONG: u64 = 1000000
+
+fn Host.is_watched(h: Host) -> bool needs { std.sys.Clock } { h.live.watched != 0 && std.sys.Clock.now() - h.live.watched < 2000000000 }
+
+/// Carries out a request while playing: fast, because the world is only saved now and then.
+fn Host.quick(mut h: Host, request: systole.Request) needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env } fails { systole.Refusal } {
+    let data = h.data(request)?
+    h.live.stamp += 1
+    let files = h.game[0].take_files()
+    let last = h.history.len()
+    if request is .Step { ticks } {
+        h.loose += ticks
+        if (std.json.decode<StepCount>(data) ?? StepCount { logs: 0 }).logs > 0 { h.pull_log() }
+        if last > h.kept { if h.history[last - 1].request is .Step { ticks: before } {
+            h.history[last - 1].request = .Step { ticks: before + ticks }
+            h.history[last - 1].tick = h.tick
+            for f in files { h.history[last - 1].files.push(f.clone()) }
+            return
+        } }
+    }
+    h.history.push(Done { request: request.clone(), tick: h.tick, files })
+}
+
+@derive(std.Json) struct StepCount { logs: u64 }
+
+/// Turns keys into actions. An action that is let go of before a tick has seen it stays down until one has.
+fn Host.use_keys(mut h: Host, b: Beat) needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env } fails { systole.Refusal } {
+    for key in b.pressed {
+        for a in h.project.actions.clone() { if a.keys.contains(key) {
+            h.quick(.Input { action: a.name.clone(), ticks: FOR_LONG })?
+            h.live.fresh.push(a.name.clone())
+        } }
+        if !h.live.keys.contains(key) { h.live.keys.push(key.clone()) }
+    }
+    for key in b.released {
+        h.live.keys.retain { k => k != key }
+        for a in h.project.actions.clone() {
+            if !a.keys.contains(key) { continue }
+            let held = false
+            for k in a.keys { if h.live.keys.contains(k) { held = true } }
+            if held { continue }
+            if h.live.fresh.contains(a.name) { h.live.late.push(a.name.clone()) } else { h.quick(.Input { action: a.name.clone(), ticks: 0 })? }
+        }
+    }
+    if b.point is .Some(p) { h.quick(.Point { x: p.x, y: p.y, press: p.press, release: p.release, right: p.right, scroll: p.scroll })? }
+    if b.typed.len() > 0 { h.quick(.Type { keys: b.typed.clone() })? }
+}
+
+/// Lets go of all that the window holds down.
+fn Host.let_go(mut h: Host) needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env } fails { systole.Refusal } {
+    h.live.late = []
+    h.live.fresh = []
+    let keys = h.live.keys.clone()
+    h.live.keys = []
+    for a in h.project.actions.clone() {
+        let held = false
+        for k in a.keys { if keys.contains(k) { held = true } }
+        if held { h.quick(.Input { action: a.name.clone(), ticks: 0 })? }
+    }
+}
+
+fn Host.pause(mut h: Host) needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env } fails { systole.Refusal } {
+    if !h.live.playing { return }
+    h.live.playing = false
+    h.let_go()?
+    h.settle()?
+}
+
+/// Runs the ticks that are due.
+fn Host.catch_up(mut h: Host, b: Beat, passed: u64) needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env } fails { systole.Refusal } {
+    h.use_keys(b)?
+    h.live.owed = std.num.min(h.live.owed + passed, MOST_DUE * TICK)
+    let due = h.live.owed / TICK
+    if due == 0 { return }
+    h.live.owed -= due * TICK
+    h.quick(.Step { ticks: due })?
+    h.live.fresh = []
+    let late = h.live.late.clone()
+    h.live.late = []
+    for action in late { h.quick(.Input { action: action.clone(), ticks: 0 })? }
+    if h.loose >= systole.TICKS_PER_SECOND { h.settle()? }
+}
+
+fn Host.beat(mut h: Host, b: Beat) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env } fails { systole.Refusal } {
+    let now = std.sys.Clock.now()
+    let passed = if h.live.watched == 0 { 0 } else { now - h.live.watched }
+    h.live.watched = now
+    if b.gone { h.pause()?; h.live.watched = 0 }
+    if h.live.playing {
+        if (try h.catch_up(b, passed)) is .Err(why) {
+            // The window stays open on the last good moment, and `systole status` tells what happened.
+            h.live.playing = false
+            h.live.keys = []
+            h.live.trouble = .Some(why.clone())
+            h.live.stamp += 1
+        }
+    }
+    let picture = if b.seen == h.live.stamp || b.gone { "null" } else { h.data(.Picture { known: b.known.clone() })? }
+    std.json.encode(BeatData { playing: h.live.playing, code: h.code, stamp: h.live.stamp, picture })
+}
+
+/// Takes over the game's new messages, so that a crash or a reload can't lose them.
+fn Host.pull_log(mut h: Host) needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env } {
+    if h.game.len() == 0 { return }
+    let text = (try h.data(.Log)).ok() ?? ""
+    let more = std.json.decode<systole.LogData>(text) ?? systole.LogData { messages: [], dropped: 0 }
+    h.dropped += more.dropped
+    for m in more.messages { if h.log.len() < MAX_LOG { h.log.push(m.clone()) } else { h.dropped += 1 } }
+}
+
+fn Host.load(mut h: Host, path: str) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env } fails { systole.Refusal } {
+    let text = h.project.scene_text(path)?
+    h.revive()?
+    let seen = std.json.decode<Checked>(h.data(.Check { scene: text.clone() })?) ?? Checked { entities: 0, warnings: [], pictures: [] }
+    let problems = h.project.missing_pictures(seen.pictures)
+    if problems.len() > 0 { fail systole.Refusal.of_all("bad_scene", "the scene", problems) }
+    h.data(.Load { scene: text })?
+    h.scene = path.clone()
+    h.begin_history()?
+    std.json.encode(CheckedShort { entities: seen.entities, warnings: seen.warnings.clone() })
+}
+
+/// Makes this moment the one that a recording starts from.
+fn Host.begin_history(mut h: Host) needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env } fails { systole.Refusal } {
+    h.start = h.data(.Save)?
+    h.history = []
+    h.live.trouble = .None
+    h.keep()?
+}
+
+@derive(std.Json) struct Loaded { entities: u64, @std.Json(omit_empty) dropped: Vec<str> = [] }
+@derive(std.Json) struct ReloadData { entities: u64, hash: str, @std.Json(omit_empty) dropped: Vec<str> = [] }
+
+/// Moves the running world into a program with new code. If anything goes wrong, the old program carries on.
+fn Host.reload(mut h: Host, program: str, drop: bool, edited: str) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env } fails { systole.Refusal } {
+    if (std.path.parent(program) ?? "") != std.path.join(h.project.dir, ".systole") { fail refuse("bad_path", program, "`$program` isn't one of this game's programs", "") }
+    match try h.switch_to(program, drop, edited) {
+        .Ok(data) => data
+        .Err(why) => {
+            let _gone = try std.sys.Fs.remove(program)
+            if edited != "" { let _gone_too = try std.sys.Fs.remove(edited) }
+            fail why.clone()
+        }
+    }
+}
+
+fn Host.switch_to(mut h: Host, program: str, drop: bool, edited: str) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env } fails { systole.Refusal } {
+    let project = Project.open(h.project.dir)?
+    let old = h.project.edits.clone() ?? Edited { dir: h.project.dir.clone(), program: "" }
+    project.edits = .Some(Edited { dir: old.dir.clone(), program: if edited != "" { edited.clone() } else { program.clone() } })
+    let world = if h.game.len() > 0 { h.data(.Save)? } else { h.now.clone() }
+    let g = Game.start(program, project, h.errors_file(), h.patience)?
+    match try g.data(.Load { scene: world, drop }, project) {
+        .Err(why) => { Game.end(move g); fail misfit(why) }
+        .Ok(text) => {
+            h.end_game()
+            h.game.push(move g)
+            h.crashed = .None
+            let _old = try std.sys.Fs.remove(h.program)
+            if edited != "" { let _old_too = try std.sys.Fs.remove(old.program) }
+            h.program = program.clone()
+            h.project = project
+            h.code += 1
+            h.begin_history()?
+            let l = std.json.decode<Loaded>(text) ?? Loaded { entities: 0 }
+            std.json.encode(ReloadData { entities: l.entities, hash: h.hash.clone(), dropped: l.dropped.clone() })
+        }
+    }
+}
+
+/// Says that a world and new code don't go together, and what can be done about it.
+fn misfit(why: systole.Refusal) -> systole.Refusal {
+    if why.code == "crashed" || why.code == "stuck" { return why.clone() }
+    let problems = why.problems.clone()
+    if problems.len() == 0 { problems.push(systole.Problem { code: why.code.clone(), at: why.at.clone(), message: why.message.clone(), hint: why.hint.clone() }) }
+    let hints: Vec<str> = []
+    let unknown = false
+    let missing = false
+    let other = false
+    for p in problems { match p.code { "unknown_field" => { unknown = true }, "missing_field" => { missing = true }, _ => { other = true } } }
+    if unknown { hints.push("add --drop to leave out what the new code doesn't have") }
+    if missing { hints.push("give new fields a default in the code") }
+    if other { hints.push("change the values with `systole patch` first") }
+    systole.Refusal { code: "world_mismatch", message: "the running world doesn't fit the new code, so the old code keeps running", hint: std.text.join(hints, "; "), problems }
+}
+
+/// Carries out a request for the game and adds it to the list of what was done.
+fn Host.play(mut h: Host, request: systole.Request) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env } fails { systole.Refusal } {
+    let result = try h.data(request)
+    if request is .Step { .. } | .Until { .. } { h.pull_log() }
+    h.live.trouble = .None
+    match result {
+        .Err(why) => fail why.clone()
+        .Ok(data) => {
+            if is_recorded(request) {
+                if !(request is .Expect { .. }) { h.keep()? }
+                h.history.push(Done { request: request.clone(), tick: h.tick, hash: h.hash.clone(), met: met_of(data), files: h.game[0].take_files() })
+                h.kept = h.history.len()
+            }
+            data.clone()
+        }
+    }
+}
+
+@derive(std.Json) struct SnapshotData { name: str, commands: u64 }
+@derive(std.Json) struct RecordData { file: str, commands: u64, hash: str }
+@derive(std.Json) struct Difference { command: u64, request: systole.Request, message: str }
+@derive(std.Json) struct ReplayData { same: bool, commands: u64, tick: u64, hash: str, @std.Json(omit_empty) first_difference: Option<Difference> = .None }
+
+fn Host.record(mut h: Host, file: str) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env } fails { systole.Refusal } {
+    let hash = hash_of(h.data(.Hash)?)
+    if std.sys.Fs.exists(file) ?? false {
+        let old = std.sys.Fs.read_text(file) ?? ""
+        if !old.starts_with("{\"systole_recording\":") { fail refuse("conflict", file, "`$file` exists and isn't a recording, so it was left alone", "choose another file name") }
+    }
+    // One command per line, so that two recordings can be compared by eye.
+    let text = "{\"systole_recording\":1,\n\"scene\":${std.json.encode(h.scene)},\n\"start\":${h.start},\n\"commands\":["
+    for i in 0..h.history.len() { text = text.concat(if i == 0 { "\n" } else { ",\n" }).concat(std.json.encode(h.history[i])) }
+    text = text.concat("\n]}\n")
+    if (try std.sys.write_text(file, text)) is .Err(e) { fail refuse("no_file", file, "can't write `$file`: ${io_words(e)}", "") }
+    std.json.encode(RecordData { file: file.clone(), commands: h.history.len(), hash })
+}
+
+/// Repeats a recording in a second copy of the game, so the session itself isn't touched.
+fn Host.replay(h: Host, file: str) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env } fails { systole.Refusal } {
+    let text = read_text(file, file)?
+    let r = match try std.json.decode<Recording>(text) {
+        .Ok(r) => r
+        .Err(_) => fail refuse("bad_recording", file, "`$file` isn't a recording", "make one with `systole record FILE`")
+    }
+    if r.systole_recording != 1 { fail refuse("bad_recording", file, "this engine can't read version ${r.systole_recording} of recordings", "") }
+    let g = Game.start(h.program, h.project, "${h.errors}-replay", h.patience)?
+    let result = try repeat(mut g, r, h.project)
+    Game.end(move g)
+    match result { .Ok(data) => std.json.encode(data), .Err(why) => fail why }
+}
+
+fn repeat(mut g: Game, r: Recording, project: Project) -> ReplayData needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env } fails { systole.Refusal } {
+    g.data(.Load { scene: std.json.encode(r.start) }, project)?
+    let first: Option<Difference> = .None
+    let tick: u64 = 0
+    let ended = false
+    for i in 0..r.commands.len() {
+        let want = r.commands[i].clone()
+        let message = ""
+        g.script = .Some(want.files.clone())
+        match try g.ask(want.request, project) {
+            .Err(why) => { message = why.message.clone(); ended = true }
+            .Ok(line) => {
+                let reply = read_reply(line)
+                tick = reply.tick
+                if !reply.ok { message = "it was refused: ${systole.text_field(std.json.decode<std.json.Value>(reply.data) ?? .Null, "message")}" }
+                else if met_of(reply.data) != want.met { message = "the check answered ${met_word(met_of(reply.data))} instead of ${met_word(want.met)}" }
+                else if tick != want.tick { message = "it ended at tick $tick instead of ${want.tick}" }
+                else {
+                    let hash = hash_of(g.data(.Hash, project)?)
+                    if want.hash != "" && hash != want.hash { message = "the world is different after it: $hash instead of ${want.hash}" }
+                }
+            }
+        }
+        if message != "" { first = .Some(Difference { command: i + 1, request: want.request.clone(), message }); break }
+    }
+    let hash = if ended { "" } else { hash_of(g.data(.Hash, project)?) }
+    ReplayData { same: first is .None, commands: r.commands.len(), tick, hash, first_difference: first }
+}
+
+fn met_word(met: Option<bool>) -> str { match met { .Some(true) => "true", .Some(false) => "false", .None => "nothing" } }
+
+fn Host.answer(mut h: Host, ask: Ask) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env } fails { systole.Refusal } {
+    if ask is .Beat { beat } { return h.beat(beat)? }
+    // A window that is gone without a word can't make time go by.
+    if h.live.playing && !h.is_watched() { h.pause()? }
+    if h.game.len() > 0 { h.settle()? }
+    h.live.stamp += 1
+    match ask {
+        .Beat { .. } => "{}"
+        .Play => {
+            if !h.is_watched() { fail refuse("no_window", "", "no window is open, so there is nobody to play for", "") }
+            h.live.playing = true
+            h.live.owed = 0
+            h.live.trouble = .None
+            "{\"state\":\"playing\"}"
+        }
+        .Pause => { h.pause()?; "{\"state\":\"paused\"}" }
+        .Game { request } => h.play(request)?
+        .Load { path } => h.load(path)?
+        .Snapshot { name } => {
+            if systole.bad_id(name) is .Some(why) { fail refuse("bad_id", name, "`$name` can't be a snapshot name: $why", "") }
+            let world = h.data(.Save)?
+            h.snapshots.insert(name.clone(), Snapshot { world, scene: h.scene.clone(), start: h.start.clone(), history: h.history.clone(), code: h.code })
+            std.json.encode(SnapshotData { name: name.clone(), commands: h.history.len() })
+        }
+        .Restore { name } => {
+            let found = (try h.snapshots.get_str(name)).ok()
+            let .Some(s) = found else {
+                let names = [k.clone() for k in h.snapshots.keys()]
+                fail refuse("not_found", name, "there is no snapshot `$name`", if names.len() == 0 { "make one with `systole snapshot NAME`" } else { systole.hint_for(name, names) })
+            }
+            h.revive()?
+            if (try h.data(.Load { scene: s.world.clone() })) is .Err(why) {
+                let told = why.clone()
+                if s.code != h.code { told.hint = "this snapshot was made with older code that the present code doesn't match. ${why.hint}" }
+                fail told
+            }
+            h.scene = s.scene.clone()
+            if s.code == h.code {
+                h.start = s.start.clone()
+                h.history = s.history.clone()
+                h.keep()?
+            } else { h.begin_history()? }
+            std.json.encode(SnapshotData { name: name.clone(), commands: h.history.len() })
+        }
+        .Record { file } => h.record(file)?
+        .Replay { file } => h.replay(file)?
+        .Reload { program, drop, edited } => h.reload(program, drop, edited)?
+        .Log => {
+            let data = std.json.encode(systole.LogData { messages: h.log.clone(), dropped: h.dropped })
+            h.log = []
+            h.dropped = 0
+            data
+        }
+        .Status => {
+            let v = systole.with_field(systole.empty_object(), "session", systole.text_value(h.name))
+            v = systole.with_field(v, "dir", systole.text_value(h.project.dir))
+            if h.project.edits is .Some(e) { if e.dir != h.project.dir { v = systole.with_field(v, "edits", systole.text_value(e.dir)) } }
+            v = systole.with_field(v, "scene", systole.text_value(h.scene))
+            v = systole.with_field(v, "state", systole.text_value(if h.game.len() == 0 { "crashed" } else if h.live.playing { "playing" } else { "paused" }))
+            v = systole.with_field(v, "window", .Bool { value: h.is_watched() })
+            if h.live.trouble is .Some(why) { v = systole.with_field(v, "stopped_playing", systole.text_value("${why.message}. ${why.hint}")) }
+            if h.game.len() > 0 { v = systole.merge(v, std.json.decode<std.json.Value>(h.data(.Status)?) ?? .Null) }
+            v = systole.with_field(v, "commands", systole.to_value(h.history.len()))
+            std.json.encode(v)
+        }
+        .Stop => "{}"
+    }
+}
+
+fn Host.reply(mut h: Host, ask: Ask) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env } {
+    match try h.answer(ask) {
+        .Ok(data) => systole.good_reply(h.tick, data)
+        .Err(why) => systole.bad_reply(h.tick, why)
+    }
+}
+
+/// Runs a session until it is told to stop, holding its lock all the while. The first reply goes to `systole start`,
+/// which is waiting for it.
+pub fn serve(name: str, dir: str, program: str, edits: Edited) needs { std.sys.Fs, std.sys.Process, std.sys.Unix, std.sys.Net, std.sys.Env, std.sys.Stdio, std.sys.Clock } fails { systole.Refusal } {
+    let sessions = sessions_dir()?
+    // A command that is looking whether the session is alive has the lock for a moment, so one try isn't enough.
+    for turn in 0..40u64 {
+        match try_lock(sessions, name) {
+            .Some(lock) => {
+                let result = try run_session(sessions, name, dir, program, edits)
+                let _closed = try std.sys.Fs.close(move lock)
+                match result { .Ok(_) => { return }, .Err(why) => fail why }
+            }
+            .None => std.sys.Clock.sleep(std.time.millis(50))
+        }
+    }
+    fail refuse("already_running", name, "the session `$name` is already running", "end it with `systole stop --session $name`")
+}
+
+fn run_session(sessions: str, name: str, dir: str, program: str, edits: Edited) needs { std.sys.Fs, std.sys.Process, std.sys.Unix, std.sys.Net, std.sys.Env, std.sys.Stdio, std.sys.Clock } fails { systole.Refusal } {
+    std.sys.Process.ignore_sigpipe()
+    let project = Project.open(dir)?
+    project.edits = .Some(edits.clone())
+    let errors = std.path.join(sessions, "$name.err")
+    let first = project.scene.clone()
+    let h = Host { name: name.clone(), project, program: program.clone(), errors: errors.clone(), starts: 0, code: 0, patience: patience(), game: [], crashed: .None, tick: 0, now: "", hash: "", log: [], dropped: 0, scene: "", start: "", history: [], snapshots: Map.new(), kept: 0, loose: 0, live: Live {} }
+    let path = socket_path(sessions, name)
+    // A session that was killed leaves its socket behind. The lock says that nobody is using it.
+    let _stale = try std.sys.Fs.remove(path)
+    match try h.load(first) {
+        .Err(why) => { Host.close(move h); fail why }
+        .Ok(loaded) => {
+            // 384 is read and write for the owner alone.
+            match try std.sys.Unix.listen_with_mode(path, 128, 384) {
+                .Err(e) => { Host.close(move h); fail refuse("no_session", name, "can't open the session's socket: ${io_words(e)}", "") }
+                .Ok(listener) => {
+                    let hello = systole.merge(std.json.decode<std.json.Value>(loaded) ?? .Null, systole.with_field(systole.with_field(systole.empty_object(), "session", systole.text_value(name)), "scene", systole.text_value(first)))
+                    print_line(systole.good_reply(0, std.json.encode(hello)))
+                    let running = true
+                    while running {
+                        match try std.sys.Unix.accept(listener) {
+                            .Err(_) => std.sys.Clock.sleep(std.time.millis(50))
+                            .Ok(fd) => {
+                                if receive_line(fd) is .Some(line) {
+                                    let reply = match try std.json.decode<Ask>(line) {
+                                        .Ok(ask) => { if ask is .Stop { running = false }; h.reply(ask) }
+                                        .Err(b) => systole.bad_reply(h.tick, refuse("bad_request", "", "the session didn't understand: ${b.format()}", ""))
+                                    }
+                                    if !running { let _gone = try std.sys.Fs.remove(path) }
+                                    let _sent = send_line(fd, reply)
+                                }
+                                std.sys.Net.close_quiet(move fd)
+                            }
+                        }
+                    }
+                    std.sys.Net.close_quiet(move listener)
+                }
+            }
+        }
+    }
+    Host.close(move h)
+}
+
+/// Ends the game and removes what only this session used.
+fn Host.close(move h: Host) needs { std.sys.Fs, std.sys.Process } {
+    let Host { game, program, project, .. } = move h
+    if project.edits is .Some(e) { if e.program != program { let _gone_too = try std.sys.Fs.remove(e.program) } }
+    game.drain_with { move g => Game.end(move g) }
+    let _gone = try std.sys.Fs.remove(program)
+}
+
+pub fn print_line(line: str) needs { std.sys.Stdio } { let _sent = try std.sys.Stdio.write_out(std.bytes.of_str("$line\n")) }
+
+/// A hint that has something after it: a question keeps its own mark.
+fn joining(hint: str) -> str { if hint.ends_with("?") { hint.clone() } else { "$hint," } }

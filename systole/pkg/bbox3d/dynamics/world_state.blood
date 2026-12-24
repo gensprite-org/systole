@@ -1,0 +1,128 @@
+/// The settings of a world, its events, and what there is in it.
+namespace bbox3d
+
+/// The bodies that were awake in the last step, and where they are now. Good until the next step.
+pub fn World.body_events(w: World) -> [BodyMoveEvent] { w.body_events[..] }
+/// The shapes that began to touch in the last step.
+pub fn World.contact_begin_events(w: World) -> [ContactBeginEvent] { w.begin_events[..] }
+/// The shapes that stopped touching in the last step, or since the one before it. Some may have been destroyed.
+pub fn World.contact_end_events(w: World) -> [ContactEndEvent] { w.end_events[1 - w.end_event_index][..] }
+/// The shapes that met fast in the last step.
+pub fn World.contact_hit_events(w: World) -> [ContactHitEvent] { w.hit_events[..] }
+
+pub fn World.gravity(w: World) -> Vec3 { w.gravity }
+pub fn World.set_gravity(mut w: World, gravity: Vec3) fails { WorldError } {
+    if !gravity.is_valid() { fail .InvalidInput }
+    w.gravity = gravity
+}
+
+pub fn World.is_sleeping_enabled(w: World) -> bool { w.enable_sleep }
+/// Without sleep everything wakes up and stays awake.
+pub fn World.enable_sleeping(mut w: World, on: bool) {
+    if on == w.enable_sleep { return }
+    w.enable_sleep = on
+    if on { return }
+    for i in FIRST_SLEEPING_SET..count_of(w.sets) { if !w.sets[i.to_u64()].sims.is_empty() { wake_solver_set(mut w, i) } }
+}
+
+pub fn World.is_continuous_enabled(w: World) -> bool { w.enable_continuous }
+pub fn World.set_continuous(mut w: World, on: bool) { w.enable_continuous = on }
+pub fn World.is_warm_starting_enabled(w: World) -> bool { w.enable_warm_starting }
+/// Only to see what it does: without it nothing stacks well.
+pub fn World.set_warm_starting(mut w: World, on: bool) { w.enable_warm_starting = on }
+
+pub fn World.restitution_threshold(w: World) -> f32 { w.restitution_threshold }
+pub fn World.set_restitution_threshold(mut w: World, speed: f32) fails { WorldError } { w.restitution_threshold = not_negative(speed)? }
+pub fn World.restitution_iterations(w: World) -> u32 { w.restitution_iterations }
+pub fn World.set_restitution_iterations(mut w: World, n: u32) { w.restitution_iterations = std.num.min(n, MAX_RESTITUTION_ITERATIONS) }
+pub fn World.is_restitution_propagation_enabled(w: World) -> bool { w.enable_restitution_propagation }
+pub fn World.set_restitution_propagation(mut w: World, on: bool) { w.enable_restitution_propagation = on }
+
+pub fn World.hit_event_threshold(w: World) -> f32 { w.hit_event_threshold }
+pub fn World.set_hit_event_threshold(mut w: World, speed: f32) fails { WorldError } { w.hit_event_threshold = not_negative(speed)? }
+
+pub fn World.contact_recycle_distance(w: World) -> f32 { w.contact_recycle_distance }
+/// How far shapes may move against each other before their contact is computed again. 0 always computes it.
+pub fn World.set_contact_recycle_distance(mut w: World, distance: f32) fails { WorldError } { w.contact_recycle_distance = not_negative(distance)? }
+
+/// How stiff contacts are, how much they are damped, and how fast they push shapes apart.
+pub fn World.set_contact_tuning(mut w: World, hertz: f32, damping_ratio: f32, speed: f32) fails { WorldError } {
+    if !hertz.is_finite() || !damping_ratio.is_finite() || !speed.is_finite() { fail .InvalidInput }
+    w.contact_hertz = not_negative(hertz)?
+    w.contact_damping_ratio = not_negative(damping_ratio)?
+    w.contact_speed = not_negative(speed)?
+}
+
+pub fn World.maximum_linear_speed(w: World) -> f32 { w.max_linear_speed }
+pub fn World.set_maximum_linear_speed(mut w: World, speed: f32) fails { WorldError } {
+    if !speed.is_finite() || speed <= 0.0 { fail .InvalidInput }
+    w.max_linear_speed = speed
+}
+
+pub fn World.isotropic_inertia_tolerance(w: World) -> f32 { w.isotropic_inertia_tolerance }
+pub fn World.set_isotropic_inertia_tolerance(mut w: World, tolerance: f32) fails { WorldError } {
+    if !tolerance.is_finite() { fail .InvalidInput }
+    w.isotropic_inertia_tolerance = clamp_f32(tolerance, 0.0, 1.0)
+}
+
+priv fn not_negative(x: f32) -> f32 fails { WorldError } {
+    if !x.is_finite() { fail .InvalidInput }
+    clamp_f32(x, 0.0, std.f32.MAX)
+}
+
+pub fn World.awake_body_count(w: World) -> i32 { count_of(w.sets[AWAKE_SET.to_u64()].sims) }
+/// How many steps moved time on.
+pub fn World.step_count(w: World) -> u64 { w.step_index }
+/// The most there has been of everything, for the next world like this one.
+pub fn World.max_capacity(w: World) -> Capacity { w.max_capacity }
+
+/// The box around everything in the trees. Zero if there is nothing.
+pub fn World.bounds(w: World) -> AABB {
+    let bounds: Option<AABB> = .None
+    for kind in 0..3u64 {
+        if w.broad_phase.trees[kind].proxy_count() == 0 { continue }
+        let root = w.broad_phase.trees[kind].root_bounds()
+        bounds = Option.Some(if bounds is .Some(b) { b.union(root) } else { root })
+    }
+    bounds ?? AABB {}
+}
+
+/// Makes the tree of what does not move anew, which makes questions about it faster after much was added.
+pub fn World.rebuild_static_tree(mut w: World) { let _ = w.broad_phase.trees[0].rebuild(true) }
+
+/// What there is in a world, and what the last step did.
+@derive(Copy, Eq)
+pub struct Counters {
+    pub body_count: i32 = 0,
+    pub shape_count: i32 = 0,
+    pub contact_count: i32 = 0,
+    pub awake_contact_count: i32 = 0,
+    /// Contacts that were used again as they were.
+    pub recycled_contact_count: i32 = 0,
+    pub island_count: i32 = 0,
+    pub hull_count: i32 = 0,
+    pub static_tree_height: i32 = 0,
+    /// The higher of the two trees of what moves.
+    pub tree_height: i32 = 0,
+    pub sat_call_count: i32 = 0,
+    pub sat_cache_hit_count: i32 = 0,
+    /// How many constraints each color has. The last one is the overflow.
+    pub color_counts: [i32; 24] = [0; 24],
+}
+
+pub fn World.counters(w: World) -> Counters {
+    let c = Counters {
+        body_count: w.body_ids.count(), shape_count: w.shape_ids.count(), contact_count: w.contact_ids.count(), island_count: w.island_ids.count(),
+        hull_count: w.hulls.len(), recycled_contact_count: w.step.recycled_contacts, sat_call_count: w.step.sat_calls, sat_cache_hit_count: w.step.sat_cache_hits,
+        static_tree_height: w.broad_phase.trees[0].height(),
+        tree_height: std.num.max(w.broad_phase.trees[1].height(), w.broad_phase.trees[2].height()),
+    }
+    let awake = count_of(w.sets[AWAKE_SET.to_u64()].contacts)
+    for i in 0..w.graph.colors.len() {
+        let n = count_of(w.graph.colors[i].convex) + count_of(w.graph.colors[i].others)
+        c.color_counts[i] = n
+        awake += n
+    }
+    c.awake_contact_count = awake
+    c
+}

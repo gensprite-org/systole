@@ -1,0 +1,157 @@
+/// The mass of a body, its center and its inertia, from its shapes.
+namespace bbox3d
+
+/// Copies the flags of a body to where the step reads them.
+pub fn sync_body_flags(mut w: World, body: i32) {
+    let b = w.bodies[body.to_u64()]
+    let set = b.set_index.to_u64()
+    let i = b.local_index.to_u64()
+    let lasting = b.flags & ~BODY_TRANSIENT
+    // Whether it was fast in the last step only the sim knows.
+    w.sets[set].sims[i].flags = (w.sets[set].sims[i].flags & (BODY_IS_FAST | BODY_HAD_TIME_OF_IMPACT)) | lasting
+    if b.set_index == AWAKE_SET { w.sets[set].states[i].set_flags(lasting) }
+}
+
+/// A body that is not the same about every axis turns by itself in ways that cost more to compute.
+pub fn update_isotropic_inertia(mut w: World, body: i32) {
+    let at = body.to_u64()
+    let i = w.sim_at(body).inertia
+    let mean = (i.cx.x + i.cy.y + i.cz.z) / 3.0
+    let dx = i.cx.x - mean
+    let dy = i.cy.y - mean
+    let dz = i.cz.z - mean
+    let off_diagonal = i.cy.x * i.cy.x + i.cz.x * i.cz.x + i.cz.y * i.cz.y
+    let deviation = dx * dx + dy * dy + dz * dz + 2.0 * off_diagonal
+    let tolerance = w.isotropic_inertia_tolerance
+    let flags = w.bodies[at].flags
+    let differs = flags & BODY_FIXED_ROTATION == 0 && 2.0 * deviation > 3.0 * tolerance * tolerance * mean * mean
+    w.bodies[at].flags = if differs { flags | BODY_GYROSCOPIC_TORQUE } else { flags & ~BODY_GYROSCOPIC_TORQUE }
+    sync_body_flags(mut w, body)
+}
+
+pub fn update_inverse_inertia(mut sim: BodySim) {
+    if sim.inertia.det() > 0.0 && sim.flags & BODY_FIXED_ROTATION == 0 {
+        // It is symmetric, so its transpose will do.
+        sim.inv_inertia_local = sim.inertia.invert_transposed()
+        let rotation = Matrix3.from_quat(sim.transform.q)
+        sim.inv_inertia_world = rotation.mul(sim.inv_inertia_local).mul(rotation.transpose())
+    } else {
+        sim.inv_inertia_local = Matrix3.ZERO
+        sim.inv_inertia_world = Matrix3.ZERO
+    }
+}
+
+/// Computes how far the shapes of a body reach from its center of mass.
+priv fn update_extents(mut w: World, body: i32, center: Vec3) {
+    let b = w.bodies[body.to_u64()]
+    let least: f32 = HUGE
+    let most = Vec3.ZERO
+    let shape = b.head_shape
+    while shape != NONE {
+        let extent = w.shapes[shape.to_u64()].geometry.extent(w.hulls.hulls, center)
+        least = min_f32(least, extent.min_extent)
+        most = most.max(extent.max_extent)
+        shape = w.shapes[shape.to_u64()].next_shape
+    }
+    w.sets[b.set_index.to_u64()].sims[b.local_index.to_u64()].min_extent = least
+    w.sets[b.set_index.to_u64()].sims[b.local_index.to_u64()].max_extent = most
+}
+
+/// Moves the center of mass of a body to a point of it, and keeps the body moving as it did.
+priv fn move_center(mut w: World, body: i32, local_center: Vec3) {
+    let b = w.bodies[body.to_u64()]
+    let set = b.set_index.to_u64()
+    let i = b.local_index.to_u64()
+    let old = w.sets[set].sims[i].center
+    let center = w.sets[set].sims[i].transform.point(local_center)
+    w.sets[set].sims[i].local_center = local_center
+    w.sets[set].sims[i].center = center
+    w.sets[set].sims[i].center0 = center
+    if b.set_index == AWAKE_SET {
+        let state = w.sets[set].states[i]
+        let dv = state.angular_velocity().cross(center.sub(old))
+        w.sets[set].states[i].set_linear_velocity(state.linear_velocity().add(dv))
+    }
+}
+
+/// Computes the mass of a body from its shapes.
+pub fn update_body_mass(mut w: World, body: i32) {
+    let at = body.to_u64()
+    w.bodies[at].flags = w.bodies[at].flags & ~(BODY_DIRTY_MASS | BODY_GYROSCOPIC_TORQUE)
+    sync_body_flags(mut w, body)
+
+    let b = w.bodies[at]
+    let set = b.set_index.to_u64()
+    let i = b.local_index.to_u64()
+    w.bodies[at].mass = 0.0
+    w.sets[set].sims[i].inertia = Matrix3.ZERO
+    w.sets[set].sims[i].inv_mass = 0.0
+    w.sets[set].sims[i].inv_inertia_local = Matrix3.ZERO
+    w.sets[set].sims[i].inv_inertia_world = Matrix3.ZERO
+    w.sets[set].sims[i].local_center = Vec3.ZERO
+    w.sets[set].sims[i].min_extent = HUGE
+    w.sets[set].sims[i].max_extent = Vec3.ZERO
+    if b.head_shape == NONE { return }
+
+    if b.body_type != .Dynamic {
+        w.sets[set].sims[i].center = w.sets[set].sims[i].transform.p
+        w.sets[set].sims[i].center0 = w.sets[set].sims[i].center
+        // Kinematic bodies sleep too, and that needs their extents.
+        if b.body_type == .Kinematic { update_extents(mut w, body, Vec3.ZERO) }
+        return
+    }
+
+    w.step.masses.clear()
+    let mass: f32 = 0.0
+    let center = Vec3.ZERO
+    let shape = b.head_shape
+    while shape != NONE {
+        let k = shape.to_u64()
+        shape = w.shapes[k].next_shape
+        if w.shapes[k].density == 0.0 { continue }
+        let m = w.shapes[k].geometry.mass(w.hulls.hulls, w.shapes[k].density)
+        mass += m.mass
+        center = center.mul_add(m.mass, m.center)
+        w.step.masses.push(m)
+    }
+    if mass > 0.0 {
+        w.sets[set].sims[i].inv_mass = 1.0 / mass
+        center = center.scale(w.sets[set].sims[i].inv_mass)
+    }
+    w.bodies[at].mass = mass
+
+    let inertia = Matrix3.ZERO
+    for m in w.step.masses {
+        if m.mass == 0.0 { continue }
+        inertia = inertia.add(m.inertia.add(steiner(m.mass, center.sub(m.center))))
+    }
+    w.sets[set].sims[i].inertia = inertia
+    update_inverse_inertia(mut w.sets[set].sims[i])
+
+    move_center(mut w, body, center)
+    update_extents(mut w, body, center)
+    invalidate_recycling(mut w, body, NONE)
+    update_isotropic_inertia(mut w, body)
+}
+
+/// Gives a body a mass that is not that of its shapes. It stays until a shape is added or removed, or the mass is computed again.
+pub fn World.set_mass_data(mut w: World, id: BodyId, data: MassData) fails { WorldError } {
+    if !data.mass.is_finite() || data.mass < 0.0 || !data.inertia.is_valid() || !data.center.is_valid() { fail .InvalidInput }
+    let body = w.body_index(id)?
+    let at = body.to_u64()
+    w.bodies[at].flags = w.bodies[at].flags & ~BODY_DIRTY_MASS
+    sync_body_flags(mut w, body)
+    w.bodies[at].mass = data.mass
+    let set = w.bodies[at].set_index.to_u64()
+    let i = w.bodies[at].local_index.to_u64()
+    w.sets[set].sims[i].inv_mass = if data.mass > 0.0 { 1.0 / data.mass } else { 0.0 }
+    w.sets[set].sims[i].inertia = data.inertia
+    move_center(mut w, body, data.center)
+    update_inverse_inertia(mut w.sets[set].sims[i])
+    update_isotropic_inertia(mut w, body)
+    update_extents(mut w, body, data.center)
+    invalidate_recycling(mut w, body, NONE)
+}
+
+/// Computes the mass from the shapes, for a body whose shapes were made without doing so.
+pub fn World.apply_mass_from_shapes(mut w: World, id: BodyId) fails { WorldError } { update_body_mass(mut w, w.body_index(id)?) }

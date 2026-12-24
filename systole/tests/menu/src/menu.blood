@@ -1,0 +1,21 @@
+namespace menu
+
+@derive(std.Json, systole.Part) @std.Json(deny_unknown_fields) pub struct Item { name: str, price: u64 }
+@derive(Copy, std.Json, systole.Part) @std.Json(deny_unknown_fields) pub struct Key { t: f64, value: f64, ease: systole.Ease = .Linear }
+@derive(std.Json, systole.Part) @std.Json(deny_unknown_fields)
+pub struct Menu {
+    page: str = "settings", name: str = "Ann", volume: f64 = 0.6, lives: u64 = 3, music: bool = true, level: str = "normal", color: str = "#f97316"
+    map: str = "Forest", maps: Vec<str> = [], shop: Vec<Item> = [], coins: u64 = 20, time: f64 = 0.4, keys: Vec<Key> = []
+}
+
+@derive(std.Json, systole.Part) @std.Json(deny_unknown_fields) pub struct Parts { @std.Json(omit_empty) menu: Option<Menu> = .None }
+
+pub fn tick(mut w: systole.World<Parts>, input: systole.Input, mut cmd: systole.Commands) {
+    systole.change(mut w.entities[w.only("menu")].game.menu) { m =>
+        for i in 0..m.shop.len() {
+            if input.did("buy-$i") && m.coins >= m.shop[i].price { m.coins -= m.shop[i].price; cmd.log("bought ${m.shop[i].name}") }
+        }
+    }
+}
+
+pub fn main() -> u8 needs { std.sys.Stdio } { systole.run<Parts>(tick) }

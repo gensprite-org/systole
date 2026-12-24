@@ -1,0 +1,41 @@
+/// The ids that a user of a world holds. An id stops being valid when its thing is destroyed, even if the place is used again.
+namespace bbox3d
+
+/// A body of a world. All zeros stands for none.
+@derive(Copy, Eq)
+pub struct BodyId { pub index1: i32 = 0, pub world: u16 = 0, pub generation: u16 = 0 }
+
+/// A shape of a body. All zeros stands for none.
+@derive(Copy, Eq)
+pub struct ShapeId { pub index1: i32 = 0, pub world: u16 = 0, pub generation: u16 = 0 }
+
+/// A joint between two bodies. All zeros stands for none.
+@derive(Copy, Eq)
+pub struct JointId { pub index1: i32 = 0, pub world: u16 = 0, pub generation: u16 = 0 }
+
+/// A contact between two shapes. All zeros stands for none.
+@derive(Copy, Eq)
+pub struct ContactId { pub index1: i32 = 0, pub world: u16 = 0, pub generation: u32 = 0 }
+
+pub fn BodyId.is_null(id: BodyId) -> bool { id.index1 == 0 }
+pub fn ShapeId.is_null(id: ShapeId) -> bool { id.index1 == 0 }
+pub fn JointId.is_null(id: JointId) -> bool { id.index1 == 0 }
+pub fn ContactId.is_null(id: ContactId) -> bool { id.index1 == 0 }
+
+priv fn pack(index1: i32, world: u16, generation: u16) -> u64 {
+    (index1.to_u32().to_u64() << 32) | (world.to_u64() << 16) | generation.to_u64()
+}
+
+/// The id in one number, to keep it somewhere else.
+pub fn BodyId.to_u64(id: BodyId) -> u64 { pack(id.index1, id.world, id.generation) }
+pub fn BodyId.from_u64(x: u64) -> BodyId { BodyId { index1: (x >> 32).to_i32(), world: (x >> 16).to_u16(), generation: x.to_u16() } }
+
+pub fn ShapeId.to_u64(id: ShapeId) -> u64 { pack(id.index1, id.world, id.generation) }
+pub fn ShapeId.from_u64(x: u64) -> ShapeId { ShapeId { index1: (x >> 32).to_i32(), world: (x >> 16).to_u16(), generation: x.to_u16() } }
+
+pub fn JointId.to_u64(id: JointId) -> u64 { pack(id.index1, id.world, id.generation) }
+pub fn JointId.from_u64(x: u64) -> JointId { JointId { index1: (x >> 32).to_i32(), world: (x >> 16).to_u16(), generation: x.to_u16() } }
+
+/// A contact id does not fit in one number: these are its index, its world and its generation.
+pub fn ContactId.to_array(id: ContactId) -> [u32; 3] { [id.index1.to_u32(), id.world.to_u32(), id.generation] }
+pub fn ContactId.from_array(x: [u32; 3]) -> ContactId { ContactId { index1: x[0].to_i32(), world: x[1].to_u16(), generation: x[2] } }

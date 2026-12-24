@@ -1,0 +1,211 @@
+/// The tests of Box3D for what is under water, of `test_shape.c`.
+namespace bbox3d
+
+priv const UPRIGHT: Capsule = Capsule { center1: Vec3 { x: 0.0, y: -0.5, z: 0.0 }, center2: Vec3 { x: 0.0, y: 0.5, z: 0.0 }, radius: 0.25 }
+
+/// The plane whose normal is tilted from up.
+priv fn tilted(tilt: f32, offset: f32) -> Plane { Plane { normal: Vec3.new(tilt.sin(), tilt.cos(), 0.0), offset: offset } }
+
+test "a capsule at any tilt, against a fine sum" {
+    // The tilt, the offset, the volume, and the center across and along the axis.
+    let cases: [[f32; 5]; 10] = [
+        [0.0, 0.3, 1.898045562e-01, 0.0, -1.851293103e-01],
+        [0.0, -0.6, 1.413716694e-02, 0.0, -6.531250000e-01],
+        [1.570796327, 0.1, 1.981201318e-01, -5.140447395e-02, 0.0],
+        [1.570796327, -0.2, 1.205141501e-02, -2.196926931e-01, 0.0],
+        [0.3, 0.2, 1.720055332e-01, -5.517448830e-03, -2.297866233e-01],
+        [1.0, -0.1, 9.458951532e-02, -5.043551771e-02, -3.901813099e-01],
+        [2.2, 0.35, 2.381893628e-01, -1.087323115e-02, 5.545628075e-02],
+        [0.001, 0.5, 2.290745134e-01, -1.339285538e-05, -8.482129656e-02],
+        [1.569796327, 0.0, 1.308996939e-01, -1.030145336e-01, -8.759009424e-04],
+        [0.7, 0.0, 1.308996939e-01, -1.974113392e-02, -3.276236361e-01],
+    ]
+    let whole = PI * 0.25 * 0.25 * (1.0 + (4.0f32 / 3.0) * 0.25)
+    for c in cases {
+        let under = UPRIGHT.submerged(tilted(c[0], c[1]))
+        assert within(under.volume, c[2], 0.0005 * whole) && within_vec(under.center, Vec3.new(c[3], c[4], 0.0), 0.01 * 0.25)
+    }
+    assert UPRIGHT.submerged(tilted(0.0, -1.0)).volume == 0.0
+    let full = UPRIGHT.submerged(tilted(0.0, 1.0))
+    assert within(full.volume, whole, EPSILON * whole) && within_vec(full.center, Vec3.ZERO, 1.0e-6)
+}
+
+test "a capsule that hardly touches the water" {
+    let radius: f32 = 0.3
+    let capsule = Capsule { radius: radius, ..UPRIGHT }
+    let wet: i32 = 0
+    for tilt in [0.0f32, 1.0e-4, 0.5, 1.0, 0.5 * PI - 1.0e-4, 0.5 * PI] {
+        let reach = abs_f32(tilt.cos()) * 0.5 + radius
+        for part in [1.0e-7f32, 1.0e-6, 1.0e-5, 1.0e-4, 5.0e-4, 1.0e-3] {
+            let plane = tilted(tilt, -reach + part * radius)
+            let under = capsule.submerged(plane)
+            assert under.volume >= 0.0
+            if under.volume == 0.0 { continue }
+            wet += 1
+            // The center is in the capsule and in the water.
+            let c = under.center
+            let from_axis = Vec3.new(c.x, c.y - clamp_f32(c.y, -0.5, 0.5), c.z)
+            assert from_axis.length() <= 1.001 * radius && plane.normal.dot(c) - plane.offset <= 1.0e-4 * radius
+        }
+    }
+    assert wet > 0
+    // The tip of a cap has an exact answer.
+    for part in [1.0e-4f32, 5.0e-4, 1.0e-3, 1.0e-2] {
+        let d = part * radius
+        let under = capsule.submerged(tilted(0.0, -0.5 - radius + d))
+        let a = 2.0 * radius - d
+        let b = 3.0 * radius - d
+        let volume = (PI / 3.0) * d * d * b
+        assert within(under.volume, volume, 0.01 * volume) && within(under.center.x, 0.0, 1.0e-6) && within(under.center.z, 0.0, 1.0e-6)
+        assert within(under.center.y, -0.5 - 0.75 * a * a / b, 1.0e-4 * radius)
+    }
+}
+
+test "a capsule of no length, and one of no radius" {
+    let at = Vec3.new(1.0, 2.0, 3.0)
+    let normal = Vec3.new(0.3, 0.9, -0.2).normalize()
+    let plane = Plane { normal: normal, offset: normal.dot(at) - 0.1 }
+    let a = Capsule { center1: at, center2: at, radius: 0.4 }.submerged(plane)
+    let b = Sphere { center: at, radius: 0.4 }.submerged(plane)
+    assert within(a.volume, b.volume, 1.0e-6) && a.center.distance(b.center) <= 1.0e-6
+    assert Capsule { radius: 0.0, ..UPRIGHT }.submerged(tilted(0.0, 1.0)).volume == 0.0
+    assert Capsule { radius: -0.25, ..UPRIGHT }.submerged(tilted(0.0, 1.0)).volume == 0.0
+    let tiny = Capsule { center1: Vec3.new(0.0, -1.0e-12, 0.0), center2: Vec3.new(0.0, 1.0e-12, 0.0), radius: 1.0e-15 }
+    let under = tiny.submerged(Plane { normal: Vec3.AXIS_X, offset: 0.0 })
+    assert under.volume == 0.0 && under.center.is_valid()
+}
+
+test "a capsule elsewhere has as much under water" {
+    let xf = Transform { p: Vec3.new(3.5, -2.2, 1.7), q: Quat.from_axis_angle(Vec3.new(1.0, -2.0, 3.0).normalize(), 1.1) }
+    let moved = Capsule { center1: xf.point(UPRIGHT.center1), center2: xf.point(UPRIGHT.center2), radius: UPRIGHT.radius }
+    let here = tilted(1.0, -0.1)
+    let normal = xf.q.rotate(here.normal)
+    let a = UPRIGHT.submerged(here)
+    let b = moved.submerged(Plane { normal: normal, offset: here.offset + normal.dot(xf.p) })
+    let whole = PI * 0.25 * 0.25 * (1.0 + (4.0f32 / 3.0) * 0.25)
+    assert within(a.volume, b.volume, 1.0e-5 * whole) && b.center.distance(xf.point(a.center)) <= 1.0e-4 * 0.25
+    let full = moved.submerged(Plane { normal: normal, offset: 10.0 + normal.dot(xf.p) })
+    assert within(full.volume, whole, 1.0e-5 * whole) && full.center.distance(xf.p) <= 1.0e-5
+}
+
+test "cuts of a cube, and half a ball" {
+    let cube = Hull.from_cube(1.0)
+    let level = cube.submerged(tilted(0.0, 0.3))
+    assert within(level.volume, 5.2, 1.0e-5) && within_vec(level.center, Vec3.new(0.0, -0.35, 0.0), 1.0e-5)
+    let k = 0.5f32.sqrt()
+    let prism = cube.submerged(Plane { normal: Vec3.new(k, k, 0.0), offset: 0.0 })
+    assert within(prism.volume, 4.0, 1.0e-5) && within_vec(prism.center, Vec3.new(-1.0f32 / 3.0, -1.0f32 / 3.0, 0.0), 1.0e-5)
+    let k3 = (1.0f32 / 3.0).sqrt()
+    let corner = cube.submerged(Plane { normal: Vec3.splat(k3), offset: -2.0 * k3 })
+    assert within(corner.volume, 1.0f32 / 6.0, 1.0e-5) && within_vec(corner.center, Vec3.splat(-0.75), 1.0e-5)
+    let half = Sphere { center: Vec3.new(1.0, 2.0, 3.0), radius: 0.5 }.submerged(tilted(0.0, 2.0))
+    assert within(half.volume, (2.0f32 / 3.0) * PI * 0.125, 1.0e-6) && within(half.center.y, 2.0 - 0.375 * 0.5, 1.0e-6)
+}
+
+priv const POND: Water = Water { density: 2.0, linear_drag: 2.0, angular_drag: 1.0 }
+
+test "half as heavy as water floats half under it" {
+    let w = World.new(WorldDef {})?
+    let bodies: Vec<BodyId> = []
+    for x in [-4.0f32, 0.0, 4.0, 8.0] { bodies.push(w.create_body(BodyDef { body_type: .Dynamic, position: Pos.new(x, 2.0, 0.0) })?) }
+    let def = ShapeDef { density: 1.0 }
+    let .Some(cylinder) = Hull.from_cylinder(0.5, 1.0, -0.25, 32) else { assert false; return }
+    let shapes = [
+        w.create_sphere(bodies[0], def, Sphere { radius: 0.5 })?,
+        w.create_hull(bodies[1], def, Hull.from_box(1.0, 0.25, 1.0))?,
+        w.create_capsule(bodies[2], def, Capsule { center1: Vec3.new(-0.5, 0.0, 0.0), center2: Vec3.new(0.5, 0.0, 0.0), radius: 0.25 })?,
+        w.create_hull(bodies[3], def, cylinder)?,
+    ]
+    for _ in 0..600 {
+        for s in shapes { w.apply_buoyancy(s, POND, true)? }
+        w.step(DT, 4)?
+    }
+    for b in bodies { assert within(w.body_position(b)?.y, 0.0, 0.002) && w.body_linear_velocity(b)?.length() <= 0.01 }
+
+    // Out of the water, or if it is not to be woken, it goes on sleeping.
+    let raft = bodies[1]
+    w.set_awake(raft, false)?
+    w.apply_buoyancy(shapes[1], Water { position: Pos.new(0.0, -10.0, 0.0), ..POND }, true)?
+    w.apply_buoyancy(shapes[1], POND, false)?
+    assert !w.is_body_awake(raft)?
+    w.apply_buoyancy(shapes[1], POND, true)?
+    assert w.is_body_awake(raft)?
+    w.disable_body(raft)?
+    w.apply_buoyancy(shapes[1], POND, true)?
+    w.apply_wind(shapes[1], Vec3.new(10.0, 0.0, 0.0), 1.0, 1.0, true)?
+    assert !w.is_body_enabled(raft)?
+}
+
+test "water stops a light body and does not throw it back" {
+    let w = World.new(WorldDef { gravity: Vec3.ZERO })?
+    let def = BodyDef { body_type: .Dynamic, linear_velocity: Vec3.new(5.0, 0.0, 0.0), angular_velocity: Vec3.new(0.0, 6.0, 8.0) }
+    let body = w.create_body(def)?
+    let s = w.create_hull(body, ShapeDef { density: 0.01 }, Hull.from_cube(0.5))?
+    w.step(DT, 1)?
+    for _ in 0..120 {
+        w.apply_buoyancy(s, Water { position: Pos.new(0.0, 10.0, 0.0), density: 2.0, linear_drag: 5.0, angular_drag: 5.0 }, true)?
+        w.step(DT, 1)?
+        assert w.body_linear_velocity(body)?.length() <= 5.0 && w.body_angular_velocity(body)?.length() <= 10.0
+    }
+    assert w.body_linear_velocity(body)?.length() <= 0.001 && w.body_angular_velocity(body)?.length() <= 0.001
+}
+
+test "water just over the top is as water just under it" {
+    let w = World.new(WorldDef {})?
+    w.step(DT, 1)?
+    let capsule = Capsule { center1: Vec3.new(-0.5, 0.1, 0.2), center2: Vec3.new(0.4, -0.2, -0.1), radius: 0.3 }
+    let turn = Quat.from_axis_angle(Vec3.new(1.0, 2.0, 3.0).normalize(), 0.4)
+    let box = Hull.from_transformed_box(0.6, 0.2, 0.3, Transform { p: Vec3.new(0.1, 0.2, -0.1), q: turn })
+    let q = Quat.from_axis_angle(Vec3.new(0.3, -1.0, 0.5).normalize(), 0.7)
+    let spin = Vec3.new(2.0, -1.0, 0.5)
+    for is_box in [false, true] {
+        let top = -std.f32.MAX
+        if is_box { for p in box.points { top = max_f32(top, q.rotate(p).y) } } else {
+            top = max_f32(q.rotate(capsule.center1).y, q.rotate(capsule.center2).y) + capsule.radius
+        }
+        let lift: [f32; 2] = [0.0; 2]
+        let turned: [Vec3; 2] = [Vec3.ZERO; 2]
+        for pass in 0..2 {
+            let body = w.create_body(BodyDef { body_type: .Dynamic, gravity_scale: 0.0, rotation: q, angular_velocity: spin })?
+            let def = ShapeDef { density: 1.0 }
+            let s = if is_box { w.create_hull(body, def, box)? } else { w.create_capsule(body, def, capsule)? }
+            let level = if pass == 0 { top + 0.01 } else { top - 0.0001 }
+            w.apply_buoyancy(s, Water { position: Pos.new(0.0, level, 0.0), linear_drag: 0.0, ..POND }, true)?
+            w.step(DT, 1)?
+            lift[pass] = w.body_linear_velocity(body)?.y
+            turned[pass] = w.body_angular_velocity(body)?.sub(spin)
+            w.destroy_body(body)?
+        }
+        assert lift[0] > 0.0 && within(lift[1] / lift[0], 1.0, 0.0001)
+        assert turned[0].length() > 0.0 && turned[1].sub(turned[0]).length() / turned[0].length() <= 0.0001
+    }
+}
+
+test "what floats rolls onto its broad side" {
+    let w = World.new(WorldDef {})?
+    let logs: Vec<(BodyId, ShapeId)> = []
+    let plates: Vec<(BodyId, ShapeId)> = []
+    let turns = [
+        Quat.from_axis_angle(Vec3.new(1.0, 2.0, 0.5).normalize(), 1.2), Quat.from_axis_angle(Vec3.new(-0.3, 0.2, 1.0).normalize(), 0.9),
+        Quat.from_axis_angle(Vec3.AXIS_Y, 2.0), Quat.from_axis_angle(Vec3.new(1.0, -1.0, 1.0).normalize(), 2.5),
+    ]
+    for i in 0..4 {
+        let x = 4.0 * i.to_f32()
+        let log = w.create_body(BodyDef { body_type: .Dynamic, position: Pos.new(x, 1.0, 0.0), rotation: turns[i], enable_sleep: false })?
+        let round = Capsule { center1: Vec3.new(-1.0, 0.0, 0.0), center2: Vec3.new(1.0, 0.0, 0.0), radius: 0.25 }
+        logs.push((log, w.create_capsule(log, ShapeDef { density: 1.0 }, round)?))
+        let plate = w.create_body(BodyDef { body_type: .Dynamic, position: Pos.new(x, 1.0, 4.0), rotation: turns[i], enable_sleep: false })?
+        plates.push((plate, w.create_hull(plate, ShapeDef { density: 0.6 }, Hull.from_box(1.0, 0.1, 0.6))?))
+    }
+    for _ in 0..1200 {
+        for i in 0..4 {
+            w.apply_buoyancy(logs[i].1, Water { linear_drag: 1.0, ..POND }, true)?
+            w.apply_buoyancy(plates[i].1, Water { linear_drag: 1.0, ..POND }, true)?
+        }
+        w.step(DT, 4)?
+    }
+    for i in 0..4 {
+        assert within(w.body_rotation(logs[i].0)?.rotate(Vec3.AXIS_X).y, 0.0, 0.02)
+        assert abs_f32(w.body_rotation(plates[i].0)?.rotate(Vec3.AXIS_Y).y) > 0.999
+    }
+}

@@ -1,0 +1,264 @@
+/// Making and destroying worlds, bodies and shapes.
+namespace bbox3d
+
+/// An empty world.
+pub fn World.new(def: WorldDef) -> World fails { WorldError } {
+    if !def.is_valid() { fail .InvalidInput }
+    let c = def.capacity
+    let set_ids = IdPool.new()
+    let sets: Vec<SolverSet> = []
+    for _i in 0..FIRST_SLEEPING_SET { sets.push(SolverSet.new(set_ids.alloc())) }
+    sets[STATIC_SET.to_u64()].sims.reserve(at_least(16, c.static_body_count))
+    sets[AWAKE_SET.to_u64()].sims.reserve(at_least(16, c.dynamic_body_count))
+    sets[AWAKE_SET.to_u64()].states.reserve(at_least(16, c.dynamic_body_count))
+    sets[AWAKE_SET.to_u64()].contacts.reserve(at_least(16, c.contact_count))
+    let body_count = at_least(16, c.static_body_count.wrapping_add(c.dynamic_body_count))
+    let shape_count = at_least(16, c.static_shape_count.wrapping_add(c.dynamic_shape_count))
+    World {
+        broad_phase: BroadPhase.new(c),
+        graph: ConstraintGraph.new(16),
+        bodies: Vec.with_capacity<Body>(body_count), body_ids: IdPool.new(), body_names: [],
+        sets: move sets, set_ids: move set_ids,
+        shapes: Vec.with_capacity<Shape>(shape_count), shape_ids: IdPool.new(), shape_names: [], fat_aabbs: Vec.with_capacity<AABB>(shape_count),
+        hulls: HullTable.new(),
+        contacts: Vec.with_capacity<Contact>(at_least(16, c.contact_count)), contact_ids: IdPool.new(), manifolds: ManifoldPool.new(),
+        islands: [], island_ids: IdPool.new(),
+        body_events: [], begin_events: [], end_events: [[], []], end_event_index: 0, hit_events: [],
+        step: StepBuffers.new(), split_island: NONE,
+        gravity: def.gravity,
+        hit_event_threshold: def.hit_event_threshold,
+        restitution_threshold: def.restitution_threshold,
+        restitution_iterations: std.num.min(def.restitution_iterations, MAX_RESTITUTION_ITERATIONS),
+        enable_restitution_propagation: def.enable_restitution_propagation,
+        max_linear_speed: def.maximum_linear_speed,
+        isotropic_inertia_tolerance: clamp_f32(def.isotropic_inertia_tolerance, 0.0, 1.0),
+        contact_speed: def.contact_speed,
+        contact_hertz: def.contact_hertz,
+        contact_damping_ratio: def.contact_damping_ratio,
+        contact_recycle_distance: CONTACT_RECYCLE_DISTANCE,
+        enable_sleep: def.enable_sleep, enable_warm_starting: true, enable_continuous: def.enable_continuous,
+        step_index: 0, inv_dt: 0.0, inv_h: 0.0, max_capacity: Capacity {}, world_id: def.world,
+    }
+}
+
+priv fn at_least(least: i32, n: i32) -> u64 { std.num.max(least, n).to_u64() }
+
+/// Where a body is, if its id is good.
+@inline
+pub fn World.body_index(w: World, id: BodyId) -> i32 fails { WorldError } {
+    let i = id.index1 - 1
+    if i < 0 || i >= count_of(w.bodies) || id.world != w.world_id { fail .StaleId }
+    let body = w.bodies[i.to_u64()]
+    if body.set_index == NONE || body.generation != id.generation { fail .StaleId }
+    i
+}
+
+/// Where a shape is, if its id is good.
+@inline
+pub fn World.shape_index(w: World, id: ShapeId) -> i32 fails { WorldError } {
+    let i = id.index1 - 1
+    if i < 0 || i >= count_of(w.shapes) || id.world != w.world_id { fail .StaleId }
+    let shape = w.shapes[i.to_u64()]
+    if shape.id == NONE || shape.generation != id.generation { fail .StaleId }
+    i
+}
+
+/// Where a contact is, if its id is good.
+@inline
+pub fn World.contact_index(w: World, id: ContactId) -> i32 fails { WorldError } {
+    let i = id.index1 - 1
+    if i < 0 || i >= count_of(w.contacts) || id.world != w.world_id { fail .StaleId }
+    let contact = w.contacts[i.to_u64()]
+    if contact.id == NONE || contact.generation != id.generation { fail .StaleId }
+    i
+}
+
+/// Makes a body without shapes.
+pub fn World.create_body(mut w: World, def: BodyDef) -> BodyId fails { WorldError } {
+    if !def.is_valid() { fail .InvalidInput }
+    let awake = def.is_awake || !def.enable_sleep
+    let set_index = if !def.is_enabled { DISABLED_SET } else if def.body_type == .Static { STATIC_SET } else if awake { AWAKE_SET } else {
+        // It sleeps in a set of its own.
+        create_solver_set(mut w)
+    }
+    let set = set_index.to_u64()
+
+    let id = w.body_ids.alloc()
+    let flags: u32 = 0
+    if def.fixed_rotation { flags = flags | BODY_FIXED_ROTATION }
+    if def.is_bullet { flags = flags | BODY_IS_BULLET }
+    if def.allow_fast_rotation { flags = flags | BODY_ALLOW_FAST_ROTATION }
+    if def.body_type == .Dynamic { flags = flags | BODY_DYNAMIC }
+    if def.enable_sleep { flags = flags | BODY_ENABLE_SLEEP }
+    if def.enable_contact_recycling { flags = flags | BODY_ENABLE_CONTACT_RECYCLING }
+
+    let local_index = count_of(w.sets[set].sims)
+    w.sets[set].sims.push(BodySim {
+        transform: WorldTransform { p: def.position, q: def.rotation }, center: def.position, rotation0: def.rotation, center0: def.position,
+        min_extent: HUGE, linear_damping: def.linear_damping, angular_damping: def.angular_damping, gravity_scale: def.gravity_scale,
+        flags: flags, body: id,
+    })
+    if set_index == AWAKE_SET {
+        w.sets[set].states.push(BodyState.new(def.linear_velocity, if def.fixed_rotation { Vec3.ZERO } else { def.angular_velocity }, flags))
+    }
+
+    let at = id.to_u64()
+    if id == count_of(w.bodies) {
+        w.bodies.push(Body {})
+        w.body_names.push("")
+    }
+    w.body_names[at] = def.name.clone()
+    w.bodies[at] = Body {
+        id: id, generation: w.bodies[at].generation.wrapping_add(1), user_data: def.user_data, set_index: set_index, local_index: local_index,
+        sleep_threshold: def.sleep_threshold, safety_factor: def.safety_factor, body_type: def.body_type, flags: flags,
+    }
+    if set_index >= AWAKE_SET { create_island_for_body(mut w, set_index, id) }
+    w.body_id(id)
+}
+
+/// Destroys a body with its shapes and contacts. Wakes what touched it.
+pub fn World.destroy_body(mut w: World, body: BodyId) fails { WorldError } {
+    let id = w.body_index(body)?
+    let at = id.to_u64()
+    destroy_contacts_of(mut w, id, NONE, true)
+
+    let shape = w.bodies[at].head_shape
+    while shape != NONE {
+        let k = shape.to_u64()
+        destroy_proxy(mut w, shape)
+        release_shape(mut w, shape)
+        shape = w.shapes[k].next_shape
+    }
+
+    remove_body_from_island(mut w, id)
+    let set_index = w.bodies[at].set_index
+    take_sim(mut w, set_index, w.bodies[at].local_index)
+    if set_index >= FIRST_SLEEPING_SET && w.sets[set_index.to_u64()].sims.is_empty() { destroy_solver_set(mut w, set_index) }
+
+    w.body_ids.release(id)
+    w.bodies[at].set_index = NONE
+    w.bodies[at].local_index = NONE
+    w.bodies[at].id = NONE
+}
+
+/// Puts a sphere on a body.
+pub fn World.create_sphere(mut w: World, body: BodyId, def: ShapeDef, sphere: Sphere) -> ShapeId fails { WorldError } {
+    if !sphere.center.is_valid() || !sphere.radius.is_finite() || sphere.radius < 0.0 { fail .InvalidInput }
+    w.create_shape(body, def, .Sphere { sphere: sphere })?
+}
+
+/// Puts a capsule on a body. One that is nearly a sphere becomes one.
+pub fn World.create_capsule(mut w: World, body: BodyId, def: ShapeDef, capsule: Capsule) -> ShapeId fails { WorldError } {
+    if !capsule.center1.is_valid() || !capsule.center2.is_valid() || !capsule.radius.is_finite() || capsule.radius < 0.0 { fail .InvalidInput }
+    if capsule.center1.distance_squared(capsule.center2) <= LINEAR_SLOP * LINEAR_SLOP {
+        let sphere = Sphere { center: capsule.center1.lerp(capsule.center2, 0.5), radius: capsule.radius }
+        return w.create_shape(body, def, .Sphere { sphere: sphere })?
+    }
+    w.create_shape(body, def, .Capsule { capsule: capsule })?
+}
+
+/// Puts a hull on a body. The world keeps one copy of each hull, however many shapes have it.
+pub fn World.create_hull(mut w: World, body: BodyId, def: ShapeDef, hull: Hull) -> ShapeId fails { WorldError } {
+    if hull.vertex_count() == 0 { fail .InvalidInput }
+    let id = w.hulls.add(hull)
+    match try { w.create_shape(body, def, .Hull { hull: id })? } {
+        .Ok(shape) => shape,
+        .Err(e) => {
+            w.hulls.remove(id)
+            fail e
+        }
+    }
+}
+
+priv fn World.create_shape(mut w: World, body_id: BodyId, def: ShapeDef, geometry: Geometry) -> ShapeId fails { WorldError } {
+    if !def.density.is_finite() || def.density < 0.0 || !def.material.is_valid() { fail .InvalidInput }
+    let body = w.body_index(body_id)?
+    if w.shape_ids.count() >= MAX_SHAPES.to_i32() { fail .TooManyShapes }
+
+    let id = w.shape_ids.alloc()
+    if id == count_of(w.shapes) {
+        w.shapes.push(Shape {})
+        w.fat_aabbs.push(AABB {})
+        w.shape_names.push("")
+    }
+    let at = id.to_u64()
+    let flags: u32 = 0
+    if def.enable_contact_events { flags = flags | SHAPE_CONTACT_EVENTS }
+    if def.enable_custom_filtering { flags = flags | SHAPE_CUSTOM_FILTERING }
+    if def.enable_hit_events { flags = flags | SHAPE_HIT_EVENTS }
+    if def.enable_pre_solve_events { flags = flags | SHAPE_PRE_SOLVE_EVENTS }
+    if def.enable_speculative_contact { flags = flags | SHAPE_SPECULATIVE }
+
+    let b = body.to_u64()
+    let head = w.bodies[b].head_shape
+    w.shape_names[at] = def.name.clone()
+    w.fat_aabbs[at] = AABB {}
+    w.shapes[at] = Shape {
+        id: id, generation: w.shapes[at].generation.wrapping_add(1), body: body, next_shape: head, flags: flags, density: def.density,
+        explosion_scale: def.explosion_scale, filter: def.filter, material: def.material, geometry: geometry, user_data: def.user_data,
+        local_centroid: geometry.centroid(w.hulls.hulls), aabb_margin: geometry.aabb_margin(w.hulls.hulls),
+    }
+    if w.bodies[b].set_index != DISABLED_SET { create_proxy(mut w, id, w.bodies[b].body_type, def.invoke_contact_creation) }
+    if head != NONE { w.shapes[head.to_u64()].prev_shape = id }
+    w.bodies[b].head_shape = id
+    w.bodies[b].shape_count += 1
+
+    if def.update_body_mass { update_body_mass(mut w, body) } else if w.bodies[b].flags & BODY_DIRTY_MASS == 0 {
+        w.bodies[b].flags = w.bodies[b].flags | BODY_DIRTY_MASS
+        sync_body_flags(mut w, body)
+    }
+    w.shape_id(id)
+}
+
+/// Destroys a shape and its contacts. With `update_body_mass` the mass of its body is computed again.
+pub fn World.destroy_shape(mut w: World, shape: ShapeId, update_body_mass: bool) fails { WorldError } {
+    let id = w.shape_index(shape)?
+    let s = w.shapes[id.to_u64()]
+    let b = s.body.to_u64()
+    if s.prev_shape != NONE { w.shapes[s.prev_shape.to_u64()].next_shape = s.next_shape }
+    if s.next_shape != NONE { w.shapes[s.next_shape.to_u64()].prev_shape = s.prev_shape }
+    if w.bodies[b].head_shape == id { w.bodies[b].head_shape = s.next_shape }
+    w.bodies[b].shape_count -= 1
+
+    destroy_proxy(mut w, id)
+    // What rested on it wakes up, also if it was static.
+    destroy_contacts_of(mut w, s.body, id, true)
+    release_shape(mut w, id)
+    if update_body_mass { bbox3d.update_body_mass(mut w, s.body) }
+}
+
+/// Gives back the place of a shape, and its hull. Its links stay, for who is walking through them.
+priv fn release_shape(mut w: World, id: i32) {
+    release_hull(mut w, id)
+    w.shapes[id.to_u64()].id = NONE
+    w.shape_ids.release(id)
+}
+
+/// Gives up the hull of a shape, if it has one.
+pub fn release_hull(mut w: World, shape: i32) {
+    if w.shapes[shape.to_u64()].geometry is .Hull { hull } { w.hulls.remove(hull) }
+}
+
+/// Computes the box of a shape, and the fat one for a tree.
+pub fn update_shape_aabbs(mut w: World, shape: i32, kind: BodyType) {
+    let at = shape.to_u64()
+    let transform = w.sim_at(w.shapes[at].body).transform
+    let aabb = w.shapes[at].geometry.fat_aabb(w.hulls.hulls, transform, SPECULATIVE_DISTANCE)
+    w.shapes[at].aabb = aabb
+    // Little for static ones, but not nothing, since the time of impact has a tolerance.
+    w.fat_aabbs[at] = aabb.inflate(if kind == .Static { SPECULATIVE_DISTANCE } else { w.shapes[at].aabb_margin })
+}
+
+/// Puts a shape in the tree of a type of body. With `find_pairs`, or if it is not static, the next step looks for its contacts.
+pub fn create_proxy(mut w: World, shape: i32, kind: BodyType, find_pairs: bool) {
+    update_shape_aabbs(mut w, shape, kind)
+    let at = shape.to_u64()
+    w.shapes[at].proxy_key = w.broad_phase.create_proxy(kind, w.fat_aabbs[at], w.shapes[at].filter.category_bits, shape, find_pairs)
+}
+
+pub fn destroy_proxy(mut w: World, shape: i32) {
+    let at = shape.to_u64()
+    if w.shapes[at].proxy_key == NONE { return }
+    w.broad_phase.destroy_proxy(w.shapes[at].proxy_key)
+    w.shapes[at].proxy_key = NONE
+}

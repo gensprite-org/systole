@@ -1,0 +1,126 @@
+/// What a component looks like in JSON: its fields, their types and their defaults.
+///
+/// `@derive(systole.Part)` writes this for a struct or an enum without data. The engine uses it to check scenes, to
+/// answer `systole schema`, and to say "did you mean".
+namespace systole
+
+pub enum Outline {
+    Bool
+    Number
+    /// A whole number, which may be below zero if `signed`.
+    Integer { signed: bool }
+    Text
+    /// One of a few words.
+    Choice { options: Vec<str> }
+    List { item: Vec<Outline> }
+    /// May be left out or `null`.
+    Maybe { inner: Vec<Outline> }
+    Object { name: str, fields: Vec<OutlineField> }
+    /// An element of a UI. It can hold others like itself, so it is only opened when it is needed.
+    Element
+    /// Anything: the engine leaves the check to the decoder.
+    Any
+}
+
+pub struct OutlineField { name: str, required: bool, outline: Outline }
+
+/// What an element accepts, if this is one.
+pub fn Outline.open(o: Outline) -> Outline { if o is .Element { element_outline() } else { o.clone() } }
+
+/// A type that can be part of a scene.
+@deriver(systole.derive_part, uses: [systole.outline_add, systole.outline_object, systole.choice_add, systole.wire_name])
+pub trait Part {
+    fn outline() -> Outline from {};
+    /// Whether the field called `name` is there, for a struct.
+    fn has(x: Self, name: str) -> bool;
+    /// Whether this is anything at all, which only an `Option` may not be.
+    fn is_there(x: Self) -> bool;
+}
+
+impl Part for bool { fn outline() -> Outline { .Bool } fn has(x: bool, name: str) -> bool { false } fn is_there(x: bool) -> bool { true } }
+impl Part for f64 { fn outline() -> Outline { .Number } fn has(x: f64, name: str) -> bool { false } fn is_there(x: f64) -> bool { true } }
+impl Part for i64 { fn outline() -> Outline { .Integer { signed: true } } fn has(x: i64, name: str) -> bool { false } fn is_there(x: i64) -> bool { true } }
+impl Part for u64 { fn outline() -> Outline { .Integer { signed: false } } fn has(x: u64, name: str) -> bool { false } fn is_there(x: u64) -> bool { true } }
+impl Part for i32 { fn outline() -> Outline { .Integer { signed: true } } fn has(x: i32, name: str) -> bool { false } fn is_there(x: i32) -> bool { true } }
+impl Part for u32 { fn outline() -> Outline { .Integer { signed: false } } fn has(x: u32, name: str) -> bool { false } fn is_there(x: u32) -> bool { true } }
+impl Part for str { fn outline() -> Outline { .Text } fn has(x: str, name: str) -> bool { false } fn is_there(x: str) -> bool { true } }
+impl Part for std.json.Value { fn outline() -> Outline { .Any } fn has(x: std.json.Value, name: str) -> bool { false } fn is_there(x: std.json.Value) -> bool { true } }
+impl<T: Part> Part for Option<T> { fn outline() -> Outline { .Maybe { inner: [T.outline()] } } fn has(x: Option<T>, name: str) -> bool { if x is .Some(v) { v.has(name) } else { false } } fn is_there(x: Option<T>) -> bool { x is .Some(_) } }
+impl<T: Part> Part for Vec<T> { fn outline() -> Outline { .List { item: [T.outline()] } } fn has(x: Vec<T>, name: str) -> bool { false } fn is_there(x: Vec<T>) -> bool { true } }
+
+pub fn outline_object(name: str) -> Outline { .Object { name: name.clone(), fields: [] } }
+
+pub fn outline_add(move to: Outline, name: str, required: bool, move field: Outline) -> Outline {
+    match move to {
+        .Object { name: owner, fields } => {
+            fields.push(OutlineField { name: name.clone(), required, outline: move field })
+            .Object { name: owner, fields }
+        }
+        other => other
+    }
+}
+
+pub fn choice_add(move to: Outline, option: str) -> Outline {
+    match move to {
+        .Choice { options } => { options.push(option.clone()); .Choice { options } }
+        _ => .Choice { options: [option.clone()] }
+    }
+}
+
+/// The word that stands for `x` in JSON, whatever the enum was told to rename it to.
+pub fn wire_name<T: std.Json>(x: T) -> str { std.json.encode(x).replace("\"", "") }
+
+@budget(max_steps: 2000000)
+pub fn derive_part(s: std.meta.Schema) -> std.meta.DerivePlan {
+    let info = std.meta.def_info(s, s.target)
+    try {
+        let b = std.meta.builder(s)
+        let body = match info.shape {
+            .Struct { fields, .. } => {
+                let add = std.meta.declared_use(s, "systole.outline_add")?
+                let object = std.meta.declared_use(s, "systole.outline_object")?
+                let title = info.name.clone()
+                let e: std.meta.Expr = quote { $(object)($title) }
+                for f in fields {
+                    let name = f.name.clone()
+                    let required = f.default is .Required
+                    let field = std.meta.trait_call_typed(mut b, s.trait_def, "outline", [f.ty], [])
+                    e = quote { $(add)(move $e, $name, $required, move $field) }
+                }
+                e
+            }
+            .Enum { variants, .. } => {
+                let add = std.meta.declared_use(s, "systole.choice_add")?
+                let wire = std.meta.declared_use(s, "systole.wire_name")?
+                let object = std.meta.declared_use(s, "systole.outline_object")?
+                let target = s.target
+                let e: std.meta.Expr = quote { $(object)("") }
+                for v in variants {
+                    if v.fields.len() > 0 { fail std.meta.Refused { field: v.name.clone(), reason: "a Part enum can't hold data; use a struct with optional fields" } }
+                    let variant = v.name.clone()
+                    let none: Vec<std.meta.FieldInit> = []
+                    let one: std.meta.Expr = quote { $target.$variant { ..$none } }
+                    e = quote { $(add)(move $e, $(wire)($one)) }
+                }
+                e
+            }
+            _ => fail std.meta.Refused { field: "", reason: "Part is for structs and enums" }
+        }
+        let has = std.meta.bool_lit(mut b, false)
+        if info.shape is .Struct { fields, .. } {
+            for f in fields {
+                let value = std.meta.field_expr(mut b, std.meta.param(mut b, 0), f.name)
+                let there = std.meta.trait_call_typed(mut b, s.trait_def, "is_there", [f.ty], [std.meta.read_arg(value)])
+                let asked = std.meta.param(mut b, 1)
+                let name = f.name.clone()
+                has = std.meta.if_expr(mut b, quote { $asked == $name }, there, has)
+            }
+        }
+        let yes = std.meta.bool_lit(mut b, true)
+        std.meta.emit(b, [
+            std.meta.ImplFn { name: "outline", overflow: .Default, body }
+            std.meta.ImplFn { name: "has", overflow: .Default, body: has }
+            std.meta.ImplFn { name: "is_there", overflow: .Default, body: yes }
+        ])
+    } catch { std.meta.Refused { field, reason } => .Refuse { field, reason } }
+}

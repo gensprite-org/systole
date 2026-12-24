@@ -1,0 +1,68 @@
+/// A small level editor, made from the engine's editor parts.
+namespace level_editor
+
+/// What the editor is working on. The entity `editor` has it.
+@derive(std.Json, systole.Part) @std.Json(deny_unknown_fields)
+pub struct Work {
+    file: str = "scenes/main.json"
+    doc: systole.Doc = systole.Doc {}
+    asked: bool = false
+    /// What is selected, and whether anything is.
+    selected: str = ""
+    any: bool = false
+    mode: str = "move"
+    snap: bool = true
+    /// Everything in the scene, and the prefabs that can be added.
+    things: Vec<str> = []
+    prefabs: Vec<str> = []
+    prefab: str = ""
+    note: str = ""
+}
+
+@derive(std.Json, systole.Part) @std.Json(deny_unknown_fields) pub struct Parts { @std.Json(omit_empty) work: Option<Work> = .None }
+
+pub fn tick(mut w: systole.World<Parts>, input: systole.Input, mut cmd: systole.Commands) {
+    let editor = w.only("work")
+    let .Some(before) = w.entities[editor].game.work else { return }
+    if before.asked && input.acts.len() == 0 { return }
+    let work = before.clone()
+    if !work.asked { work.asked = true; cmd.open(work.file) }
+
+    let doc = work.doc.clone()
+    let show = doc.follow(input)
+    if show { work.selected = ""; work.note = "" }
+    if doc.learn(w, input) { show = true; work.note = "" }
+    for a in input.acts {
+        match a.id {
+            "open" => cmd.open(work.file)
+            "save" => cmd.save(doc)
+            "saved" => { work.note = "Saved" }
+            "refused" => { work.note = doc.trouble.clone() }
+            "undo" => { show = doc.undo() || show; work.note = "" }
+            "redo" => { show = doc.redo() || show; work.note = "" }
+            "add" => {
+                if work.prefab == "" { continue }
+                let pos = systole.vec3(0.0, 0.5, 0.0)
+                if w.index_of(work.selected) is .Some(i) { pos = w.entities[i].pos().add(systole.vec3(1.0, 0.0, 0.0)) }
+                work.selected = doc.put_in(work.prefab, pos, a.stroke)
+                show = true
+            }
+            "delete" => { show = doc.take_out(work.selected, a.stroke) || show; work.selected = "" }
+            _ => {}
+        }
+    }
+    if show {
+        let hidden = w.show_scene(doc.value)
+        if hidden.len() > 0 { work.note = "Not shown: ${hidden[0]}" }
+        work.things = [p.id.clone() for p in systole.placed(doc.value)]
+        work.prefabs = doc.prefabs()
+        if !work.prefabs.contains(work.prefab) { work.prefab = if work.prefabs.len() > 0 { work.prefabs[0].clone() } else { "" } }
+    }
+    if w.index_of(work.selected) is .None { work.selected = "" }
+    work.any = work.selected != ""
+    work.doc = doc
+    // Showing the scene has moved things around in the world.
+    w.entities[w.only("work")].game.work = .Some(work)
+}
+
+pub fn main() -> u8 needs { std.sys.Stdio } { systole.run<Parts>(tick) }

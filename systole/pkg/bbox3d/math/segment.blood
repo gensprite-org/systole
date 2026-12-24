@@ -1,0 +1,81 @@
+/// The nearest points of segments, lines and triangles.
+namespace bbox3d
+
+/// The nearest points of two segments or lines, each with how far along its own it is.
+@derive(Copy, Eq)
+pub struct SegmentDistanceResult {
+    pub point1: Vec3 = Vec3 {}
+    pub fraction1: f32 = 0.0
+    pub point2: Vec3 = Vec3 {}
+    pub fraction2: f32 = 0.0
+}
+
+/// Whether both points are on the segments and not only on their lines.
+@inline
+pub fn SegmentDistanceResult.is_within_segments(r: SegmentDistanceResult) -> bool {
+    0.0 <= r.fraction1 && r.fraction1 <= 1.0 && 0.0 <= r.fraction2 && r.fraction2 <= 1.0
+}
+
+/// The nearest points of the lines through `p1` along `d1` and through `p2` along `d2`.
+pub fn line_distance(p1: Vec3, d1: Vec3, p2: Vec3, d2: Vec3) -> SegmentDistanceResult {
+    let a11 = d1.dot(d1)
+    let a12 = -d1.dot(d2)
+    let a21 = d2.dot(d1)
+    let a22 = -d2.dot(d2)
+    let w = p1.sub(p2)
+    let b1 = -d1.dot(w)
+    let b2 = -d2.dot(w)
+    let det = a11 * a22 - a12 * a21
+    // Parallel lines: any point of one will do, so take where `p2` falls on the first.
+    let parallel = det * det < TINY
+    let s1 = if parallel { p2.sub(p1).dot(d1) / d1.dot(d1) } else { (a22 * b1 - a12 * b2) / det }
+    let s2: f32 = if parallel { 0.0 } else { (a11 * b2 - a21 * b1) / det }
+    SegmentDistanceResult { point1: p1.mul_add(s1, d1), fraction1: s1, point2: p2.mul_add(s2, d2), fraction2: s2 }
+}
+
+/// The nearest points of the segments from `p1` to `q1` and from `p2` to `q2`. Either can be a point.
+pub fn segment_distance(p1: Vec3, q1: Vec3, p2: Vec3, q2: Vec3) -> SegmentDistanceResult {
+    let d1 = q1.sub(p1)
+    let d2 = q2.sub(p2)
+    let r = p1.sub(p2)
+    let a = d1.dot(d1)
+    let b = d1.dot(d2)
+    let c = d1.dot(r)
+    let e = d2.dot(d2)
+    let f = d2.dot(r)
+    let small: f32 = 100.0 * std.f32.EPSILON
+
+    if a < small && e < small {
+        return SegmentDistanceResult { point1: p1, fraction1: 0.0, point2: p2, fraction2: 0.0 }
+    }
+    if a < small {
+        let s2 = clamp_f32(f / e, 0.0, 1.0)
+        return SegmentDistanceResult { point1: p1, fraction1: 0.0, point2: p2.mul_add(s2, d2), fraction2: s2 }
+    }
+    if e < small {
+        let s1 = clamp_f32(-c / a, 0.0, 1.0)
+        return SegmentDistanceResult { point1: p1.mul_add(s1, d1), fraction1: s1, point2: p2, fraction2: 0.0 }
+    }
+
+    let denom = a * e - b * b
+    let s1: f32 = if denom > TINY { clamp_f32((b * f - c * e) / denom, 0.0, 1.0) } else { 0.0 }
+    let s2 = (b * s1 + f) / e
+    if s2 < 0.0 {
+        s1 = clamp_f32(-c / a, 0.0, 1.0)
+        s2 = 0.0
+    } else if s2 > 1.0 {
+        s1 = clamp_f32((b - c) / a, 0.0, 1.0)
+        s2 = 1.0
+    }
+    SegmentDistanceResult { point1: p1.mul_add(s1, d1), fraction1: s1, point2: p2.mul_add(s2, d2), fraction2: s2 }
+}
+
+/// The point of the segment from `a` to `b` nearest to `q`.
+pub fn point_to_segment_distance(a: Vec3, b: Vec3, q: Vec3) -> Vec3 {
+    let ab = b.sub(a)
+    let aq = q.sub(a)
+    let alpha = ab.dot(aq)
+    if alpha <= 0.0 { return a }
+    let denominator = ab.dot(ab)
+    if alpha > denominator { b } else { a.mul_add(alpha / denominator, ab) }
+}

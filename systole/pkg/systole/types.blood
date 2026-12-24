@@ -1,0 +1,195 @@
+/// What a world is made of. Every type here is written to and read from JSON exactly as it is declared.
+namespace systole
+
+/// The scene format this engine reads and writes.
+pub const VERSION: u32 = 1
+/// How many ticks make one second.
+pub const TICKS_PER_SECOND: u64 = 60
+
+@derive(Copy, Eq, std.Json, Part) @std.Json(deny_unknown_fields)
+pub struct Vec3 { x: f64 = 0.0, y: f64 = 0.0, z: f64 = 0.0 }
+
+pub const ONE: Vec3 = Vec3 { x: 1.0, y: 1.0, z: 1.0 }
+
+@derive(Copy, Eq, std.Json, Part) @std.Json(deny_unknown_fields)
+pub struct Vec2 { x: f64 = 0.0, y: f64 = 0.0 }
+
+pub fn vec3(x: f64, y: f64, z: f64) -> Vec3 { Vec3 { x, y, z } }
+pub fn Vec3.add(a: Vec3, b: Vec3) -> Vec3 { Vec3 { x: a.x + b.x, y: a.y + b.y, z: a.z + b.z } }
+pub fn Vec3.sub(a: Vec3, b: Vec3) -> Vec3 { Vec3 { x: a.x - b.x, y: a.y - b.y, z: a.z - b.z } }
+pub fn Vec3.times(a: Vec3, by: f64) -> Vec3 { Vec3 { x: a.x * by, y: a.y * by, z: a.z * by } }
+pub fn Vec3.dot(a: Vec3, b: Vec3) -> f64 { a.x * b.x + a.y * b.y + a.z * b.z }
+pub fn Vec3.cross(a: Vec3, b: Vec3) -> Vec3 {
+    Vec3 { x: a.y * b.z - a.z * b.y, y: a.z * b.x - a.x * b.z, z: a.x * b.y - a.y * b.x }
+}
+pub fn Vec3.length(a: Vec3) -> f64 { std.f64.sqrt(a.dot(a)) }
+/// The same direction with length 1, or zero for a zero vector.
+pub fn Vec3.unit(a: Vec3) -> Vec3 {
+    let n = a.length()
+    if n > 0.0 { a.times(1.0 / n) } else { a }
+}
+pub fn Vec3.is_finite(a: Vec3) -> bool { std.f64.is_finite(a.x) && std.f64.is_finite(a.y) && std.f64.is_finite(a.z) }
+
+@derive(Copy, Eq, std.Json, Part) @std.Json(rename_all: "snake_case") pub enum MeshShape { Cube, Sphere, Plane, Cylinder }
+@derive(Copy, Eq, std.Json, Part) @std.Json(rename_all: "snake_case") pub enum ColliderShape { Box, Sphere }
+@derive(Copy, Eq, std.Json, Part) @std.Json(rename_all: "snake_case") pub enum CameraKind { Perspective, Orthographic }
+@derive(Copy, Eq, std.Json, Part) @std.Json(rename_all: "snake_case") pub enum LightKind { Sun, Point }
+
+/// Where something is in 3D: its position, its turning in degrees and its size, all relative to its parent.
+@derive(Copy, Eq, std.Json, Part) @std.Json(deny_unknown_fields)
+pub struct Transform { pos: Vec3 = Vec3 {}, rot: Vec3 = Vec3 {}, scale: Vec3 = ONE }
+/// Where something is in a flat game. `rot` turns it to the left, in degrees, and a higher `layer` is drawn in front.
+@derive(Copy, Eq, std.Json, Part) @std.Json(deny_unknown_fields)
+pub struct Transform2d { pos: Vec2 = Vec2 {}, rot: f64 = 0.0, scale: Vec2 = Vec2 { x: 1.0, y: 1.0 }, layer: f64 = 0.0 }
+
+/// A 3D shape.
+@derive(std.Json, Part) @std.Json(deny_unknown_fields)
+pub struct Mesh { shape: MeshShape, size: Vec3 = ONE, color: str = "white", texture: str = "", unlit: bool = false }
+/// A flat picture.
+@derive(std.Json, Part) @std.Json(deny_unknown_fields)
+pub struct Sprite { image: str, width: f64 = 1.0, height: f64 = 1.0, color: str = "white", columns: u32 = 1, rows: u32 = 1, frame: u32 = 0, flip_x: bool = false }
+/// Words in the world.
+@derive(std.Json, Part) @std.Json(deny_unknown_fields)
+pub struct Text { value: str, size: f64 = 0.5, color: str = "white" }
+@derive(std.Json, Part) @std.Json(deny_unknown_fields)
+pub struct Camera { kind: CameraKind = .Perspective, fov: f64 = 60.0, height: f64 = 10.0, near: f64 = 0.1, far: f64 = 1000.0, look_at: str = "", background: str = "#a9c1d6" }
+@derive(std.Json, Part) @std.Json(deny_unknown_fields)
+pub struct Light { kind: LightKind = .Sun, color: str = "white", strength: f64 = 1.0, range: f64 = 10.0 }
+/// Takes up space.
+@derive(Copy, std.Json, Part) @std.Json(deny_unknown_fields)
+pub struct Collider { shape: ColliderShape = .Box, size: Vec3 = ONE, trigger: bool = false }
+/// Moves under physics. `vel` is in meters per second and `spin` in degrees per second. With `turns` off it can't tip over,
+/// which is what characters need. How heavy it is comes from its size and `density`.
+@derive(Copy, std.Json, Part) @std.Json(deny_unknown_fields)
+pub struct Body { vel: Vec3 = Vec3 {}, spin: Vec3 = Vec3 {}, gravity: f64 = 1.0, bounce: f64 = 0.0, friction: f64 = 0.5, density: f64 = 1.0, turns: bool = true }
+
+/// One thing in the world: an ID, a few labels, and components. It has a `transform` if it is somewhere in 3D, a
+/// `transform_2d` if it is somewhere in a flat game, and neither if it isn't anywhere, like a score. An entity that is to
+/// `keep` stays when another scene is loaded. `game` holds the components your game defines; in a scene they are written next
+/// to the others.
+pub struct Entity<G> {
+    id: str
+    parent: str = ""
+    tags: Vec<str> = []
+    visible: bool = true
+    keep: bool = false
+    transform: Option<Transform> = .None
+    transform_2d: Option<Transform2d> = .None
+    mesh: Option<Mesh> = .None
+    sprite: Option<Sprite> = .None
+    text: Option<Text> = .None
+    camera: Option<Camera> = .None
+    ui: Option<Ui> = .None
+    light: Option<Light> = .None
+    collider: Option<Collider> = .None
+    body: Option<Body> = .None
+    game: G
+}
+
+/// An action that is being held down for the next `ticks` ticks. `fresh` until its first tick has run.
+@derive(std.Json, Part) @std.Json(deny_unknown_fields)
+pub struct Hold { action: str, ticks: u64, fresh: bool = false }
+
+/// The mouse, in pixels of the project's width and height, from the top left. `down` is the left button and `right` the right
+/// one. `pressed`, `released` and `scroll` are about the coming tick only.
+@derive(Copy, Eq, std.Json, Part) @std.Json(deny_unknown_fields)
+pub struct Pointer { x: f64 = 0.0, y: f64 = 0.0, down: bool = false, pressed: bool = false, released: bool = false, right: bool = false, scroll: f64 = 0.0 }
+
+/// How two things press on each other, which the next tick's physics starts from. Physics writes these; without them piles
+/// would wobble after loading.
+@derive(std.Json, Part) @std.Json(deny_unknown_fields)
+pub struct Contact { a: str, b: str, points: Vec<u32>, push: Vec<f64>, rub: Vec3 = Vec3 {}, twist: f64 = 0.0 }
+
+/// Everything that can affect the future of the game, so saving it saves the run.
+pub struct World<G> {
+    version: u32
+    tick: u64 = 0
+    seed: u64 = 1
+    /// The number the next spawned entity gets.
+    next_id: u64 = 1
+    random: Random = Random {}
+    held: Vec<Hold> = []
+    pointer: Option<Pointer> = .None
+    /// Letters and keys typed since the last tick.
+    typed: Vec<str> = []
+    /// What the interface is in the middle of.
+    ui: Option<UiState> = .None
+    contacts: Vec<Contact> = []
+    prefabs: std.json.Value
+    entities: Vec<Entity<G>>
+}
+
+pub fn Entity.has_tag<G>(e: Entity<G>, tag: str) -> bool { e.tags.contains(tag) }
+
+/// Where the entity called `id` is in `w.entities`.
+pub fn World.index_of<G>(w: World<G>, id: str) -> Option<u64> {
+    for i in 0..w.entities.len() { if w.entities[i].id == id { return .Some(i) } }
+    .None
+}
+
+/// The places in `w.entities` of everything with this tag, in order.
+pub fn World.tagged<G>(w: World<G>, tag: str) -> Vec<u64> {
+    let found: Vec<u64> = []
+    for i in 0..w.entities.len() { if w.entities[i].tags.contains(tag) { found.push(i) } }
+    found
+}
+
+/// Where the only entity with this component is in `w.entities`: for things that exist once, like a score. Built-in
+/// components and your own are both found by their name in a scene. If there is none, or more than one, the tick stops there
+/// and says so, because picking one would hide the mistake. [[World.find_only]] leaves that to you.
+pub fn World.only<G: Part>(w: World<G>, component: str) -> u64 {
+    match try w.find_only(component) {
+        .Ok(i) => i
+        .Err(why) => {
+            dbg("$STOPPED${why.message}; ${why.hint}")
+            assert false
+            0
+        }
+    }
+}
+
+/// What the `systole` program looks for in the last words of a game that stopped on purpose.
+pub const STOPPED: str = "systole stopped the tick: "
+
+/// The same, with a refusal instead of stopping.
+pub fn World.find_only<G: Part>(w: World<G>, component: str) -> u64 fails { Refusal } {
+    let found: Option<u64> = .None
+    for i in 0..w.entities.len() {
+        if !w.entities[i].has(component) { continue }
+        if found is .Some(first) {
+            fail Refusal { code: "not_only", at: component.clone(), message: "`w.only(\"$component\")` found more than one: `${w.entities[first].id}` and `${w.entities[i].id}` both have a `$component`", hint: "leave it on one of them, or go through `w.entities` with a loop" }
+        }
+        found = .Some(i)
+    }
+    let .Some(only) = found else {
+        let names = field_names_of(entity_outline<G>())
+        fail Refusal { code: "not_only", at: component.clone(), message: "`w.only(\"$component\")` found nothing, because no entity has a `$component`", hint: if names.contains(component) { "add one to the scene, with \"keep\": true if it has to survive a change of scene" } else { hint_for(component, names) } }
+    }
+    only
+}
+
+/// Whether it has a component, built in or your own, by its name in a scene.
+pub fn Entity.has<G: Part>(e: Entity<G>, component: str) -> bool {
+    match component {
+        "transform" => e.transform is .Some(_)
+        "transform_2d" => e.transform_2d is .Some(_)
+        "mesh" => e.mesh is .Some(_)
+        "sprite" => e.sprite is .Some(_)
+        "text" => e.text is .Some(_)
+        "camera" => e.camera is .Some(_)
+        "ui" => e.ui is .Some(_)
+        "light" => e.light is .Some(_)
+        "collider" => e.collider is .Some(_)
+        "body" => e.body is .Some(_)
+        _ => e.game.has(component)
+    }
+}
+
+/// Changes a component where it is, if it is there: `systole.change(mut e.game.score) { s => s.points += 1 }`.
+pub fn change<T: std.Clone>(mut part: Option<T>, by: (mut T) -> ()) {
+    if part is .Some(p) {
+        let changed = p.clone()
+        by(mut changed)
+        part = .Some(changed)
+    }
+}

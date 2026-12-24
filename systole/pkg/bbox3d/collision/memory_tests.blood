@@ -1,0 +1,50 @@
+/// What a step of the world does with shapes and trees asks for no memory, once the lists have grown.
+namespace bbox3d
+
+test "contacts, casts and queries ask for no memory" {
+    let .Some(rock) = Hull.from_rock(0.5) else { assert false; return }
+    let box = Hull.from_cube(0.5)
+    let ball = Sphere { radius: 0.5 }
+    let capsule = Capsule { center1: Vec3.new(-0.5, 0.0, 0.0), center2: Vec3.new(0.5, 0.0, 0.0), radius: 0.25 }
+    let r = AxisRandom { state: 99 }
+    let s = CollideScratch.new()
+    let (t, boxes) = next_tree(mut r, 6.0, 1.0)
+    let moved: Vec<i32> = Vec.with_capacity<i32>(300)
+    // The first time the lists for a rebuild grow.
+    for _ in 0..2 { let _ = t.rebuild(true) }
+
+    let before = std.perf.heap_allocs()
+    let points: i32 = 0
+    for step in 0u32..40 {
+        let xf = Transform { p: Vec3.new(0.0, 0.95 + 0.002 * step.to_f32(), 0.0), q: Quat.from_axis_angle(Vec3.AXIS_Y, 0.1 * step.to_f32()) }
+        let axes = SatCache {}
+        let near = SimplexCache {}
+        points = points + collide_hulls(mut axes, mut s, box, rock, xf).point_count + collide_hulls(mut axes, mut s, box, box, xf).point_count
+        points = points + collide_hull_and_sphere(mut near, box, ball, xf).point_count
+        near = SimplexCache {}
+        points = points + collide_hull_and_capsule(mut near, box, capsule, xf).point_count + collide_capsules(capsule, capsule, xf).point_count
+        let impact = time_of_impact(ToiInput {
+            proxy_a: ShapeProxy.new(box.points, 0.0)
+            proxy_b: ShapeProxy.new(rock.points, 0.0)
+            sweep_a: Sweep {}
+            sweep_b: Sweep { c1: Vec3.new(0.0, 4.0, 0.0), q2: xf.q }
+        })
+        assert impact.state == .Hit
+
+        for i in 0..100 { t.mark_moved((3 * i).to_i32(), boxes[3 * i].inflate(0.01 * step.to_f32())) }
+        t.refit()
+        moved.clear()
+        t.gather_moved(mut moved)
+        assert moved.len() == 100 && t.rebuild(false) > 0
+        let found: i32 = 0
+        let _ = t.query(boxes[0].inflate(2.0), ALL_BITS, false) { _proxy, _data =>
+            found = found + 1
+            true
+        }
+        let _ = t.ray_cast(RayCastInput { origin: Vec3.splat(-6.0), translation: Vec3.splat(12.0) }, ALL_BITS, false) { _left, _proxy, _data => -1.0 }
+        let least = std.f32.MAX
+        let _ = t.query_closest(mut least, Vec3.ZERO, ALL_BITS, false) { so_far, _proxy, _data => so_far }
+        assert found > 0
+    }
+    assert std.perf.heap_allocs() == before && points > 100
+}

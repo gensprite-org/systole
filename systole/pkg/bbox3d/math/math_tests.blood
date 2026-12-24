@@ -1,0 +1,232 @@
+/// The mathematics, from `test/test_math.c` of Box3D, and what it does with odd numbers.
+namespace bbox3d
+
+/// What the arctangent may be off by: 0.0023 degrees.
+const ATAN_TOL: f32 = 0.00004
+
+priv fn small(x: f32, tolerance: f32) -> bool { !(x < -tolerance || tolerance < x) }
+
+priv fn small3(a: Vec3, b: Vec3, tolerance: f32) -> bool {
+    small(a.x - b.x, tolerance) && small(a.y - b.y, tolerance) && small(a.z - b.z, tolerance)
+}
+
+priv fn small_quat(a: Quat, b: Quat, tolerance: f32) -> bool { small3(a.v, b.v, tolerance) && small(a.s - b.s, tolerance) }
+
+test "cosine, sine and arctangent are near the real ones" {
+    let t: f32 = -10.0
+    while t < 10.0 {
+        let angle = PI * t
+        let cs = cos_sin(angle)
+        let c = std.f32.cos(angle)
+        let s = std.f32.sin(angle)
+        assert small(cs.cosine - c, 0.002) && small(cs.sine - s, 0.002)
+        let a = atan2(s, c)
+        assert is_valid_f32(a)
+        let diff = abs_f32(a - unwind_angle(angle))
+        // One can be at pi and the other at -pi.
+        if diff > PI { diff = diff - 2.0 * PI }
+        assert small(diff, ATAN_TOL)
+        t = t + 0.01
+    }
+    let y: f32 = -1.0
+    while y <= 1.0 {
+        let x: f32 = -1.0
+        while x <= 1.0 {
+            assert small(abs_f32(atan2(y, x) - std.f32.atan2(y, x)), ATAN_TOL)
+            x = x + 0.01
+        }
+        y = y + 0.01
+    }
+    for p in [(1.0f32, 0.0f32), (-1.0, 0.0), (0.0, 1.0), (0.0, -1.0), (0.0, 0.0)] {
+        assert small(abs_f32(atan2(p.0, p.1) - std.f32.atan2(p.0, p.1)), ATAN_TOL)
+    }
+}
+
+test "an angle is unwound to the nearest turn" {
+    let turn: f32 = 2.0 * PI
+    assert unwind_angle(PI) == PI && unwind_angle(-PI) == -PI
+    assert unwind_angle(turn).to_bits() == 0 && unwind_angle(-turn).to_bits() == 0x80000000
+    let wide_turn = turn.to_f64()
+    assert unwind_angle(10.0).to_f64() == 10.0 - 2.0 * wide_turn && unwind_angle(-9.0).to_f64() == wide_turn - 9.0
+    assert unwind_angle(1000000.0).to_f64() == 1000000.0 - 159155.0 * wide_turn
+    assert unwind_angle(std.f32.INFINITY).is_nan() && unwind_angle(std.f32.NAN).is_nan()
+}
+
+test "the least and the greatest are those of C" {
+    let nan = std.f32.NAN
+    assert min_f32(nan, 1.0) == 1.0 && min_f32(1.0, nan).is_nan()
+    assert max_f32(nan, 1.0) == 1.0 && max_f32(1.0, nan).is_nan()
+    assert min_f32(-0.0, 0.0).to_bits() == 0 && max_f32(0.0, -0.0).to_bits() == 0x80000000
+    assert abs_f32(-0.0).to_bits() == 0x80000000 && clamp_f32(nan, 0.0, 1.0).is_nan()
+}
+
+test "vectors add and transforms compose" {
+    let two = Vec3.splat(2.0)
+    assert Vec3.ONE.add(two) == Vec3.splat(3.0)
+    assert Vec3.ZERO.sub(two) == Vec3.splat(-2.0)
+
+    let axis = Vec3.new(-0.75, 0.5, 1.0).normalize()
+    let t1 = Transform { p: Vec3.new(-2.0, 3.0, 0.0), q: Quat.IDENTITY }
+    let t2 = Transform { p: Vec3.new(1.0, 0.0, 0.0), q: Quat.from_axis_angle(axis, PI) }
+    let eps = std.f32.EPSILON
+    assert small3(t2.mul(t1).point(two), t2.point(t1.point(two)), 10.0 * eps)
+    assert small3(t1.inv_point(t1.point(two)), two, 8.0 * eps)
+    assert small3(t1.inv_mul(t2).point(two), t1.inv_point(t2.point(two)), 10.0 * eps)
+}
+
+test "quaternions between vectors" {
+    let eps = std.f32.EPSILON
+    let q1 = Quat.from_axis_angle(Vec3.AXIS_Z, -0.5 * PI)
+    assert small_quat(q1, Quat.between_unit_vectors(Vec3.AXIS_X, Vec3.new(0.0, -1.0, 0.0)), eps)
+    let q3 = Quat.new(1.0, -2.0, 3.0, 4.0).normalize()
+    assert small_quat(q1, q3.mul(q3.inv_mul(q1)), eps)
+    assert small(Quat.between_unit_vectors(Vec3.AXIS_Y, Vec3.new(0.0, -1.0, 0.0)).s, eps)
+
+    let v = Vec3.new(0.2, -0.5, 3.0).normalize()
+    let z: f32 = -1.0
+    while z <= 1.0 {
+        let y: f32 = -1.0
+        while y <= 1.0 {
+            let x: f32 = -1.0
+            while x <= 1.0 {
+                if !(x == 0.0 && y == 0.0 && z == 0.0) {
+                    let u = Vec3.new(x, y, z).normalize()
+                    let r = Quat.between_unit_vectors(v, u)
+                    assert r.is_valid()
+                    let w = r.rotate(v)
+                    assert small(r.v.dot(u.cross(w)) - r.v.triple(u, w), eps)
+                    assert small3(w, u, 0.001)
+                    let twist = r.twist_angle()
+                    assert -PI <= twist && twist <= PI
+                }
+                x = x + 0.02
+            }
+            y = y + 0.02
+        }
+        z = z + 0.02
+    }
+    let twist = Quat.new(-0.0558656752, -0.188799798, 0.00689807534, -0.980401039).twist_angle()
+    assert -PI <= twist && twist <= PI
+}
+
+test "matrices are inverted and solved" {
+    let eps = std.f32.EPSILON
+    let m = Matrix3 { cx: Vec3.new(3.0, 1.0, -1.0), cy: Vec3.new(-1.0, 3.0, 1.0), cz: Vec3.new(1.0, -1.0, 3.0) }
+    let inv = m.invert()
+    let a = m.mul(inv)
+    assert small3(a.cx, Vec3.AXIS_X, eps) && small3(a.cy, Vec3.AXIS_Y, eps) && small3(a.cz, Vec3.AXIS_Z, eps)
+    let v = Vec3.new(1.0, -2.0, 3.0)
+    assert small3(v, inv.mul_vec(m.mul_vec(v)), eps)
+    assert small3(inv.mul_vec(v), m.solve(v), eps)
+    assert Matrix3.ZERO.invert() == Matrix3.ZERO && Matrix3.ZERO.solve(v) == Vec3.ZERO
+
+    let m2 = Matrix2 { cx: Vec2.new(3.0, 1.0), cy: Vec2.new(-1.0, 3.0) }
+    let inv2 = m2.invert()
+    let a2 = m2.mul(inv2)
+    assert small(a2.cx.x - 1.0, eps) && small(a2.cx.y, eps) && small(a2.cy.x, eps) && small(a2.cy.y - 1.0, eps)
+    let v2 = Vec2.new(1.0, -2.0)
+    let u2 = inv2.mul_vec(m2.mul_vec(v2)).sub(v2)
+    assert small(u2.x, eps) && small(u2.y, eps)
+    let s2 = m2.solve(v2)
+    let w2 = inv2.mul_vec(v2).sub(s2)
+    assert small(w2.x, eps) && small(w2.y, eps)
+    let r2 = m2.mul_vec(s2).sub(v2)
+    assert small(r2.x, 10.0 * eps) && small(r2.y, 10.0 * eps)
+}
+
+test "a rotation between two turns evenly" {
+    let q2 = Quat.from_axis_angle(Vec3.AXIS_Z, 0.5 * PI)
+    for i in 0u32..101 {
+        let alpha = i.to_f32() / 100.0
+        assert small(alpha * 0.5 * PI - Quat.IDENTITY.nlerp(q2, alpha).twist_angle(), DEG_TO_RAD)
+    }
+    let normal = Vec3.new(0.504055440, 0.621548057, 0.599671543)
+    assert small(normal.dot(normal.arbitrary_perp()), 2.0 * std.f32.EPSILON)
+}
+
+test "positions in the world go to vectors and back" {
+    let a = Vec3.new(3.0, -5.0, 2.0)
+    let b = Vec3.new(1.0, 4.0, -6.0)
+    let pa = Pos.from_vec3(a)
+    let pb = Pos.from_vec3(b)
+    assert pa.sub(pb) == a.sub(b)
+    assert pb.offset(a.sub(b)).sub(pa) == Vec3.ZERO
+    assert pa.to_vec3() == a && pa.is_valid()
+
+    let axis = Vec3.new(0.3, -0.7, 0.5).normalize()
+    let ta = Transform { p: a, q: Quat.from_axis_angle(axis, 0.4) }
+    let tb = Transform { p: b, q: Quat.from_axis_angle(axis, -1.1) }
+    let wa = WorldTransform.from_transform(ta)
+    let wb = WorldTransform.from_transform(tb)
+    assert wa.is_valid()
+    let expected = ta.inv_mul(tb)
+    let rel = wa.inv_mul(wb)
+    assert small3(rel.p, expected.p, 1.0e-5) && small(rel.q.s - expected.q.s, 1.0e-5)
+    let local = Vec3.new(0.5, -0.25, 1.5)
+    assert small3(wa.inv_point(wa.point(local)), local, 1.0e-5)
+    assert small3(wa.inv_mul(wa.mul(tb)).p, tb.p, 1.0e-5)
+}
+
+test "the wide vectors do what the narrow ones do" {
+    let a = [Vec3.new(1.0, -2.0, 3.5), Vec3.new(-0.0, 7.0, 0.25), Vec3.new(9.0, 0.5, -4.0), Vec3.new(0.1, 0.2, 0.3)]
+    let b = Vec3.new(-3.0, 0.7, 1.9)
+    let s = std.simd.f32x4.splat(0.3)
+    let wide = Vec3x4 {
+        x: std.simd.f32x4.from_array([a[0].x, a[1].x, a[2].x, a[3].x])
+        y: std.simd.f32x4.from_array([a[0].y, a[1].y, a[2].y, a[3].y])
+        z: std.simd.f32x4.from_array([a[0].z, a[1].z, a[2].z, a[3].z])
+    }
+    let wide_b = Vec3x4.splat(b)
+    for i in 0..4 {
+        assert wide.cross(wide_b).lane(i) == a[i].cross(b)
+        assert wide.dot(wide_b).lane(i) == a[i].dot(b)
+        assert wide.mul_add(s, wide_b).lane(i) == a[i].mul_add(0.3, b)
+        assert wide.mul_sub(s, wide_b).lane(i) == a[i].mul_sub(0.3, b)
+        assert atan2_x4(wide.x, wide.y).lane(i) == atan2(a[i].x, a[i].y)
+        let v = Vec3V.from_vec3(a[i])
+        let w = Vec3V.from_vec3(b)
+        assert v.cross(w).to_vec3() == a[i].cross(b) && v.modified_cross(w).to_vec3() == a[i].modified_cross(b)
+    }
+}
+
+test "a transpose moves every number to its place" {
+    let rows8: [simd<f32, 8>; 8] = [std.simd.f32x8.splat(0.0); 8]
+    for r in 0..8 { rows8[r] = std.simd.f32x8.from_array(numbers(r)) }
+    let columns8 = transpose_x8(rows8)
+    let rows4: [simd<f32, 4>; 4] = [std.simd.f32x4.splat(0.0); 4]
+    for r in 0..4 {
+        let n = numbers(r)
+        rows4[r] = std.simd.f32x4.from_array([n[0], n[1], n[2], n[3]])
+    }
+    let columns4 = transpose_x4(rows4)
+    for r in 0..8 {
+        for c in 0..8 {
+            assert columns8[c].lane(r) == numbers(r)[c]
+            if r < 4 && c < 4 { assert columns4[c].lane(r) == numbers(r)[c] }
+        }
+    }
+}
+
+priv fn numbers(row: u64) -> [f32; 8] {
+    let xs: [f32; 8] = [0.0; 8]
+    for c in 0..8 { xs[c] = (row * 10 + c).to_f32() }
+    xs
+}
+
+test "the least of eight says where it was, and the first wins" {
+    let values = std.simd.f32x8.from_array([5.0, 3.0, 4.0, 2.0, 2.0, 9.0, 2.0, 7.0])
+    assert min_index_x8(embed_index_x8(values, 24, 7), 7) == 27
+    let four = std.simd.f32x4.from_array([5.0, 3.0, 3.0, 4.0])
+    assert min_index_x4(embed_index_x4(four, 100, 7), 7) == 101
+}
+
+test "a box is met by a ray" {
+    let box = AABB.new(Vec3.splat(-1.0), Vec3.ONE)
+    let .Some(hit) = box.ray_cast(Vec3.new(-3.0, 0.0, 0.0), Vec3.new(5.0, 0.0, 0.0)) else { assert false; return }
+    assert hit.0 == 0.25 && hit.1 == 0.5
+    assert box.ray_cast(Vec3.new(-3.0, 2.0, 0.0), Vec3.new(5.0, 2.0, 0.0)) is .None
+    assert box.ray_cast(Vec3.new(0.0, 0.0, 0.0), Vec3.new(0.0, 0.0, 0.0)) is .Some(_)
+    let grown = box
+    assert !grown.enlarge(AABB.new(Vec3.ZERO, Vec3.ONE)) && grown.enlarge(AABB.new(Vec3.ZERO, Vec3.splat(2.0)))
+    assert grown.upper_bound == Vec3.splat(2.0) && grown.contains(box) && !box.contains(grown)
+}

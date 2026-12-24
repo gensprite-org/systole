@@ -1,0 +1,80 @@
+/// What editors may do with files: open and save the data of one game, and nothing else.
+namespace systole_cli
+
+/// The folders of a game that editors may use, and what is in them.
+const EDITABLE: [str; 2] = ["scenes/", "data/"]
+
+/// The full path of a data file in the game that is being edited.
+fn data_file(e: Edited, path: str) -> str needs { std.sys.Fs } fails { systole.Refusal } {
+    let allowed = false
+    for folder in EDITABLE { if path.starts_with(folder) { allowed = true } }
+    if !allowed || !path.ends_with(".json") || path.split("/").contains("..") || path.contains("\\") {
+        fail refuse("bad_path", path, "an editor can't use `$path`", "it may open and save .json files in `scenes/` and `data/` of the game it edits")
+    }
+    let full = std.path.join(e.dir, path)
+    // A link in the game's folder could lead out of it.
+    let home = std.sys.Fs.resolve(e.dir) ?? e.dir
+    let real = std.sys.Fs.resolve(std.path.parent(full) ?? e.dir) ?? ""
+    if real != "" && !real.starts_with("$home/") { fail refuse("bad_path", path, "`$path` isn't inside the game's folder", "") }
+    if (std.sys.Fs.exists(full) ?? false) && !((std.sys.Fs.resolve(full) ?? "").starts_with("$home/")) { fail refuse("bad_path", path, "`$path` isn't inside the game's folder", "") }
+    full
+}
+
+fn open_data(p: Project, path: str) -> str needs { std.sys.Fs } fails { systole.Refusal } {
+    let .Some(e) = p.edits else { fail nothing_to_edit(path) }
+    let text = read_text(data_file(e, path)?, path)?
+    if (try std.json.decode<std.json.Value>(text)) is .Err(b) { fail refuse("not_json", path, "this isn't valid JSON: expected ${b.expected}", "") }
+    text
+}
+
+fn nothing_to_edit(path: str) -> systole.Refusal { refuse("no_game", path, "there is no game to edit", "start the editor with `systole start EDITOR --edit GAME`") }
+
+/// Checks a file as `systole check` would, and only then replaces the old one.
+fn save_data(p: Project, path: str, text: str) needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env } fails { systole.Refusal } {
+    let .Some(e) = p.edits else { fail nothing_to_edit(path) }
+    let full = data_file(e, path)?
+    if path.starts_with("scenes/") {
+        let game = Project.open(e.dir)?
+        let g = Game.start(e.program, game, "${e.program}.saving", patience())?
+        let result = try g.check(text, game)
+        Game.end(move g)
+        if result is .Err(why) { fail why.clone() }
+    }
+    if (try std.sys.Fs.make_dir_all(std.path.parent(full) ?? e.dir)) is .Err(why) { fail refuse("no_file", path, "can't make a folder for `$path`: ${io_words(why)}", "") }
+    // Written next to it first, so that the old file is whole until the new one is.
+    let half = "$full.saving"
+    if (try std.sys.write_text(half, text)) is .Err(why) { fail refuse("no_file", path, "can't write `$path`: ${io_words(why)}", "") }
+    if (try std.sys.Fs.rename(half, full)) is .Err(why) { fail refuse("no_file", path, "can't write `$path`: ${io_words(why)}", "") }
+}
+
+/// A file that a game asked for, and what it was told. Recordings keep these, so that a replay needs no files and changes none.
+@derive(std.Json) pub struct FileSeen { do: str, path: str, @std.Json(omit_empty) text: Option<str> = .None, @std.Json(omit_empty) refused: Option<systole.Failure> = .None }
+
+fn FileSeen.answer(f: FileSeen) -> systole.Fetched { systole.Fetched { scene: f.text.clone(), error: f.refused.clone() } }
+
+fn failure_of(r: systole.Refusal) -> systole.Failure { systole.Failure { code: r.code.clone(), at: r.at.clone(), message: r.message.clone(), hint: r.hint.clone(), problems: r.problems.clone() } }
+
+/// Answers a game's question about a file.
+fn Game.fetch(mut g: Game, w: systole.Wanted, project: Project) -> systole.Fetched needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env } {
+    if w.want != "open" && w.want != "save" {
+        return match try project.scene_text(w.want) { .Ok(text) => systole.Fetched { scene: .Some(text) }, .Err(why) => systole.Fetched { error: .Some(failure_of(why)) } }
+    }
+    if g.script is .Some(left) {
+        if left.len() > 0 { if left[0].do == w.want && left[0].path == w.file {
+            let answer = left[0].answer()
+            let rest = left.clone()
+            let _used = try rest.remove(0)
+            g.script = .Some(rest)
+            return answer
+        } }
+        return systole.Fetched { error: .Some(systole.Failure { code: "no_file", at: w.file.clone(), message: "the recording has no answer for this file" }) }
+    }
+    let result: Result<str, systole.Refusal> = if w.want == "open" { try open_data(project, w.file) } else { match try save_data(project, w.file, w.text) { .Ok(_) => .Ok(""), .Err(why) => .Err(why) } }
+    let seen = match result { .Ok(text) => FileSeen { do: w.want.clone(), path: w.file.clone(), text: .Some(text) }, .Err(why) => FileSeen { do: w.want.clone(), path: w.file.clone(), refused: .Some(failure_of(why)) } }
+    let answer = seen.answer()
+    g.files.push(seen)
+    answer
+}
+
+/// The files that the game asked for since the last time.
+fn Game.take_files(mut g: Game) -> Vec<FileSeen> { let all = g.files.clone(); g.files = []; all }

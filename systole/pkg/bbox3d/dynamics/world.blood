@@ -1,0 +1,106 @@
+/// The world: all that is simulated together, and the settings of how.
+namespace bbox3d
+
+/// A world is a value that its owner holds. Make one with `World.new`, step it with `World.step`, and drop it when done.
+pub struct World {
+    priv broad_phase: BroadPhase
+    priv graph: ConstraintGraph
+    priv bodies: Vec<Body>
+    priv body_ids: IdPool
+    priv body_names: Vec<str>
+    priv sets: Vec<SolverSet>
+    priv set_ids: IdPool
+    priv shapes: Vec<Shape>
+    priv shape_ids: IdPool
+    priv shape_names: Vec<str>
+    /// The boxes of the shapes in the trees. Apart, for the narrow phase.
+    priv fat_aabbs: Vec<AABB>
+    priv hulls: HullTable
+    priv contacts: Vec<Contact>
+    priv contact_ids: IdPool
+    priv manifolds: ManifoldPool
+    priv islands: Vec<Island>
+    priv island_ids: IdPool
+
+    priv body_events: Vec<BodyMoveEvent>
+    priv begin_events: Vec<ContactBeginEvent>
+    /// Two lists, since contacts also end between steps: one for the user to read and one to fill.
+    priv end_events: [Vec<ContactEndEvent>; 2]
+    priv end_event_index: u64
+    priv hit_events: Vec<ContactHitEvent>
+
+    priv step: StepBuffers
+    /// The island to split in the next step, or `NONE`: one whose bodies want to sleep but that lost contacts.
+    priv split_island: i32
+
+    priv gravity: Vec3
+    priv hit_event_threshold: f32
+    priv restitution_threshold: f32
+    priv restitution_iterations: u32
+    priv enable_restitution_propagation: bool
+    priv max_linear_speed: f32
+    priv isotropic_inertia_tolerance: f32
+    priv contact_speed: f32
+    priv contact_hertz: f32
+    priv contact_damping_ratio: f32
+    priv contact_recycle_distance: f32
+    priv enable_sleep: bool
+    priv enable_warm_starting: bool
+    priv enable_continuous: bool
+
+    /// How many steps moved time on.
+    priv step_index: u64
+    /// Of the last step and of its sub-steps.
+    priv inv_dt: f32
+    priv inv_h: f32
+    priv max_capacity: Capacity
+    priv world_id: u16
+}
+
+/// The lists that a step fills and nobody keeps. They grow to what a step needs and stay.
+pub struct StepBuffers {
+    /// Ids of all contacts that are awake.
+    pub contacts: Vec<i32>
+    /// The contacts whose state changed, by id.
+    pub changed: BitSet
+    /// The contacts that met fast, by id, and whether there are any.
+    pub hits: BitSet
+    pub any_hits: bool
+    /// The islands that have a body that is not still, by their place in the awake set.
+    pub awake_islands: BitSet
+    /// The contacts of each color in groups of eight, one color after another.
+    pub wide: Vec<WideContact>
+    pub colors: Vec<ColorRange>
+    pub overflow: Vec<OverflowContact>
+    pub overflow_manifolds: Vec<OverflowManifold>
+    /// Places in the awake set of fast bullets.
+    pub bullets: Vec<i32>
+    /// The velocities before the step, for hit events.
+    pub velocities: Vec<simd<f32, 8>>
+    pub pairs: PairBuffers
+    pub masses: Vec<MassData>
+    /// What finding the points of two hulls needs, for each thread. There is one thread. It is large, and here a world stays small to move.
+    pub collide: Vec<CollideScratch>
+    pub shapes: Vec<i32>
+    pub split: SplitBuffers
+    /// The best island to split so far, and how long its stillest body has been still.
+    pub split_island: i32
+    pub split_sleep_time: f32
+    /// For `Counters`.
+    pub recycled_contacts: i32
+    pub sat_calls: i32
+    pub sat_cache_hits: i32
+}
+
+/// Which groups of `StepBuffers.wide` have a color.
+@derive(Copy)
+pub struct ColorRange { pub color: i32 = NONE, pub start: u64 = 0, pub end: u64 = 0 }
+
+pub fn StepBuffers.new() -> StepBuffers {
+    StepBuffers {
+        contacts: [], changed: BitSet.new(1024), hits: BitSet.new(1024), any_hits: false, awake_islands: BitSet.new(256),
+        wide: [], colors: [], overflow: [], overflow_manifolds: [], bullets: [], velocities: [], pairs: PairBuffers {},
+        masses: [], collide: [CollideScratch.new()], shapes: [], split: SplitBuffers.new(), split_island: NONE, split_sleep_time: 0.0,
+        recycled_contacts: 0, sat_calls: 0, sat_cache_hits: 0,
+    }
+}

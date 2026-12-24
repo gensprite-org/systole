@@ -1,0 +1,188 @@
+/// Where bodies are, how they move, and what pushes them.
+namespace bbox3d
+
+pub fn World.body_position(w: World, id: BodyId) -> Pos fails { WorldError } { w.sim_at(w.body_index(id)?).transform.p }
+pub fn World.body_rotation(w: World, id: BodyId) -> Quat fails { WorldError } { w.sim_at(w.body_index(id)?).transform.q }
+pub fn World.body_transform(w: World, id: BodyId) -> WorldTransform fails { WorldError } { w.sim_at(w.body_index(id)?).transform }
+
+/// The state of a body that is awake.
+@inline
+priv fn awake_state(w: World, body: i32) -> Option<BodyState> {
+    let b = w.bodies[body.to_u64()]
+    if b.set_index == AWAKE_SET { Option.Some(w.sets[AWAKE_SET.to_u64()].states[b.local_index.to_u64()]) } else { .None }
+}
+
+/// Zero if the body sleeps.
+pub fn World.body_linear_velocity(w: World, id: BodyId) -> Vec3 fails { WorldError } {
+    if awake_state(w, w.body_index(id)?) is .Some(s) { s.linear_velocity() } else { Vec3.ZERO }
+}
+
+/// In radians per second. Zero if the body sleeps.
+pub fn World.body_angular_velocity(w: World, id: BodyId) -> Vec3 fails { WorldError } {
+    if awake_state(w, w.body_index(id)?) is .Some(s) { s.angular_velocity() } else { Vec3.ZERO }
+}
+
+/// A point of the world, in the frame of a body.
+pub fn World.local_point(w: World, id: BodyId, point: Pos) -> Vec3 fails { WorldError } { w.sim_at(w.body_index(id)?).transform.inv_point(point) }
+
+/// A point of a body, in the world.
+pub fn World.world_point(w: World, id: BodyId, point: Vec3) -> Pos fails { WorldError } { w.sim_at(w.body_index(id)?).transform.point(point) }
+pub fn World.local_vector(w: World, id: BodyId, v: Vec3) -> Vec3 fails { WorldError } { w.sim_at(w.body_index(id)?).transform.q.inv_rotate(v) }
+pub fn World.world_vector(w: World, id: BodyId, v: Vec3) -> Vec3 fails { WorldError } { w.sim_at(w.body_index(id)?).transform.q.rotate(v) }
+
+/// How fast a point of a body moves.
+pub fn World.local_point_velocity(w: World, id: BodyId, point: Vec3) -> Vec3 fails { WorldError } {
+    let body = w.body_index(id)?
+    let sim = w.sim_at(body)
+    let r = sim.transform.q.rotate(point.sub(sim.local_center))
+    if awake_state(w, body) is .Some(s) { s.linear_velocity().add(s.angular_velocity().cross(r)) } else { Vec3.ZERO }
+}
+
+/// How fast a body moves at a point of the world.
+pub fn World.world_point_velocity(w: World, id: BodyId, point: Pos) -> Vec3 fails { WorldError } {
+    let body = w.body_index(id)?
+    let r = point.sub(w.sim_at(body).center)
+    if awake_state(w, body) is .Some(s) { s.linear_velocity().add(s.angular_velocity().cross(r)) } else { Vec3.ZERO }
+}
+
+/// Puts a body somewhere else at once. It does not wake up, and nothing is moved out of its way: rather give it a velocity.
+pub fn World.set_transform(mut w: World, id: BodyId, position: Pos, rotation: Quat) fails { WorldError } {
+    if !position.is_valid() || !rotation.is_valid() { fail .InvalidInput }
+    let body = w.body_index(id)?
+    let b = w.bodies[body.to_u64()]
+    let set = b.set_index.to_u64()
+    let i = b.local_index.to_u64()
+    let transform = WorldTransform { p: position, q: rotation }
+    let center = transform.point(w.sets[set].sims[i].local_center)
+    let m = Matrix3.from_quat(rotation)
+    w.sets[set].sims[i].transform = transform
+    w.sets[set].sims[i].center = center
+    w.sets[set].sims[i].inv_inertia_world = m.mul(w.sets[set].sims[i].inv_inertia_local).mul(m.transpose())
+    w.sets[set].sims[i].rotation0 = rotation
+    w.sets[set].sims[i].center0 = center
+
+    let shape = b.head_shape
+    while shape != NONE {
+        let at = shape.to_u64()
+        w.shapes[at].aabb = w.shapes[at].geometry.fat_aabb(w.hulls.hulls, transform, SPECULATIVE_DISTANCE)
+        if grow_fat_aabb(mut w, shape) && w.shapes[at].proxy_key != NONE { w.broad_phase.move_proxy(w.shapes[at].proxy_key, w.fat_aabbs[at]) }
+        shape = w.shapes[at].next_shape
+    }
+}
+
+/// Wakes the body if it moves.
+pub fn World.set_linear_velocity(mut w: World, id: BodyId, v: Vec3) fails { WorldError } {
+    if !v.is_valid() { fail .InvalidInput }
+    let body = w.body_index(id)?
+    if w.bodies[body.to_u64()].body_type == .Static { return }
+    if v.length_squared() > 0.0 { wake_body(mut w, body) }
+    let b = w.bodies[body.to_u64()]
+    if b.set_index == AWAKE_SET { w.sets[AWAKE_SET.to_u64()].states[b.local_index.to_u64()].set_linear_velocity(v) }
+}
+
+/// Wakes the body if it turns. A body with a fixed rotation does not.
+pub fn World.set_angular_velocity(mut w: World, id: BodyId, v: Vec3) fails { WorldError } {
+    if !v.is_valid() { fail .InvalidInput }
+    let body = w.body_index(id)?
+    if w.bodies[body.to_u64()].body_type == .Static { return }
+    let omega = if w.bodies[body.to_u64()].flags & BODY_FIXED_ROTATION != 0 { Vec3.ZERO } else { v }
+    if omega.length_squared() != 0.0 { wake_body(mut w, body) }
+    let b = w.bodies[body.to_u64()]
+    if b.set_index == AWAKE_SET { w.sets[AWAKE_SET.to_u64()].states[b.local_index.to_u64()].set_angular_velocity(omega) }
+}
+
+/// Gives a body the velocities that take it to `target` in `dt` seconds. A sleeping body wakes up if `wake` says so and it has to
+/// go fast enough. For kinematic bodies that follow an animation.
+pub fn World.set_target_transform(mut w: World, id: BodyId, target: WorldTransform, dt: f32, wake: bool) fails { WorldError } {
+    if !target.is_valid() || !dt.is_finite() { fail .InvalidInput }
+    let body = w.body_index(id)?
+    let b = w.bodies[body.to_u64()]
+    if b.set_index == DISABLED_SET || b.body_type == .Static || dt <= 0.0 { return }
+    if b.set_index != AWAKE_SET && !wake { return }
+
+    let sim = w.sim_at(body)
+    let inv_dt = 1.0 / dt
+    let v = target.point(sim.local_center).sub(sim.center).scale(inv_dt)
+    // q' = 0.5 * omega * q, by the shorter way around.
+    let q1 = sim.transform.q
+    let q2 = if q1.dot(target.q) < 0.0 { target.q.neg() } else { target.q }
+    let dq = Quat { v: q2.v.sub(q1.v), s: q2.s - q1.s }
+    let omega = dq.mul(q1.conjugate()).v.scale(2.0 * inv_dt)
+    if b.flags & BODY_FIXED_ROTATION != 0 { omega = Vec3.ZERO }
+
+    if b.set_index != AWAKE_SET {
+        if v.length() + omega.mul(sim.max_extent).length() < b.sleep_threshold { return }
+        wake_body(mut w, body)
+    }
+    let now = w.bodies[body.to_u64()]
+    w.sets[AWAKE_SET.to_u64()].states[now.local_index.to_u64()].set_velocities(v, omega)
+}
+
+/// Where a body is in the awake set. Wakes it if it sleeps and `wake` says so.
+priv fn awake_place(mut w: World, body: i32, wake: bool) -> Option<u64> {
+    if wake { wake_body(mut w, body) }
+    let b = w.bodies[body.to_u64()]
+    if b.set_index == AWAKE_SET { Option.Some(b.local_index.to_u64()) } else { .None }
+}
+
+/// Pushes a body at a point of the world for the next step. Off its center it also turns it.
+pub fn World.apply_force(mut w: World, id: BodyId, force: Vec3, point: Pos, wake: bool) fails { WorldError } {
+    if !force.is_valid() || !point.is_valid() { fail .InvalidInput }
+    let body = w.body_index(id)?
+    let .Some(i) = awake_place(mut w, body, wake) else { return }
+    let sims = AWAKE_SET.to_u64()
+    let r = point.sub(w.sets[sims].sims[i].center)
+    w.sets[sims].sims[i].force = w.sets[sims].sims[i].force.add(force)
+    w.sets[sims].sims[i].torque = w.sets[sims].sims[i].torque.add(r.cross(force))
+}
+
+pub fn World.apply_force_to_center(mut w: World, id: BodyId, force: Vec3, wake: bool) fails { WorldError } {
+    if !force.is_valid() { fail .InvalidInput }
+    let body = w.body_index(id)?
+    let .Some(i) = awake_place(mut w, body, wake) else { return }
+    w.sets[AWAKE_SET.to_u64()].sims[i].force = w.sets[AWAKE_SET.to_u64()].sims[i].force.add(force)
+}
+
+pub fn World.apply_torque(mut w: World, id: BodyId, torque: Vec3, wake: bool) fails { WorldError } {
+    if !torque.is_valid() { fail .InvalidInput }
+    let body = w.body_index(id)?
+    let .Some(i) = awake_place(mut w, body, wake) else { return }
+    w.sets[AWAKE_SET.to_u64()].sims[i].torque = w.sets[AWAKE_SET.to_u64()].sims[i].torque.add(torque)
+}
+
+/// Adds an impulse to the velocity of an awake body, which cannot go over the greatest speed.
+priv fn push_velocity(mut w: World, i: u64, impulse: Vec3) {
+    let awake = AWAKE_SET.to_u64()
+    let v = w.sets[awake].states[i].linear_velocity().mul_add(w.sets[awake].sims[i].inv_mass, impulse)
+    if v.length_squared() > w.max_linear_speed * w.max_linear_speed { v = v.normalize().scale(w.max_linear_speed) }
+    w.sets[awake].states[i].set_linear_velocity(v)
+}
+
+/// Changes the velocity of a body at once, as a blow at a point of the world does.
+pub fn World.apply_linear_impulse(mut w: World, id: BodyId, impulse: Vec3, point: Pos, wake: bool) fails { WorldError } {
+    if !impulse.is_valid() || !point.is_valid() { fail .InvalidInput }
+    let body = w.body_index(id)?
+    let .Some(i) = awake_place(mut w, body, wake) else { return }
+    push_velocity(mut w, i, impulse)
+    let awake = AWAKE_SET.to_u64()
+    let sim = w.sets[awake].sims[i]
+    let omega = w.sets[awake].states[i].angular_velocity().add(sim.inv_inertia_world.mul_vec(point.sub(sim.center).cross(impulse)))
+    w.sets[awake].states[i].set_angular_velocity(omega)
+}
+
+pub fn World.apply_linear_impulse_to_center(mut w: World, id: BodyId, impulse: Vec3, wake: bool) fails { WorldError } {
+    if !impulse.is_valid() { fail .InvalidInput }
+    let body = w.body_index(id)?
+    let .Some(i) = awake_place(mut w, body, wake) else { return }
+    push_velocity(mut w, i, impulse)
+}
+
+pub fn World.apply_angular_impulse(mut w: World, id: BodyId, impulse: Vec3, wake: bool) fails { WorldError } {
+    if !impulse.is_valid() { fail .InvalidInput }
+    let body = w.body_index(id)?
+    let .Some(i) = awake_place(mut w, body, wake) else { return }
+    let awake = AWAKE_SET.to_u64()
+    let sim = w.sets[awake].sims[i]
+    let delta = sim.inv_inertia_local.mul_vec(sim.transform.q.inv_rotate(impulse))
+    w.sets[awake].states[i].set_angular_velocity(w.sets[awake].states[i].angular_velocity().add(sim.transform.q.rotate(delta)))
+}

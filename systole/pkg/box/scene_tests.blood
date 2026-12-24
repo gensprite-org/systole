@@ -1,0 +1,321 @@
+/// How scenes have to go, to the last bit, after every one of their ticks. The flat ones went the same way in Box2D's C code.
+namespace systole_box
+
+const DT: f32 = 0.016_666_668
+const BOX: u32 = BODY
+const BALL: u32 = BODY | ROUND
+const GATE: u32 = TRIGGER
+
+fn thing(x: f32, y: f32, z: f32, w: f32, h: f32, d: f32, flags: u32) -> Thing {
+    Thing { pos: [x, y, z], rot: [0.0, 0.0, 0.0, 1.0], vel: [0.0, 0.0, 0.0], spin: [0.0, 0.0, 0.0], half: [w, h, d], gravity: 1.0, bounce: 0.0, friction: 0.5, density: 1.0, flags }
+}
+fn floor() -> Thing { thing(0.0, -0.5, 0.0, 40.0, 0.5, 40.0, 0) }
+fn flat_thing(x: f32, y: f32, w: f32, h: f32, flags: u32) -> Thing { thing(x, y, 0.0, w, h, w, flags) }
+fn flat_floor() -> Thing { flat_thing(0.0, -0.5, 40.0, 0.5, 0) }
+
+/// The next of a row of numbers that look like chance, from 0 to 1.
+fn chance(mut seed: u32) -> f32 {
+    seed = (seed.to_u64() * 48271 % 2147483647).to_u32()
+    (seed.to_f64() / 2147483647.0).to_f32()
+}
+fn spun(mut t: Thing, mut s: u32) {
+    let q: [f32; 4] = [chance(mut s) - 0.5, chance(mut s) - 0.5, chance(mut s) - 0.5, chance(mut s) + 0.1]
+    let l = std.f32.sqrt(q[0] * q[0] + q[1] * q[1] + q[2] * q[2] + q[3] * q[3])
+    t.rot = [q[0] / l, q[1] / l, q[2] / l, q[3] / l]
+}
+
+fn mix(mut sum: u64, x: u32) { sum = (sum ^ x.to_u64()).wrapping_mul(0x100000001b3) }
+
+/// Lets the things go on for some ticks and sums up every bit of every tick.
+fn goes(start: Vec<Thing>, ticks: u64, flat: bool) -> str {
+    let things = start.clone()
+    let touches: Vec<Touch> = []
+    let sum: u64 = 0xcbf29ce484222325
+    let (met, passed) = (0u64, 0u64)
+    for tick in 0..ticks {
+        touches = step(mut things, touches, flat, DT, 9.81)
+        for t in things {
+            for k in 0..3u64 { mix(mut sum, t.pos[k].to_bits()); mix(mut sum, t.vel[k].to_bits()); mix(mut sum, t.spin[k].to_bits()) }
+            for k in 0..4u64 { mix(mut sum, t.rot[k].to_bits()) }
+        }
+        for t in touches {
+            for x in [t.a, t.b, t.trigger, t.count, t.twist.to_bits()] { mix(mut sum, x) }
+            for k in 0..3u64 { mix(mut sum, t.normal[k].to_bits()); mix(mut sum, t.rub[k].to_bits()) }
+            for k in 0..4u64 { mix(mut sum, t.point[k]); mix(mut sum, t.push[k].to_bits()) }
+            if t.trigger != 0 { passed += 1 } else { met += 1 }
+        }
+    }
+    "$met $passed $sum"
+}
+
+/// Compares how scenes went: how many touches, how many at triggers, and the sum.
+fn same(went: Vec<str>, wanted: Vec<str>) {
+    if went != wanted { dbg("went: ${std.text.join(went, ", ")}") }
+    assert went == wanted
+}
+
+test "flat: falling, landing and tipping over" {
+    let all: Vec<str> = []
+    let start: Vec<Thing> = [flat_floor(), flat_thing(0.0, 0.5, 0.5, 0.5, 0)]
+    for i in 0..12u64 {
+        let t = flat_thing(i.to_f32() * 1.7 - 9.0, 2.0 + i.to_f32() * 0.4, 0.2 + i.to_f32() * 0.05, 0.5, if i % 3 == 2 { BALL } else { BOX })
+        let angle = i.to_f64() * 0.37
+        t.rot = [0.0, 0.0, std.f64.sin(angle).to_f32(), std.f64.cos(angle).to_f32()]
+        t.spin[2] = i.to_f32() - 6.0
+        start.push(t)
+    }
+    all.push(goes(start, 600, true))
+    same(all, ["7979 0 1823949123424267209"])
+}
+
+test "flat: sliding, also over a floor of tiles, and rolling" {
+    let all: Vec<str> = []
+    let start: Vec<Thing> = []
+    for i in 0..60u64 { start.push(flat_thing(i.to_f32() - 10.0, -0.5, 0.5, 0.5, 0)) }
+    for i in 0..9u64 {
+        let t = flat_thing(i.to_f32() * 2.0 - 8.0, 0.5, 0.5, 0.5, if i % 3 == 1 { BALL } else if i % 3 == 2 { BOX | UPRIGHT } else { BOX })
+        t.vel[0] = 2.0 + i.to_f32()
+        t.friction = i.to_f32() * 0.1
+        start.push(t)
+    }
+    all.push(goes(start, 600, true))
+    same(all, ["10567 0 15897066349231141945"])
+}
+
+test "flat: bouncing" {
+    let all: Vec<str> = []
+    let start: Vec<Thing> = [flat_floor()]
+    for i in 0..10u64 {
+        let t = flat_thing(i.to_f32() * 1.5 - 7.0, 3.0 + i.to_f32() * 0.3, 0.4, 0.4, if i % 2 == 0 { BALL } else { BOX })
+        t.bounce = 0.1 * i.to_f32()
+        t.vel[0] = if i % 4 == 0 { 3.0 } else { -1.0 }
+        start.push(t)
+    }
+    all.push(goes(start, 900, true))
+    same(all, ["8590 0 2079891554957789860"])
+}
+
+test "flat: a tower and a pyramid" {
+    let all: Vec<str> = []
+    let start: Vec<Thing> = [flat_floor()]
+    for i in 0..12u64 { start.push(flat_thing(-12.0, 0.5 + i.to_f32(), 0.5, 0.5, BOX)) }
+    for row in 0..12u64 { for i in 0..12 - row { start.push(flat_thing(i.to_f32() * 1.05 + row.to_f32() * 0.525, 0.5 + row.to_f32() * 1.01, 0.5, 0.5, BOX)) } }
+    all.push(goes(start, 900, true))
+    same(all, ["139778 0 15797411342012296601"])
+}
+
+test "flat: many things on one, which touches more than there are colors" {
+    let all: Vec<str> = []
+    let start: Vec<Thing> = [flat_floor(), flat_thing(0.0, 0.3, 20.0, 0.3, BOX)]
+    for i in 0..70u64 {
+        let t = flat_thing(i.to_f32() * 0.55 - 19.0, 1.5 + (i % 5).to_f32() * 0.5, 0.25, 0.25, if i % 4 == 0 { BALL } else { BOX })
+        if i % 7 == 0 { t.bounce = 0.5 }
+        t.vel[0] = (i % 3).to_f32() - 1.0
+        start.push(t)
+    }
+    all.push(goes(start, 600, true))
+    same(all, ["52727 0 7332852990253114788"])
+}
+
+test "flat: triggers, whatever goes through them" {
+    let all: Vec<str> = []
+    let start: Vec<Thing> = [flat_floor(), flat_thing(5.0, 1.0, 0.5, 1.0, GATE), flat_thing(9.0, 1.0, 1.0, 1.0, GATE | ROUND), flat_thing(14.0, 0.5, 0.01, 2.0, GATE)]
+    let falls = flat_thing(-3.0, 30.0, 0.5, 0.5, BOX | GATE)
+    falls.spin[2] = 2.0
+    start.push(falls)
+    for i in 0..8u64 {
+        let t = flat_thing(i.to_f32() * -1.3, 0.5, 0.4, 0.4, if i % 2 == 0 { BALL } else { BOX })
+        t.vel[0] = 5.0 + i.to_f32() * 12.0
+        t.friction = 0.05
+        start.push(t)
+    }
+    all.push(goes(start, 600, true))
+    same(all, ["835 1883 9675420703637375134"])
+}
+
+test "flat: too fast for thin walls" {
+    let all: Vec<str> = []
+    for speed in [30.0f32, 90.0, 400.0, 3000.0] {
+        let start: Vec<Thing> = [flat_floor(), flat_thing(12.0, 5.0, 0.01, 5.5, 0), flat_thing(-12.0, 5.0, 0.01, 5.5, 0), flat_thing(6.0, 3.0, 0.5, 0.05, 0)]
+        for i in 0..12u64 {
+            let t = flat_thing((i % 4).to_f32() * 2.0 - 3.0, 0.5 + (i / 4).to_f32() * 2.0, 0.2, 0.1 + (i % 3).to_f32() * 0.1, if i % 3 == 0 { BALL } else { BOX })
+            t.vel = [if i % 2 == 0 { speed } else { -speed }, speed * 0.1, 0.0]
+            t.bounce = (i % 2).to_f32() * 0.8
+            t.spin[2] = i.to_f32() * 5.0
+            t.gravity = 0.5
+            start.push(t)
+        }
+        all.push(goes(start, 600, true))
+    }
+    same(all, ["3852 0 16171130545027226214", "3056 0 8195098831005114281", "697 0 13598519382123484992", "1048 0 10074331054760077651"])
+}
+
+test "flat: heaps of all kinds of things" {
+    let all: Vec<str> = []
+    for seed in 1..9u32 {
+        let start: Vec<Thing> = [flat_floor(), flat_thing(-9.0, 5.0, 0.5, 6.0, 0), flat_thing(9.0, 5.0, 0.5, 6.0, 0), flat_thing(0.0, 3.0, 2.0, 0.2, 0), flat_thing(2.0, 1.0, 2.0, 1.0, GATE)]
+        start[3].rot = [0.0, 0.0, 0.29552, 0.955336]
+        let s = seed * 7919
+        for i in 0..150u64 {
+            let kind = chance(mut s)
+            let flags = if kind < 0.4 { BALL } else if kind < 0.9 { BOX } else { BOX | UPRIGHT }
+            let t = flat_thing(chance(mut s) * 15.0 - 7.5, 1.0 + chance(mut s) * 25.0, 0.1 + chance(mut s) * 0.6, 0.1 + chance(mut s) * 0.6, flags)
+            t.vel = [chance(mut s) * 20.0 - 10.0, chance(mut s) * 20.0 - 10.0, 0.0]
+            t.spin[2] = chance(mut s) * 20.0 - 10.0
+            t.friction = chance(mut s)
+            t.bounce = std.f64.max(0.0, chance(mut s).to_f64() - 0.5).to_f32()
+            t.density = 0.1 + chance(mut s) * 5.0
+            t.gravity = chance(mut s) * 1.5
+            start.push(t)
+        }
+        all.push(goes(start, 600, true))
+    }
+    same(all, ["113014 3999 8434492913722951135", "107116 6764 3052257657831105406", "108294 9225 10834499399683949941", "108065 7204 11623542986486765382", "99660 8505 4103686350234696929", "112068 6288 96353707009317148", "108218 5926 6319777784242799942", "120126 8425 3505419335072351983"])
+}
+
+test "flat: a maze of walls, with things that stay fast" {
+    let all: Vec<str> = []
+    for seed in 1..7u32 {
+        let start: Vec<Thing> = [flat_floor(), flat_thing(0.0, 21.0, 21.0, 0.5, 0), flat_thing(-20.5, 10.0, 0.5, 11.0, 0), flat_thing(20.5, 10.0, 0.5, 11.0, 0)]
+        let s = seed * 104729
+        for i in 0..70u64 {
+            let wall = flat_thing(chance(mut s) * 38.0 - 19.0, chance(mut s) * 19.0, 0.02 + chance(mut s) * 1.5, 0.02 + chance(mut s) * 0.2, if i % 6 == 0 { ROUND } else { 0 })
+            let angle = chance(mut s).to_f64() * 3.14
+            wall.rot = [0.0, 0.0, std.f64.sin(angle).to_f32(), std.f64.cos(angle).to_f32()]
+            wall.bounce = 1.0
+            wall.friction = 0.0
+            start.push(wall)
+        }
+        for i in 0..50u64 {
+            let t = flat_thing(chance(mut s) * 38.0 - 19.0, chance(mut s) * 19.0, 0.05 + chance(mut s) * 0.3, 0.05 + chance(mut s) * 0.3, if i % 3 == 0 { BALL } else { BOX })
+            t.vel = [chance(mut s) * 240.0 - 120.0, chance(mut s) * 240.0 - 120.0, 0.0]
+            t.spin[2] = chance(mut s) * 60.0 - 30.0
+            t.friction = 0.0
+            t.bounce = 1.0
+            start.push(t)
+        }
+        all.push(goes(start, 600, true))
+    }
+    same(all, ["5127 0 6434492464729476726", "5045 0 7604994872786641665", "4875 0 13132680622888775196", "5247 0 12390303233008281840", "5870 0 10588706251859813918", "4932 0 17567544394183783833"])
+}
+
+test "3D: falling and tipping over" {
+    let all: Vec<str> = []
+    let s: u32 = 12345
+    let falling: Vec<Thing> = [floor(), thing(0.0, 0.5, 0.0, 0.5, 0.5, 0.5, 0)]
+    for i in 0..12u64 {
+        let t = thing(i.to_f32() * 1.7 - 9.0, 2.0 + i.to_f32() * 0.4, 0.1 * i.to_f32(), 0.2 + i.to_f32() * 0.05, 0.5, 0.3, if i % 3 == 2 { BALL } else { BOX })
+        spun(mut t, mut s)
+        t.spin = [i.to_f32() - 6.0, 1.0, 0.5 * i.to_f32()]
+        falling.push(t)
+    }
+    all.push(goes(falling, 600, false))
+    same(all, ["7049 0 12379873657799848932"])
+}
+
+test "3D: sliding over tiles, and rolling" {
+    let all: Vec<str> = []
+    let sliding: Vec<Thing> = []
+    for i in 0..40u64 { for k in 0..12u64 { sliding.push(thing(i.to_f32() - 10.0, -0.5, k.to_f32() * 1.0 - 6.0, 0.5, 0.5, 0.5, 0)) } }
+    for i in 0..9u64 {
+        let t = thing(-8.0, 0.5, i.to_f32() * 1.3 - 5.5, 0.5, 0.5, 0.5, if i % 3 == 1 { BALL } else if i % 3 == 2 { BOX | UPRIGHT } else { BOX })
+        t.vel[0] = 2.0 + i.to_f32()
+        t.friction = i.to_f32() * 0.1
+        sliding.push(t)
+    }
+    all.push(goes(sliding, 600, false))
+    same(all, ["15040 0 9113968839071446113"])
+}
+
+test "3D: bouncing" {
+    let all: Vec<str> = []
+    let bouncing: Vec<Thing> = [floor()]
+    for i in 0..10u64 {
+        let t = thing(i.to_f32() * 1.5 - 7.0, 3.0 + i.to_f32() * 0.3, 0.0, 0.4, 0.4, 0.4, if i % 2 == 0 { BALL } else { BOX })
+        t.bounce = 0.1 * i.to_f32()
+        t.vel[0] = if i % 4 == 0 { 3.0 } else { -1.0 }
+        bouncing.push(t)
+    }
+    all.push(goes(bouncing, 900, false))
+    same(all, ["9149 0 3832934889253366385"])
+}
+
+test "3D: a tower and a pyramid" {
+    let all: Vec<str> = []
+    let tower: Vec<Thing> = [floor()]
+    for i in 0..12u64 { tower.push(thing(-12.0, 0.5 + i.to_f32(), 0.0, 0.5, 0.5, 0.5, BOX)) }
+    for row in 0..7u64 { for i in 0..7 - row { for k in 0..7 - row { tower.push(thing(i.to_f32() * 1.05 + row.to_f32() * 0.525, 0.5 + row.to_f32() * 1.01, k.to_f32() * 1.05 + row.to_f32() * 0.525, 0.5, 0.5, 0.5, BOX)) } } }
+    all.push(goes(tower, 600, false))
+    same(all, ["253872 0 12856562524592534616"])
+}
+
+test "3D: 80 things on one body" {
+    let all: Vec<str> = []
+    let many: Vec<Thing> = [floor(), thing(0.0, 0.3, 0.0, 8.0, 0.3, 8.0, BOX)]
+    for i in 0..80u64 {
+        let t = thing((i % 9).to_f32() * 1.6 - 6.5, 1.5 + (i % 5).to_f32() * 0.5, (i / 9).to_f32() * 1.6 - 6.5, 0.25, 0.25, 0.25, if i % 4 == 0 { BALL } else { BOX })
+        if i % 7 == 0 { t.bounce = 0.5 }
+        t.vel[0] = (i % 3).to_f32() - 1.0
+        many.push(t)
+    }
+    all.push(goes(many, 600, false))
+    same(all, ["47341 0 9469575021000235"])
+}
+
+test "3D: triggers" {
+    let all: Vec<str> = []
+    let gates: Vec<Thing> = [floor(), thing(5.0, 1.0, 0.0, 0.5, 1.0, 5.0, GATE), thing(9.0, 1.0, 0.0, 1.0, 1.0, 1.0, GATE | 2), thing(14.0, 0.5, 0.0, 0.01, 2.0, 9.0, GATE)]
+    let falls = thing(-3.0, 30.0, 0.0, 0.5, 0.5, 0.5, BOX | GATE)
+    falls.spin = [1.0, 0.0, 2.0]
+    gates.push(falls)
+    for i in 0..8u64 {
+        let t = thing(i.to_f32() * -1.3, 0.5, 0.2 * i.to_f32(), 0.4, 0.4, 0.4, if i % 2 == 0 { BALL } else { BOX })
+        t.vel[0] = 5.0 + i.to_f32() * 12.0
+        t.friction = 0.05
+        gates.push(t)
+    }
+    all.push(goes(gates, 600, false))
+    same(all, ["437 1863 12919562476204234379"])
+}
+
+test "3D: at thin walls" {
+    let all: Vec<str> = []
+    for speed in [30.0f32, 90.0, 400.0, 3000.0] {
+        let walls: Vec<Thing> = [floor(), thing(12.0, 5.0, 0.0, 0.01, 5.5, 12.0, 0), thing(-12.0, 5.0, 0.0, 0.01, 5.5, 12.0, 0), thing(0.0, 5.0, 12.0, 12.0, 5.5, 0.01, 0), thing(0.0, 5.0, -12.0, 12.0, 5.5, 0.01, 0), thing(6.0, 3.0, 0.0, 0.5, 0.05, 3.0, 0)]
+        for i in 0..12u64 {
+            let t = thing((i % 4).to_f32() * 2.0 - 3.0, 0.5 + (i / 4).to_f32() * 2.0, (i % 5).to_f32() - 2.0, 0.2, 0.1 + (i % 3).to_f32() * 0.1, 0.2, if i % 3 == 0 { BALL } else { BOX })
+            t.vel = [if i % 2 == 0 { speed } else { -speed }, speed * 0.1, speed * 0.2 * ((i % 3).to_f32() - 1.0)]
+            t.bounce = (i % 2).to_f32() * 0.8
+            t.spin = [0.0, i.to_f32() * 2.0, i.to_f32() * 5.0]
+            t.gravity = 0.5
+            walls.push(t)
+        }
+        all.push(goes(walls, 600, false))
+    }
+    same(all, ["3923 0 5146954929750283895", "4821 0 12678527633316299491", "1456 0 7798410671701127234", "1131 0 16448744857000501883"])
+}
+
+/// 150 mixed things that fall between walls.
+fn heap_goes(seed: u32) -> str {
+    let heap: Vec<Thing> = [floor(), thing(-5.0, 5.0, 0.0, 0.5, 6.0, 5.0, 0), thing(5.0, 5.0, 0.0, 0.5, 6.0, 5.0, 0), thing(0.0, 5.0, 5.0, 5.0, 6.0, 0.5, 0), thing(0.0, 5.0, -5.0, 5.0, 6.0, 0.5, 0), thing(0.0, 3.0, 0.0, 1.5, 0.2, 1.5, 0), thing(2.0, 1.0, 0.0, 2.0, 1.0, 2.0, GATE)]
+    heap[5].rot = [0.0, 0.0, 0.29552, 0.955336]
+    let r = seed * 7919
+    for i in 0..150u64 {
+        let kind = chance(mut r)
+        let t = thing(chance(mut r) * 8.0 - 4.0, 1.0 + chance(mut r) * 25.0, chance(mut r) * 8.0 - 4.0, 0.1 + chance(mut r) * 0.6, 0.1 + chance(mut r) * 0.6, 0.1 + chance(mut r) * 0.6, if kind < 0.35 { BALL } else if kind < 0.9 { BOX } else { BOX | UPRIGHT })
+        if kind < 0.9 { spun(mut t, mut r) }
+        t.vel = [chance(mut r) * 20.0 - 10.0, chance(mut r) * 20.0 - 10.0, chance(mut r) * 20.0 - 10.0]
+        t.spin = [chance(mut r) * 20.0 - 10.0, chance(mut r) * 10.0 - 5.0, chance(mut r) * 20.0 - 10.0]
+        t.friction = chance(mut r)
+        t.bounce = std.f64.max(0.0, chance(mut r).to_f64() - 0.5).to_f32()
+        t.density = 0.1 + chance(mut r) * 5.0
+        t.gravity = chance(mut r) * 1.5
+        heap.push(t)
+    }
+    goes(heap, 600, false)
+}
+
+test "3D: a heap of 150 mixed things, 1 of 4" { same([heap_goes(1)], ["84875 6935 10638344933804979263"]) }
+test "3D: a heap of 150 mixed things, 2 of 4" { same([heap_goes(2)], ["91304 8281 1858747761218881105"]) }
+test "3D: a heap of 150 mixed things, 3 of 4" { same([heap_goes(3)], ["90731 13138 15836224531931661458"]) }
+test "3D: a heap of 150 mixed things, 4 of 4" { same([heap_goes(4)], ["76765 10402 9234162945314424965"]) }

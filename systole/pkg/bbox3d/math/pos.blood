@@ -1,0 +1,98 @@
+/// Positions in the world, apart from vectors. Only this file knows how wide a coordinate is, so that it can become `f64`.
+namespace bbox3d
+
+/// A position in the world.
+@derive(Copy, Eq)
+pub struct Pos { pub x: f32 = 0.0, pub y: f32 = 0.0, pub z: f32 = 0.0 }
+
+pub const Pos.ZERO: Pos = Pos { x: 0.0, y: 0.0, z: 0.0 }
+
+/// Where a body is: a rotation, then a translation to a position in the world.
+@derive(Copy, Eq)
+pub struct WorldTransform { pub p: Pos = Pos {}, pub q: Quat = Quat {} }
+
+pub const WorldTransform.IDENTITY: WorldTransform = WorldTransform { p: Pos.ZERO, q: Quat.IDENTITY }
+
+@inline(always)
+pub fn Pos.new(x: f32, y: f32, z: f32) -> Pos { Pos { x: x, y: y, z: z } }
+
+@inline(always)
+pub fn Pos.from_vec3(v: Vec3) -> Pos { Pos { x: v.x, y: v.y, z: v.z } }
+
+/// The position as a vector from the origin.
+@inline(always)
+pub fn Pos.to_vec3(p: Pos) -> Vec3 { Vec3 { x: p.x, y: p.y, z: p.z } }
+
+/// `a - b`: the way from b to a.
+@inline(always)
+pub fn Pos.sub(a: Pos, b: Pos) -> Vec3 { Vec3 { x: a.x - b.x, y: a.y - b.y, z: a.z - b.z } }
+
+/// The position moved by `d`.
+@inline(always)
+pub fn Pos.offset(p: Pos, d: Vec3) -> Pos { Pos { x: p.x + d.x, y: p.y + d.y, z: p.z + d.z } }
+
+@inline
+pub fn Pos.lerp(a: Pos, b: Pos, t: f32) -> Pos {
+    Pos { x: (1.0 - t) * a.x + t * b.x, y: (1.0 - t) * a.y + t * b.y, z: (1.0 - t) * a.z + t * b.z }
+}
+
+/// No NaN and no infinity.
+@inline
+pub fn Pos.is_valid(p: Pos) -> bool { p.x.is_finite() && p.y.is_finite() && p.z.is_finite() }
+
+@inline(always)
+pub fn WorldTransform.from_transform(t: Transform) -> WorldTransform { WorldTransform { p: Pos.from_vec3(t.p), q: t.q } }
+
+/// A local point as a position in the world.
+@inline(always)
+pub fn WorldTransform.point(t: WorldTransform, p: Vec3) -> Pos {
+    let r = t.q.rotate(p)
+    Pos { x: t.p.x + r.x, y: t.p.y + r.y, z: t.p.z + r.z }
+}
+
+/// A position in the world as a local point.
+@inline(always)
+pub fn WorldTransform.inv_point(t: WorldTransform, p: Pos) -> Vec3 { t.q.inv_rotate(p.sub(t.p)) }
+
+/// `a * b`: where a frame local to `a` is.
+@inline(always)
+pub fn WorldTransform.mul(a: WorldTransform, b: Transform) -> WorldTransform {
+    WorldTransform { p: a.point(b.p), q: a.q.mul(b.q) }
+}
+
+/// `inv(a) * b`: takes points local to b to points local to a.
+@inline(always)
+pub fn WorldTransform.inv_mul(a: WorldTransform, b: WorldTransform) -> Transform {
+    Transform { p: a.q.inv_rotate(b.p.sub(a.p)), q: a.q.inv_mul(b.q) }
+}
+
+/// The same place seen from `base`, without turning.
+@inline(always)
+pub fn WorldTransform.relative_to(t: WorldTransform, base: Pos) -> Transform { Transform { p: t.p.sub(base), q: t.q } }
+
+/// No NaN, no infinity, and a rotation of unit length.
+@inline
+pub fn WorldTransform.is_valid(t: WorldTransform) -> bool { t.p.is_valid() && t.q.is_valid() }
+
+/// A box moved to a place in the world. It never comes out smaller than it should.
+@inline
+pub fn AABB.offset(a: AABB, origin: Pos) -> AABB {
+    AABB {
+        lower_bound: Vec3.new(
+            round_down(origin.x + a.lower_bound.x), round_down(origin.y + a.lower_bound.y),
+            round_down(origin.z + a.lower_bound.z),
+        )
+        upper_bound: Vec3.new(
+            round_up(origin.x + a.upper_bound.x), round_up(origin.y + a.upper_bound.y),
+            round_up(origin.z + a.upper_bound.z),
+        )
+    }
+}
+
+/// A coordinate of the world as an `f32` that is not above it.
+@inline(always)
+pub fn round_down(x: f32) -> f32 { x }
+
+/// A coordinate of the world as an `f32` that is not below it.
+@inline(always)
+pub fn round_up(x: f32) -> f32 { x }

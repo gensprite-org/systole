@@ -1,0 +1,493 @@
+/// Quickhull: the convex hull of a cloud of points, one point after another. Dirk Gregorius told how in "Implementing
+/// Quickhull" at GDC 2014. `quickhull_merge.blood` joins the faces that come out flat or bent inwards.
+namespace bbox3d
+
+/// No vertex, edge or face.
+priv const NIL: u64 = 18446744073709551615
+
+/// A place in a ring. Out of any ring both are `NIL`.
+@derive(Copy)
+priv struct Link { prev: u64 = 18446744073709551615, next: u64 = 18446744073709551615 }
+
+@derive(Copy)
+priv struct QuickVertex {
+    position: Vec3
+    /// The face that it is in front of.
+    conflict_face: u64 = 18446744073709551615
+    final_index: u64 = 18446744073709551615
+    reachable: bool = false
+}
+
+@derive(Copy)
+priv struct QuickEdge {
+    prev: u64 = 18446744073709551615
+    next: u64 = 18446744073709551615
+    origin: u64 = 18446744073709551615
+    face: u64 = 18446744073709551615
+    twin: u64 = 18446744073709551615
+    final_index: u64 = 18446744073709551615
+}
+
+@derive(Copy)
+priv struct QuickFace {
+    edge: u64 = 18446744073709551615
+    deleted: bool = false
+    flipped: bool = false
+    area: f32 = 0.0
+    plane: Plane = Plane {}
+    centroid: Vec3 = Vec3 {}
+    /// The vertex farthest in front of it, and how far.
+    max_conflict: u64 = 18446744073709551615
+    max_conflict_distance: f32 = 0.0
+    final_index: u64 = 18446744073709551615
+}
+
+@derive(Copy)
+priv struct HorizonFrame { face: u64, start_edge: u64, edge: u64, started: bool }
+
+/// The hull while it is made. Vertices, edges and faces go by index, and what a face or an edge leaves is used again.
+priv struct QuickHull {
+    tolerance: f32 = 0.0
+    min_radius: f32 = 0.0
+    min_outside: f32 = 0.0
+    interior_point: Vec3 = Vec3 {}
+    vertices: Vec<QuickVertex> = []
+    edges: Vec<QuickEdge> = []
+    faces: Vec<QuickFace> = []
+    free_edge: u64 = 18446744073709551615
+    free_faces: Vec<u64> = []
+    /// The rings that vertices are in: `heads` are the ring of the hull, that of the orphans, and one for each face.
+    vertex_links: Vec<Link> = []
+    /// The ring of the faces of the hull, which starts at 0. Face `f` is at `f + 1`.
+    face_links: Vec<Link> = []
+    /// Where the heads of the rings of vertices start, after the vertices themselves.
+    heads: u64 = 0
+    horizon: Vec<u64> = []
+    cone: Vec<u64> = []
+    merged_faces: Vec<u64> = []
+    stack: Vec<HorizonFrame> = []
+    vertex_count: u64 = 0
+    half_edge_count: u64 = 0
+    face_count: u64 = 0
+    failed: bool = false
+}
+
+priv fn ring_contains(links: Vec<Link>, node: u64) -> bool { links[node].prev != NIL && links[node].next != NIL }
+
+/// Puts a node before the last one of a ring, so that the first that came stays the last. The order of the vertices and faces
+/// of a hull follows from this.
+priv fn ring_push(mut links: Vec<Link>, head: u64, node: u64) {
+    let last = links[head].prev
+    let before = links[last].prev
+    links[node] = Link { prev: before, next: last }
+    links[before].next = node
+    links[last].prev = node
+}
+
+priv fn ring_remove(mut links: Vec<Link>, node: u64) {
+    let link = links[node]
+    links[link.prev].next = link.next
+    links[link.next].prev = link.prev
+    links[node] = Link {}
+}
+
+priv fn hull_head(b: QuickHull) -> u64 { b.heads }
+priv fn orphan_head(b: QuickHull) -> u64 { b.heads + 1 }
+priv fn conflict_head(b: QuickHull, face: u64) -> u64 { b.heads + 2 + face }
+
+priv fn new_quickhull(point_count: u64) -> QuickHull {
+    let b = QuickHull { heads: point_count + 4 }
+    b.vertices.reserve(point_count + 4)
+    for _ in 0..point_count + 4 { b.vertex_links.push(Link {}) }
+    for _ in 0..2 {
+        let head = b.vertex_links.len()
+        b.vertex_links.push(Link { prev: head, next: head })
+    }
+    b.face_links.push(Link { prev: 0, next: 0 })
+    b
+}
+
+priv fn add_vertex(mut b: QuickHull, position: Vec3) -> u64 {
+    b.vertices.push(QuickVertex { position: position })
+    b.vertices.len() - 1
+}
+
+priv fn add_edge(mut b: QuickHull) -> u64 {
+    let edge = b.free_edge
+    if edge != NIL {
+        b.free_edge = b.edges[edge].next
+        b.edges[edge].final_index = NIL
+        return edge
+    }
+    b.edges.push(QuickEdge {})
+    b.edges.len() - 1
+}
+
+priv fn retire_edge(mut b: QuickHull, edge: u64) {
+    b.edges[edge].next = b.free_edge
+    b.free_edge = edge
+}
+
+/// A triangle. Its edges start at `v1`, `v2` and `v3`.
+priv fn add_face(mut b: QuickHull, v1: u64, v2: u64, v3: u64) -> u64 {
+    let reused = b.free_faces.len() > 0
+    let face = b.faces.len()
+    if reused {
+        face = b.free_faces[b.free_faces.len() - 1]
+        b.free_faces.truncate(b.free_faces.len() - 1)
+    } else {
+        b.faces.push(QuickFace {})
+        b.face_links.push(Link {})
+        b.vertex_links.push(Link {})
+    }
+    let edge1 = add_edge(mut b)
+    let edge2 = add_edge(mut b)
+    let edge3 = add_edge(mut b)
+    let p1 = b.vertices[v1].position
+    let p2 = b.vertices[v2].position
+    let p3 = b.vertices[v3].position
+    let (length, normal) = p2.sub(p1).cross(p3.sub(p1)).length_and_normal()
+    let plane = Plane { normal: normal, offset: normal.dot(p1) }
+    b.faces[face] = QuickFace {
+        edge: edge1
+        area: 0.5 * length
+        centroid: p1.add(p2.add(p3)).scale(1.0 / 3.0)
+        plane: plane
+        flipped: plane.separation(b.interior_point) > 0.0
+    }
+    b.face_links[face + 1] = Link {}
+    let head = conflict_head(b, face)
+    b.vertex_links[head] = Link { prev: head, next: head }
+    b.edges[edge1] = QuickEdge { prev: edge3, next: edge2, origin: v1, face: face }
+    b.edges[edge2] = QuickEdge { prev: edge1, next: edge3, origin: v2, face: face }
+    b.edges[edge3] = QuickEdge { prev: edge2, next: edge1, origin: v3, face: face }
+    face
+}
+
+priv fn retire_face(mut b: QuickHull, face: u64) {
+    if ring_contains(b.face_links, face + 1) { ring_remove(mut b.face_links, face + 1) }
+    b.faces[face].edge = NIL
+    b.free_faces.push(face)
+}
+
+/// The edge of a face `steps` after its first.
+priv fn edge_of(b: QuickHull, face: u64, steps: u32) -> u64 {
+    let edge = b.faces[face].edge
+    for _ in 0..steps { edge = b.edges[edge].next }
+    edge
+}
+
+priv fn link_edges(mut b: QuickHull, edge1: u64, edge2: u64) {
+    b.edges[edge1].twin = edge2
+    b.edges[edge2].twin = edge1
+}
+
+priv fn link_faces(mut b: QuickHull, face1: u64, index1: u32, face2: u64, index2: u32) {
+    let edge1 = edge_of(b, face1, index1)
+    let edge2 = edge_of(b, face2, index2)
+    link_edges(mut b, edge1, edge2)
+}
+
+priv fn twin_face(b: QuickHull, edge: u64) -> u64 { b.edges[b.edges[edge].twin].face }
+
+priv fn vertex_count_of(b: QuickHull, face: u64) -> u32 {
+    let count: u32 = 0
+    let first = b.faces[face].edge
+    let edge = first
+    loop {
+        count = count + 1
+        edge = b.edges[edge].next
+        if edge == first { return count }
+    }
+}
+
+/// What rounding can take for flat, from how far the points are.
+priv fn set_tolerance(mut b: QuickHull, points: [Vec3]) {
+    let bounds = AABB.EMPTY
+    for p in points { bounds = bounds.add_point(p) }
+    let most = bounds.lower_bound.abs().max(bounds.upper_bound.abs())
+    let max_sum = most.x + most.y + most.z
+    let max_coord = max_f32(most.x, max_f32(most.y, most.z))
+    let max_distance = min_f32(SQRT3 * max_coord, max_sum)
+    b.tolerance = (3.0 * max_distance * 1.01 + max_coord) * std.f32.EPSILON
+    b.min_radius = 4.0 * b.tolerance
+    b.min_outside = 2.0 * b.min_radius
+}
+
+/// The two points farthest from each other along the axis where the cloud is longest.
+priv fn farthest_along_axes(points: [Vec3], tolerance: f32) -> Option<(u64, u64)> {
+    let least = points[0]
+    let most = points[0]
+    let min_index: [u64; 3] = [0; 3]
+    let max_index: [u64; 3] = [0; 3]
+    for i in 1..points.len() {
+        let v = points[i]
+        if v.x < least.x {
+            least.x = v.x
+            min_index[0] = i
+        } else if v.x > most.x {
+            most.x = v.x
+            max_index[0] = i
+        }
+        if v.y < least.y {
+            least.y = v.y
+            min_index[1] = i
+        } else if v.y > most.y {
+            most.y = v.y
+            max_index[1] = i
+        }
+        if v.z < least.z {
+            least.z = v.z
+            min_index[2] = i
+        } else if v.z > most.z {
+            most.z = v.z
+            max_index[2] = i
+        }
+    }
+    let distance = most.sub(least)
+    let axis = distance.major_axis()
+    if !(distance.at(axis) > 2.0 * tolerance) { return .None }
+    .Some((min_index[axis.to_u64()], max_index[axis.to_u64()]))
+}
+
+priv fn farthest_from_line(points: [Vec3], index1: u64, index2: u64, tolerance: f32) -> Option<u64> {
+    let a = points[index1]
+    let ab = points[index2].sub(a)
+    let inv_length_sqr = 1.0 / ab.dot(ab)
+    let most = 4.0 * tolerance * tolerance
+    let best = NIL
+    for i in 0..points.len() {
+        if i == index1 || i == index2 { continue }
+        let cross = points[i].sub(a).cross(ab)
+        let distance_sqr = cross.dot(cross) * inv_length_sqr
+        if distance_sqr > most {
+            most = distance_sqr
+            best = i
+        }
+    }
+    if best == NIL { .None } else { .Some(best) }
+}
+
+priv fn farthest_from_plane(points: [Vec3], index1: u64, index2: u64, index3: u64, tolerance: f32) -> Option<u64> {
+    let plane = Plane.from_points(points[index1], points[index2], points[index3])
+    let most = 2.0 * tolerance
+    let best = NIL
+    for i in 0..points.len() {
+        if i == index1 || i == index2 || i == index3 { continue }
+        let distance = abs_f32(plane.separation(points[i]))
+        if distance > most {
+            most = distance
+            best = i
+        }
+    }
+    if best == NIL { .None } else { .Some(best) }
+}
+
+/// Puts a vertex in front of a face, `distance` away.
+priv fn add_conflict(mut b: QuickHull, face: u64, vertex: u64, distance: f32) {
+    b.vertices[vertex].conflict_face = face
+    let head = conflict_head(b, face)
+    ring_push(mut b.vertex_links, head, vertex)
+    if distance > b.faces[face].max_conflict_distance {
+        b.faces[face].max_conflict_distance = distance
+        b.faces[face].max_conflict = vertex
+    }
+}
+
+/// A tetrahedron, and every other point in front of the face it is farthest from. False if the cloud is flat.
+priv fn build_initial_hull(mut b: QuickHull, points: [Vec3]) -> bool {
+    let .Some((index1, index2)) = farthest_along_axes(points, b.tolerance) else { return false }
+    let .Some(index3) = farthest_from_line(points, index1, index2, b.tolerance) else { return false }
+    let .Some(index4) = farthest_from_plane(points, index1, index2, index3, b.tolerance) else { return false }
+    let top = points[index4]
+    if points[index1].sub(top).triple(points[index2].sub(top), points[index3].sub(top)) < 0.0 {
+        let t = index2
+        index2 = index3
+        index3 = t
+    }
+    b.interior_point = Vec3.ZERO.add(points[index1]).add(points[index2]).add(points[index3]).add(points[index4]).scale(0.25)
+
+    let head = hull_head(b)
+    for i in [index1, index2, index3, index4] {
+        let vertex = add_vertex(mut b, points[i])
+        ring_push(mut b.vertex_links, head, vertex)
+    }
+    for corners in [(0u64, 1u64, 2u64), (3, 1, 0), (3, 2, 1), (3, 0, 2)] {
+        let face = add_face(mut b, corners.0, corners.1, corners.2)
+        ring_push(mut b.face_links, 0, face + 1)
+    }
+    link_faces(mut b, 0, 0, 1, 1)
+    link_faces(mut b, 0, 1, 2, 1)
+    link_faces(mut b, 0, 2, 3, 1)
+    link_faces(mut b, 1, 0, 2, 2)
+    link_faces(mut b, 2, 0, 3, 2)
+    link_faces(mut b, 3, 0, 1, 2)
+
+    for i in 0..points.len() {
+        if i == index1 || i == index2 || i == index3 || i == index4 { continue }
+        let most = b.min_outside
+        let best = NIL
+        let node = b.face_links[0].next
+        while node != 0 {
+            let distance = b.faces[node - 1].plane.separation(points[i])
+            if distance > most {
+                most = distance
+                best = node - 1
+            }
+            node = b.face_links[node].next
+        }
+        if best != NIL {
+            let vertex = add_vertex(mut b, points[i])
+            add_conflict(mut b, best, vertex, most)
+        }
+    }
+    true
+}
+
+/// The vertex farthest in front of any face.
+priv fn next_conflict_vertex(b: QuickHull) -> u64 {
+    let best = NIL
+    let most = b.min_outside
+    let node = b.face_links[0].next
+    while node != 0 {
+        let face = b.faces[node - 1]
+        if face.max_conflict != NIL && face.max_conflict_distance > most {
+            most = face.max_conflict_distance
+            best = face.max_conflict
+        }
+        node = b.face_links[node].next
+    }
+    best
+}
+
+/// Marks a face that the new vertex sees, and leaves its vertices without a face.
+priv fn enter_face(mut b: QuickHull, face: u64, entry: u64) {
+    b.faces[face].deleted = true
+    let head = conflict_head(b, face)
+    let orphans = orphan_head(b)
+    let node = b.vertex_links[head].next
+    while node != head {
+        let next = b.vertex_links[node].next
+        b.vertices[node].conflict_face = NIL
+        ring_remove(mut b.vertex_links, node)
+        ring_push(mut b.vertex_links, orphans, node)
+        node = next
+    }
+    let first = b.faces[face].edge
+    b.stack.push(HorizonFrame {
+        face: face
+        start_edge: if entry == NIL { first } else { entry }
+        edge: if entry == NIL { first } else { b.edges[entry].next }
+        started: false
+    })
+}
+
+/// The edges around what the new vertex sees, in order.
+priv fn build_horizon(mut b: QuickHull, apex: u64, seed: u64) {
+    let position = b.vertices[apex].position
+    b.horizon.clear()
+    b.stack.clear()
+    enter_face(mut b, seed, NIL)
+    while b.stack.len() > 0 {
+        let top = b.stack.len() - 1
+        let frame = b.stack[top]
+        if frame.started && frame.edge == frame.start_edge {
+            b.stack.truncate(top)
+            continue
+        }
+        b.stack[top].started = true
+        b.stack[top].edge = b.edges[frame.edge].next
+        let twin = b.edges[frame.edge].twin
+        let face = b.edges[twin].face
+        if b.faces[face].deleted { continue }
+        if b.faces[face].plane.separation(position) > b.min_radius {
+            enter_face(mut b, face, twin)
+        } else {
+            b.horizon.push(frame.edge)
+        }
+    }
+}
+
+/// A new face from the vertex to each edge of the horizon.
+priv fn build_cone(mut b: QuickHull, apex: u64) {
+    b.cone.clear()
+    for i in 0..b.horizon.len() {
+        let edge = b.horizon[i]
+        let twin = b.edges[edge].twin
+        let origin = b.edges[edge].origin
+        let end = b.edges[twin].origin
+        let face = add_face(mut b, apex, origin, end)
+        b.cone.push(face)
+        let base = edge_of(b, face, 1)
+        link_edges(mut b, base, twin)
+    }
+    let previous = b.cone[b.cone.len() - 1]
+    for i in 0..b.cone.len() {
+        let face = b.cone[i]
+        link_faces(mut b, previous, 2, face, 0)
+        previous = face
+    }
+}
+
+/// Finds a new face for each vertex that lost its own. Those that are inside now are gone.
+priv fn resolve_vertices(mut b: QuickHull) {
+    let head = orphan_head(b)
+    let node = b.vertex_links[head].next
+    while node != head {
+        let next = b.vertex_links[node].next
+        ring_remove(mut b.vertex_links, node)
+        let position = b.vertices[node].position
+        let most = b.min_outside
+        let best = NIL
+        for face in b.cone {
+            if !b.faces[face].deleted {
+                let distance = b.faces[face].plane.separation(position)
+                if distance > most {
+                    most = distance
+                    best = face
+                }
+            }
+        }
+        if best != NIL { add_conflict(mut b, best, node, most) }
+        node = next
+    }
+}
+
+/// Takes the deleted faces out of the hull, and puts the new ones in.
+priv fn resolve_faces(mut b: QuickHull) {
+    let node = b.face_links[0].next
+    while node != 0 {
+        let next = b.face_links[node].next
+        let face = node - 1
+        if b.faces[face].deleted {
+            let first = b.faces[face].edge
+            let edge = first
+            loop {
+                let after = b.edges[edge].next
+                retire_edge(mut b, edge)
+                edge = after
+                if edge == first { break }
+            }
+            retire_face(mut b, face)
+        }
+        node = next
+    }
+    for i in 0..b.cone.len() {
+        let face = b.cone[i]
+        if !b.faces[face].deleted { ring_push(mut b.face_links, 0, face + 1) }
+    }
+}
+
+priv fn add_to_hull(mut b: QuickHull, vertex: u64) {
+    let face = b.vertices[vertex].conflict_face
+    b.vertices[vertex].conflict_face = NIL
+    ring_remove(mut b.vertex_links, vertex)
+    let head = hull_head(b)
+    ring_push(mut b.vertex_links, head, vertex)
+    build_horizon(mut b, vertex, face)
+    build_cone(mut b, vertex)
+    merge_faces(mut b)
+    if b.failed { return }
+    resolve_vertices(mut b)
+    resolve_faces(mut b)
+}

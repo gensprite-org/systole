@@ -1,0 +1,393 @@
+/// The `systole` command. Every command prints one line of JSON, and its exit code says how it went.
+namespace systole_cli
+
+/// A command as `systole help` shows it. `max` is how many words it takes besides options; options that take a value
+/// are listed in `options`, and those that don't in `flags`.
+struct Verb { name: str, usage: str, about: str, example: str, min: u64, max: u64, options: Vec<str> = [], flags: Vec<str> = [] }
+
+fn verbs() -> Vec<Verb> {
+    [
+        Verb { name: "start", usage: "start [DIR] [--window] [--edit GAME]", about: "Builds the game in DIR, or in this folder, and starts it in the background, paused at tick 0. --window shows it in a window. --edit is for editors: it lets the program in DIR open and save the files in `scenes/` and `data/` of the game in GAME.", example: "systole start games/coins", min: 0, max: 1, options: ["edit"], flags: ["window"] }
+        Verb { name: "window", usage: "window", about: "Shows the session in a window. It stays paused until `systole play`.", example: "systole window", min: 0, max: 0 }
+        Verb { name: "play", usage: "play", about: "Lets the game run in real time, with the keyboard and the mouse, in a window that is opened if there is none. Other commands keep working meanwhile.", example: "systole play", min: 0, max: 0 }
+        Verb { name: "pause", usage: "pause", about: "Stops the clock again. Closing the window does the same.", example: "systole pause", min: 0, max: 0 }
+        Verb { name: "status", usage: "status", about: "Shows the scene, the tick, how many entities there are and what is held down.", example: "systole status", min: 0, max: 0 }
+        Verb { name: "stop", usage: "stop", about: "Ends the session. Its snapshots are gone afterwards; recordings stay.", example: "systole stop", min: 0, max: 0 }
+        Verb { name: "load", usage: "load SCENE", about: "Replaces the world with a scene. The path starts at the game's folder.", example: "systole load scenes/main.json", min: 1, max: 1 }
+        Verb { name: "reload", usage: "reload [--drop]", about: "Builds the game's code again and carries on from the same tick with it. If it doesn't build, or the running world doesn't fit it, the old code keeps running. --drop leaves out components and fields that the new code no longer has.", example: "systole reload", min: 0, max: 0, flags: ["drop"] }
+        Verb { name: "step", usage: "step [N]", about: "Runs N ticks, or 1. There are 60 ticks in a second.", example: "systole step 60", min: 0, max: 1 }
+        Verb { name: "until", usage: "until CONDITION --max N", about: "Runs ticks until the condition is true. Exits with 1 if it isn't after N ticks. A condition is PATH, then ==, !=, <, <=, > or >=, then a value; or `exists ID`; or `missing ID`.", example: "systole until \"match.score.points >= 1\" --max 300", min: 1, max: 1, options: ["max"] }
+        Verb { name: "input", usage: "input ACTION [--ticks N]", about: "Presses an action of project.json and holds it for the next N ticks, or 1. Follow it with step or until. --ticks 0 lets go of it.", example: "systole input right --ticks 60", min: 1, max: 1, options: ["ticks"] }
+        Verb { name: "point", usage: "point X,Y [--press] [--release] [--click] [--right] [--scroll N]", about: "Moves the mouse to a pixel of the picture, as `systole frame` gives them, for the next tick. --press and --release are for the left button, --click is both within one tick, and --right holds the right button down.", example: "systole point 640,360 --click", min: 1, max: 1, options: ["scroll"], flags: ["press", "release", "click", "right"] }
+        Verb { name: "type", usage: "type TEXT [--key KEY]", about: "Types letters, or a key such as enter, backspace, left or tab, for the next tick.", example: "systole type hello --key enter", min: 0, max: 1, options: ["key"] }
+        Verb { name: "act", usage: "act CONTROL [VALUE]", about: "Uses a control of the interface, as if by hand: presses a button, moves a slider, picks an option. `systole frame` lists the controls. The next tick hears of it.", example: "systole act volume 0.5", min: 1, max: 2 }
+        Verb { name: "get", usage: "get PATH", about: "Shows one entity, component or value.", example: "systole get player.transform.pos.x", min: 1, max: 1 }
+        Verb { name: "list", usage: "list [--has PART] [--tag TAG] [--near ID DISTANCE] [--where CONDITION] [--fields A,B] [--limit N]", about: "Lists the entities that match every option: at most 50 unless told otherwise, and always the full count.", example: "systole list --tag coin --where \"transform.pos.x > 3\" --fields pos,game.spin", min: 0, max: 0, options: ["has", "tag", "near", "where", "fields", "limit"] }
+        Verb { name: "frame", usage: "frame [--limit N]", about: "Shows what the camera sees as text: each thing, its color, its distance and its box in pixels, nearest first. It can't tell whether something is hidden behind something else.", example: "systole frame", min: 0, max: 0, options: ["limit"] }
+        Verb { name: "shot", usage: "shot FILE [--compare]", about: "Draws what the camera sees into a PNG file. --compare compares it with the file instead, and exits with 1 if more than one pixel in a thousand is different.", example: "systole shot now.png", min: 1, max: 1, flags: ["compare"] }
+        Verb { name: "log", usage: "log", about: "Shows the game's messages since the last time.", example: "systole log", min: 0, max: 0 }
+        Verb { name: "schema", usage: "schema", about: "Lists every component and field, the game's own included, with what they accept and their defaults.", example: "systole schema", min: 0, max: 0 }
+        Verb { name: "patch", usage: "patch ID JSON", about: "Merges a change into an entity. null removes a component. Only the running game changes, not the scene file.", example: "systole patch player '{\"transform\": {\"pos\": {\"x\": 3}}}'", min: 2, max: 2 }
+        Verb { name: "spawn", usage: "spawn PREFAB [--pos X,Y,Z]", about: "Adds a copy of a prefab and answers its ID.", example: "systole spawn coin --pos 3,0.5,0", min: 1, max: 1, options: ["pos"] }
+        Verb { name: "delete", usage: "delete ID", about: "Removes an entity and its children.", example: "systole delete coin-1", min: 1, max: 1 }
+        Verb { name: "check", usage: "check SCENE", about: "Checks a scene file and lists every mistake, without needing a running game.", example: "systole check games/coins/scenes/main.json", min: 1, max: 1 }
+        Verb { name: "expect", usage: "expect CONDITION", about: "Exits with 0 if the condition is true, or with 1 and the actual value. A condition is PATH, then ==, !=, <, <=, > or >=, then a value; or `exists ID`; or `missing ID`.", example: "systole expect \"missing coin-1\"", min: 1, max: 1 }
+        Verb { name: "snapshot", usage: "snapshot NAME", about: "Remembers this moment.", example: "systole snapshot before-jump", min: 1, max: 1 }
+        Verb { name: "restore", usage: "restore NAME", about: "Goes back to a snapshot.", example: "systole restore before-jump", min: 1, max: 1 }
+        Verb { name: "hash", usage: "hash", about: "Shows a fingerprint of the world. Two worlds with the same one are the same.", example: "systole hash", min: 0, max: 0 }
+        Verb { name: "record", usage: "record FILE", about: "Saves everything that was done since the scene was loaded or the code was reloaded, checks included.", example: "systole record checks/three-coins.json", min: 1, max: 1 }
+        Verb { name: "replay", usage: "replay FILE", about: "Repeats a recording in a separate copy of the game and compares fingerprints. Exits with 1 and the first difference if something changed.", example: "systole replay checks/three-coins.json", min: 1, max: 1 }
+        Verb { name: "help", usage: "help [COMMAND]", about: "Shows the commands, or one of them with an example.", example: "systole help until", min: 0, max: 1 }
+    ]
+}
+
+struct Args { words: Vec<str>, options: Vec<(str, str)> }
+
+fn Args.last(a: Args, name: str) -> Option<str> {
+    let found: Option<str> = .None
+    for o in a.options { if o.0 == name { found = .Some(o.1.clone()) } }
+    found
+}
+
+fn Args.all(a: Args, name: str) -> Vec<str> { [o.1.clone() for o in a.options if o.0 == name] }
+
+fn bad_use(v: Verb, message: str) -> systole.Refusal { refuse("bad_request", v.name, message, "usage: systole ${v.usage}") }
+
+/// Sorts the words after the command into plain words and options.
+fn read_args(v: Verb, given: Vec<str>) -> Args fails { systole.Refusal } {
+    let a = Args { words: [], options: [] }
+    let i: u64 = 0
+    while i < given.len() {
+        let word = given[i].clone()
+        i += 1
+        if !word.starts_with("--") || word == "--" { a.words.push(word); continue }
+        let name = word.strip_prefix("--") ?? ""
+        let value: Option<str> = .None
+        if (try name.split_once("=")).ok() is .Some(p) { value = .Some(p.after.clone()); name = p.before.clone() }
+        if v.flags.contains(name) {
+            if value is .Some(_) { fail bad_use(v, "`--$name` doesn't take a value") }
+            a.options.push((name, "yes"))
+            continue
+        }
+        let known = v.options.clone()
+        known.push("session")
+        if !known.contains(name) { fail bad_use(v, "there is no option `--$name` for `systole ${v.name}`") }
+        if value is .None {
+            if i >= given.len() { fail bad_use(v, "`--$name` needs a value") }
+            value = .Some(given[i].clone())
+            i += 1
+        }
+        let text = value ?? ""
+        if name == "near" {
+            if i >= given.len() { fail bad_use(v, "`--near` needs an ID and a distance, like `--near player 5`") }
+            text = "$text ${given[i]}"
+            i += 1
+        }
+        a.options.push((name, text))
+    }
+    if a.words.len() < v.min || a.words.len() > v.max {
+        fail bad_use(v, if a.words.len() < v.min { "`systole ${v.name}` needs more than that" } else { "`${a.words[v.max]}` is one word too many" })
+    }
+    a
+}
+
+fn whole_number(v: Verb, text: str, what: str) -> u64 fails { systole.Refusal } {
+    let n: Option<u64> = try std.num.parse_u64(text)
+    n ?? fail bad_use(v, "$what must be a whole number, not `$text`")
+}
+
+fn decimal(v: Verb, text: str, what: str) -> f64 fails { systole.Refusal } {
+    let n = (try std.num.parse_f64(text.trim())).ok()
+    if n is .Some(x) { if std.f64.is_finite(x) { return x } }
+    fail bad_use(v, "$what must be a number, not `$text`")
+}
+
+fn position(v: Verb, text: str) -> systole.Vec3 fails { systole.Refusal } {
+    let parts = text.split(",")
+    if parts.len() != 3 { fail bad_use(v, "`--pos` needs three numbers with commas between them, like 3,0.5,0") }
+    systole.vec3(decimal(v, parts[0], "x")?, decimal(v, parts[1], "y")?, decimal(v, parts[2], "z")?)
+}
+
+/// The path of a file that the background program reads or writes: it works in another folder.
+fn full_path(path: str) -> str needs { std.sys.Fs } {
+    if std.path.is_abs(path) { path.clone() } else { std.path.join(std.sys.Fs.resolve(".") ?? ".", path) }
+}
+
+fn filter_of(v: Verb, a: Args) -> systole.Filter fails { systole.Refusal } {
+    let f = systole.Filter { has: a.all("has"), tag: a.all("tag"), where: a.all("where") }
+    if a.last("near") is .Some(text) {
+        let p = text.split(" ")
+        f.near = p[0].clone()
+        f.within = decimal(v, p[1], "the distance")?
+    }
+    for list in a.all("fields") { for name in list.split(",") { f.fields.push(name.trim()) } }
+    if a.last("limit") is .Some(n) { f.limit = whole_number(v, n, "`--limit`")? }
+    f
+}
+
+/// The request that a command line stands for.
+fn ask_for(v: Verb, a: Args) -> Ask needs { std.sys.Fs } fails { systole.Refusal } {
+    let first = if a.words.len() > 0 { a.words[0].clone() } else { "" }
+    match v.name {
+        "status" => .Status
+        "stop" => .Stop
+        "load" => .Load { path: first }
+        "snapshot" => .Snapshot { name: first }
+        "restore" => .Restore { name: first }
+        "record" => .Record { file: full_path(first) }
+        "replay" => .Replay { file: full_path(first) }
+        "step" => .Game { request: .Step { ticks: if first == "" { 1 } else { whole_number(v, first, "the number of ticks")? } } }
+        "until" => {
+            let .Some(max) = a.last("max") else { fail bad_use(v, "`--max` is needed, so that this can't run for ever") }
+            .Game { request: .Until { condition: first, max: whole_number(v, max, "`--max`")? } }
+        }
+        "input" => .Game { request: .Input { action: first, ticks: whole_number(v, a.last("ticks") ?? "1", "`--ticks`")? } }
+        "point" => {
+            let parts = first.split(",")
+            if parts.len() != 2 { fail bad_use(v, "this needs two numbers with a comma between them, like 640,360") }
+            let click = a.last("click") is .Some(_)
+            .Game { request: .Point {
+                x: decimal(v, parts[0], "x")?, y: decimal(v, parts[1], "y")?, press: click || a.last("press") is .Some(_), release: click || a.last("release") is .Some(_)
+                right: a.last("right") is .Some(_), scroll: decimal(v, a.last("scroll") ?? "0", "`--scroll`")?
+            } }
+        }
+        "type" => {
+            let keys: Vec<str> = []
+            for c in std.bytes.of_str(first) { if c < 32 || c > 126 { fail bad_use(v, "only the letters of an American keyboard can be typed") }; let one = ""; one.push_byte(c); keys.push(one) }
+            for k in a.all("key") { if k.len() < 2 || !is_key(k) { fail bad_use(v, "`$k` isn't a key such as enter, backspace, tab, escape, left, right, up or down") }; keys.push(k.clone()) }
+            if keys.len() == 0 { fail bad_use(v, "there is nothing to type") }
+            .Game { request: .Type { keys } }
+        }
+        "pause" => .Pause
+        "act" => {
+            // Whatever isn't JSON is meant as text.
+            let value: std.json.Value = if a.words.len() < 2 { .Null } else { std.json.decode<std.json.Value>(a.words[1]) ?? systole.text_value(a.words[1]) }
+            .Game { request: .Act { id: first, value } }
+        }
+        "get" => .Game { request: .Get { path: first } }
+        "list" => .Game { request: .List { filter: filter_of(v, a)? } }
+        "frame" => .Game { request: .Frame { limit: whole_number(v, a.last("limit") ?? "50", "`--limit`")? } }
+        "log" => .Log
+        "schema" => .Game { request: .Schema }
+        "hash" => .Game { request: .Hash }
+        "expect" => .Game { request: .Expect { condition: first } }
+        "delete" => .Game { request: .Delete { id: first } }
+        "spawn" => {
+            let pos: Option<systole.Vec3> = if a.last("pos") is .Some(text) { .Some(position(v, text)?) } else { .None }
+            .Game { request: .Spawn { prefab: first, pos } }
+        }
+        "patch" => match try std.json.decode<std.json.Value>(a.words[1]) {
+            .Ok(change) => .Game { request: .Patch { id: first, change } }
+            .Err(b) => fail refuse("not_json", "", "the change isn't valid JSON: expected ${b.expected} at character ${b.offset() + 1}", "put it in single quotes: ${v.example}")
+        }
+        _ => fail bad_use(v, "`systole ${v.name}` isn't a command for a session")
+    }
+}
+
+/// A session's name if none is given: the name of the game's folder, with `-` for anything an ID may not have.
+fn name_for(dir: str) -> str {
+    let last = dir.rsplit_once("/") ?? std.text.Pair { before: "", after: dir.clone() }
+    let name = ""
+    let letters: u64 = 0
+    for c in std.bytes.of_str(last.after) {
+        let low = std.text.ascii_lower(c)
+        if name.len() >= 32 { break }
+        if std.text.is_ascii_alnum(low) && low < 128 { name.push_byte(low); letters += 1 }
+        else if low == '_' { name.push("_") }
+        else if !name.ends_with("-") { name.push("-") }
+    }
+    if letters == 0 || systole.bad_id(name) is .Some(_) { "game" } else { name }
+}
+
+/// Builds a game and starts its session. Answers the session's first reply.
+fn start(v: Verb, a: Args) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Unix, std.sys.Net } fails { systole.Refusal } {
+    let asked = if a.words.len() > 0 { a.words[0].clone() } else { "." }
+    let dir = match try std.sys.Fs.resolve(asked) { .Ok(d) => d, .Err(e) => fail refuse("no_project", asked, "can't open the folder `$asked`: ${io_words(e)}", "") }
+    let project = Project.open(dir)?
+    let name = a.last("session") ?? name_for(dir)
+    if systole.bad_id(name) is .Some(why) { fail refuse("bad_id", name, "`$name` can't be a session name: $why", "") }
+    if name.len() > 32 { fail refuse("bad_id", name, "a session name can't be longer than 32 letters", "") }
+    let sessions = sessions_dir()?
+    if is_running(sessions, name) { fail refuse("already_running", name, "the session `$name` is already running", "use it, or end it with `systole stop --session $name`, or pick another name with --session") }
+    project.tidy(name)
+    let program = project.build(name)?
+    let edits = Edited { dir: dir.clone(), program: program.clone() }
+    if a.last("edit") is .Some(given) {
+        let other = match try std.sys.Fs.resolve(given) { .Ok(d) => d, .Err(e) => fail refuse("no_project", given, "can't open the folder `$given`: ${io_words(e)}", "") }
+        if other != dir { let edited = Project.open(other)?; edited.tidy("edited-$name"); edits = Edited { dir: other.clone(), program: edited.build("edited-$name")? } }
+    }
+
+    let me = match try std.sys.Process.self_path() { .Ok(p) => p, .Err(e) => fail refuse("no_session", name, "can't find the systole program: ${io_words(e)}", "") }
+    let line = launch(command_in(dir, me, ["--host", name.clone(), dir.clone(), program, edits.dir.clone(), edits.program.clone()]), std.path.join(sessions, "$name.host"), "no_session", "the session ended before it was ready")?
+    if a.last("window") is .Some(_) && read_reply(line).ok { open_window(sessions, name, dir)? }
+    line
+}
+
+/// Starts a program that stays in the background, and answers the first line it prints. What else it prints goes to the
+/// file `trouble`.
+fn launch(command: std.sys.Command, trouble: str, code: str, early: str) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Env } fails { systole.Refusal } {
+    let _cleared = try std.sys.write_text(trouble, "")
+    let options = std.sys.SpawnOptions { stdin: .Null, stdout: .Capture, stderr: .File { path: trouble.clone(), append: true }, own_group: false, reset_sigpipe: true, detached: true }
+    match try std.sys.spawn_io(command, options) {
+        .Err(e) => fail refuse(code, "", "can't start the background program: ${io_words(e)}", "")
+        .Ok(child) => {
+            let got = std.bytes.Bytes.new()
+            let line: Option<str> = .None
+            while line is .None {
+                let n = child.read_stdout_within(mut got, patience() * 2) ?? 0
+                if n == 0 { break }
+                if got.view_of()[got.len() - 1] == '\n' { line = (try got.to_str_range(0, got.len() - 1)).ok() }
+            }
+            match line {
+                .Some(text) => {
+                    let left = std.sys.IoChild.detach(move child)
+                    match left { .Ok(_) => {}, .Err(e) => { let std.sys.IoDetachError { child: c, .. } = move e; std.sys.IoChild.abort(move c) } }
+                    text.clone()
+                }
+                .None => {
+                    std.sys.IoChild.abort(move child)
+                    fail refuse(code, "", "$early: ${(std.sys.Fs.read_text(trouble) ?? "").trim()}", "")
+                }
+            }
+        }
+    }
+}
+
+/// Opens a window if there is none, and lets the game run if `play`.
+fn watch(sessions: str, name: str, play: bool) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Unix, std.sys.Net, std.sys.Clock } fails { systole.Refusal } {
+    let status = read_reply(call(sessions, name, std.json.encode(Ask.Status))?)
+    let v = std.json.decode<std.json.Value>(status.data) ?? .Null
+    if !(systole.field(v, "window") is .Some(.Bool { value: true })) { open_window(sessions, name, systole.text_field(v, "dir"))? }
+    if play { return call(sessions, name, std.json.encode(Ask.Play))? }
+    systole.good_reply(status.tick, "{\"window\":true}")
+}
+
+/// Checks a scene file with the game's own code, but without a session.
+fn check(a: Args) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } fails { systole.Refusal } {
+    let path = full_path(a.words[0])
+    let text = read_text(path, a.words[0])?
+    let project = Project.open(project_above(path)?)?
+    let name = "check-${std.sys.Process.pid()}"
+    let program = project.build(name)?
+    let result: Result<str, systole.Refusal> = match try Game.start(program, project, "$program.err", patience()) {
+        .Ok(g) => {
+            let answer = try g.check(text, project)
+            Game.end(move g)
+            answer
+        }
+        .Err(why) => .Err(why.clone())
+    }
+    let _x = try std.sys.Fs.remove(program)
+    match result { .Ok(data) => systole.good_reply(0, data), .Err(why) => fail why }
+}
+
+/// Builds the game again and has the session switch to it. The session keeps running during the build.
+fn reload(sessions: str, name: str, a: Args) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Unix, std.sys.Net, std.sys.Clock } fails { systole.Refusal } {
+    let status = read_reply(call(sessions, name, std.json.encode(Ask.Status))?)
+    let dir = systole.text_field(std.json.decode<std.json.Value>(status.data) ?? .Null, "dir")
+    let other = systole.text_field(std.json.decode<std.json.Value>(status.data) ?? .Null, "edits")
+    let built: Result<(str, str), systole.Refusal> = match try build_again(dir, name) {
+        .Err(why) => .Err(why)
+        .Ok(own) => if other == "" { .Ok((own, "")) } else { match try build_again(other, "edited-$name") { .Ok(edited) => .Ok((own, edited)), .Err(why) => .Err(why) } }
+    }
+    let (program, edited) = match built {
+        .Ok(both) => both
+        .Err(why) => {
+            let told = why.clone()
+            told.hint = "the old code keeps running. ${why.hint}"
+            return systole.bad_reply(status.tick, told)
+        }
+    }
+    match try call(sessions, name, std.json.encode(Ask.Reload { program: program.clone(), drop: a.last("drop") is .Some(_), edited: edited.clone() })) {
+        .Ok(line) => line
+        .Err(why) => { let _gone = try std.sys.Fs.remove(program); fail why.clone() }
+    }
+}
+
+fn build_again(dir: str, name: str) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Env } fails { systole.Refusal } {
+    Project.open(dir)?.build("$name.${std.sys.Process.pid()}")?
+}
+
+fn help(a: Args) -> str fails { systole.Refusal } {
+    let all = verbs()
+    if a.words.len() > 0 {
+        for v in all { if v.name == a.words[0] { return "systole ${v.usage}\n\n${v.about}\n\nExample: ${v.example}\n" } }
+        fail unknown_verb(a.words[0])
+    }
+    let text = "systole runs games made with the Systole engine.\n\n"
+    for v in all {
+        let line = "  ${v.name}"
+        while line.len() < 12 { line.push(" ") }
+        let end = v.about.split_once(". ") ?? std.text.Pair { before: v.about.clone(), after: "" }
+        text = text.concat("$line${end.before}\n")
+    }
+    text.concat("\nEvery command prints one line of JSON. Add --session NAME when several games are running.\nExit codes: 0 done, 1 a check was false, 2 a mistake in the request or a file, 3 no such session,\n4 the game crashed, 5 the game's code didn't compile.\nUse `systole help COMMAND` for details and an example.\n")
+}
+
+fn unknown_verb(name: str) -> systole.Refusal {
+    let names = [v.name.clone() for v in verbs()]
+    refuse("bad_request", name, "there is no command `$name`", if systole.nearest(name, names) is .Some(n) { "did you mean `systole $n`?" } else { "`systole help` lists them" })
+}
+
+/// What a reply means for whoever started the command.
+fn exit_code(line: str) -> u8 {
+    let r = read_reply(line)
+    let v = std.json.decode<std.json.Value>(r.data) ?? .Null
+    if r.ok {
+        for word in ["met", "same"] { if systole.field(v, word) is .Some(.Bool { value: false }) { return 1 } }
+        return 0
+    }
+    match systole.text_field(v, "code") {
+        "no_session" => 3
+        "crashed" | "stuck" => 4
+        "build_failed" => 5
+        _ => 2
+    }
+}
+
+fn carry_out(name: str, given: Vec<str>) -> str needs { systole_view.Painting, std.sys.Process, std.sys.Env, std.sys.Unix, std.sys.Net, std.sys.Clock } fails { systole.Refusal } {
+    let found: Option<Verb> = .None
+    for v in verbs() { if v.name == name { found = .Some(v.clone()) } }
+    let .Some(v) = found else { fail unknown_verb(name) }
+    let a = read_args(v, given)?
+    if name == "start" { return start(v, a)? }
+    if name == "check" { return check(a)? }
+    let sessions = sessions_dir()?
+    if name == "reload" { return reload(sessions, pick_session(sessions, a.last("session") ?? "")?, a)? }
+    let session = pick_session(sessions, a.last("session") ?? "")?
+    if name == "play" || name == "window" { return watch(sessions, session, name == "play")? }
+    if name == "shot" { return shot(sessions, session, full_path(a.words[0]), a.last("compare") is .Some(_))? }
+    let line = std.json.encode(ask_for(v, a)?)
+    call(sessions, session, line)?
+}
+
+pub fn main() -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Unix, std.sys.Net, std.sys.Stdio, std.sys.Clock } {
+    provide { std.Unsafe } { provide { bgpu.Gpu, bgpu_window.System, std.Log.Null } { command() } }
+}
+
+fn command() -> u8 needs { Showing, std.sys.Process } {
+    let given: Vec<str> = []
+    let i: u64 = 0
+    while std.sys.Env.arg(i) is .Some(word) { given.push(word.clone()); i += 1 }
+    let name = if given.len() > 0 { given[0].clone() } else { "help" }
+    let rest: Vec<str> = []
+    for k in 1..given.len() { rest.push(given[k].clone()) }
+
+    if name == "--host" && rest.len() == 5 {
+        if (try serve(rest[0], rest[1], rest[2], Edited { dir: rest[3].clone(), program: rest[4].clone() })) is .Err(why) { print_line(systole.bad_reply(0, why)); return 2 }
+        return 0
+    }
+    if name == "--view" && rest.len() >= 2 {
+        if (try show(rest[0], rest[1], if rest.len() > 2 { rest[2].clone() } else { "" })) is .Err(why) { print_line(systole.bad_reply(0, why)); return 2 }
+        return 0
+    }
+    if name == "help" || name == "--help" || name == "-h" {
+        match try help(Args { words: rest, options: [] }) {
+            .Ok(text) => { let _sent = try std.sys.Stdio.write_out(std.bytes.of_str(text)); return 0 }
+            .Err(why) => { print_line(systole.bad_reply(0, why)); return 2 }
+        }
+    }
+    let line = match try carry_out(name, rest) { .Ok(line) => line, .Err(why) => systole.bad_reply(0, why) }
+    print_line(line)
+    exit_code(line)
+}

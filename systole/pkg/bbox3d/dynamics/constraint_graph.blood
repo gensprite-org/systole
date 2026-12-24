@@ -1,0 +1,99 @@
+/// Contacts that touch, sorted into colors so that no dynamic body is twice in one. Those of a color can be solved at once.
+namespace bbox3d
+
+/// The color of the contacts that fit in no other. They are solved one after another.
+pub const OVERFLOW_COLOR: i32 = GRAPH_COLOR_COUNT.to_i32() - 1
+
+/// Contacts between two dynamic bodies stay below this one. The colors above it are solved last, so that contacts with what
+/// does not move have the last word and less goes through the ground.
+priv const DYNAMIC_COLOR_COUNT: i32 = GRAPH_COLOR_COUNT.to_i32() - 4
+
+pub struct GraphColor {
+    /// The dynamic bodies that have a constraint of this color, by id. Not used for the overflow.
+    pub bodies: BitSet
+    /// Ids of contacts of convex shapes, which are solved eight at a time.
+    pub convex: Vec<i32>
+    /// Ids of the others: those of meshes, and all in the overflow.
+    pub others: Vec<i32>
+}
+
+pub struct ConstraintGraph { pub colors: Vec<GraphColor> }
+
+pub fn ConstraintGraph.new(body_capacity: u64) -> ConstraintGraph {
+    let colors: Vec<GraphColor> = []
+    for i in 0..GRAPH_COLOR_COUNT.to_i32() {
+        let bodies = BitSet.new(if i == OVERFLOW_COLOR { 0 } else { std.num.max(body_capacity, 8) })
+        if i != OVERFLOW_COLOR { bodies.reset(std.num.max(body_capacity, 8)) }
+        colors.push(GraphColor { bodies: move bodies, convex: [], others: [] })
+    }
+    ConstraintGraph { colors: move colors }
+}
+
+/// Takes the first color where neither body is.
+priv fn assign_color(mut graph: ConstraintGraph, body_a: i32, body_b: i32, dynamic_a: bool, dynamic_b: bool) -> i32 {
+    if dynamic_a && dynamic_b {
+        for i in 0..DYNAMIC_COLOR_COUNT {
+            let at = i.to_u64()
+            if graph.colors[at].bodies.get(body_a) || graph.colors[at].bodies.get(body_b) { continue }
+            graph.colors[at].bodies.set_grow(body_a)
+            graph.colors[at].bodies.set_grow(body_b)
+            return i
+        }
+        return OVERFLOW_COLOR
+    }
+    // From the last color back, for the priority that these have.
+    let body = if dynamic_a { body_a } else { body_b }
+    let i = OVERFLOW_COLOR - 1
+    while i >= 1 {
+        if !graph.colors[i.to_u64()].bodies.get(body) {
+            graph.colors[i.to_u64()].bodies.set_grow(body)
+            return i
+        }
+        i -= 1
+    }
+    OVERFLOW_COLOR
+}
+
+/// Whether a contact is among the `others` of its color.
+@inline
+pub fn is_other(flags: u32, color: i32) -> bool { flags & SIM_MESH != 0 || color == OVERFLOW_COLOR }
+
+/// Puts a contact that has begun to touch, or that woke up, in the graph.
+pub fn add_contact_to_graph(mut w: World, contact: i32) {
+    let at = contact.to_u64()
+    let a = w.contacts[at].edges[0].body
+    let b = w.contacts[at].edges[1].body
+    let body_a = w.bodies[a.to_u64()]
+    let body_b = w.bodies[b.to_u64()]
+    let color = assign_color(mut w.graph, a, b, body_a.body_type == .Dynamic, body_b.body_type == .Dynamic)
+    let k = color.to_u64()
+    w.contacts[at].color_index = color
+    w.contacts[at].sim_code_a = body_a.sim_code()
+    w.contacts[at].sim_code_b = body_b.sim_code()
+    if is_other(w.contacts[at].flags, color) {
+        w.contacts[at].local_index = count_of(w.graph.colors[k].others)
+        w.graph.colors[k].others.push(contact)
+    } else {
+        w.contacts[at].local_index = count_of(w.graph.colors[k].convex)
+        w.graph.colors[k].convex.push(contact)
+    }
+}
+
+/// Takes the contact at `local_index` of a color out of the graph.
+pub fn remove_contact_from_graph(mut w: World, body_a: i32, body_b: i32, color: i32, local_index: i32, flags: u32) {
+    let k = color.to_u64()
+    if color != OVERFLOW_COLOR {
+        // A body that is not dynamic has no bit, and clearing it does nothing.
+        w.graph.colors[k].bodies.clear(body_a)
+        w.graph.colors[k].bodies.clear(body_b)
+    }
+    if is_other(flags, color) {
+        if remove_swap(mut w.graph.colors[k].others, local_index) != NONE {
+            let moved = w.graph.colors[k].others[local_index.to_u64()]
+            w.contacts[moved.to_u64()].local_index = local_index
+        }
+    } else if remove_swap(mut w.graph.colors[k].convex, local_index) != NONE {
+        let moved = w.graph.colors[k].convex[local_index.to_u64()]
+        w.contacts[moved.to_u64()].local_index = local_index
+    }
+}

@@ -1,0 +1,202 @@
+/// What a shape is: its material, its filter, its geometry, and what it tells.
+namespace bbox3d
+
+pub fn World.is_shape_valid(w: World, id: ShapeId) -> bool { (try { w.shape_index(id)? }).is_ok() }
+
+/// The body a shape is on.
+pub fn World.shape_body(w: World, id: ShapeId) -> BodyId fails { WorldError } { w.body_id(w.shapes[w.shape_index(id)?.to_u64()].body) }
+
+/// What a shape is made of. A hull is a place in the hulls of the world: `World.shape_hull` gives it.
+pub fn World.shape_geometry(w: World, id: ShapeId) -> Geometry fails { WorldError } { w.shapes[w.shape_index(id)?.to_u64()].geometry }
+
+/// The hull of a shape, if that is what it is.
+pub fn World.shape_hull(w: World, id: ShapeId) -> Option<view Hull> fails { WorldError } {
+    match w.shapes[w.shape_index(id)?.to_u64()].geometry {
+        .Hull { hull } => Option.Some(w.hulls.hulls[hull.to_u64()]),
+        _ => .None,
+    }
+}
+
+pub fn World.shape_user_data(w: World, id: ShapeId) -> u64 fails { WorldError } { w.shapes[w.shape_index(id)?.to_u64()].user_data }
+pub fn World.set_shape_user_data(mut w: World, id: ShapeId, data: u64) fails { WorldError } { w.shapes[w.shape_index(id)?.to_u64()].user_data = data }
+pub fn World.shape_name(w: World, id: ShapeId) -> str fails { WorldError } { w.shape_names[w.shape_index(id)?.to_u64()].clone() }
+pub fn World.set_shape_name(mut w: World, id: ShapeId, name: str) fails { WorldError } { w.shape_names[w.shape_index(id)?.to_u64()] = name.clone() }
+
+pub fn World.shape_density(w: World, id: ShapeId) -> f32 fails { WorldError } { w.shapes[w.shape_index(id)?.to_u64()].density }
+
+/// Changes how heavy a shape is. With `update_mass` its body feels it at once.
+pub fn World.set_density(mut w: World, id: ShapeId, density: f32, update_mass: bool) fails { WorldError } {
+    if !density.is_finite() || density < 0.0 { fail .InvalidInput }
+    let shape = w.shape_index(id)?.to_u64()
+    if w.shapes[shape].density == density { return }
+    w.shapes[shape].density = density
+    if update_mass { update_body_mass(mut w, w.shapes[shape].body) }
+}
+
+pub fn World.shape_material(w: World, id: ShapeId) -> SurfaceMaterial fails { WorldError } { w.shapes[w.shape_index(id)?.to_u64()].material }
+
+/// Changes the surface of a shape. Contacts it has already feel it from the next step on.
+pub fn World.set_material(mut w: World, id: ShapeId, material: SurfaceMaterial) fails { WorldError } {
+    if !material.is_valid() { fail .InvalidInput }
+    let shape = w.shape_index(id)?
+    w.shapes[shape.to_u64()].material = material
+    invalidate_recycling(mut w, w.shapes[shape.to_u64()].body, shape)
+}
+
+pub fn World.set_friction(mut w: World, id: ShapeId, friction: f32) fails { WorldError } {
+    w.set_material(id, SurfaceMaterial { friction: friction, ..w.shape_material(id)? })?
+}
+
+pub fn World.set_restitution(mut w: World, id: ShapeId, restitution: f32) fails { WorldError } {
+    w.set_material(id, SurfaceMaterial { restitution: restitution, ..w.shape_material(id)? })?
+}
+
+pub fn World.shape_filter(w: World, id: ShapeId) -> Filter fails { WorldError } { w.shapes[w.shape_index(id)?.to_u64()].filter }
+
+/// Changes what a shape collides with. With `invoke_contacts` its contacts are destroyed and looked for again. Without, those it
+/// has stay until the shapes part.
+pub fn World.set_filter(mut w: World, id: ShapeId, filter: Filter, invoke_contacts: bool) fails { WorldError } {
+    let shape = w.shape_index(id)?
+    if w.shapes[shape.to_u64()].filter == filter { return }
+    w.shapes[shape.to_u64()].filter = filter
+    if invoke_contacts { reset_proxy(mut w, shape) }
+}
+
+/// Destroys the contacts of a shape, wakes what it touched, and puts it in the tree anew.
+priv fn reset_proxy(mut w: World, shape: i32) {
+    let at = shape.to_u64()
+    let body = w.shapes[at].body
+    destroy_contacts_of(mut w, body, shape, true)
+    let kind = w.bodies[body.to_u64()].body_type
+    if w.shapes[at].proxy_key == NONE {
+        update_shape_aabbs(mut w, shape, kind)
+        return
+    }
+    destroy_proxy(mut w, shape)
+    create_proxy(mut w, shape, kind, true)
+}
+
+/// Gives a shape another geometry. The mass of its body stays until `World.apply_mass_from_shapes`.
+priv fn change_geometry(mut w: World, shape: i32, geometry: Geometry) {
+    let at = shape.to_u64()
+    release_hull(mut w, shape)
+    w.shapes[at].geometry = geometry
+    w.shapes[at].local_centroid = geometry.centroid(w.hulls.hulls)
+    w.shapes[at].aabb_margin = geometry.aabb_margin(w.hulls.hulls)
+    reset_proxy(mut w, shape)
+}
+
+pub fn World.set_sphere(mut w: World, id: ShapeId, sphere: Sphere) fails { WorldError } {
+    if !sphere.center.is_valid() || !sphere.radius.is_finite() || sphere.radius < 0.0 { fail .InvalidInput }
+    change_geometry(mut w, w.shape_index(id)?, .Sphere { sphere: sphere })
+}
+
+pub fn World.set_capsule(mut w: World, id: ShapeId, capsule: Capsule) fails { WorldError } {
+    if !capsule.center1.is_valid() || !capsule.center2.is_valid() || !capsule.radius.is_finite() || capsule.radius < 0.0 { fail .InvalidInput }
+    change_geometry(mut w, w.shape_index(id)?, .Capsule { capsule: capsule })
+}
+
+/// Does nothing if the shape has the same hull already.
+pub fn World.set_hull(mut w: World, id: ShapeId, hull: Hull) fails { WorldError } {
+    if hull.vertex_count() == 0 { fail .InvalidInput }
+    let shape = w.shape_index(id)?
+    // The new one comes before the old one goes, which may be the same.
+    let new = w.hulls.add(hull)
+    if w.shapes[shape.to_u64()].geometry is .Hull { hull: old } && old == new {
+        w.hulls.remove(new)
+        return
+    }
+    change_geometry(mut w, shape, .Hull { hull: new })
+}
+
+priv fn World.has_shape_flag(w: World, id: ShapeId, flag: u32) -> bool fails { WorldError } { w.shapes[w.shape_index(id)?.to_u64()].flags & flag != 0 }
+
+priv fn World.set_shape_flag(mut w: World, id: ShapeId, flag: u32, on: bool) fails { WorldError } {
+    let at = w.shape_index(id)?.to_u64()
+    w.shapes[at].flags = if on { w.shapes[at].flags | flag } else { w.shapes[at].flags & ~flag }
+}
+
+pub fn World.are_contact_events_enabled(w: World, id: ShapeId) -> bool fails { WorldError } { w.has_shape_flag(id, SHAPE_CONTACT_EVENTS)? }
+/// For the contacts that are made from now on.
+pub fn World.enable_contact_events(mut w: World, id: ShapeId, on: bool) fails { WorldError } { w.set_shape_flag(id, SHAPE_CONTACT_EVENTS, on)? }
+
+pub fn World.are_pre_solve_events_enabled(w: World, id: ShapeId) -> bool fails { WorldError } { w.has_shape_flag(id, SHAPE_PRE_SOLVE_EVENTS)? }
+/// For the contacts that are made from now on.
+pub fn World.enable_pre_solve_events(mut w: World, id: ShapeId, on: bool) fails { WorldError } { w.set_shape_flag(id, SHAPE_PRE_SOLVE_EVENTS, on)? }
+
+pub fn World.are_hit_events_enabled(w: World, id: ShapeId) -> bool fails { WorldError } { w.has_shape_flag(id, SHAPE_HIT_EVENTS)? }
+pub fn World.enable_hit_events(mut w: World, id: ShapeId, on: bool) fails { WorldError } {
+    w.set_shape_flag(id, SHAPE_HIT_EVENTS, on)?
+    let shape = w.shape_index(id)?
+    invalidate_recycling(mut w, w.shapes[shape.to_u64()].body, shape)
+}
+
+/// The box of a shape where it was after the last step, a little larger than it is.
+pub fn World.shape_aabb(w: World, id: ShapeId) -> AABB fails { WorldError } { w.shapes[w.shape_index(id)?.to_u64()].aabb }
+
+pub fn World.shape_mass_data(w: World, id: ShapeId) -> MassData fails { WorldError } {
+    let shape = w.shapes[w.shape_index(id)?.to_u64()]
+    shape.geometry.mass(w.hulls.hulls, shape.density)
+}
+
+/// The point of a shape that is nearest to `target`. That one itself if it is inside.
+pub fn World.closest_point(w: World, id: ShapeId, target: Vec3) -> Vec3 fails { WorldError } {
+    let shape = w.shapes[w.shape_index(id)?.to_u64()]
+    let transform = w.sim_at(shape.body).transform.relative_to(Pos.ZERO)
+    let core = shape.geometry.core_points()
+    let points: [Vec3; 1] = [target]
+    let cache = SimplexCache {}
+    let out = shape_distance(ShapeProxy.new(shape.geometry.cloud(w.hulls.hulls, core), shape.geometry.radius()), ShapeProxy.new(points, 0.0), transform.inv_mul(Transform.IDENTITY), true, mut cache)
+    transform.point(out.point_a)
+}
+
+/// Casts a ray against one shape alone. `None` if it misses.
+pub fn World.ray_cast_shape(w: World, id: ShapeId, origin: Pos, translation: Vec3) -> Option<RayHit> fails { WorldError } {
+    if !origin.is_valid() || !translation.is_valid() { fail .InvalidInput }
+    let index = w.shape_index(id)?
+    let shape = w.shapes[index.to_u64()]
+    let transform = w.sim_at(shape.body).transform.relative_to(origin)
+    let out = shape.geometry.ray_cast(w.hulls.hulls, transform, RayCastInput { translation: translation })
+    if out.hit { Option.Some(ray_hit(w, index, origin, out)) } else { .None }
+}
+
+/// A contact, as `World.contact` tells it.
+@derive(Copy)
+pub struct ContactInfo { pub id: ContactId = ContactId {}, pub shape_a: ShapeId = ShapeId {}, pub shape_b: ShapeId = ShapeId {} }
+
+priv fn contact_info(w: World, index: i32) -> ContactInfo {
+    let c = w.contacts[index.to_u64()]
+    ContactInfo { id: w.contact_id(index), shape_a: w.shape_id(c.shape_a), shape_b: w.shape_id(c.shape_b) }
+}
+
+pub fn World.is_contact_valid(w: World, id: ContactId) -> bool { (try { w.contact_index(id)? }).is_ok() }
+pub fn World.contact(w: World, id: ContactId) -> ContactInfo fails { WorldError } { contact_info(w, w.contact_index(id)?) }
+
+/// Where the shapes of a contact touch. Good until the next step.
+pub fn World.contact_manifolds(w: World, id: ContactId) -> [Manifold] fails { WorldError } {
+    let c = w.contacts[w.contact_index(id)?.to_u64()]
+    w.manifolds.run(c.manifold_start, c.manifold_count)
+}
+
+/// The contacts of a body that touch, or those of one of its shapes.
+priv fn touching_contacts(w: World, body: i32, shape: i32) -> Vec<ContactInfo> {
+    let out: Vec<ContactInfo> = []
+    let key = w.bodies[body.to_u64()].head_contact_key
+    while key != NONE {
+        let index = key >> 1
+        let c = w.contacts[index.to_u64()]
+        let concerns = shape == NONE || c.shape_a == shape || c.shape_b == shape
+        if concerns && c.flags & CONTACT_TOUCHING != 0 { out.push(contact_info(w, index)) }
+        key = c.edges[(key & 1).to_u64()].next_key
+    }
+    out
+}
+
+/// The contacts of a body that touch.
+pub fn World.body_contacts(w: World, id: BodyId) -> Vec<ContactInfo> fails { WorldError } { touching_contacts(w, w.body_index(id)?, NONE) }
+
+/// The contacts of a shape that touch.
+pub fn World.shape_contacts(w: World, id: ShapeId) -> Vec<ContactInfo> fails { WorldError } {
+    let shape = w.shape_index(id)?
+    touching_contacts(w, w.shapes[shape.to_u64()].body, shape)
+}

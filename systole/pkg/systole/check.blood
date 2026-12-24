@@ -1,0 +1,177 @@
+/// Finding what is wrong with a scene, all of it at once, in words an agent can act on.
+namespace systole
+
+/// One mistake: what kind, where, and what to do about it.
+@derive(Eq, std.Json)
+pub struct Problem { code: str, at: str, message: str, @std.Json(omit_empty) hint: str = "" }
+
+/// Why a command was refused. `problems` lists every mistake when there can be several.
+pub struct Refusal { code: str, at: str = "", message: str, hint: str = "", problems: Vec<Problem> = [] }
+
+pub fn Refusal.of(p: Problem) -> Refusal { Refusal { code: p.code.clone(), at: p.at.clone(), message: p.message.clone(), hint: p.hint.clone() } }
+
+/// One refusal for a whole list. A single problem speaks for itself.
+pub fn Refusal.of_all(code: str, what: str, move problems: Vec<Problem>) -> Refusal {
+    if problems.len() == 1 { return Refusal.of(problems[0]) }
+    let n = problems.len()
+    Refusal { code: code.clone(), message: "$what has $n problems", problems }
+}
+
+fn problem(code: str, at: str, message: str, hint: str) -> Problem {
+    Problem { code: code.clone(), at: at.clone(), message: message.clone(), hint: hint.clone() }
+}
+
+fn inside(at: str, name: str) -> str { if at == "" { name.clone() } else { "$at.$name" } }
+
+/// What a field accepts, in words.
+pub fn Outline.accepts(o: Outline) -> str {
+    match o {
+        .Bool => "true or false"
+        .Number => "a number"
+        .Integer { signed } => if signed { "a whole number" } else { "a whole number, 0 or more" }
+        .Text => "text"
+        .Choice { options } => {
+            let list = ""
+            for i in 0..options.len() { if i > 0 { list = list.concat(", ") }; list = list.concat("`${options[i]}`") }
+            "one of $list"
+        }
+        .List { item } => "a list where each item is ${item[0].accepts()}"
+        .Maybe { inner } => inner[0].accepts()
+        .Object { .. } => "an object"
+        .Element => "a UI element"
+        .Any => "anything"
+    }
+}
+
+/// Checks the fields that `v` has. A field that is absent is `check_missing`'s business. With `patching`, `null` is
+/// allowed everywhere, because there it means "remove".
+pub fn check_fields(o: Outline, v: std.json.Value, at: str, patching: bool, mut out: Vec<Problem>) {
+    if v is .Null && patching { return }
+    match o {
+        .Maybe { inner } => { if !(v is .Null) { check_fields(inner[0], v, at, patching, mut out) } }
+        .Any => {}
+        .Element => check_fields(element_outline(), v, at, patching, mut out)
+        .Object { name: _, fields } => {
+            let .Object { keys, values } = v else { wrong_type(o, v, at, mut out); return }
+            let names = [f.name.clone() for f in fields]
+            for i in 0..keys.len() {
+                let here = inside(at, keys[i])
+                let twice = false
+                for j in 0..i { if keys[j] == keys[i] { twice = true } }
+                if twice { out.push(problem("duplicate_field", here, "`${keys[i]}` is written twice", "")); continue }
+                let known = false
+                for f in fields { if f.name == keys[i] { known = true; check_fields(f.outline, values[i], here, patching, mut out) } }
+                if !known { out.push(problem("unknown_field", here, "there is no field `${keys[i]}`", hint_for(keys[i], names))) }
+            }
+        }
+        .List { item } => {
+            let .List { items } = v else { wrong_type(o, v, at, mut out); return }
+            for i in 0..items.len() { check_fields(item[0], items[i], "$at.$i", false, mut out) }
+        }
+        .Choice { options } => {
+            let .Str { value } = v else { wrong_type(o, v, at, mut out); return }
+            if !options.contains(value) { out.push(problem("wrong_value", at, "`$value` is not ${o.accepts()}", hint_for(value, options))) }
+        }
+        .Text => { if !(v is .Str { .. }) { wrong_type(o, v, at, mut out) } }
+        .Bool => { if !(v is .Bool { .. }) { wrong_type(o, v, at, mut out) } }
+        .Number => {
+            let .Number { value } = v else { wrong_type(o, v, at, mut out); return }
+            let x = std.num.parse_f64(value.text) ?? std.f64.black_box(0.0)
+            if !std.f64.is_finite(x) { out.push(problem("wrong_value", at, "${value.text} is too large", "")) }
+        }
+        .Integer { signed } => {
+            let .Number { value } = v else { wrong_type(o, v, at, mut out); return }
+            let i: Option<i64> = try std.num.parse_i64(value.text)
+            let u: Option<u64> = try std.num.parse_u64(value.text)
+            let good = if signed { i is .Some(_) } else { u is .Some(_) }
+            if !good { out.push(problem("wrong_type", at, "this must be ${o.accepts()}, not ${value.text}", "")) }
+        }
+    }
+}
+
+fn wrong_type(o: Outline, v: std.json.Value, at: str, mut out: Vec<Problem>) {
+    out.push(problem("wrong_type", at, "this must be ${o.accepts()}, not ${describe(v)}", ""))
+}
+
+/// Finds fields that have no default and aren't there.
+pub fn check_missing(o: Outline, v: std.json.Value, at: str, mut out: Vec<Problem>) {
+    match o {
+        .Element => check_missing(element_outline(), v, at, mut out)
+        .Maybe { inner } => { if !(v is .Null) { check_missing(inner[0], v, at, mut out) } }
+        .Object { name: _, fields } => {
+            let .Object { keys, values } = v else { return }
+            for f in fields {
+                let found = false
+                for i in 0..keys.len() { if keys[i] == f.name { found = true; check_missing(f.outline, values[i], inside(at, f.name), mut out) } }
+                if !found && f.required && !(f.outline is .Maybe { .. }) {
+                    out.push(problem("missing_field", inside(at, f.name), "`${f.name}` is required", "it must be ${f.outline.accepts()}"))
+                }
+            }
+        }
+        .List { item } => { if v is .List { items } { for i in 0..items.len() { check_missing(item[0], items[i], "$at.$i", mut out) } } }
+        _ => {}
+    }
+}
+
+/// Why `id` can't be used as an ID or a prefab name, if it can't.
+pub fn bad_id(id: str) -> Option<str> {
+    if id == "" { return .Some("it is empty") }
+    if id.len() > 64 { return .Some("it is longer than 64 letters") }
+    for i in 0..id.len() {
+        let c = std.text.byte(id, i)
+        if !(std.text.is_ascii_lower(c) || std.text.is_ascii_digit(c) || c == '-' || c == '_') {
+            return .Some("it may only have lowercase letters, digits, `-` and `_`")
+        }
+    }
+    .None
+}
+
+/// Checks the colors in one entity or prefab.
+fn check_colors(entity: std.json.Value, at: str, mut out: Vec<Problem>) {
+    for part in ["mesh", "sprite", "text", "light", "camera"] {
+        let name = if part == "camera" { "background" } else { "color" }
+        if field(entity, part) is .Some(v) {
+            if field(v, name) is .Some(.Str { value }) {
+                if !is_color(value) {
+                    let names = color_names()
+                    let hint = if nearest(value, names) is .Some(n) { "did you mean `$n`?" } else { "use a basic name such as `red`, or `#rrggbb`, or `#rrggbbaa`" }
+                    out.push(problem("wrong_value", "$at.$part.$name", "`$value` is not a color", hint))
+                }
+            }
+        }
+    }
+}
+
+/// Checks what an element says beyond the types of its fields: classes, conditions, paths, and what its kind needs.
+fn check_ui<G: Part>(u: Ui, at: str, repeated: bool, mut out: Vec<Problem>, mut pictures: Vec<Picture>) {
+    for word in u.class.split(" ") {
+        if word == "" || word.contains("{") || word.contains("}") { continue }
+        if class_problem(word) is .Some((message, hint)) { out.push(problem("unknown_class", "$at.class", message, hint)) }
+    }
+    // What a `{...}` in it stands for isn't known yet, and neither is what `item` will be.
+    for (name, path) in [("value", u.value.clone()), ("options_from", u.options_from.clone()), ("length_from", u.length_from.clone()), ("marks", u.marks.clone()), ("each", u.each.clone())] {
+        if path == "" || path.contains("{") || (repeated && (path == "item" || path.starts_with("item."))) { continue }
+        if (try shapes<G>(false).at(path)) is .Err(why) { out.push(problem(why.code, "$at.$name", why.message, why.hint)) }
+    }
+    if u.show != "" && !u.show.contains("{") && !(repeated && u.show.starts_with("item")) {
+        if (try condition_of<G>(u.show)) is .Err(why) { out.push(problem(why.code, "$at.show", why.message, why.hint)) }
+    }
+    for (name, text) in [("text", u.text.clone()), ("id", u.id.clone()), ("class", u.class.clone()), ("target", u.target.clone())] {
+        let rest = text.clone()
+        while (try rest.split_once("{")).ok() is .Some(p) {
+            let q = p.after.split_once("}") ?? std.text.Pair { before: "", after: "" }
+            rest = q.after.clone()
+            if q.before == "index" || (repeated && (q.before == "item" || q.before.starts_with("item."))) { continue }
+            if (try shapes<G>(false).at(q.before)) is .Err(why) { out.push(problem(why.code, "$at.$name", "`{${q.before}}` leads nowhere: ${why.message}", why.hint)) }
+        }
+    }
+    if u.items.len() > 0 && !(u.kind is .Div) { out.push(problem("conflict", "$at.items", "a ${wire_name(u.kind)} can't hold other elements", "put them next to each other in a `div`")) }
+    if u.kind is .Handles | .Outline | .Fly && u.target == "" { out.push(problem("missing_field", "$at.target", "a ${wire_name(u.kind)} needs a `target`", "it is the ID of an entity")) }
+    if u.kind is .Handles && u.mode != "" && !u.mode.contains("{") && u.mode != "move" && u.mode != "turn" && u.mode != "size" { out.push(problem("wrong_value", "$at.mode", "`${u.mode}` is not one of `move`, `turn`, `size`", "")) }
+    let is_control = u.kind is .Button | .Checkbox | .Slider | .Number | .Input | .Choice | .List | .Color | .Pick | .Handles | .Fly
+    if is_control && u.id == "" && u.value == "" { out.push(problem("missing_field", "$at.id", "a ${wire_name(u.kind)} needs an `id`", "`systole act` and `input.act` use it")) }
+    if u.kind is .Image && u.image != "" && !u.image.contains("{") { pictures.push(Picture { at: "$at.image", file: u.image.clone() }) }
+    for i in 0..u.items.len() { check_ui<G>(u.items[i], "$at.items.$i", repeated || u.each != "", mut out, mut pictures) }
+}
+
+fn condition_of<G: Part>(text: str) -> Condition fails { Refusal } { condition<G>(text)? }

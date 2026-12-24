@@ -1,0 +1,331 @@
+/// Tailwind classes for interfaces. The names, the steps of 4 pixels and the colors are those of Tailwind CSS 3; what each
+/// class does here is written below. A class that isn't here is a mistake in the scene, and never silently ignored.
+namespace systole
+
+/// A width, a height or a distance.
+@derive(Copy) enum Length { Auto, Pixels(f64), Part(f64) }
+@derive(Copy, Eq) enum Align { Start, Center, End, Stretch }
+@derive(Copy, Eq) enum Justify { Start, Center, End, Between }
+@derive(Copy, Eq) enum Case { AsIs, Upper, Lower }
+@derive(Copy) struct Sides { left: f64 = 0.0, top: f64 = 0.0, right: f64 = 0.0, bottom: f64 = 0.0 }
+
+/// What all classes of an element add up to.
+struct Style {
+    row: bool = false
+    items: Align = .Stretch
+    own: Option<Align> = .None
+    justify: Justify = .Start
+    gap_x: f64 = 0.0
+    gap_y: f64 = 0.0
+    pad: Sides = Sides {}
+    margin: Sides = Sides {}
+    width: Length = .Auto
+    height: Length = .Auto
+    min_width: Length = .Auto
+    max_width: Length = .Auto
+    min_height: Length = .Auto
+    max_height: Length = .Auto
+    grow: f64 = 0.0
+    /// `flex-1` shares out all space, and `grow` only what is left over.
+    from_nothing: bool = false
+    absolute: bool = false
+    left: Length = .Auto
+    top: Length = .Auto
+    right: Length = .Auto
+    bottom: Length = .Auto
+    /// Moves an element by a part of its own size.
+    shift_x: f64 = 0.0
+    shift_y: f64 = 0.0
+    hidden: bool = false
+    scroll: bool = false
+    clip: bool = false
+    /// The height of a line of letters.
+    size: f64 = 18.0
+    color: str = "#f1f5f9"
+    text_at: Align = .Start
+    bold: bool = false
+    case: Case = .AsIs
+    one_line: bool = false
+    background: str = ""
+    border: f64 = 0.0
+    border_color: str = "#e5e7eb"
+    accent: str = "#3b82f6"
+    radius: f64 = 0.0
+    opacity: f64 = 1.0
+}
+
+const SHADES: [str; 11] = ["50", "100", "200", "300", "400", "500", "600", "700", "800", "900", "950"]
+const PALETTE: [(str, str); 22] = [
+    ("slate", "f8fafcf1f5f9e2e8f0cbd5e194a3b864748b4755693341551e293b0f172a020617"),
+    ("gray", "f9fafbf3f4f6e5e7ebd1d5db9ca3af6b72804b55633741511f2937111827030712"),
+    ("zinc", "fafafaf4f4f5e4e4e7d4d4d8a1a1aa71717a52525b3f3f4627272a18181b09090b"),
+    ("neutral", "fafafaf5f5f5e5e5e5d4d4d4a3a3a37373735252524040402626261717170a0a0a"),
+    ("stone", "fafaf9f5f5f4e7e5e4d6d3d1a8a29e78716c57534e44403c2925241c19170c0a09"),
+    ("red", "fef2f2fee2e2fecacafca5a5f87171ef4444dc2626b91c1c991b1b7f1d1d450a0a"),
+    ("orange", "fff7edffedd5fed7aafdba74fb923cf97316ea580cc2410c9a34127c2d12431407"),
+    ("amber", "fffbebfef3c7fde68afcd34dfbbf24f59e0bd97706b4530992400e78350f451a03"),
+    ("yellow", "fefce8fef9c3fef08afde047facc15eab308ca8a04a16207854d0e713f12422006"),
+    ("lime", "f7fee7ecfccbd9f99dbef264a3e63584cc1665a30d4d7c0f3f62123653141a2e05"),
+    ("green", "f0fdf4dcfce7bbf7d086efac4ade8022c55e16a34a15803d16653414532d052e16"),
+    ("emerald", "ecfdf5d1fae5a7f3d06ee7b734d39910b981059669047857065f46064e3b022c22"),
+    ("teal", "f0fdfaccfbf199f6e45eead42dd4bf14b8a60d94880f766e115e59134e4a042f2e"),
+    ("cyan", "ecfeffcffafea5f3fc67e8f922d3ee06b6d40891b20e7490155e75164e63083344"),
+    ("sky", "f0f9ffe0f2febae6fd7dd3fc38bdf80ea5e90284c70369a10759850c4a6e082f49"),
+    ("blue", "eff6ffdbeafebfdbfe93c5fd60a5fa3b82f62563eb1d4ed81e40af1e3a8a172554"),
+    ("indigo", "eef2ffe0e7ffc7d2fea5b4fc818cf86366f14f46e54338ca3730a3312e811e1b4b"),
+    ("violet", "f5f3ffede9feddd6fec4b5fda78bfa8b5cf67c3aed6d28d95b21b64c1d952e1065"),
+    ("purple", "faf5fff3e8ffe9d5ffd8b4fec084fca855f79333ea7e22ce6b21a8581c873b0764"),
+    ("fuchsia", "fdf4fffae8fff5d0fef0abfce879f9d946efc026d3a21caf86198f701a754a044e"),
+    ("pink", "fdf2f8fce7f3fbcfe8f9a8d4f472b6ec4899db2777be185d9d174d831843500724"),
+    ("rose", "fff1f2ffe4e6fecdd3fda4affb7185f43f5ee11d48be123c9f12398813374c0519"),
+]
+
+fn hex2(x: u64) -> str { let s = ""; for n in [x / 16 % 16, x % 16] { s.push_byte(std.text.byte("0123456789abcdef", n)) }; s }
+
+/// Reads what comes after `bg-`, `text-` or `border-`: `slate-800`, `white`, `[#ff8800]`, each also with `/50` for half solid.
+fn tailwind_color(name: str) -> Option<str> {
+    let (base, solid) = (name.clone(), 1.0f64)
+    if (try name.rsplit_once("/")).ok() is .Some(p) {
+        let .Some(n) = number_in(p.after) else { return .None }
+        base = p.before.clone()
+        solid = if p.after.starts_with("[") { n } else { n / 100.0 }
+        if solid < 0.0 || solid > 1.0 { return .None }
+    }
+    let color = ""
+    match base {
+        "white" => { color = "#ffffff" }
+        "black" => { color = "#000000" }
+        "transparent" => { return .Some("#00000000") }
+        _ => {
+            if in_brackets(base) is .Some(c) { if is_color(c) { color = plain_color(c) } }
+            else if (try base.rsplit_once("-")).ok() is .Some(p) {
+                for (family, all) in PALETTE { if family == p.before { for i in 0..11u64 { if SHADES[i] == p.after { color = "#"; for k in 0..6u64 { color.push_byte(std.text.byte(all, i * 6 + k)) } } } } }
+            }
+        }
+    }
+    if color == "" { return .None }
+    .Some(faded(color, solid))
+}
+
+/// A color written as `#rrggbb`, or with how solid it is behind that.
+fn plain_color(c: str) -> str {
+    for (name, x) in NAMED_COLORS { if name == c { let n = x.to_u64(); return "#${hex2(n >> 16)}${hex2(n >> 8 & 255)}${hex2(n & 255)}" } }
+    c.clone()
+}
+
+/// The color with only a part of its solidness left.
+fn faded(color: str, solid: f64) -> str {
+    let c = plain_color(color)
+    if solid >= 1.0 || !is_color(c) { return c }
+    let was = if c.len() == 9 { hex_pair(c, 7).to_f64() } else { 255.0 }
+    let out = "#"
+    for i in 1..7u64 { out.push_byte(std.text.byte(c, i)) }
+    out.concat(hex2(std.f64.round(was * std.f64.max(solid, 0.0)).to_u64()))
+}
+
+fn in_brackets(t: str) -> Option<str> {
+    if !t.starts_with("[") || !t.ends_with("]") || t.len() < 3 { return .None }
+    .Some((t.strip_prefix("[") ?? "").strip_suffix("]") ?? "")
+}
+
+/// A plain number, also in brackets.
+fn number_in(t: str) -> Option<f64> {
+    let x = (try std.num.parse_f64(in_brackets(t) ?? t)).ok()
+    if x is .Some(n) { if std.f64.is_finite(n) { return .Some(n) } }
+    .None
+}
+
+/// Reads `4` (16 pixels), `px`, `1/2`, `full`, `auto`, `[120px]` or `[35%]`.
+fn length_in(t: str) -> Option<Length> {
+    match t { "auto" => { return .Some(.Auto) }, "full" | "screen" => { return .Some(.Part(1.0)) }, "px" => { return .Some(.Pixels(1.0)) }, _ => {} }
+    if in_brackets(t) is .Some(inner) {
+        for (unit, by) in [("px", 1.0f64), ("rem", 16.0), ("%", 0.01)] {
+            if (try inner.strip_suffix(unit)).ok() is .Some(n) { let .Some(x) = number_in(n) else { return .None }; return .Some(if unit == "%" { .Part(x * by) } else { .Pixels(x * by) }) }
+        }
+        return if number_in(inner) is .Some(x) { .Some(.Pixels(x)) } else { .None }
+    }
+    if (try t.split_once("/")).ok() is .Some(p) {
+        let .Some(a) = number_in(p.before) else { return .None }
+        let .Some(b) = number_in(p.after) else { return .None }
+        return if b > 0.0 { .Some(.Part(a / b)) } else { .None }
+    }
+    if number_in(t) is .Some(x) { if x >= 0.0 { return .Some(.Pixels(x * 4.0)) } }
+    .None
+}
+
+fn pixels_in(t: str) -> Option<f64> { if length_in(t) is .Some(.Pixels(x)) { .Some(x) } else { .None } }
+
+/// Tailwind's text sizes. The letters are made of dots, so lines are 9 pixels high or a multiple of it.
+fn text_size(t: str) -> Option<f64> {
+    match t {
+        "xs" => .Some(9.0), "sm" | "base" | "lg" => .Some(18.0), "xl" | "2xl" => .Some(27.0), "3xl" | "4xl" => .Some(36.0)
+        "5xl" => .Some(45.0), "6xl" => .Some(63.0), "7xl" => .Some(72.0), "8xl" => .Some(99.0), "9xl" => .Some(126.0)
+        _ => if in_brackets(t) is .Some(_) { pixels_in(t) } else { .None }
+    }
+}
+
+fn Sides.set(mut s: Sides, side: str, x: f64) -> bool {
+    match side {
+        "" => { s = Sides { left: x, top: x, right: x, bottom: x } }
+        "x" => { s.left = x; s.right = x }
+        "y" => { s.top = x; s.bottom = x }
+        "l" => { s.left = x }, "t" => { s.top = x }, "r" => { s.right = x }, "b" => { s.bottom = x }
+        _ => { return false }
+    }
+    true
+}
+
+/// Adds one class. Answers whether there is such a class.
+fn Style.add(mut s: Style, word: str) -> bool {
+    match word {
+        "flex" | "flex-row" => { s.row = true; return true }
+        "flex-col" | "block" => { s.row = false; return true }
+        "hidden" => { s.hidden = true; return true }
+        "items-start" => { s.items = .Start; return true }, "items-center" => { s.items = .Center; return true }
+        "items-end" => { s.items = .End; return true }, "items-stretch" => { s.items = .Stretch; return true }
+        "self-start" => { s.own = .Some(.Start); return true }, "self-center" => { s.own = .Some(.Center); return true }
+        "self-end" => { s.own = .Some(.End); return true }, "self-stretch" => { s.own = .Some(.Stretch); return true }
+        "justify-start" => { s.justify = .Start; return true }, "justify-center" => { s.justify = .Center; return true }
+        "justify-end" => { s.justify = .End; return true }, "justify-between" => { s.justify = .Between; return true }
+        "flex-1" => { s.grow = 1.0; s.from_nothing = true; return true }
+        "grow" | "flex-grow" | "flex-auto" => { s.grow = 1.0; return true }
+        "grow-0" | "flex-none" => { s.grow = 0.0; s.from_nothing = false; return true }
+        "absolute" | "fixed" => { s.absolute = true; return true }
+        "relative" | "static" | "shrink-0" | "shrink" => { return true }
+        "overflow-auto" | "overflow-y-auto" | "overflow-scroll" | "overflow-y-scroll" => { s.scroll = true; s.clip = true; return true }
+        "overflow-hidden" => { s.clip = true; return true }
+        "text-left" => { s.text_at = .Start; return true }, "text-center" => { s.text_at = .Center; return true }, "text-right" => { s.text_at = .End; return true }
+        "font-bold" | "font-semibold" | "font-extrabold" | "font-black" => { s.bold = true; return true }
+        "font-normal" | "font-medium" | "font-light" | "font-mono" => { s.bold = false; return true }
+        "uppercase" => { s.case = .Upper; return true }, "lowercase" => { s.case = .Lower; return true }, "normal-case" => { s.case = .AsIs; return true }
+        "truncate" | "whitespace-nowrap" => { s.one_line = true; s.clip = true; return true }
+        "border" => { s.border = 1.0; return true }
+        "rounded-none" => { s.radius = 0.0; return true }, "rounded-sm" => { s.radius = 2.0; return true }, "rounded" => { s.radius = 4.0; return true }
+        "rounded-md" => { s.radius = 6.0; return true }, "rounded-lg" => { s.radius = 8.0; return true }, "rounded-xl" => { s.radius = 12.0; return true }
+        "rounded-2xl" => { s.radius = 16.0; return true }, "rounded-3xl" => { s.radius = 24.0; return true }, "rounded-full" => { s.radius = 9999.0; return true }
+        _ => {}
+    }
+    let less = word.starts_with("-")
+    let rest = if less { word.strip_prefix("-") ?? "" } else { word.clone() }
+    // Brackets may hold a dash, so the name ends at the last dash before them.
+    let cut = rest.len()
+    for i in 0..rest.len() { if std.text.byte(rest, i) == '[' { break }; if std.text.byte(rest, i) == '-' { cut = i } }
+    if cut == rest.len() { return false }
+    let bytes = std.bytes.of_str(rest)
+    let name = std.text.from_utf8_lossy(bytes[0..cut])
+    let value = std.text.from_utf8_lossy(bytes[cut + 1..bytes.len()])
+
+    for part in ["bg", "text", "border", "accent"] {
+        let .Some(c) = (try rest.strip_prefix("$part-")).ok() else { continue }
+        if less { return false }
+        if tailwind_color(c) is .Some(color) {
+            match part { "bg" => { s.background = color }, "text" => { s.color = color }, "border" => { s.border_color = color }, _ => { s.accent = color } }
+            return true
+        }
+        if part == "text" { if text_size(c) is .Some(x) { s.size = x; return true } }
+        if part == "border" { if number_in(c) is .Some(x) { if x >= 0.0 { s.border = x; return true } }; if in_brackets(c) is .Some(_) { if pixels_in(c) is .Some(x) { s.border = x; return true } } }
+        return false
+    }
+    match name {
+        "opacity" => { let .Some(x) = number_in(value) else { return false }; s.opacity = std.f64.clamp(if value.starts_with("[") { x } else { x / 100.0 }, 0.0, 1.0); return !less }
+        "rounded" => { let .Some(x) = pixels_in(value) else { return false }; if !value.starts_with("[") { return false }; s.radius = x; return !less }
+        "grow" => { let .Some(x) = number_in(value) else { return false }; s.grow = x; return !less && x >= 0.0 }
+        _ => {}
+    }
+    let .Some(length) = length_in(value) else { return false }
+    let signed = if less { match length { .Pixels(x) => Length.Pixels(0.0 - x), .Part(x) => Length.Part(0.0 - x), .Auto => { return false } } } else { length }
+    match name {
+        "left" => { s.left = signed; return true }, "right" => { s.right = signed; return true }, "top" => { s.top = signed; return true }, "bottom" => { s.bottom = signed; return true }
+        "inset" => { s.left = signed; s.right = signed; s.top = signed; s.bottom = signed; return true }
+        "inset-x" => { s.left = signed; s.right = signed; return true }, "inset-y" => { s.top = signed; s.bottom = signed; return true }
+        "translate-x" => { if signed is .Part(x) { s.shift_x = x; return true }; return false }
+        "translate-y" => { if signed is .Part(x) { s.shift_y = x; return true }; return false }
+        _ => {}
+    }
+    if name == "m" || (name.len() == 2 && name.starts_with("m")) { if signed is .Pixels(x) { return s.margin.set(name.strip_prefix("m") ?? "", x) }; return false }
+    if less { return false }
+    match name {
+        "w" => { s.width = length; return true }, "h" => { s.height = length; return true }, "size" => { s.width = length; s.height = length; return true }
+        "min-w" => { s.min_width = length; return true }, "max-w" => { s.max_width = length; return true }
+        "min-h" => { s.min_height = length; return true }, "max-h" => { s.max_height = length; return true }
+        _ => {}
+    }
+    let .Pixels(x) = length else { return false }
+    match name {
+        "gap" => { s.gap_x = x; s.gap_y = x; return true }, "gap-x" | "space-x" => { s.gap_x = x; return true }, "gap-y" | "space-y" => { s.gap_y = x; return true }
+        _ => {}
+    }
+    if name == "p" || (name.len() == 2 && name.starts_with("p")) { return s.pad.set(name.strip_prefix("p") ?? "", x) }
+    false
+}
+
+/// What is true of an element right now, for classes such as `hover:bg-slate-600`.
+@derive(Copy) struct Moment { hover: bool = false, active: bool = false, focus: bool = false }
+
+/// Splits `hover:bg-red-500`. The third part says whether there is such a condition.
+fn variant_of(word: str, m: Moment) -> (str, bool, bool) {
+    if (try word.split_once(":")).ok() is .Some(p) {
+        return match p.before { "hover" => (p.after.clone(), m.hover, true), "active" => (p.after.clone(), m.active, true), "focus" => (p.after.clone(), m.focus, true), _ => (p.after.clone(), false, false) }
+    }
+    (word.clone(), true, true)
+}
+
+/// How an element looks before its own classes.
+fn UiKind.classes(k: UiKind) -> str {
+    match k {
+        .Button => "px-3 py-1.5 rounded border border-slate-600 bg-slate-700 hover:bg-slate-600 active:bg-blue-500 text-center"
+        .Checkbox | .Slider => "py-1.5 border border-slate-600 bg-slate-700 hover:bg-slate-600"
+        .Number | .Input | .Color | .Choice => "py-1.5 border border-slate-600 bg-slate-800 hover:bg-slate-700 focus:border-blue-500 active:border-blue-500 rounded"
+        .List => "border border-slate-700 bg-slate-800 rounded overflow-auto"
+        .Timeline => "py-1.5 border border-slate-600 bg-slate-800 rounded"
+        .Curve => "border border-slate-600 bg-slate-800 rounded"
+        _ => ""
+    }
+}
+
+fn style_of(kind: UiKind, classes: str, m: Moment) -> Style {
+    let s = Style {}
+    for list in [kind.classes(), classes.clone()] { for word in list.split(" ") {
+        if word == "" { continue }
+        let (name, now, _) = variant_of(word, m)
+        if now { let _known = s.add(name) }
+    } }
+    s
+}
+
+const CLASS_NAMES: [str; 62] = [
+    "flex", "flex-row", "flex-col", "flex-1", "grow", "hidden", "absolute", "items-start", "items-center", "items-end", "items-stretch", "self-start", "self-center", "self-end",
+    "justify-start", "justify-center", "justify-end", "justify-between", "overflow-auto", "overflow-hidden", "text-left", "text-center", "text-right", "text-xs", "text-sm", "text-base",
+    "text-lg", "text-xl", "text-2xl", "text-3xl", "text-4xl", "text-5xl", "font-bold", "uppercase", "lowercase", "truncate", "border", "rounded-none", "rounded-sm", "rounded", "rounded-md",
+    "rounded-lg", "rounded-xl", "rounded-2xl", "rounded-full", "w-full", "h-full", "gap-4", "p-4", "px-4", "py-4", "m-4", "mt-4", "mb-4", "w-64", "h-64", "top-4", "left-4", "right-4", "bottom-4", "inset-0", "opacity-50",
+]
+
+/// What is wrong with a class, if anything.
+fn class_problem(word: str) -> Option<(str, str)> {
+    let (name, _, known) = variant_of(word, Moment {})
+    if !known { return .Some(("Systole doesn't have the condition in `$word`", "there are `hover:`, `active:` and `focus:`")) }
+    let s = Style {}
+    if s.add(name) { return .None }
+    for part in ["bg", "text", "border", "accent"] {
+        let .Some(c) = (try name.strip_prefix("$part-")).ok() else { continue }
+        let color = if (try c.split_once("/")).ok() is .Some(p) { p.before.clone() } else { c.clone() }
+        let split = color.rsplit_once("-") ?? std.text.Pair { before: color.clone(), after: "500" }
+        let families = [f.clone() for (f, _) in PALETTE]
+        if families.contains(split.before) { return .Some(("Systole doesn't know the class `$word`", "shades are 50, 100, 200 and so on to 900, and 950")) }
+        if nearest(split.before, families) is .Some(f) { return .Some(("Systole doesn't know the class `$word`", "did you mean `$part-$f-${split.after}`?")) }
+    }
+    let names = [n.clone() for n in CLASS_NAMES]
+    .Some(("Systole doesn't know the class `$word`", if nearest(name, names) is .Some(n) { "did you mean `$n`?" } else { "it has the Tailwind classes for layout, spacing, size, position, text, colors, borders, rounding and opacity" }))
+}
+
+test "Tailwind classes" {
+    let s = style_of(.Div, "flex items-center gap-2 p-4 px-[10px] w-1/2 h-[35%] -mt-1 bg-slate-800/50 hover:bg-red-500 text-2xl text-amber-300 border-2 border-white rounded-lg", Moment {})
+    assert s.row && s.items is .Center && s.gap_x == 8.0 && s.pad.top == 16.0 && s.pad.left == 10.0 && s.margin.top == -4.0
+    assert s.width.or(300.0, 0.0) == 150.0 && s.background == "#1e293b80" && s.size == 27.0 && s.color == "#fcd34d" && s.border == 2.0 && s.border_color == "#ffffff" && s.radius == 8.0
+    assert style_of(.Div, "bg-blue-500 hover:bg-red-500", Moment { hover: true }).background == "#ef4444"
+    assert style_of(.Div, "left-1/2 -translate-x-1/2", Moment {}).shift_x == -0.5
+    for good in CLASS_NAMES { assert class_problem(good) is .None }
+    let hints: Vec<str> = []
+    for bad in ["bg-slte-800", "bg-slate-850", "item-center", "animate-spin", "md:flex", "p-x", "w-", "-p-2"] { if class_problem(bad) is .Some((_, hint)) { hints.push(hint) } }
+    assert hints.len() == 8 && hints[0] == "did you mean `bg-slate-800`?" && hints[2] == "did you mean `items-center`?"
+}

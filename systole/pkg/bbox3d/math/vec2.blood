@@ -1,0 +1,97 @@
+/// Vectors and matrices of two dimensions, for work inside a plane.
+namespace bbox3d
+
+@derive(Copy, Eq)
+pub struct Vec2 { pub x: f32 = 0.0, pub y: f32 = 0.0 }
+
+@inline(always)
+pub fn Vec2.new(x: f32, y: f32) -> Vec2 { Vec2 { x: x, y: y } }
+
+@inline(always)
+pub fn Vec2.add(a: Vec2, b: Vec2) -> Vec2 { Vec2 { x: a.x + b.x, y: a.y + b.y } }
+
+@inline(always)
+pub fn Vec2.sub(a: Vec2, b: Vec2) -> Vec2 { Vec2 { x: a.x - b.x, y: a.y - b.y } }
+
+@inline(always)
+pub fn Vec2.neg(a: Vec2) -> Vec2 { Vec2 { x: -a.x, y: -a.y } }
+
+/// `s * a`
+@inline(always)
+pub fn Vec2.scale(a: Vec2, s: f32) -> Vec2 { Vec2 { x: s * a.x, y: s * a.y } }
+
+/// `a + s * b`
+@inline(always)
+pub fn Vec2.mul_add(a: Vec2, s: f32, b: Vec2) -> Vec2 { Vec2 { x: a.x + s * b.x, y: a.y + s * b.y } }
+
+/// `a - s * b`
+@inline(always)
+pub fn Vec2.mul_sub(a: Vec2, s: f32, b: Vec2) -> Vec2 { Vec2 { x: a.x - s * b.x, y: a.y - s * b.y } }
+
+@inline(always)
+pub fn Vec2.dot(a: Vec2, b: Vec2) -> f32 { a.x * b.x + a.y * b.y }
+
+@inline(always)
+pub fn Vec2.cross(a: Vec2, b: Vec2) -> f32 { a.x * b.y - a.y * b.x }
+
+@inline(always)
+pub fn Vec2.length(a: Vec2) -> f32 { a.dot(a).sqrt() }
+
+@inline(always)
+pub fn Vec2.length_squared(a: Vec2) -> f32 { a.dot(a) }
+
+@inline(always)
+pub fn Vec2.distance_squared(a: Vec2, b: Vec2) -> f32 {
+    let dx = b.x - a.x
+    let dy = b.y - a.y
+    dx * dx + dy * dy
+}
+
+@inline(always)
+pub fn Vec2.min(a: Vec2, b: Vec2) -> Vec2 { Vec2 { x: min_f32(a.x, b.x), y: min_f32(a.y, b.y) } }
+
+@inline(always)
+pub fn Vec2.max(a: Vec2, b: Vec2) -> Vec2 { Vec2 { x: max_f32(a.x, b.x), y: max_f32(a.y, b.y) } }
+
+/// A matrix of two columns.
+@derive(Copy, Eq)
+pub struct Matrix2 { pub cx: Vec2 = Vec2 {}, pub cy: Vec2 = Vec2 {} }
+
+@inline
+pub fn Matrix2.mul_vec(m: Matrix2, a: Vec2) -> Vec2 {
+    Vec2 { x: m.cx.x * a.x + m.cy.x * a.y, y: m.cx.y * a.x + m.cy.y * a.y }
+}
+
+@inline
+pub fn Matrix2.mul(a: Matrix2, b: Matrix2) -> Matrix2 { Matrix2 { cx: a.mul_vec(b.cx), cy: a.mul_vec(b.cy) } }
+
+@inline
+pub fn Matrix2.det(m: Matrix2) -> f32 { m.cx.x * m.cy.y - m.cx.y * m.cy.x }
+
+/// The inverse, or zero when there is none.
+@inline
+pub fn Matrix2.invert(m: Matrix2) -> Matrix2 {
+    let det = m.det()
+    if abs_f32(det) > TINY {
+        let inv_det = 1.0 / det
+        return Matrix2 {
+            cx: Vec2 { x: inv_det * m.cy.y, y: -inv_det * m.cx.y }
+            cy: Vec2 { x: -inv_det * m.cy.x, y: inv_det * m.cx.x }
+        }
+    }
+    Matrix2 {}
+}
+
+/// The `x` with `m * x = b`, for a matrix that is positive semi-definite. Zero when there is none.
+@inline
+pub fn Matrix2.solve(m: Matrix2, b: Vec2) -> Vec2 {
+    let det = m.det()
+    if det > TINY {
+        let inv_det = 1.0 / det
+        return Vec2 {
+            x: inv_det * m.cy.y * b.x - inv_det * m.cy.x * b.y
+            y: -inv_det * m.cx.y * b.x + inv_det * m.cx.x * b.y
+        }
+    }
+    Vec2 {}
+}

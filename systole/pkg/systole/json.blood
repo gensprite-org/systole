@@ -1,0 +1,122 @@
+/// Working with JSON whose shape isn't known: merging, looking up fields, naming what something is.
+namespace systole
+
+/// `base` with `patch` on top, by the rules of JSON Merge Patch (RFC 7386): objects merge field by field, `null`
+/// removes a field, and anything else replaces what was there.
+pub fn merge(base: std.json.Value, patch: std.json.Value) -> std.json.Value {
+    let .Object { keys: pk, values: pv } = patch else { return patch.clone() }
+    let keys: Vec<str> = []
+    let values: Vec<std.json.Value> = []
+    if base is .Object { keys: bk, values: bv } {
+        for i in 0..bk.len() {
+            let found: Option<u64> = .None
+            for j in 0..pk.len() { if pk[j] == bk[i] { found = .Some(j) } }
+            if found is .Some(j) {
+                if pv[j] is .Null { continue }
+                keys.push(bk[i].clone())
+                values.push(merge(bv[i], pv[j]))
+            } else {
+                keys.push(bk[i].clone())
+                values.push(bv[i].clone())
+            }
+        }
+    }
+    for j in 0..pk.len() {
+        if pv[j] is .Null { continue }
+        if keys.contains(pk[j]) { continue }
+        keys.push(pk[j].clone())
+        values.push(merge(.Null, pv[j]))
+    }
+    .Object { keys: keys.items, values: values.items }
+}
+
+pub fn empty_object() -> std.json.Value {
+    let keys: Vec<str> = []
+    let values: Vec<std.json.Value> = []
+    .Object { keys: keys.items, values: values.items }
+}
+
+pub fn field(v: std.json.Value, name: str) -> Option<std.json.Value> {
+    if v is .Object { keys, values } { for i in 0..keys.len() { if keys[i] == name { return .Some(values[i].clone()) } } }
+    .None
+}
+
+/// `v` with one field set, added at the end if it is new.
+pub fn with_field(v: std.json.Value, name: str, move value: std.json.Value) -> std.json.Value {
+    let keys: Vec<str> = []
+    let values: Vec<std.json.Value> = []
+    let put = false
+    if v is .Object { keys: old, values: olds } {
+        for i in 0..old.len() {
+            keys.push(old[i].clone())
+            if old[i] == name { values.push(value.clone()); put = true } else { values.push(olds[i].clone()) }
+        }
+    }
+    if !put { keys.push(name.clone()); values.push(value.clone()) }
+    .Object { keys: keys.items, values: values.items }
+}
+
+pub fn without_field(v: std.json.Value, name: str) -> std.json.Value {
+    let .Object { keys: old, values: olds } = v else { return v.clone() }
+    let keys: Vec<str> = []
+    let values: Vec<std.json.Value> = []
+    for i in 0..old.len() { if old[i] != name { keys.push(old[i].clone()); values.push(olds[i].clone()) } }
+    .Object { keys: keys.items, values: values.items }
+}
+
+pub fn text_field(v: std.json.Value, name: str) -> str {
+    if field(v, name) is .Some(.Str { value }) { value } else { "" }
+}
+
+pub fn text_value(s: str) -> std.json.Value { .Str { value: s.clone() } }
+
+/// `x` as JSON whose shape isn't known.
+pub fn to_value<T: std.Json>(x: T) -> std.json.Value {
+    match try std.json.decode<std.json.Value>(std.json.encode(x)) { .Ok(v) => v, .Err(_) => .Null }
+}
+
+/// What a value is, in words: "a number", "text", "a list".
+pub fn describe(v: std.json.Value) -> str {
+    match v {
+        .Null => "null"
+        .Bool { .. } => "true or false"
+        .Number { .. } => "a number"
+        .Str { value } => "the text `$value`"
+        .List { .. } => "a list"
+        .Object { .. } => "an object"
+    }
+}
+
+/// The one of `names` that `name` was probably meant to be.
+pub fn nearest(name: str, names: Vec<str>) -> Option<str> {
+    let best: Option<str> = .None
+    let limit = if name.len() <= 4 { 1u64 } else { 2u64 }
+    for n in names {
+        if std.text.damerau_levenshtein(name, n, limit) is .Some(d) {
+            best = .Some(n.clone())
+            if d == 0 { return best }
+            limit = d - 1
+            if d == 1 { return best }
+        }
+    }
+    best
+}
+
+/// "did you mean ...?" for a wrong name, or the list to choose from.
+pub fn hint_for(name: str, names: Vec<str>) -> str {
+    if nearest(name, names) is .Some(n) { return "did you mean `$n`?" }
+    if names.len() == 0 { return "" }
+    let list = ""
+    for i in 0..names.len() {
+        if i == 12 { return "choose from: $list, and ${names.len() - 12} more" }
+        if i > 0 { list = list.concat(", ") }
+        list = list.concat("`${names[i]}`")
+    }
+    "choose from: $list"
+}
+
+pub fn field_names(v: std.json.Value) -> Vec<str> {
+    let names: Vec<str> = []
+    if v is .Object { keys, .. } { for i in 0..keys.len() { names.push(keys[i].clone()) } }
+    names
+}

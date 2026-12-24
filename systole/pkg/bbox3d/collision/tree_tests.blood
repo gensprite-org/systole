@@ -1,0 +1,268 @@
+/// The dynamic tree against a plain list of boxes, from `test/test_dynamic_tree.c` of Box3D, and boxes from `test/test_collision.c`.
+namespace bbox3d
+
+priv const ALL_BITS: u64 = 18446744073709551615
+
+/// A box around a point in a cube, with half of its widths from 0.1 to `size`.
+priv fn next_box(mut r: AxisRandom, extent: f32, size: f32) -> AABB {
+    let center = next_half(mut r, -extent, extent)
+    let half = next_half(mut r, 0.1, size)
+    AABB.new(center.sub(half), center.add(half))
+}
+
+/// A tree of 300 boxes at random, each with its number as user data, and the boxes.
+priv fn next_tree(mut r: AxisRandom, extent: f32, size: f32) -> (DynamicTree, Vec<AABB>) {
+    let t = DynamicTree.new(16)
+    let boxes: Vec<AABB> = []
+    for i in 0u64..300 {
+        let box = next_box(mut r, extent, size)
+        let _ = t.create_proxy(box, 1u64 << (i % 3).to_u32(), i, false)
+        boxes.push(box)
+    }
+    (move t, move boxes)
+}
+
+/// Checks that a query finds what a look at every box does. Returns how many.
+priv fn check_query(t: DynamicTree, boxes: [AABB], box: AABB, mask: u64, all: bool) -> u64 needs { std.test.Asserts } {
+    let found: Vec<u64> = []
+    let stats = t.query(box, mask, all) { _proxy, data =>
+        found.push(data)
+        true
+    }
+    assert stats.leaf_visits.to_u64() == found.len()
+    found.sort()
+    let expected: Vec<u64> = []
+    for i in 0..boxes.len() {
+        let bits: u64 = 1u64 << (i % 3).to_u32()
+        if boxes[i].overlaps(box) && (if all { bits & mask == mask } else { bits & mask != 0 }) { expected.push(i) }
+    }
+    assert found == expected
+    found.len()
+}
+
+test "a tree finds the boxes that a look at every one finds" {
+    let r = AxisRandom { state: 12345 }
+    let (t, boxes) = next_tree(mut r, 6.0, 1.5)
+    assert t.is_valid() && t.proxy_count() == 300
+    let total: u64 = 0
+    for _ in 0..200 { total = total + check_query(t, boxes, next_box(mut r, 7.0, 3.0), ALL_BITS, false) }
+    assert total > 1000
+
+    // By category: any of the bits, or all of them, which no box has.
+    let everywhere = AABB.new(Vec3.splat(-8.0), Vec3.splat(8.0))
+    assert check_query(t, boxes, everywhere, 1, false) == 100 && check_query(t, boxes, everywhere, 3, false) == 200
+    assert check_query(t, boxes, everywhere, 2, true) == 100 && check_query(t, boxes, everywhere, 5, true) == 0
+    t.set_category_bits(0, 8)
+    let seen: Vec<i32> = []
+    let _ = t.query(everywhere, 8, false) { proxy, _data =>
+        seen.push(proxy)
+        true
+    }
+    assert seen == [0i32] && t.category_bits(0) == 8 && t.is_valid()
+    // And it stops when it is told to.
+    let count: u32 = 0
+    let _ = t.query(everywhere, ALL_BITS, false) { _proxy, _data =>
+        count = count + 1
+        count < 5
+    }
+    assert count == 5
+}
+
+test "a tree is sound after its boxes move and grow" {
+    let r = AxisRandom { state: 777 }
+    let (t, boxes) = next_tree(mut r, 6.0, 1.0)
+    assert t.rebuild(true) == 300 && t.is_valid() && !t.needs_rebuild() && t.rebuild(false) == 0
+    let total: u64 = 0
+    for round in 0..8 {
+        for i in 0..300 {
+            let proxy = i.to_i32()
+            if i % 2 == 0 {
+                boxes[i] = next_box(mut r, 6.0, 1.0)
+                t.move_proxy(proxy, boxes[i], round % 2 == 0)
+            } else if i % 4 == 1 {
+                boxes[i] = boxes[i].inflate(0.35)
+                t.enlarge_proxy(proxy, boxes[i])
+            }
+        }
+        for i in 0..75 {
+            boxes[4 * i + 3] = next_box(mut r, 6.0, 1.0)
+            t.mark_moved((4 * i + 3).to_i32(), boxes[4 * i + 3])
+        }
+        t.refit()
+        assert t.is_valid() && t.has_moved()
+        let moved: Vec<i32> = []
+        t.gather_moved(mut moved)
+        assert moved.len() == if round % 2 == 0 { 300 } else { 150 }
+        assert t.rebuild(false) > 0 && t.is_valid() && !t.has_moved() && !t.needs_rebuild()
+        for i in 0..300 {
+            assert t.aabb(i.to_i32()) == boxes[i] && t.root_bounds().contains(boxes[i]) && t.user_data(i.to_i32()) == i
+        }
+        total = total + check_query(t, boxes, next_box(mut r, 7.0, 3.0), ALL_BITS, false)
+    }
+    assert total > 50
+    t.touch_proxy(7)
+    assert t.has_moved() && t.is_valid()
+    t.clear_moved()
+    assert !t.has_moved() && t.is_valid()
+}
+
+test "numbers of proxies are used again" {
+    let r = AxisRandom { state: 4242 }
+    let (t, boxes) = next_tree(mut r, 10.0, 0.8)
+    let i: u64 = 0
+    while i < 300 {
+        t.destroy_proxy(i.to_i32())
+        i = i + 3
+    }
+    assert t.is_valid() && t.proxy_count() == 200
+    // The last one that was freed comes first.
+    for k in 0u64..100 {
+        let n = 297 - 3 * k
+        boxes[n] = next_box(mut r, 10.0, 0.8)
+        assert t.create_proxy(boxes[n], 1, n, false) == n.to_i32()
+    }
+    assert t.is_valid() && t.proxy_count() == 300
+    let everywhere = AABB.new(Vec3.splat(-20.0), Vec3.splat(20.0))
+    assert check_query(t, boxes, everywhere, ALL_BITS, false) == 300
+    for n in 0i32..300 { t.destroy_proxy(n) }
+    assert t.is_valid() && t.proxy_count() == 0 && t.height() == 0 && t.root_bounds() == AABB {} && t.area_ratio() == 0.0
+    assert t.query(everywhere, ALL_BITS, false) { _proxy, _data => true } == TreeStats {}
+}
+
+test "a tree of one box" {
+    let t = DynamicTree.new(16)
+    let box = AABB.new(Vec3.splat(-1.0), Vec3.ONE)
+    let proxy = t.create_proxy(box, 1, 7, false)
+    assert t.is_valid() && t.proxy_count() == 1 && t.height() == 0 && t.area_ratio() == 0.0 && t.user_data(proxy) == 7
+    let hits: Vec<(i32, u64)> = []
+    for at in [0.5f32, 4.0] {
+        let _ = t.query(AABB.new(Vec3.splat(at), Vec3.splat(at + 1.0)), ALL_BITS, false) { found, data =>
+            hits.push((found, data))
+            true
+        }
+    }
+    assert hits.len() == 1 && hits[0].0 == proxy && hits[0].1 == 7
+    let _ = t.rebuild(true)
+    t.refit()
+    assert t.is_valid() && t.proxy_count() == 1
+    t.enlarge_proxy(proxy, box.inflate(1.0))
+    assert t.aabb(proxy) == box.inflate(1.0) && t.has_moved()
+}
+
+test "a ray and a box find all that is in their way" {
+    let r = AxisRandom { state: 31337 }
+    let (t, boxes) = next_tree(mut r, 6.0, 1.0)
+    let _ = t.rebuild(true)
+    let total: u32 = 0
+    for _ in 0..100 {
+        let origin = next_half(mut r, -8.0, 8.0)
+        let translation = next_half(mut r, -16.0, 16.0)
+        let end = origin.mul_add(1.0, translation)
+        let by_ray: Vec<u64> = []
+        let _ = t.ray_cast(RayCastInput { origin: origin, translation: translation }, ALL_BITS, false) { _left, _proxy, data =>
+            by_ray.push(data)
+            -1.0
+        }
+        let by_box: Vec<u64> = []
+        let point = AABB.new(origin, origin)
+        let _ = t.box_cast(BoxCastInput { box: point, translation: translation }, ALL_BITS, false) { _left, _proxy, data =>
+            by_box.push(data)
+            -1.0
+        }
+        for i in 0..300 {
+            if boxes[i].ray_cast(origin, end) is .Some(_) {
+                assert by_ray.contains(i)
+                total = total + 1
+            }
+        }
+        for i in by_ray { assert boxes[i].overlaps(AABB.new(origin.min(end), origin.max(end))) && by_box.contains(i) }
+    }
+    assert total > 100
+    // A ray that is clipped at each hit ends with the nearest.
+    let ray = RayCastInput { origin: Vec3.new(-10.0, 0.0, 0.0), translation: Vec3.new(20.0, 0.0, 0.0) }
+    let nearest: f32 = 1.0
+    for box in boxes {
+        if box.ray_cast(ray.origin, ray.origin.add(ray.translation)) is .Some(hit) { nearest = min_f32(nearest, hit.0) }
+    }
+    let found: f32 = 1.0
+    let _ = t.ray_cast(ray, ALL_BITS, false) { left, _proxy, data =>
+        if boxes[data].ray_cast(ray.origin, ray.origin.add(ray.translation)) is .Some(hit) && hit.0 <= left.max_fraction {
+            found = hit.0
+            hit.0
+        } else { -1.0 }
+    }
+    assert found == nearest && nearest < 1.0
+}
+
+test "the nearest box to a point" {
+    let r = AxisRandom { state: 5150 }
+    let (t, boxes) = next_tree(mut r, 6.0, 0.9)
+    for _ in 0..100 {
+        let point = next_half(mut r, -8.0, 8.0)
+        let best = std.f32.MAX
+        for box in boxes { best = min_f32(point.sub(box.closest_point(point)).length_squared(), best) }
+        let least = std.f32.MAX
+        let _ = t.query_closest(mut least, point, ALL_BITS, false) { _so_far, _proxy, data =>
+            point.sub(boxes[data].closest_point(point)).length_squared()
+        }
+        assert least == best
+    }
+}
+
+test "a tree goes to bytes and back" {
+    let r = AxisRandom { state: 4242 }
+    let (t, _boxes) = next_tree(mut r, 6.0, 1.0)
+    let i: i32 = 0
+    while i < 300 {
+        t.destroy_proxy(i)
+        i = i + 37
+    }
+    let bytes = std.bytes.Bytes.new()
+    t.write_bytes(mut bytes)
+    let .Some(loaded) = DynamicTree.from_bytes(bytes.view_of(), 1.0) else { assert false; return }
+    let again = std.bytes.Bytes.new()
+    loaded.write_bytes(mut again)
+    assert again.view_of() == bytes.view_of() && loaded.proxy_count() == 291
+    let .Some(large) = DynamicTree.from_bytes(bytes.view_of(), 2.0) else { assert false; return }
+    assert large.root_bounds().upper_bound == t.root_bounds().upper_bound.scale(2.0)
+    // Not a tree, or not one that can be used.
+    let broken = bytes.view_of().to_vec()
+    broken[112 + 24] = 3
+    assert DynamicTree.from_bytes(broken, 1.0) is .None && DynamicTree.from_bytes(bytes.view_of()[0..500], 1.0) is .None
+    broken[0] = 0
+    assert DynamicTree.from_bytes(broken, 1.0) is .None && DynamicTree.from_bytes([], 1.0) is .None
+}
+
+test "boxes that are valid, and rays through them" {
+    let a = AABB.new(Vec3.splat(-1.0), Vec3.splat(-2.0))
+    assert !a.is_valid() && AABB.new(Vec3.splat(-1.0), Vec3.new(1.0, 1.0, 0.0)).is_valid()
+    let b = AABB.new(Vec3.new(2.0, 2.0, 0.0), Vec3.new(4.0, 4.0, 0.0))
+    let c = AABB.new(Vec3.splat(-1.0), Vec3.ONE)
+    assert !c.overlaps(b) && !c.contains(b)
+
+    let unit = AABB.new(Vec3.ZERO, Vec3.ONE)
+    // Where each ray comes in and goes out, or not at all.
+    let rays = [
+        (c, Vec3.new(-2.0, 0.0, 0.0), Vec3.new(2.0, 0.0, 0.0), 0.25f32, 0.75f32), (c, Vec3.ZERO, Vec3.new(2.0, 0.0, 0.0), 0.0, 0.5),
+        (c, Vec3.new(-2.0, 0.0, 0.0), Vec3.ZERO, 0.5, 1.0), (c.inflate(1.0), Vec3.new(-1.0, 0.0, 0.0), Vec3.AXIS_X, 0.0, 1.0),
+        (unit, Vec3.new(-1.0, 0.5, 0.5), Vec3.new(2.0, 0.5, 0.5), 1.0 / 3.0, 2.0 / 3.0), (unit, Vec3.splat(0.5), Vec3.splat(0.5), 0.0, 0.0),
+        (unit, Vec3.splat(-1.0), Vec3.splat(2.0), 1.0 / 3.0, 2.0 / 3.0),
+        (unit, Vec3.new(-1.0, 0.0, 0.5), Vec3.new(2.0, 0.0, 0.5), 1.0 / 3.0, 2.0 / 3.0),
+    ]
+    for ray in rays {
+        let .Some(hit) = ray.0.ray_cast(ray.1, ray.2) else { assert false; return }
+        assert small(hit.0 - ray.3, 0.001) && small(hit.1 - ray.4, 0.001)
+    }
+    assert unit.ray_cast(Vec3.new(-1.0, 2.0, 0.5), Vec3.new(2.0, 2.0, 0.5)) is .None
+    assert unit.ray_cast(Vec3.splat(2.0), Vec3.splat(2.0)) is .None
+    assert unit.ray_cast(Vec3.new(-1.0, 0.5, 0.5), Vec3.new(-2.0, 0.5, 0.5)) is .None
+}
+
+test "two boxes in the world touch with four points" {
+    let box = Hull.from_cube(0.5)
+    let a = WorldTransform.IDENTITY
+    let b = WorldTransform { p: Pos.ZERO.offset(Vec3.new(0.9, 0.0, 0.0)), q: Quat.IDENTITY }
+    let (m, _) = collide_anew(box, box, a.inv_mul(b), .Invalid)
+    assert m.point_count == 4
+    for p in m.points { assert small(p.separation + 0.1, 0.01) }
+}

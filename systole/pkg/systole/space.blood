@@ -1,0 +1,104 @@
+/// Where things are once parents, turns and sizes are taken into account.
+namespace systole
+
+/// A position plus three directions, which hold turning and size together.
+@derive(Copy) pub struct Place { at: Vec3, x: Vec3, y: Vec3, z: Vec3 }
+
+/// The place of something that was never moved.
+const NO_TURN: Place = Place { at: Vec3 {}, x: Vec3 { x: 1.0 }, y: Vec3 { y: 1.0 }, z: Vec3 { z: 1.0 } }
+
+/// Turns around y, then x, then z, each around the axes as the turns before left them. In degrees.
+pub fn turned(rot: Vec3) -> Place {
+    let rad = 0.017453292519943295
+    let (sx, cx) = std.f64.sin_cos(rot.x * rad)
+    let (sy, cy) = std.f64.sin_cos(rot.y * rad)
+    let (sz, cz) = std.f64.sin_cos(rot.z * rad)
+    Place {
+        at: Vec3 {}
+        x: vec3(cy * cz + sy * sx * sz, cx * sz, cy * sx * sz - sy * cz)
+        y: vec3(sy * sx * cz - cy * sz, cx * cz, sy * sz + cy * sx * cz)
+        z: vec3(sy * cx, 0.0 - sx, cy * cx)
+    }
+}
+
+/// A point given in this place's own coordinates, in the coordinates around it.
+pub fn Place.point(p: Place, v: Vec3) -> Vec3 { p.at.add(p.direction(v)) }
+pub fn Place.direction(p: Place, v: Vec3) -> Vec3 { p.x.times(v.x).add(p.y.times(v.y)).add(p.z.times(v.z)) }
+
+/// `inner` seen from where `outer` is given.
+pub fn Place.around(outer: Place, inner: Place) -> Place {
+    Place { at: outer.point(inner.at), x: outer.direction(inner.x), y: outer.direction(inner.y), z: outer.direction(inner.z) }
+}
+
+/// Its own position, turning and size, whichever kind of transform it has. In 2D the layer is z, and things turn around z.
+/// Without a transform these are those of something that was never moved.
+pub fn Entity.pos<G>(e: Entity<G>) -> Vec3 { if e.transform is .Some(t) { t.pos } else if e.transform_2d is .Some(t) { vec3(t.pos.x, t.pos.y, t.layer) } else { Vec3 {} } }
+pub fn Entity.rot<G>(e: Entity<G>) -> Vec3 { if e.transform is .Some(t) { t.rot } else if e.transform_2d is .Some(t) { vec3(0.0, 0.0, t.rot) } else { Vec3 {} } }
+pub fn Entity.scale<G>(e: Entity<G>) -> Vec3 { if e.transform is .Some(t) { t.scale } else if e.transform_2d is .Some(t) { vec3(t.scale.x, t.scale.y, 1.0) } else { ONE } }
+
+/// Moves, turns or sizes it. In 2D only x and y of a position or size count, so the layer stays, and only z of a turning.
+/// They do nothing without a transform.
+pub fn Entity.set_pos<G>(mut e: Entity<G>, v: Vec3) {
+    change(mut e.transform) { t => t.pos = v }
+    change(mut e.transform_2d) { t => t.pos = Vec2 { x: v.x, y: v.y } }
+}
+pub fn Entity.set_rot<G>(mut e: Entity<G>, v: Vec3) {
+    change(mut e.transform) { t => t.rot = v }
+    change(mut e.transform_2d) { t => t.rot = v.z }
+}
+pub fn Entity.set_scale<G>(mut e: Entity<G>, v: Vec3) {
+    change(mut e.transform) { t => t.scale = v }
+    change(mut e.transform_2d) { t => t.scale = Vec2 { x: v.x, y: v.y } }
+}
+
+/// Whether it is anywhere, and whether that is in a flat game.
+pub fn Entity.is_somewhere<G>(e: Entity<G>) -> bool { e.transform is .Some(_) || e.transform_2d is .Some(_) }
+pub fn Entity.is_flat<G>(e: Entity<G>) -> bool { e.transform_2d is .Some(_) }
+
+/// Gives a `transform` to everything that has to be somewhere and isn't, such as a mesh that a tick has just added.
+fn World.settle<G>(mut w: World<G>) {
+    for i in 0..w.entities.len() {
+        if w.entities[i].is_somewhere() { continue }
+        let needs_one = w.entities[i].mesh is .Some(_) || w.entities[i].sprite is .Some(_) || w.entities[i].text is .Some(_) || w.entities[i].camera is .Some(_) || w.entities[i].light is .Some(_) || w.entities[i].collider is .Some(_) || w.entities[i].body is .Some(_)
+        if needs_one { w.entities[i].transform = .Some(Transform {}) }
+    }
+}
+
+pub fn Entity.place<G>(e: Entity<G>) -> Place {
+    if !e.is_somewhere() { return NO_TURN }
+    let t = turned(e.rot())
+    let scale = e.scale()
+    Place { at: e.pos(), x: t.x.times(scale.x), y: t.y.times(scale.y), z: t.z.times(scale.z) }
+}
+
+/// The place of the entity at `index` in the world, with its parents applied. A parent that isn't anywhere moves nothing.
+pub fn World.place<G>(w: World<G>, index: u64) -> Place {
+    let here = w.entities[index].place()
+    let parent = w.entities[index].parent.clone()
+    for step in 0..w.entities.len() {
+        if parent == "" { break }
+        let .Some(up) = w.index_of(parent) else { break }
+        here = w.entities[up].place().around(here)
+        parent = w.entities[up].parent.clone()
+    }
+    here
+}
+
+/// Whether the entity and all its parents are visible.
+pub fn World.is_shown<G>(w: World<G>, index: u64) -> bool {
+    let at = index
+    for step in 0..w.entities.len() + 1 {
+        if !w.entities[at].visible { return false }
+        if w.entities[at].parent == "" { return true }
+        let .Some(up) = w.index_of(w.entities[at].parent) else { return true }
+        at = up
+    }
+    true
+}
+
+/// How far apart two entities are, from middle to middle. Between two flat ones, layers don't count.
+pub fn World.distance<G>(w: World<G>, a: u64, b: u64) -> f64 {
+    let d = w.place(a).at.sub(w.place(b).at)
+    if w.entities[a].is_flat() && w.entities[b].is_flat() { d.z = 0.0 }
+    d.length()
+}

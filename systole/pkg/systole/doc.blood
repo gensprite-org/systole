@@ -1,0 +1,168 @@
+/// A file that an editor has open, with undo. It lives in a component of the editor, so snapshots and recordings include it.
+namespace systole
+
+/// One value that was changed: where, and what it was before and after. `null` stands for nothing.
+@derive(std.Json, Part) @std.Json(deny_unknown_fields)
+pub struct Change { path: str, before: std.json.Value = .Null, after: std.json.Value = .Null }
+
+/// What one undo takes back.
+@derive(std.Json, Part) @std.Json(deny_unknown_fields)
+pub struct Edit { stroke: u64, changes: Vec<Change> }
+
+@derive(std.Json, Part) @std.Json(deny_unknown_fields)
+pub struct Doc {
+    /// The file, from the folder of the game that is being edited. Empty until something is open.
+    path: str = ""
+    value: std.json.Value = .Null
+    past: Vec<Edit> = []
+    future: Vec<Edit> = []
+    /// Whether there is anything that isn't in the file.
+    changed: bool = false
+    /// What went wrong with opening or saving it last.
+    trouble: str = ""
+}
+
+/// How many edits can be undone.
+const MOST_EDITS: u64 = 200
+
+/// What is at `path`, such as `entities.2.pos`, or `null`.
+pub fn Doc.get(d: Doc, path: str) -> std.json.Value { value_at(d.value, path) }
+pub fn Doc.number(d: Doc, path: str, otherwise: f64) -> f64 { number_of(d.get(path)) ?? otherwise }
+pub fn Doc.text(d: Doc, path: str) -> str { if d.get(path) is .Str { value } { value } else { "" } }
+
+/// Changes one value. Changes with the same `stroke`, which `Act` has, are undone together. `null` removes a field, or a thing
+/// from a list; the position after the last one of a list adds one.
+pub fn Doc.set(mut d: Doc, path: str, value: std.json.Value, stroke: u64) {
+    let before = d.get(path)
+    if before == value { return }
+    let parts = path.split(".")
+    // A thing that leaves a list or joins it moves others, so the whole list is remembered.
+    let cut = path.rsplit_once(".") ?? std.text.Pair { before: "", after: path.clone() }
+    if (value is .Null || before is .Null) && cut.before != "" && d.get(cut.before) is .List { .. } {
+        let list = d.get(cut.before)
+        d.remember(cut.before, list, put_at(list, [cut.after], 0, value), stroke)
+        return
+    }
+    // What has to be made to hold it goes away again with it.
+    let up = ""
+    for i in 0..parts.len() {
+        up = if i == 0 { parts[0].clone() } else { "$up.${parts[i]}" }
+        if i + 1 < parts.len() && d.get(up) is .Null { d.remember(up, .Null, put_at(.Null, parts, i + 1, value), stroke); return }
+    }
+    d.remember(path, before, value, stroke)
+}
+
+fn Doc.remember(mut d: Doc, path: str, before: std.json.Value, after: std.json.Value, stroke: u64) {
+    d.value = put_at(d.value, path.split("."), 0, after)
+    d.future = []
+    d.changed = true
+    let n = d.past.len()
+    if n > 0 { if d.past[n - 1].stroke == stroke && stroke != 0 {
+        for i in 0..d.past[n - 1].changes.len() { if d.past[n - 1].changes[i].path == path && i + 1 == d.past[n - 1].changes.len() { d.past[n - 1].changes[i].after = after.clone(); return } }
+        d.past[n - 1].changes.push(Change { path: path.clone(), before: before.clone(), after: after.clone() })
+        return
+    } }
+    d.past.push(Edit { stroke, changes: [Change { path: path.clone(), before: before.clone(), after: after.clone() }] })
+    if d.past.len() > MOST_EDITS { let _oldest = try d.past.remove(0) }
+}
+
+/// Takes back the last edit. Answers whether there was one.
+pub fn Doc.undo(mut d: Doc) -> bool {
+    let n = d.past.len()
+    if n == 0 { return false }
+    let e = d.past[n - 1].clone()
+    d.past.truncate(n - 1)
+    for k in 0..e.changes.len() { let c = e.changes[e.changes.len() - 1 - k].clone(); d.value = put_at(d.value, c.path.split("."), 0, c.before) }
+    // The edit is finished: moving on with the same stroke starts a new one.
+    e.stroke = 0
+    d.future.push(e)
+    d.changed = true
+    true
+}
+
+pub fn Doc.redo(mut d: Doc) -> bool {
+    let n = d.future.len()
+    if n == 0 { return false }
+    let e = d.future[n - 1].clone()
+    d.future.truncate(n - 1)
+    for c in e.changes { d.value = put_at(d.value, c.path.split("."), 0, c.after) }
+    d.past.push(e)
+    d.changed = true
+    true
+}
+
+/// Asks for the file to be opened. It is there after the next tick, which gets the act `opened`, or `refused`.
+pub fn Commands.open(mut c: Commands, path: str) { c.orders.push(.OpenFile { path: path.clone() }) }
+/// Asks for a document to be saved. The next tick gets the act `saved`, or `refused` if the file would have mistakes in it.
+pub fn Commands.save(mut c: Commands, d: Doc) { c.orders.push(.SaveFile { path: d.path.clone(), text: pretty(d.value) }) }
+
+/// Takes in what became of opening and saving. Answers whether another file is open now. Call it at the start of each tick.
+pub fn Doc.follow(mut d: Doc, input: Input) -> bool {
+    let fresh = false
+    for a in input.acts {
+        match a.id {
+            "opened" => { d = Doc { path: text_field(a.value, "path"), value: field(a.value, "value") ?? .Null }; fresh = true }
+            "saved" => { d.changed = false; d.trouble = "" }
+            "refused" => { d.trouble = text_field(a.value, "message") }
+            _ => {}
+        }
+    }
+    fresh
+}
+
+/// JSON the way people write it: small things on one line, and larger ones with a line for each part.
+pub fn pretty(v: std.json.Value) -> str { "${pretty_at(v, 0, 0)}\n" }
+
+fn one_line(v: std.json.Value) -> str {
+    match v {
+        .List { items } => { let out = "["; for i in 0..items.len() { if i > 0 { out = out.concat(", ") }; out = out.concat(one_line(items[i])) }; out.concat("]") }
+        .Object { keys, values } => {
+            if keys.len() == 0 { return "{}" }
+            let out = "{ "
+            for i in 0..keys.len() { if i > 0 { out = out.concat(", ") }; out = out.concat("${std.json.encode(keys[i])}: ${one_line(values[i])}") }
+            out.concat(" }")
+        }
+        _ => std.json.encode(v)
+    }
+}
+
+fn pretty_at(v: std.json.Value, deep: u64, before: u64) -> str {
+    let flat = one_line(v)
+    if deep > 0 && flat.len() + before + deep * 2 <= 200 { return flat }
+    let pad = ""
+    for i in 0..deep { pad = pad.concat("  ") }
+    match v {
+        .List { items } => {
+            let out = "["
+            for i in 0..items.len() { out = out.concat(if i > 0 { ",\n" } else { "\n" }).concat("$pad  ${pretty_at(items[i], deep + 1, 0)}") }
+            out.concat("\n$pad]")
+        }
+        .Object { keys, values } => {
+            let out = "{"
+            for i in 0..keys.len() { let name = std.json.encode(keys[i]); out = out.concat(if i > 0 { ",\n" } else { "\n" }).concat("$pad  $name: ${pretty_at(values[i], deep + 1, name.len() + 2)}") }
+            out.concat("\n$pad}")
+        }
+        _ => flat
+    }
+}
+
+test "a document can be changed and changed back" {
+    let start: std.json.Value = std.json.decode<std.json.Value>("{\"a\":{\"x\":1},\"list\":[10,20,30]}")?
+    let d = Doc { path: "f", value: start.clone() }
+    assert d.get("nothing") is .Null && d.get("nothing.x") is .Null && d.get("list.9") is .Null && d.number("a.x.y", 5.0) == 5.0
+    d.set("a.x", number_value(2.0), 1)
+    d.set("a.x", number_value(3.0), 1)
+    d.set("a.y.z", text_value("new"), 1)
+    assert d.past.len() == 1 && d.number("a.x", 0.0) == 3.0 && d.text("a.y.z") == "new"
+    d.set("list.1", .Null, 2)
+    d.set("list.2", number_value(40.0), 3)
+    assert std.json.encode(d.value) == "{\"a\":{\"x\":3,\"y\":{\"z\":\"new\"}},\"list\":[10,30,40]}"
+    let last = d.value.clone()
+    assert d.undo() && std.json.encode(d.get("list")) == "[10,30]"
+    assert d.undo() && std.json.encode(d.get("list")) == "[10,20,30]"
+    assert d.undo() && std.json.encode(d.value) == std.json.encode(start) && !d.undo()
+    assert d.redo() && d.redo() && d.redo() && d.value == last && !d.redo()
+    d.undo()
+    d.set("a.x", number_value(9.0), 4)
+    assert !d.redo()
+}

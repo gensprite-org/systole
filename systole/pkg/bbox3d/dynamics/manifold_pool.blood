@@ -1,0 +1,74 @@
+/// Where the points of contacts are kept. A contact has a run of manifolds here, one for each side that two shapes touch on.
+namespace bbox3d
+
+/// A point where two shapes touch, or soon will.
+@derive(Copy)
+pub struct ManifoldPoint {
+    /// From the center of mass of each body to the point, in world directions.
+    pub anchor_a: Vec3 = Vec3 {},
+    pub anchor_b: Vec3 = Vec3 {},
+    /// Negative if the shapes overlap.
+    pub separation: f32 = 0.0,
+    /// What the solver used in the last sub-step. The next step starts from it.
+    pub normal_impulse: f32 = 0.0,
+    /// The sum over all sub-steps. Zero if the shapes only came near.
+    pub total_normal_impulse: f32 = 0.0,
+    /// How fast they were parting before the step. Negative if they approached. Only for contacts with hit events or restitution.
+    pub normal_velocity: f32 = 0.0,
+    /// The separation without the anchors, for a contact that is used again as it was.
+    pub base_separation: f32 = 0.0,
+    /// Which features of the shapes made the point. Finds it again in the next step.
+    pub feature_id: u32 = 0,
+    pub triangle_index: i32 = 0,
+    /// It was there in the last step.
+    pub persisted: bool = false,
+}
+
+/// Up to four points with one normal.
+@derive(Copy)
+pub struct Manifold {
+    pub points: [ManifoldPoint; 4] = [ManifoldPoint {}; 4],
+    /// From the first shape to the second.
+    pub normal: Vec3 = Vec3 {},
+    /// Friction against turning around the normal, sliding and rolling, each for all points at once.
+    pub twist_impulse: f32 = 0.0,
+    pub friction_impulse: Vec3 = Vec3 {},
+    pub rolling_impulse: Vec3 = Vec3 {},
+    pub point_count: i32 = 0,
+}
+
+/// One list for each length of run, so that a freed run always fits the next contact that needs one as long.
+/// Runs of `n` manifolds start at multiples of `n` in list `n - 1`.
+pub struct ManifoldPool {
+    pub runs: [Vec<Manifold>; 8]
+    priv free: [Vec<i32>; 8]
+}
+
+pub fn ManifoldPool.new() -> ManifoldPool {
+    ManifoldPool { runs: [[], [], [], [], [], [], [], []], free: [[], [], [], [], [], [], [], []] }
+}
+
+/// A run of `count` manifolds, all zero, and where it starts. `NONE` if the count is 0.
+pub fn ManifoldPool.alloc(mut pool: ManifoldPool, count: i32) -> i32 {
+    if count == 0 { return NONE }
+    let k = (count - 1).to_u64()
+    if pool.free[k].try_pop() is .Some(start) {
+        for i in 0..count { pool.runs[k][(start + i).to_u64()] = Manifold {} }
+        return start
+    }
+    let start = count_of(pool.runs[k])
+    for _i in 0..count { pool.runs[k].push(Manifold {}) }
+    start
+}
+
+@inline
+pub fn ManifoldPool.release(mut pool: ManifoldPool, start: i32, count: i32) {
+    if count > 0 { pool.free[(count - 1).to_u64()].push(start) }
+}
+
+/// The manifolds of a run.
+@inline
+pub fn ManifoldPool.run(pool: ManifoldPool, start: i32, count: i32) -> [Manifold] {
+    if count == 0 { return pool.runs[0][0..0] }
+    pool.runs[(count - 1).to_u64()][start.to_u64()..(start + count).to_u64()]
+}

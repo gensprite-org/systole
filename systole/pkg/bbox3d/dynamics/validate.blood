@@ -1,0 +1,167 @@
+/// Checks that all the links of a world agree with each other. For tests: it is slow, and a world never needs it.
+namespace bbox3d
+
+/// What is wrong with a world, or nothing.
+pub fn World.find_fault(w: World) -> Option<str> {
+    let fault = ""
+    check_ids(mut fault, w)
+    check_sets(mut fault, w)
+    check_graph(mut fault, w)
+    check_contacts(mut fault, w)
+    check_islands(mut fault, w)
+    if fault.len() == 0 { .None } else { Option.Some(fault) }
+}
+
+/// Keeps the first thing that is wrong.
+@inline
+priv fn expect(mut fault: str, holds: bool, what: str) { if !holds && fault.len() == 0 { fault = what.clone() } }
+
+priv fn check_ids(mut fault: str, w: World) {
+    expect(mut fault, w.body_ids.capacity() == count_of(w.bodies), "a body has no id")
+    expect(mut fault, w.shape_ids.capacity() == count_of(w.shapes), "a shape has no id")
+    expect(mut fault, w.contact_ids.capacity() == count_of(w.contacts), "a contact has no id")
+    expect(mut fault, w.island_ids.capacity() == count_of(w.islands), "an island has no id")
+    expect(mut fault, w.set_ids.capacity() == count_of(w.sets), "a set has no id")
+}
+
+priv fn check_sets(mut fault: str, w: World) {
+    let bodies: i32 = 0
+    let contacts: i32 = 0
+    let islands: i32 = 0
+    let used: i32 = 0
+    for k in 0..w.sets.len() {
+        let index = k.to_i32()
+        let size = w.sets[k].sims.len() + w.sets[k].contacts.len() + w.sets[k].islands.len() + w.sets[k].states.len()
+        if w.sets[k].set_index == NONE {
+            expect(mut fault, size == 0, "a free set is not empty")
+            continue
+        }
+        used += 1
+        expect(mut fault, w.sets[k].set_index == index, "a set has a wrong index")
+        let states = if index == AWAKE_SET { w.sets[k].sims.len() } else { 0 }
+        expect(mut fault, w.sets[k].states.len() == states, "the states do not go with the bodies")
+        if index == STATIC_SET { expect(mut fault, w.sets[k].contacts.is_empty(), "the static set has contacts") }
+        if index < AWAKE_SET { expect(mut fault, w.sets[k].islands.is_empty(), "a set that is not stepped has islands") }
+
+        bodies += count_of(w.sets[k].sims)
+        for i in 0..w.sets[k].sims.len() { check_body(mut fault, w, index, i) }
+        contacts += count_of(w.sets[k].contacts)
+        for i in 0..w.sets[k].contacts.len() {
+            let c = w.contacts[w.sets[k].contacts[i].to_u64()]
+            expect(mut fault, c.set_index == index && c.color_index == NONE && c.local_index == i.to_i32(), "a contact is not where it says in its set")
+            if index == AWAKE_SET { expect(mut fault, c.manifold_count == 0, "a contact that touches is not in the graph") }
+        }
+        islands += count_of(w.sets[k].islands)
+        for i in 0..w.sets[k].islands.len() {
+            let id = w.sets[k].islands[i].to_u64()
+            expect(mut fault, w.islands[id].set_index == index && w.islands[id].local_index == i.to_i32(), "an island is not where it says")
+        }
+    }
+    for color in w.graph.colors { contacts += count_of(color.convex) + count_of(color.others) }
+    expect(mut fault, used == w.set_ids.count(), "the count of sets is wrong")
+    expect(mut fault, bodies == w.body_ids.count(), "the count of bodies is wrong")
+    expect(mut fault, islands == w.island_ids.count(), "the count of islands is wrong")
+    expect(mut fault, contacts == w.contact_ids.count(), "the count of contacts is wrong")
+    expect(mut fault, contacts == w.broad_phase.pairs.len().to_i32(), "the count of pairs is wrong")
+}
+
+priv fn check_body(mut fault: str, w: World, set: i32, i: u64) {
+    let sim = w.sets[set.to_u64()].sims[i]
+    let body = w.bodies[sim.body.to_u64()]
+    expect(mut fault, body.id == sim.body && body.set_index == set && body.local_index == i.to_i32(), "a body is not where it says")
+    let lasting = body.flags & ~(BODY_IS_FAST | BODY_TRANSIENT)
+    expect(mut fault, sim.flags & lasting == lasting, "the flags of a sim are old")
+    if set == AWAKE_SET { expect(mut fault, w.sets[set.to_u64()].states[i].flags() & lasting == lasting, "the flags of a state are old") }
+    expect(mut fault, (body.body_type == .Dynamic) == (body.flags & BODY_DYNAMIC != 0), "a body is dynamic for the solver and not for the world")
+
+    let before = NONE
+    let count: i32 = 0
+    let id = body.head_shape
+    while id != NONE {
+        let shape = w.shapes[id.to_u64()]
+        expect(mut fault, shape.id == id && shape.prev_shape == before && shape.body == sim.body, "the list of shapes of a body is broken")
+        let kind = if shape.proxy_key == NONE { NONE } else { shape.proxy_key & 3 }
+        let wanted = if set == DISABLED_SET { NONE } else { body_type_index(body.body_type) }
+        expect(mut fault, kind == wanted, "a shape is in the wrong tree")
+        before = id
+        count += 1
+        id = shape.next_shape
+    }
+    expect(mut fault, count == body.shape_count, "the count of shapes of a body is wrong")
+
+    count = 0
+    let key = body.head_contact_key
+    while key != NONE {
+        let c = w.contacts[(key >> 1).to_u64()]
+        expect(mut fault, c.id == key >> 1 && c.edges[(key & 1).to_u64()].body == sim.body, "the list of contacts of a body is broken")
+        let touching = c.flags & CONTACT_TOUCHING != 0
+        if touching && set != STATIC_SET { expect(mut fault, c.island == body.island, "a contact is not in the island of its body") }
+        if !touching { expect(mut fault, c.island == NONE, "a contact that does not touch is in an island") }
+        count += 1
+        key = c.edges[(key & 1).to_u64()].next_key
+    }
+    expect(mut fault, count == body.contact_count, "the count of contacts of a body is wrong")
+    if set == DISABLED_SET { expect(mut fault, count == 0, "a disabled body has contacts") }
+}
+
+priv fn check_graph(mut fault: str, w: World) {
+    for k in 0..w.graph.colors.len() {
+        let color = k.to_i32()
+        let bits: u64 = 0
+        for id in w.graph.colors[k].convex { bits += check_colored(mut fault, w, color, id, false) }
+        for id in w.graph.colors[k].others { bits += check_colored(mut fault, w, color, id, true) }
+        for i in 0..w.graph.colors[k].convex.len() {
+            expect(mut fault, w.contacts[w.graph.colors[k].convex[i].to_u64()].local_index == i.to_i32(), "a contact is not where it says in its color")
+        }
+        for i in 0..w.graph.colors[k].others.len() {
+            expect(mut fault, w.contacts[w.graph.colors[k].others[i].to_u64()].local_index == i.to_i32(), "a contact is not where it says in its color")
+        }
+        if color != OVERFLOW_COLOR { expect(mut fault, bits == w.graph.colors[k].bodies.count(), "a color has a body too many or twice") }
+    }
+}
+
+/// Gives how many bits of the color the contact accounts for.
+priv fn check_colored(mut fault: str, w: World, color: i32, id: i32, other: bool) -> u64 {
+    let c = w.contacts[id.to_u64()]
+    expect(mut fault, c.set_index == AWAKE_SET && c.color_index == color && c.manifold_count > 0, "a contact in the graph does not touch")
+    expect(mut fault, is_other(c.flags, color) == other, "a contact is in the wrong list of its color")
+    let bits: u64 = 0
+    for edge in c.edges {
+        let dynamic = w.bodies[edge.body.to_u64()].body_type == .Dynamic
+        if color != OVERFLOW_COLOR { expect(mut fault, w.graph.colors[color.to_u64()].bodies.get(edge.body) == dynamic, "a color does not know a body") }
+        if dynamic { bits += 1 }
+    }
+    bits
+}
+
+priv fn check_contacts(mut fault: str, w: World) {
+    for i in 0..w.contacts.len() {
+        let c = w.contacts[i]
+        if c.id == NONE { continue }
+        expect(mut fault, c.id == i.to_i32(), "a contact has a wrong id")
+        expect(mut fault, c.sim_code_a == w.bodies[c.edges[0].body.to_u64()].sim_code(), "a contact has lost its first body")
+        expect(mut fault, c.sim_code_b == w.bodies[c.edges[1].body.to_u64()].sim_code(), "a contact has lost its second body")
+        let touching = c.flags & CONTACT_TOUCHING != 0
+        expect(mut fault, touching == (c.manifold_count > 0), "a contact has points and does not touch, or the reverse")
+        if c.set_index == AWAKE_SET { expect(mut fault, touching == (c.color_index != NONE), "a contact is in the wrong place for what it is") }
+        if c.set_index >= FIRST_SLEEPING_SET { expect(mut fault, touching, "a contact that does not touch sleeps with an island") }
+        if c.set_index < AWAKE_SET { expect(mut fault, c.set_index == DISABLED_SET && !touching, "a contact that touches waits in the disabled set") }
+        expect(mut fault, w.broad_phase.pairs.contains(pair_key(c.shape_a, c.shape_b, c.child_index)), "a contact has no pair")
+    }
+}
+
+priv fn check_islands(mut fault: str, w: World) {
+    for k in 0..w.islands.len() {
+        if w.islands[k].id == NONE { continue }
+        let id = k.to_i32()
+        expect(mut fault, w.islands[k].id == id && !w.islands[k].bodies.is_empty(), "an island is empty")
+        for i in 0..w.islands[k].bodies.len() {
+            let body = w.bodies[w.islands[k].bodies[i].to_u64()]
+            expect(mut fault, body.island == id && body.island_index == i.to_i32() && body.set_index == w.islands[k].set_index, "a body is not where it says in its island")
+        }
+        for i in 0..w.islands[k].contacts.len() {
+            let c = w.contacts[w.islands[k].contacts[i].contact.to_u64()]
+            expect(mut fault, c.island == id && c.island_index == i.to_i32() && c.set_index == w.islands[k].set_index, "a contact is not where it says in its island")
+        }
+    }
+}

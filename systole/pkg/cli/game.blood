@@ -1,0 +1,156 @@
+/// A running game program, and the conversation with it.
+namespace systole_cli
+
+/// How long a game may think about one request before it counts as stuck: a minute, or SYSTOLE_PATIENCE seconds.
+pub fn patience() -> u64 needs { std.sys.Env } {
+    let n: Option<u64> = try std.num.parse_u64(std.sys.Env.var("SYSTOLE_PATIENCE") ?? "")
+    let seconds = n ?? 60
+    if seconds == 0 || seconds > 86400 { 60000000000 } else { seconds * 1000000000 }
+}
+
+pub struct Game { child: std.sys.IoChild, unread: std.bytes.Bytes, errors: str, patience: u64, deadline: u64, at: Option<u64>, files: Vec<FileSeen>, script: Option<Vec<FileSeen>> }
+
+/// Starts the game's program. What it prints about crashes goes to the file `errors`.
+pub fn Game.start(program: str, project: Project, errors: str, patience: u64) -> Game needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env } fails { systole.Refusal } {
+    let _cleared = try std.sys.write_text(errors, "")
+    let options = std.sys.SpawnOptions { stdin: .Pipe, stdout: .Capture, stderr: .File { path: errors.clone(), append: true }, own_group: false, reset_sigpipe: true }
+    let game = match try std.sys.spawn_io(command_in(project.dir, program, []), options) {
+        .Ok(child) => Game { child: move child, unread: std.bytes.Bytes.new(), errors: errors.clone(), patience, deadline: 0, at: .None, files: [], script: .None }
+        .Err(e) => fail refuse("crashed", program, "the game's program didn't start: ${io_words(e)}", "")
+    }
+    let opened = try game.data(.Open { actions: project.action_names(), width: project.width, height: project.height }, project)
+    if opened is .Err(why) {
+        Game.end(move game)
+        fail why.clone()
+    }
+    move game
+}
+
+pub fn Game.end(move g: Game) needs { std.sys.Process, std.sys.Fs } {
+    let Game { child, errors, .. } = move g
+    std.sys.IoChild.abort(move child)
+    let _gone = try std.sys.Fs.remove(errors)
+}
+
+fn Game.write(mut g: Game, line: str) -> bool {
+    let bytes = std.bytes.of_str(line)
+    bytes.push('\n')
+    (try g.child.write_all(bytes)).is_ok()
+}
+
+/// The next line from the game. Refused if it has crashed or doesn't answer.
+fn Game.read(mut g: Game) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env } fails { systole.Refusal } {
+    let looked: u64 = 0
+    loop {
+        let end: Option<u64> = .None
+        let have = g.unread.view_of()
+        for i in looked..have.len() { if have[i] == '\n' { end = .Some(i); break } }
+        if end is .Some(n) {
+            let line = g.unread.to_str_range(0, n) ?? ""
+            g.unread.consume(n + 1)
+            return line
+        }
+        looked = g.unread.len()
+        let now = std.sys.Clock.now()
+        if now >= g.deadline { fail g.stuck() }
+        match try g.child.read_stdout_within(mut g.unread, g.deadline - now) {
+            .Ok(0) => fail g.crash()
+            .Ok(_) => {}
+            .Err(e) => {
+                if e.kind is .TimedOut { fail g.stuck() }
+                fail g.crash()
+            }
+        }
+    }
+}
+
+fn Game.during(g: Game) -> str { if g.at is .Some(n) { " during tick $n" } else { "" } }
+
+fn Game.stuck(g: Game) -> systole.Refusal {
+    refuse("stuck", "", "the game didn't answer for ${g.patience / 1000000000} seconds${g.during()}, so it was stopped", "look for a loop in `tick` that never ends. If the game is only slow, run fewer ticks at a time or set SYSTOLE_PATIENCE to more seconds before `systole start`")
+}
+
+/// Why the game is gone, from what it printed on its way out.
+fn Game.crash(g: Game) -> systole.Refusal needs { std.sys.Fs } {
+    let text = (std.sys.Fs.read_text(g.errors) ?? "").trim()
+    // The first lines name the place in the game's code. The list of calls under them only names the engine's insides.
+    if (try text.rsplit_once("\nbacktrace:")).ok() is .Some(p) { text = p.before.clone() }
+    let r = refuse("crashed", "", "the game stopped${g.during()} without saying why", "fix the code")
+    let printed = text.clone()
+    if (try text.rsplit_once("blood trap: ")).ok() is .Some(p) {
+        r.message = "the game crashed${g.during()}: ${p.after}"
+        printed = p.before.trim()
+        // The engine stops a tick itself when the world isn't what the game says it is, and gives the reason last.
+        if (try printed.rsplit_once(systole.STOPPED)).ok() is .Some(own) {
+            if !own.after.contains("\n") {
+                let hint = (try own.after.rsplit_once("; ")).ok()
+                r.message = "the game stopped${g.during()}: ${if hint is .Some(h) { h.before } else { own.after }}"
+                r.hint = if hint is .Some(h) { h.after.clone() } else { "fix the code" }
+                printed = if (try own.before.rsplit_once("\n")).ok() is .Some(b) { b.before.clone() } else { "" }
+            }
+        }
+    }
+    // What the game printed with `dbg` before that often says why.
+    if printed != "" {
+        let lines = printed.split("\n")
+        let from = if lines.len() > 10 { lines.len() - 10 } else { 0 }
+        let last: Vec<str> = []
+        for i in from..lines.len() { last.push(lines[i].clone()) }
+        r.message = "${r.message}\nprinted before that:\n${std.text.join(last, "\n")}"
+    }
+    if r.message.len() > 4000 { r.message = std.text.from_utf8_lossy(std.bytes.of_str(r.message)[0..4000]) }
+    r
+}
+
+@derive(Copy, std.Json) struct At { at: u64 }
+
+/// Sends one request and answers the game's whole reply. A scene file that the game asks for on the way is read for it.
+pub fn Game.ask(mut g: Game, request: systole.Request, project: Project) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env } fails { systole.Refusal } {
+    g.at = .None
+    g.deadline = std.sys.Clock.now() + g.patience
+    if !g.write(std.json.encode(request)) { fail g.crash() }
+    loop {
+        let line = g.read()?
+        if line.starts_with("{\"at\":") { g.at = .Some((std.json.decode<At>(line) ?? At { at: 0 }).at); continue }
+        if !line.starts_with("{\"want\":") { return line }
+        let wanted = std.json.decode<systole.Wanted>(line) ?? systole.Wanted { want: "" }
+        let answer = g.fetch(wanted, project)
+        // Checking a file takes time that isn't the game's.
+        g.deadline = std.sys.Clock.now() + g.patience
+        if !g.write(std.json.encode(answer)) { fail g.crash() }
+    }
+}
+
+/// A reply, taken apart. `data` is JSON text.
+pub struct Reply { ok: bool, tick: u64, data: str }
+
+pub fn read_reply(line: str) -> Reply {
+    try {
+        let bytes = std.bytes.of_str(line)
+        let c = std.json.Cursor.new(bytes)
+        let ok = c.field("ok")?.as_bool()?
+        let tick = c.field("tick")?.as_u64()?
+        let data = std.text.from_utf8_lossy(c.field(if ok { "data" } else { "error" })?.raw()?)
+        Reply { ok, tick, data }
+    } catch { std.json.Bad { .. } => Reply { ok: false, tick: 0, data: "{\"code\":\"bad_reply\",\"message\":\"the reply made no sense\"}" } }
+}
+
+/// Sends a request and answers its data, or refuses with the game's own reason.
+pub fn Game.data(mut g: Game, request: systole.Request, project: Project) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env } fails { systole.Refusal } {
+    let r = read_reply(g.ask(request, project)?)
+    if r.ok { return r.data }
+    let f = std.json.decode<systole.Failure>(r.data) ?? systole.Failure { code: "bad_reply", message: r.data.clone() }
+    fail systole.Refusal { code: f.code.clone(), at: f.at.clone(), message: f.message.clone(), hint: f.hint.clone(), problems: f.problems.clone() }
+}
+
+@derive(std.Json) pub struct Checked { entities: u64, warnings: Vec<systole.Problem>, pictures: Vec<systole.Picture> }
+@derive(std.Json) struct CheckedShort { entities: u64, warnings: Vec<systole.Problem> }
+
+/// Checks a scene completely, picture files included. Answers what to tell the agent.
+pub fn Game.check(mut g: Game, scene: str, project: Project) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env } fails { systole.Refusal } {
+    let text = g.data(.Check { scene: scene.clone() }, project)?
+    let c = std.json.decode<Checked>(text) ?? Checked { entities: 0, warnings: [], pictures: [] }
+    let problems = project.missing_pictures(c.pictures)
+    if problems.len() > 0 { fail systole.Refusal.of_all("bad_scene", "the scene", problems) }
+    std.json.encode(CheckedShort { entities: c.entities, warnings: c.warnings.clone() })
+}

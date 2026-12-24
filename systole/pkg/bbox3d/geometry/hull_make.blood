@@ -1,0 +1,213 @@
+/// Hulls from clouds of points and from other hulls, with the numbers that follow from their faces.
+namespace bbox3d
+
+/// The hull of a cloud of points, with at most `max_vertices` of them and never more than `MAX_HULL_VERTICES`. Points on
+/// its faces or very near them are left out. `.None` if there are not four that make a solid, if it is as thin as a sheet, or
+/// if it has too many edges.
+pub fn Hull.from_points(points: [Vec3], max_vertices: u64) -> Option<Hull> {
+    if points.len() < 4 { return .None }
+    let .Some(b) = quickhull(points, std.num.clamp(max_vertices, 4, MAX_HULL_VERTICES.to_u64())) else { return .None }
+    if b.vertex_count > MAX_HULL_VERTICES.to_u64() || b.face_count > MAX_HULL_FACES.to_u64() ||
+        b.half_edge_count > 2 * MAX_HULL_EDGES.to_u64() { return .None }
+
+    let hull = Hull {}
+    let head = hull_head(b)
+    let vertex = b.vertex_links[head].next
+    while vertex != head {
+        b.vertices[vertex].final_index = hull.points.len()
+        hull.points.push(b.vertices[vertex].position)
+        hull.vertex_edges.push(0)
+        vertex = b.vertex_links[vertex].next
+    }
+
+    // Both halves of an edge get their numbers when the first of them is met.
+    let edges: Vec<u64> = Vec.with_capacity<u64>(b.half_edge_count)
+    let node = b.face_links[0].next
+    while node != 0 {
+        let face = node - 1
+        b.faces[face].final_index = hull.planes.len()
+        hull.planes.push(b.faces[face].plane)
+        let first = b.faces[face].edge
+        let edge = first
+        loop {
+            if b.edges[edge].final_index == NIL {
+                let twin = b.edges[edge].twin
+                b.edges[edge].final_index = edges.len()
+                edges.push(edge)
+                b.edges[twin].final_index = edges.len()
+                edges.push(twin)
+            }
+            edge = b.edges[edge].next
+            if edge == first { break }
+        }
+        hull.face_edges.push(b.edges[first].final_index.to_u8())
+        node = b.face_links[node].next
+    }
+    for i in 0..edges.len() {
+        let edge = b.edges[edges[i]]
+        let origin = b.vertices[edge.origin].final_index
+        hull.edges.push(HullHalfEdge {
+            next: b.edges[edge.next].final_index.to_u8()
+            twin: b.edges[edge.twin].final_index.to_u8()
+            origin: origin.to_u8()
+            face: b.faces[edge.face].final_index.to_u8()
+        })
+        hull.vertex_edges[origin] = i.to_u8()
+    }
+    if finish_hull(mut hull) { .Some(move hull) } else { .None }
+}
+
+/// Works out all that follows from the points, edges and planes. False if there is nothing inside.
+priv fn finish_hull(mut h: Hull) -> bool {
+    fill_soa(mut h)
+    h.edge_cosines.clear()
+    for i in 0..h.edges.len() / 2 {
+        let n1 = h.planes[h.edges[2 * i].face.to_u64()].normal
+        let n2 = h.planes[h.edges[2 * i + 1].face.to_u64()].normal
+        h.edge_cosines.push(n1.dot(n2))
+    }
+    let bounds = AABB { lower_bound: h.points[0], upper_bound: h.points[0] }
+    for i in 1..h.points.len() { bounds = bounds.add_point(h.points[i]) }
+    h.aabb = bounds
+    if !set_bulk_properties(mut h) { return false }
+    set_hash(mut h)
+    true
+}
+
+/// Writes the points and the normals again as lists of x, y and z.
+priv fn fill_soa(mut h: Hull) {
+    let vertices = h.points.len()
+    let faces = h.planes.len()
+    let vertex_stride = soa_stride(vertices)
+    let face_stride = soa_stride(faces)
+    h.soa_points = Vec.filled(3 * vertex_stride, 0.0f32)
+    h.soa_normals = Vec.filled(3 * face_stride, 0.0f32)
+    for i in 0..vertex_stride {
+        let p = h.points[if i < vertices { i } else { 0 }]
+        h.soa_points[i] = p.x
+        h.soa_points[vertex_stride + i] = p.y
+        h.soa_points[2 * vertex_stride + i] = p.z
+    }
+    for i in 0..faces {
+        let n = h.planes[i].normal
+        h.soa_normals[i] = n.x
+        h.soa_normals[face_stride + i] = n.y
+        h.soa_normals[2 * face_stride + i] = n.z
+    }
+}
+
+/// The area, volume, center, inertia and inner radius, as sums over the tetrahedra from the first point to every triangle
+/// (Eberly's integrals). False if any of the sizes is not above zero.
+priv fn set_bulk_properties(mut h: Hull) -> bool {
+    let area: f32 = 0.0
+    let volume: f32 = 0.0
+    let center = Vec3.ZERO
+    let origin = h.points[0]
+    let xx: f32 = 0.0
+    let xy: f32 = 0.0
+    let yy: f32 = 0.0
+    let xz: f32 = 0.0
+    let zz: f32 = 0.0
+    let yz: f32 = 0.0
+    for first in h.face_edges {
+        let edge1 = h.edges[first.to_u64()]
+        let edge2 = h.edges[edge1.next.to_u64()]
+        let at = edge2.next
+        let v1 = h.points[edge1.origin.to_u64()].sub(origin)
+        while at != first {
+            let edge3 = h.edges[at.to_u64()]
+            let v2 = h.points[edge2.origin.to_u64()].sub(origin)
+            let v3 = h.points[edge3.origin.to_u64()].sub(origin)
+            area = area + v2.sub(v1).cross(v3.sub(v1)).length()
+            let det = v1.triple(v2, v3)
+            volume = volume + det
+            let v4 = v1.add(v2.add(v3))
+            center = center.add(v4.scale(det))
+            xx = xx + det * (v1.x * v1.x + v2.x * v2.x + v3.x * v3.x + v4.x * v4.x)
+            yy = yy + det * (v1.y * v1.y + v2.y * v2.y + v3.y * v3.y + v4.y * v4.y)
+            zz = zz + det * (v1.z * v1.z + v2.z * v2.z + v3.z * v3.z + v4.z * v4.z)
+            xy = xy + det * (v1.x * v1.y + v2.x * v2.y + v3.x * v3.y + v4.x * v4.y)
+            xz = xz + det * (v1.x * v1.z + v2.x * v2.z + v3.x * v3.z + v4.x * v4.z)
+            yz = yz + det * (v1.y * v1.z + v2.y * v2.z + v3.y * v3.z + v4.y * v4.z)
+            edge2 = edge3
+            at = edge3.next
+        }
+    }
+    let local_center = if volume > 0.0 { center.scale(0.25 / volume) } else { Vec3.ZERO }
+    center = local_center.add(origin)
+    let radius = std.f32.MAX
+    for plane in h.planes { radius = min_f32(radius, -plane.separation(center)) }
+
+    let inertia = Matrix3 {
+        cx: Vec3.new(yy + zz, -xy, -xz)
+        cy: Vec3.new(-xy, xx + zz, -yz)
+        cz: Vec3.new(-xz, -yz, xx + yy)
+    }
+    let mass = volume / 6.0
+    h.center = center
+    h.central_inertia = inertia.scale(1.0 / 120.0).sub(steiner(mass, local_center))
+    h.volume = mass
+    h.surface_area = 0.5 * area
+    h.inner_radius = radius
+    !(mass <= 0.0 || volume <= 0.0 || area <= 0.0 || radius <= 0.0)
+}
+
+/// The hull scaled along the axes, then turned and moved. A scale can mirror, and is kept away from zero. `.None` if nothing
+/// is left inside.
+pub fn Hull.transformed(h: Hull, transform: Transform, scale: Vec3) -> Option<Hull> {
+    let hull = h.clone()
+    let safe = scale.safe_scale()
+    if safe.x * safe.y * safe.z < 0.0 { reverse_faces(mut hull) }
+    let m = Matrix3.from_quat(transform.q)
+    for p in mut hull.points { p = m.mul_vec(safe.mul(p)).add(transform.p) }
+
+    for f in 0..hull.planes.len() {
+        let count: u32 = 0
+        let centroid = Vec3.ZERO
+        let normal = Vec3.ZERO
+        let first = hull.face_edges[f]
+        let origin = hull.points[hull.edges[first.to_u64()].origin.to_u64()]
+        let at = first
+        loop {
+            let edge = hull.edges[at.to_u64()]
+            let twin = hull.edges[edge.twin.to_u64()]
+            let v1 = hull.points[edge.origin.to_u64()].sub(origin)
+            let v2 = hull.points[twin.origin.to_u64()].sub(origin)
+            count = count + 1
+            centroid = centroid.add(v1)
+            normal.x = normal.x + (v1.y - v2.y) * (v1.z + v2.z)
+            normal.y = normal.y + (v1.z - v2.z) * (v1.x + v2.x)
+            normal.z = normal.z + (v1.x - v2.x) * (v1.y + v2.y)
+            at = edge.next
+            if at == first { break }
+        }
+        centroid = centroid.scale(1.0 / count.to_f32()).add(origin)
+        hull.planes[f] = Plane.from_normal_and_point(normal.scale(1.0 / normal.length()), centroid)
+    }
+    if finish_hull(mut hull) { .Some(move hull) } else { .None }
+}
+
+/// Makes every face go around the other way, for a hull seen in a mirror.
+priv fn reverse_faces(mut h: Hull) {
+    for f in 0..h.face_edges.len() {
+        let first = h.face_edges[f]
+        let previous = first
+        while h.edges[previous.to_u64()].next != first { previous = h.edges[previous.to_u64()].next }
+        let at = first
+        loop {
+            let i = at.to_u64()
+            let next = h.edges[i].next
+            h.edges[i].next = previous
+            let twin = h.edges[i].twin
+            if at < twin {
+                let origin = h.edges[i].origin
+                h.edges[i].origin = h.edges[twin.to_u64()].origin
+                h.edges[twin.to_u64()].origin = origin
+            }
+            previous = at
+            at = next
+            if at == first { break }
+        }
+    }
+    for edge in mut h.vertex_edges { edge = h.edges[edge.to_u64()].twin }
+}

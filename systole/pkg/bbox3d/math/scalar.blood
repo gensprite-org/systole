@@ -1,0 +1,137 @@
+/// Scalars: the comparisons as C writes them, and trigonometry that gives the same bits everywhere.
+namespace bbox3d
+
+pub const PI: f32 = 3.14159265359
+pub const DEG_TO_RAD: f32 = 0.01745329251
+pub const RAD_TO_DEG: f32 = 57.2957795131
+pub const TWO_PI: f32 = 6.283185307
+pub const PI_OVER_TWO: f32 = 1.570796327
+pub const PI_OVER_FOUR: f32 = 0.785398163
+pub const SQRT3: f32 = 1.732050808
+
+/// The least scale of a collision shape.
+pub const MIN_SCALE: f32 = 0.01
+
+/// Below this a squared length is taken for zero.
+priv const TINY: f32 = 1000.0 * std.f32.MIN_POSITIVE
+
+/// The lesser of two numbers. When they do not compare, with a NaN or with two zeros, it is `b`: `std.f32.min` differs there.
+@inline(always)
+pub fn min_f32(a: f32, b: f32) -> f32 { if a < b { a } else { b } }
+
+/// The greater of two numbers, or `b` when they do not compare.
+@inline(always)
+pub fn max_f32(a: f32, b: f32) -> f32 { if a > b { a } else { b } }
+
+/// The absolute value. Unlike `std.f32.abs` it leaves a negative zero and a NaN as they are.
+@inline(always)
+pub fn abs_f32(a: f32) -> f32 { if a < 0.0 { -a } else { a } }
+
+/// `a` kept between two bounds. A NaN stays.
+@inline(always)
+pub fn clamp_f32(a: f32, lower: f32, upper: f32) -> f32 {
+    if a < lower { lower } else if upper < a { upper } else { a }
+}
+
+@inline
+pub fn lerp_f32(a: f32, b: f32, alpha: f32) -> f32 { (1.0 - alpha) * a + alpha * b }
+
+/// The angle of the point `(x, y)`, in [-pi, pi], good to about 0.0023 degrees.
+@inline
+pub fn atan2(y: f32, x: f32) -> f32 {
+    if x == 0.0 && y == 0.0 { return 0.0 }
+    let ax = abs_f32(x)
+    let ay = abs_f32(y)
+    let mx = max_f32(ay, ax)
+    let mn = min_f32(ay, ax)
+    let a = mn / mx
+
+    // A polynomial for the arctangent in [0, 1].
+    let s = a * a
+    let c = s * a
+    let q = s * s
+    let r: f32 = 0.024840285 * q + 0.18681418
+    let t: f32 = -0.094097948 * q - 0.33213072
+    r = r * s + t
+    r = r * c + a
+
+    if ay > ax { r = 1.57079637 - r }
+    if x < 0.0 { r = 3.14159274 - r }
+    if y < 0.0 { r = -r }
+    r
+}
+
+/// The cosine and the sine of one angle.
+@derive(Copy, Eq)
+pub struct CosSin { pub cosine: f32, pub sine: f32 }
+
+/// The angle in [-pi, pi] that is the same turn: the exact remainder to the nearest, as IEEE 754 has it.
+@inline
+pub fn unwind_angle(radians: f32) -> f32 {
+    if std.f32.abs(radians) <= PI { return radians }
+    unwind_far(radians)
+}
+
+priv fn unwind_far(radians: f32) -> f32 {
+    let turn: f32 = 2.0 * PI
+    // Taking off two turns at a time leaves which multiple is the even one, for ties.
+    let x: f32 = std.f32.abs(radians % (turn + turn))
+    let half: f32 = 0.5 * turn
+    if x > half {
+        x = x - turn
+        if x >= half { x = x - turn }
+    }
+    if radians.to_bits() >> 31 != 0 { -x } else { x }
+}
+
+/// Cosine and sine by Bhaskara's formula, made to have unit length.
+pub fn cos_sin(radians: f32) -> CosSin {
+    let x = unwind_angle(radians)
+    let pi2: f32 = PI * PI
+
+    let c: f32 = 0.0
+    if x < -0.5 * PI {
+        let y = x + PI
+        let y2 = y * y
+        c = -(pi2 - 4.0 * y2) / (pi2 + y2)
+    } else if x > 0.5 * PI {
+        let y = x - PI
+        let y2 = y * y
+        c = -(pi2 - 4.0 * y2) / (pi2 + y2)
+    } else {
+        let y2 = x * x
+        c = (pi2 - 4.0 * y2) / (pi2 + y2)
+    }
+
+    let s: f32 = 0.0
+    if x < 0.0 {
+        let y = x + PI
+        s = -16.0 * y * (PI - y) / (5.0 * pi2 - 4.0 * y * (PI - y))
+    } else {
+        s = 16.0 * x * (PI - x) / (5.0 * pi2 - 4.0 * x * (PI - x))
+    }
+
+    let mag = (s * s + c * c).sqrt()
+    let inv_mag: f32 = if mag > 0.0 { 1.0 / mag } else { 0.0 }
+    CosSin { cosine: c * inv_mag, sine: s * inv_mag }
+}
+
+/// The sine alone. `cos_sin` gives both for the same work.
+@inline
+pub fn sin(radians: f32) -> f32 { cos_sin(radians).sine }
+
+/// The cosine alone.
+@inline
+pub fn cos(radians: f32) -> f32 { cos_sin(radians).cosine }
+
+/// The next velocity of a damped spring that pulls `position` to zero. Add `time_step * velocity` to move.
+@inline
+pub fn spring_damper(hertz: f32, damping_ratio: f32, position: f32, velocity: f32, time_step: f32) -> f32 {
+    let omega = 2.0 * PI * hertz
+    let omega_h = omega * time_step
+    (velocity - omega * omega_h * position) / (1.0 + 2.0 * damping_ratio * omega_h + omega_h * omega_h)
+}
+
+/// Neither a NaN nor an infinity.
+@inline
+pub fn is_valid_f32(a: f32) -> bool { a.is_finite() }

@@ -1,0 +1,63 @@
+/// What a step tells: which bodies moved, and which shapes began to touch, stopped, or hit. And what a user can decide in it.
+namespace bbox3d
+
+/// Two shapes began to touch.
+@derive(Copy, Eq)
+pub struct ContactBeginEvent { pub shape_a: ShapeId = ShapeId {}, pub shape_b: ShapeId = ShapeId {}, pub contact: ContactId = ContactId {} }
+
+/// Two shapes no longer touch. Their ids, and the contact's, can be stale: they may have been destroyed.
+@derive(Copy, Eq)
+pub struct ContactEndEvent { pub shape_a: ShapeId = ShapeId {}, pub shape_b: ShapeId = ShapeId {}, pub contact: ContactId = ContactId {} }
+
+/// Two shapes met faster than the threshold of the world.
+@derive(Copy)
+pub struct ContactHitEvent {
+    pub shape_a: ShapeId = ShapeId {},
+    pub shape_b: ShapeId = ShapeId {},
+    pub contact: ContactId = ContactId {},
+    /// The point that met fastest.
+    pub point: Pos = Pos {},
+    /// From the first shape to the second.
+    pub normal: Vec3 = Vec3 {},
+    /// Always positive.
+    pub approach_speed: f32 = 0.0,
+    /// The velocities before the step.
+    pub linear_velocity_a: Vec3 = Vec3 {},
+    pub angular_velocity_a: Vec3 = Vec3 {},
+    pub linear_velocity_b: Vec3 = Vec3 {},
+    pub angular_velocity_b: Vec3 = Vec3 {},
+    pub user_material_id_a: u64 = 0,
+    pub user_material_id_b: u64 = 0,
+}
+
+/// A body was awake in the step, and this is where it is now.
+@derive(Copy)
+pub struct BodyMoveEvent {
+    pub user_data: u64 = 0,
+    pub transform: WorldTransform = WorldTransform {},
+    pub body: BodyId = BodyId {},
+    pub fell_asleep: bool = false,
+}
+
+/// What a user can decide in a step. Give one to `World.step_with`. The ones that are not written do what a world does by itself.
+pub trait StepHooks {
+    /// The friction of two shapes that touch.
+    fn mix_friction(mut self_: Self, friction_a: f32, material_a: u64, friction_b: f32, material_b: u64) -> f32 { (friction_a * friction_b).sqrt() }
+
+    /// The restitution of two shapes that touch.
+    fn mix_restitution(mut self_: Self, restitution_a: f32, material_a: u64, restitution_b: f32, material_b: u64) -> f32 {
+        max_f32(restitution_a, restitution_b)
+    }
+
+    /// Whether two shapes can have a contact, if one of them asks for custom filtering.
+    fn should_collide(mut self_: Self, shape_a: ShapeId, shape_b: ShapeId) -> bool { true }
+
+    /// Whether a contact that touches is solved in this step, if one of its shapes asks for it.
+    fn pre_solve(mut self_: Self, shape_a: ShapeId, shape_b: ShapeId, point: Pos, normal: Vec3) -> bool { true }
+}
+
+/// Decides nothing: what `World.step` uses.
+@derive(Copy)
+pub struct NoHooks {}
+
+impl StepHooks for NoHooks {}

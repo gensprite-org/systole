@@ -1,0 +1,167 @@
+/// The push of wind and water on shapes. Both are forces for one step, so give them before each.
+namespace bbox3d
+
+/// Water, or anything like it, with a flat surface.
+@derive(Copy)
+pub struct Water {
+    /// The way out of the water, a unit vector.
+    pub normal: Vec3 = Vec3 { x: 0.0, y: 1.0, z: 0.0 },
+    /// Any point of the surface.
+    pub position: Pos = Pos {},
+    pub density: f32 = 1000.0,
+    pub velocity: Vec3 = Vec3 {},
+    /// How much the water slows a body, as a part of its speed each second for a body as heavy as the water it takes the place of.
+    pub linear_drag: f32 = 0.0,
+    pub angular_drag: f32 = 0.0,
+}
+
+@derive(Copy)
+priv struct Push { force: Vec3 = Vec3 {}, torque: Vec3 = Vec3 {} }
+
+/// The body of a shape as wind and water see it.
+@derive(Copy)
+priv struct Pushed { sim: BodySim, linear_velocity: Vec3, angular_velocity: Vec3 }
+
+/// Lets wind blow on a shape. `drag` says how much of the wind it takes, and `lift` how much it is pushed aside. Does nothing before the first
+/// step, nor for a body that is not dynamic.
+pub fn World.apply_wind(mut w: World, id: ShapeId, wind: Vec3, drag: f32, lift: f32, wake: bool) fails { WorldError } {
+    if !wind.is_valid() || !drag.is_finite() || !lift.is_finite() { fail .InvalidInput }
+    let shape = w.shapes[w.shape_index(id)?.to_u64()]
+    if w.inv_dt == 0.0 || w.bodies[shape.body.to_u64()].body_type != .Dynamic { return }
+    let .Some(i) = awake_place(mut w, shape.body, wake) else { return }
+    let body = pushed_body(w, i)
+    let sim = body.sim
+    let lever = sim.transform.q.rotate(shape.local_centroid.sub(sim.local_center))
+    let relative = wind.mul_sub(drag, body.linear_velocity.add(body.angular_velocity.cross(lever)))
+    let (speed, direction) = relative.length_and_normal()
+    let density: f32 = 1.2250 / (LENGTH_UNITS_PER_METER * LENGTH_UNITS_PER_METER * LENGTH_UNITS_PER_METER)
+
+    let push = match shape.geometry {
+        .Sphere { sphere } => {
+            let area = PI * sphere.radius * sphere.radius
+            let force = direction.scale(0.5 * density * area * speed * speed)
+            Push { force: force, torque: lever.cross(force) }
+        }
+        .Capsule { capsule } => {
+            let d = sim.transform.q.rotate(capsule.center2.sub(capsule.center1))
+            let area = PI * capsule.radius * capsule.radius + 2.0 * capsule.radius * d.cross(direction).length()
+            let e = d.normalize()
+            let normal = e.scale(direction.dot(e)).sub(direction)
+            let lift_direction = normal.cross(direction).cross(direction)
+            let force = direction.mul_add(lift, lift_direction).scale(0.5 * density * area * speed * speed)
+            Push { force: force, torque: lever.mul_add(capsule.radius, normal).cross(force) }
+        }
+        .Hull { hull } => wind_on_hull(w.hulls.hulls[hull.to_u64()], body, wind, drag, lift, density),
+    }
+
+    if drag > 0.0 {
+        // The wind may stop a light body within a step, but not blow it back.
+        let work = push.force.dot(wind.mul_sub(drag, body.linear_velocity)) - drag * push.torque.dot(body.angular_velocity)
+        let energy_rate = drag * (sim.inv_mass * push.force.length_squared() + push.torque.dot(sim.inv_inertia_world.mul_vec(push.torque)))
+        let limit = work * w.inv_dt
+        if work > 0.0 && energy_rate > limit {
+            let scale = limit / energy_rate
+            push = Push { force: push.force.scale(scale), torque: push.torque.scale(scale) }
+        }
+    }
+    add_push(mut w, i, push)
+}
+
+/// Each triangle of each face that is turned to the wind gets its own push.
+priv fn wind_on_hull(h: Hull, body: Pushed, wind: Vec3, drag: f32, lift: f32, density: f32) -> Push {
+    let push = Push {}
+    let matrix = Matrix3.from_quat(body.sim.transform.q)
+    for i in 0..h.face_edges.len() {
+        let first = h.face_edges[i]
+        let edge = h.edges[first.to_u64()]
+        let local1 = h.points[edge.origin.to_u64()]
+        edge = h.edges[edge.next.to_u64()]
+        let local2 = h.points[edge.origin.to_u64()]
+        let v1 = matrix.mul_vec(local1)
+        let v2 = matrix.mul_vec(local2)
+        let normal = matrix.mul_vec(h.planes[i].normal)
+        let at = edge.next
+        while at != first {
+            edge = h.edges[at.to_u64()]
+            let local3 = h.points[edge.origin.to_u64()]
+            let v3 = matrix.mul_vec(local3)
+            let center = local1.add(local2.add(local3)).scale(0.333333)
+            let lever = matrix.mul_vec(center.sub(body.sim.local_center))
+            let relative = wind.mul_sub(drag, body.linear_velocity.add(body.angular_velocity.cross(lever)))
+            let (speed, direction) = relative.length_and_normal()
+            if normal.dot(direction) < -std.f32.EPSILON {
+                let area = -0.5 * v2.sub(v1).cross(v3.sub(v1)).dot(direction)
+                let lift_direction = normal.cross(direction).cross(direction)
+                let force = direction.mul_add(lift, lift_direction).scale(0.5 * density * area * speed * speed)
+                push = Push { force: push.force.add(force), torque: push.torque.add(lever.cross(force)) }
+            }
+            local2 = local3
+            v2 = v3
+            at = edge.next
+        }
+    }
+    push
+}
+
+/// Lets the part of a shape that is under water float, and slows it there. Does nothing before the first step, nor for a body that is not
+/// dynamic. A body that sleeps out of the water is not woken.
+pub fn World.apply_buoyancy(mut w: World, id: ShapeId, water: Water, wake: bool) fails { WorldError } {
+    if !water.is_valid() { fail .InvalidInput }
+    let shape = w.shapes[w.shape_index(id)?.to_u64()]
+    let body_at = w.bodies[shape.body.to_u64()]
+    if w.inv_dt == 0.0 || body_at.body_type != .Dynamic || body_at.set_index == DISABLED_SET { return }
+    if body_at.set_index != AWAKE_SET && !wake { return }
+
+    let xf = w.sim_at(shape.body).transform
+    let to_surface = water.position.sub(xf.p)
+    let under = shape.geometry.submerged(w.hulls.hulls, Plane { normal: xf.q.inv_rotate(water.normal), offset: water.normal.dot(to_surface) })
+    if under.volume <= 0.0 { return }
+    let .Some(i) = awake_place(mut w, shape.body, wake) else { return }
+    let body = pushed_body(w, i)
+    let sim = body.sim
+    let displaced = water.density * under.volume
+    let lever = xf.q.rotate(under.center.sub(sim.local_center))
+
+    // The water may stop a light body within a step, but not throw it back.
+    let lever_squared = lever.length_squared()
+    let inv_inertia = sim.inv_inertia_world.max_abs_row_sum()
+    let k = sim.inv_mass + inv_inertia * lever_squared
+    let linear_drag = water.linear_drag * displaced
+    if k > 0.0 { linear_drag = min_f32(linear_drag, w.inv_dt / k) }
+    let velocity = body.linear_velocity.add(body.angular_velocity.cross(lever))
+    let force = w.gravity.scale(-displaced).add(water.velocity.sub(velocity).scale(linear_drag))
+    let torque = lever.cross(force)
+
+    if water.angular_drag > 0.0 {
+        let whole = shape.geometry.mass(w.hulls.hulls, 1.0)
+        if whole.mass > 0.0 {
+            let inertia = rotate_inertia(xf.q, whole.inertia).scale(displaced / whole.mass)
+            let bound = inertia.max_abs_row_sum()
+            let angular_drag = water.angular_drag
+            if inv_inertia > 0.0 && bound > 0.0 {
+                let most = w.inv_dt / inv_inertia - linear_drag * lever_squared
+                angular_drag = min_f32(angular_drag, max_f32(0.0, most) / bound)
+            }
+            torque = torque.mul_sub(angular_drag, inertia.mul_vec(body.angular_velocity))
+        }
+    }
+    add_push(mut w, i, Push { force: force, torque: torque })
+}
+
+pub fn Water.is_valid(water: Water) -> bool {
+    water.normal.is_valid() && water.normal.is_normalized() && water.position.is_valid() && water.velocity.is_valid() &&
+        water.density.is_finite() && water.density >= 0.0 && water.linear_drag.is_finite() && water.linear_drag >= 0.0 &&
+        water.angular_drag.is_finite() && water.angular_drag >= 0.0
+}
+
+priv fn pushed_body(w: World, i: u64) -> Pushed {
+    let awake = AWAKE_SET.to_u64()
+    let state = w.sets[awake].states[i]
+    Pushed { sim: w.sets[awake].sims[i], linear_velocity: state.linear_velocity(), angular_velocity: state.angular_velocity() }
+}
+
+priv fn add_push(mut w: World, i: u64, push: Push) {
+    let awake = AWAKE_SET.to_u64()
+    w.sets[awake].sims[i].force = w.sets[awake].sims[i].force.add(push.force)
+    w.sets[awake].sims[i].torque = w.sets[awake].sims[i].torque.add(push.torque)
+}

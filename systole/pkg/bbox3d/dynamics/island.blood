@@ -1,0 +1,255 @@
+/// Bodies that touch each other, directly or through others, and so can only sleep together. Static bodies are in none.
+namespace bbox3d
+
+/// What an island keeps of a contact, so that splitting it need not read the contacts.
+@derive(Copy)
+pub struct ContactLink { pub contact: i32 = NONE, pub body_a: i32 = NONE, pub body_b: i32 = NONE }
+
+pub struct Island {
+    /// The set it is in, or `NONE` if the place is free.
+    pub set_index: i32 = NONE,
+    pub local_index: i32 = NONE,
+    pub id: i32 = NONE,
+    /// How many contacts left it. If there are any it may be two islands by now.
+    pub removed: i32 = 0,
+    pub bodies: Vec<i32>,
+    pub contacts: Vec<ContactLink>,
+}
+
+/// Makes an empty island in a set, and gives its id.
+pub fn create_island(mut w: World, set_index: i32) -> i32 {
+    let id = w.island_ids.alloc()
+    if id == count_of(w.islands) { w.islands.push(Island { bodies: [], contacts: [] }) }
+    let at = id.to_u64()
+    let set = set_index.to_u64()
+    w.islands[at].set_index = set_index
+    w.islands[at].local_index = count_of(w.sets[set].islands)
+    w.islands[at].id = id
+    w.islands[at].removed = 0
+    w.sets[set].islands.push(id)
+    id
+}
+
+/// Destroys an island. What was in it must be elsewhere already. Its lists stay, empty, for the next one with its id.
+pub fn destroy_island(mut w: World, id: i32) {
+    if w.split_island == id { w.split_island = NONE }
+    let at = id.to_u64()
+    let set = w.islands[at].set_index.to_u64()
+    let local_index = w.islands[at].local_index
+    if remove_swap(mut w.sets[set].islands, local_index) != NONE {
+        let moved = w.sets[set].islands[local_index.to_u64()]
+        w.islands[moved.to_u64()].local_index = local_index
+    }
+    w.islands[at].bodies.clear()
+    w.islands[at].contacts.clear()
+    w.islands[at].removed = 0
+    w.islands[at].local_index = NONE
+    w.islands[at].id = NONE
+    w.islands[at].set_index = NONE
+    w.island_ids.release(id)
+}
+
+/// Moves what the smaller island has to the larger one, and destroys it. Gives the one that is left.
+priv fn merge_islands(mut w: World, a: i32, b: i32) -> i32 {
+    if a == b { return a }
+    if a == NONE { return b }
+    if b == NONE { return a }
+
+    let (big, small) = if w.islands[a.to_u64()].bodies.len() >= w.islands[b.to_u64()].bodies.len() { (a, b) } else { (b, a) }
+    let to = big.to_u64()
+    let from = small.to_u64()
+
+    // Taken out while the other list grows, and put back empty.
+    let bodies = std.mem.take(mut w.islands[from].bodies)
+    w.islands[to].bodies.reserve(bodies.len())
+    for body in bodies {
+        w.bodies[body.to_u64()].island = big
+        w.bodies[body.to_u64()].island_index = count_of(w.islands[to].bodies)
+        w.islands[to].bodies.push(body)
+    }
+    w.islands[from].bodies = move bodies
+
+    let contacts = std.mem.take(mut w.islands[from].contacts)
+    w.islands[to].contacts.reserve(contacts.len())
+    for link in contacts {
+        w.contacts[link.contact.to_u64()].island = big
+        w.contacts[link.contact.to_u64()].island_index = count_of(w.islands[to].contacts)
+        w.islands[to].contacts.push(link)
+    }
+    w.islands[from].contacts = move contacts
+
+    w.islands[to].removed += w.islands[from].removed
+    destroy_island(mut w, small)
+    big
+}
+
+/// Joins the islands of the bodies of a contact that has begun to touch, and wakes the one that sleeps.
+pub fn link_contact(mut w: World, contact: i32) {
+    let at = contact.to_u64()
+    let a = w.contacts[at].edges[0].body.to_u64()
+    let b = w.contacts[at].edges[1].body.to_u64()
+    if w.bodies[a].set_index == AWAKE_SET && w.bodies[b].set_index >= FIRST_SLEEPING_SET { wake_solver_set(mut w, w.bodies[b].set_index) }
+    if w.bodies[b].set_index == AWAKE_SET && w.bodies[a].set_index >= FIRST_SLEEPING_SET { wake_solver_set(mut w, w.bodies[a].set_index) }
+
+    let island = merge_islands(mut w, w.bodies[a].island, w.bodies[b].island)
+    let k = island.to_u64()
+    w.contacts[at].island = island
+    w.contacts[at].island_index = count_of(w.islands[k].contacts)
+    w.islands[k].contacts.push(ContactLink { contact: contact, body_a: a.to_i32(), body_b: b.to_i32() })
+}
+
+/// Takes a contact that no longer touches out of its island. The island stays whole until it is split.
+pub fn unlink_contact(mut w: World, contact: i32) {
+    let at = contact.to_u64()
+    let island = w.contacts[at].island.to_u64()
+    let index = w.contacts[at].island_index
+    if remove_swap(mut w.islands[island].contacts, index) != NONE {
+        let moved = w.islands[island].contacts[index.to_u64()].contact
+        w.contacts[moved.to_u64()].island_index = index
+    }
+    w.contacts[at].island = NONE
+    w.contacts[at].island_index = NONE
+    w.islands[island].removed += 1
+}
+
+/// Puts a body in an island of its own.
+pub fn create_island_for_body(mut w: World, set_index: i32, body: i32) {
+    let island = create_island(mut w, set_index)
+    w.islands[island.to_u64()].bodies.push(body)
+    w.bodies[body.to_u64()].island = island
+    w.bodies[body.to_u64()].island_index = 0
+}
+
+/// Takes a body out of its island, and destroys the island if it was the last.
+pub fn remove_body_from_island(mut w: World, body: i32) {
+    let at = body.to_u64()
+    let island = w.bodies[at].island
+    if island == NONE { return }
+    let k = island.to_u64()
+    let index = w.bodies[at].island_index
+    if remove_swap(mut w.islands[k].bodies, index) != NONE {
+        let moved = w.islands[k].bodies[index.to_u64()]
+        w.bodies[moved.to_u64()].island_index = index
+    }
+    if w.islands[k].bodies.is_empty() { destroy_island(mut w, island) }
+    w.bodies[at].island = NONE
+    w.bodies[at].island_index = NONE
+}
+
+/// The root of a node. Halves the path on the way, so that the next time is faster.
+priv fn find_root(mut parents: [i32], node: i32) -> i32 {
+    let n = node
+    while parents[n.to_u64()] != n {
+        let grandparent = parents[parents[n.to_u64()].to_u64()]
+        parents[n.to_u64()] = grandparent
+        n = grandparent
+    }
+    n
+}
+
+/// Joins two trees, the shallower one under the other, and sums their contacts.
+priv fn union_roots(mut parents: [i32], mut ranks: [i32], mut contact_counts: [i32], a: i32, b: i32) {
+    let root_a = find_root(mut parents, a)
+    let root_b = find_root(mut parents, b)
+    if root_a == root_b { return }
+    let ra = root_a.to_u64()
+    let rb = root_b.to_u64()
+    if ranks[ra] < ranks[rb] {
+        parents[ra] = root_b
+        contact_counts[rb] += contact_counts[ra]
+    } else {
+        if ranks[ra] == ranks[rb] { ranks[ra] += 1 }
+        parents[rb] = root_a
+        contact_counts[ra] += contact_counts[rb]
+    }
+}
+
+/// The lists that splitting an island needs, kept from one time to the next.
+pub struct SplitBuffers {
+    priv parents: Vec<i32>, priv ranks: Vec<i32>, priv contact_counts: Vec<i32>, priv root_map: Vec<i32>,
+    priv body_totals: Vec<u64>, priv contact_totals: Vec<u64>, priv islands: Vec<i32>,
+}
+
+pub fn SplitBuffers.new() -> SplitBuffers {
+    SplitBuffers { parents: [], ranks: [], contact_counts: [], root_map: [], body_totals: [], contact_totals: [], islands: [] }
+}
+
+/// Makes an island into as many as its contacts say it is.
+pub fn split_island(mut w: World, id: i32) {
+    let base = id.to_u64()
+    let n = w.islands[base].bodies.len()
+
+    let buffers = std.mem.replace(mut w.step.split, SplitBuffers.new())
+    buffers.parents.clear()
+    buffers.ranks.clear()
+    buffers.contact_counts.clear()
+    for i in 0..n {
+        buffers.parents.push(i.to_i32())
+        buffers.ranks.push(0)
+        buffers.contact_counts.push(0)
+    }
+
+    for link in w.islands[base].contacts {
+        let a = w.bodies[link.body_a.to_u64()].island_index
+        let b = w.bodies[link.body_b.to_u64()].island_index
+        // A static body ties nothing together.
+        if a != NONE && b != NONE { union_roots(mut buffers.parents, mut buffers.ranks, mut buffers.contact_counts, a, b) }
+        let root = find_root(mut buffers.parents, if a != NONE { a } else { b })
+        buffers.contact_counts[root.to_u64()] += 1
+    }
+
+    let component_count: u64 = 0
+    for i in 0..n {
+        buffers.parents[i] = find_root(mut buffers.parents, i.to_i32())
+        if buffers.parents[i] == i.to_i32() { component_count += 1 }
+    }
+    if component_count == 1 {
+        w.islands[base].removed = 0
+        w.step.split = move buffers
+        return
+    }
+
+    // The islands are made in the order of the first body of each.
+    buffers.root_map.clear()
+    buffers.body_totals.clear()
+    buffers.contact_totals.clear()
+    buffers.islands.clear()
+    for _i in 0..n { buffers.root_map.push(NONE) }
+    for i in 0..n {
+        let root = buffers.parents[i].to_u64()
+        if buffers.root_map[root] == NONE {
+            buffers.root_map[root] = count_of(buffers.body_totals)
+            buffers.body_totals.push(0)
+            buffers.contact_totals.push(buffers.contact_counts[root].to_u64())
+        }
+        buffers.body_totals[buffers.root_map[root].to_u64()] += 1
+    }
+
+    let bodies = std.mem.take(mut w.islands[base].bodies)
+    let contacts = std.mem.take(mut w.islands[base].contacts)
+    for i in 0..buffers.body_totals.len() {
+        let island = create_island(mut w, AWAKE_SET)
+        buffers.islands.push(island)
+        w.islands[island.to_u64()].bodies.reserve(buffers.body_totals[i])
+        w.islands[island.to_u64()].contacts.reserve(buffers.contact_totals[i])
+    }
+    for i in 0..n {
+        let body = bodies[i]
+        let island = buffers.islands[buffers.root_map[buffers.parents[i].to_u64()].to_u64()]
+        w.bodies[body.to_u64()].island = island
+        w.bodies[body.to_u64()].island_index = count_of(w.islands[island.to_u64()].bodies)
+        w.islands[island.to_u64()].bodies.push(body)
+    }
+    for link in contacts {
+        let a = w.bodies[link.body_a.to_u64()].island
+        let island = if a != NONE { a } else { w.bodies[link.body_b.to_u64()].island }
+        w.contacts[link.contact.to_u64()].island = island
+        w.contacts[link.contact.to_u64()].island_index = count_of(w.islands[island.to_u64()].contacts)
+        w.islands[island.to_u64()].contacts.push(link)
+    }
+    // The lists go back to the old island, to be used again with its id.
+    w.islands[base].bodies = move bodies
+    w.islands[base].contacts = move contacts
+    destroy_island(mut w, id)
+    w.step.split = move buffers
+}

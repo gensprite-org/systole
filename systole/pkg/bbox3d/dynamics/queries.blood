@@ -1,0 +1,171 @@
+/// Questions about a world: what a ray hits, what is in a place, and what a moving shape meets.
+namespace bbox3d
+
+/// Where a ray or a moving shape met a shape.
+@derive(Copy)
+pub struct RayHit {
+    pub shape: ShapeId = ShapeId {},
+    pub point: Pos = Pos {},
+    pub normal: Vec3 = Vec3 {},
+    /// How much of the translation was done. 0 if it began inside.
+    pub fraction: f32 = 0.0,
+    pub user_material_id: u64 = 0,
+}
+
+priv fn ray_hit(w: World, shape: i32, origin: Pos, out: CastOutput) -> RayHit {
+    RayHit {
+        shape: w.shape_id(shape), point: origin.offset(out.point), normal: out.normal, fraction: out.fraction,
+        user_material_id: w.shapes[shape.to_u64()].material.user_material_id,
+    }
+}
+
+/// Tells `f` of each shape that a ray meets, in no order. `f` gives back how much of the way to go on looking on: 1 goes on to the
+/// end, the fraction of the hit finds only nearer ones, 0 stops, and -1 goes on as if this shape were not there.
+pub fn World.cast_ray(w: World, origin: Pos, translation: Vec3, filter: QueryFilter, f: |RayHit| -> f32) -> TreeStats fails { WorldError } {
+    if !origin.is_valid() || !translation.is_valid() { fail .InvalidInput }
+    let input = RayCastInput { origin: origin.to_vec3(), translation: translation, max_fraction: 1.0 }
+    let stats = TreeStats {}
+    let least: f32 = 1.0
+    for kind in 0..3u64 {
+        let s = w.broad_phase.trees[kind].ray_cast(input, filter.mask_bits, false, { at, _proxy, user =>
+            let index = user.to_i32()
+            let shape = w.shapes[index.to_u64()]
+            if !shape.filter.accepts(filter) { at.max_fraction } else {
+                // From the origin of the ray, which keeps precision far from that of the world.
+                let transform = w.sim_at(shape.body).transform.relative_to(origin)
+                let out = shape.geometry.ray_cast(w.hulls.hulls, transform, RayCastInput { translation: at.translation, max_fraction: at.max_fraction })
+                if !out.hit { at.max_fraction } else {
+                    let fraction = f(ray_hit(w, index, origin, out))
+                    if 0.0 <= fraction && fraction <= 1.0 { least = fraction }
+                    fraction
+                }
+            }
+        })
+        stats.node_visits += s.node_visits
+        stats.leaf_visits += s.leaf_visits
+        if least == 0.0 { break }
+        input.max_fraction = least
+    }
+    stats
+}
+
+/// The first thing that a ray hits, but for shapes that it begins in.
+pub fn World.cast_ray_closest(w: World, origin: Pos, translation: Vec3, filter: QueryFilter) -> Option<RayHit> fails { WorldError } {
+    let best: Option<RayHit> = .None
+    let _ = w.cast_ray(origin, translation, filter, { hit =>
+        if hit.fraction == 0.0 { -1.0 } else {
+            best = Option.Some(hit)
+            hit.fraction
+        }
+    })?
+    best
+}
+
+/// Tells `f` of each shape whose box in the tree, which is a little larger than it, overlaps a box. `f` says whether to go on.
+pub fn World.overlap_aabb(w: World, aabb: AABB, filter: QueryFilter, f: |ShapeId| -> bool) -> TreeStats fails { WorldError } {
+    if !aabb.is_valid() { fail .InvalidInput }
+    let stats = TreeStats {}
+    for kind in 0..3u64 {
+        let s = w.broad_phase.trees[kind].query(aabb, filter.mask_bits, false, { _proxy, user =>
+            let index = user.to_i32()
+            if w.shapes[index.to_u64()].filter.accepts(filter) { f(w.shape_id(index)) } else { true }
+        })
+        stats.node_visits += s.node_visits
+        stats.leaf_visits += s.leaf_visits
+    }
+    stats
+}
+
+/// Tells `f` of each shape that overlaps a proxy whose points are from `origin`. `f` says whether to go on.
+pub fn World.overlap_shape(w: World, origin: Pos, proxy: ShapeProxy, filter: QueryFilter, f: |ShapeId| -> bool) -> TreeStats fails { WorldError } {
+    if !origin.is_valid() { fail .InvalidInput }
+    let aabb = AABB.from_points(proxy.points, proxy.radius).offset(origin)
+    let stats = TreeStats {}
+    for kind in 0..3u64 {
+        let s = w.broad_phase.trees[kind].query(aabb, filter.mask_bits, false, { _proxy, user =>
+            let index = user.to_i32()
+            let shape = w.shapes[index.to_u64()]
+            let hit = shape.filter.accepts(filter) && shape.geometry.overlaps(w.hulls.hulls, w.sim_at(shape.body).transform.relative_to(origin), proxy)
+            if hit { f(w.shape_id(index)) } else { true }
+        })
+        stats.node_visits += s.node_visits
+        stats.leaf_visits += s.leaf_visits
+    }
+    stats
+}
+
+/// Moves a proxy, whose points are from `origin`, along `translation`, and tells `f` of each shape it meets. As `World.cast_ray`.
+pub fn World.cast_shape(w: World, origin: Pos, proxy: ShapeProxy, translation: Vec3, filter: QueryFilter, f: |RayHit| -> f32) -> TreeStats fails { WorldError } {
+    if !origin.is_valid() || !translation.is_valid() { fail .InvalidInput }
+    let input = BoxCastInput { box: AABB.from_points(proxy.points, proxy.radius).offset(origin), translation: translation, max_fraction: 1.0 }
+    let stats = TreeStats {}
+    let least: f32 = 1.0
+    for kind in 0..3u64 {
+        let s = w.broad_phase.trees[kind].box_cast(input, filter.mask_bits, false, { at, _proxy, user =>
+            let index = user.to_i32()
+            let shape = w.shapes[index.to_u64()]
+            if !shape.filter.accepts(filter) { at.max_fraction } else {
+                let transform = w.sim_at(shape.body).transform.relative_to(origin)
+                let local = ShapeCastInput { proxy: proxy, translation: translation, max_fraction: at.max_fraction }
+                let out = shape.geometry.shape_cast(w.hulls.hulls, transform, local)
+                if !out.hit { at.max_fraction } else {
+                    let fraction = f(ray_hit(w, index, origin, out))
+                    if 0.0 <= fraction && fraction <= 1.0 { least = fraction }
+                    fraction
+                }
+            }
+        })
+        stats.node_visits += s.node_visits
+        stats.leaf_visits += s.leaf_visits
+        if least == 0.0 { break }
+        input.max_fraction = least
+    }
+    stats
+}
+
+/// Pushes dynamic bodies away from a point, by the area that they turn to it.
+pub fn World.explode(mut w: World, def: ExplosionDef) fails { WorldError } {
+    if !def.position.is_valid() || !def.radius.is_finite() || def.radius < 0.0 || !def.falloff.is_finite() || def.falloff < 0.0 ||
+        !def.impulse_per_area.is_finite() { fail .InvalidInput }
+    let reach = def.radius + def.falloff
+    let box = AABB { lower_bound: Vec3.splat(-reach), upper_bound: Vec3.splat(reach) }.offset(def.position)
+    let found = std.mem.take(mut w.step.shapes)
+    found.clear()
+    let _ = w.broad_phase.trees[body_type_index(.Dynamic).to_u64()].query(box, def.mask_bits, false, { _proxy, user =>
+        found.push(user.to_i32())
+        true
+    })
+    for shape in found { blast_shape(mut w, shape, def) }
+    w.step.shapes = move found
+}
+
+priv fn blast_shape(mut w: World, index: i32, def: ExplosionDef) {
+    let shape = w.shapes[index.to_u64()]
+    if shape.explosion_scale == 0.0 { return }
+    let xf = w.sim_at(shape.body).transform
+    let center = xf.inv_point(def.position)
+    let core = shape.geometry.core_points()
+    let points: [Vec3; 1] = [center]
+    let cache = SimplexCache {}
+    let out = shape_distance(ShapeProxy.new(shape.geometry.cloud(w.hulls.hulls, core), shape.geometry.radius()), ShapeProxy.new(points, 0.0), Transform.IDENTITY, true, mut cache)
+    if out.distance > def.radius + def.falloff { return }
+    wake_body(mut w, shape.body)
+    let body = w.bodies[shape.body.to_u64()]
+    if body.set_index != AWAKE_SET { return }
+
+    let nearest = if out.distance == 0.0 { shape.local_centroid } else { out.point_a }
+    let direction = nearest.sub(center)
+    direction = if direction.length_squared() > 100.0 * std.f32.EPSILON * std.f32.EPSILON { direction.normalize() } else { Vec3.AXIS_X }
+    let area = shape.geometry.projected_area(w.hulls.hulls, direction)
+    let scale: f32 = 1.0
+    if out.distance > def.radius && def.falloff > 0.0 { scale = clamp_f32((def.radius + def.falloff - out.distance) / def.falloff, 0.0, 1.0) }
+    let impulse = xf.q.rotate(direction).scale(def.impulse_per_area * area * scale * shape.explosion_scale)
+
+    let awake = AWAKE_SET.to_u64()
+    let i = body.local_index.to_u64()
+    let sim = w.sets[awake].sims[i]
+    let r = xf.q.rotate(nearest.sub(sim.local_center))
+    let state = w.sets[awake].states[i]
+    w.sets[awake].states[i].set_velocities(state.linear_velocity().mul_add(sim.inv_mass, impulse),
+        state.angular_velocity().add(sim.inv_inertia_world.mul_vec(r.cross(impulse))))
+}

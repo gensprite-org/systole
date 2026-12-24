@@ -1,0 +1,124 @@
+/// A hull as the bytes that Box3D keeps it in, and the hash of them.
+namespace bbox3d
+
+/// What the bytes of a hull begin with. It changes when what they mean does.
+pub const HULL_VERSION: u64 = 0x6B1E39D4A87C25F3
+
+priv const HULL_HEADER: u64 = 152
+
+priv fn align8(n: u64) -> u64 { (n + 7) & ~7u64 }
+
+priv fn push_f32(mut out: std.bytes.Bytes, v: f32) { out.push_u32_le(v.to_bits()) }
+
+priv fn push_vec3(mut out: std.bytes.Bytes, v: Vec3) {
+    push_f32(mut out, v.x)
+    push_f32(mut out, v.y)
+    push_f32(mut out, v.z)
+}
+
+priv fn pad8(mut out: std.bytes.Bytes, start: u64) {
+    while (out.len() - start) & 7 != 0 { out.push_byte(0) }
+}
+
+/// Appends the hull in little endian: the numbers, where each list starts, and the lists, each from a multiple of 8.
+pub fn Hull.write_bytes(h: Hull, mut out: std.bytes.Bytes) {
+    let start = out.len()
+    let vertices = h.points.len()
+    let edges = h.edges.len()
+    let faces = h.planes.len()
+    let vertex_at = HULL_HEADER
+    let point_at = vertex_at + align8(vertices)
+    let edge_at = point_at + align8(12 * vertices)
+    let plane_at = edge_at + align8(4 * edges)
+    let face_at = plane_at + align8(16 * faces)
+    let soa_vertex_at = face_at + align8(faces)
+    let soa_normal_at = soa_vertex_at + align8(4 * h.soa_points.len())
+    let cosine_at = soa_normal_at + align8(4 * h.soa_normals.len())
+    let size = cosine_at + align8(4 * h.edge_cosines.len())
+
+    out.push_u64_le(HULL_VERSION)
+    out.push_u64_le(h.hash)
+    push_vec3(mut out, h.aabb.lower_bound)
+    push_vec3(mut out, h.aabb.upper_bound)
+    push_f32(mut out, h.surface_area)
+    push_f32(mut out, h.volume)
+    push_f32(mut out, h.inner_radius)
+    push_vec3(mut out, h.center)
+    push_vec3(mut out, h.central_inertia.cx)
+    push_vec3(mut out, h.central_inertia.cy)
+    push_vec3(mut out, h.central_inertia.cz)
+    for n in [vertices, vertex_at, point_at, edges, edge_at, faces, plane_at, face_at, soa_vertex_at, soa_normal_at, cosine_at, size, 0] {
+        out.push_u32_le(n.to_u32())
+    }
+
+    out.push_bytes(h.vertex_edges)
+    pad8(mut out, start)
+    for p in h.points { push_vec3(mut out, p) }
+    pad8(mut out, start)
+    for e in h.edges {
+        out.push_byte(e.next)
+        out.push_byte(e.twin)
+        out.push_byte(e.origin)
+        out.push_byte(e.face)
+    }
+    pad8(mut out, start)
+    for p in h.planes {
+        push_vec3(mut out, p.normal)
+        push_f32(mut out, p.offset)
+    }
+    out.push_bytes(h.face_edges)
+    pad8(mut out, start)
+    for v in h.soa_points { push_f32(mut out, v) }
+    pad8(mut out, start)
+    for v in h.soa_normals { push_f32(mut out, v) }
+    pad8(mut out, start)
+    for v in h.edge_cosines { push_f32(mut out, v) }
+    pad8(mut out, start)
+}
+
+/// Sets the hash, which is taken with zero in its place. It is never zero.
+priv fn set_hash(mut h: Hull) {
+    h.hash = 0
+    let bytes = std.bytes.Bytes.with_capacity(2048)
+    h.write_bytes(mut bytes)
+    let hash = rapidhash(bytes.view_of())
+    h.hash = if hash == 0 { 1 } else { hash }
+}
+
+priv const SECRET: [u64; 8] = [
+    0x2d358dccaa6c78a5, 0x8bb84b93962eacc9, 0x4b33a62ed433d4a3, 0x4d5a2da51de1aa47,
+    0xa0761d6478bd642f, 0xe7037ed1a0b428db, 0x90ed1765281c388c, 0xaaaaaaaaaaaaaaaa,
+]
+
+/// Both halves of a product, one over the other.
+@inline
+@overflow(wrap)
+priv fn mix(a: u64, b: u64) -> u64 { (a * b) ^ a.mul_hi(b) }
+
+@inline
+priv fn word_at(data: [u8], at: u64) -> u64 { std.bytes.load_u64_le(data, at) }
+
+/// rapidhash V3 by Nicolas De Carli (MIT License), for more than 16 bytes.
+@overflow(wrap)
+priv fn rapidhash(data: [u8]) -> u64 {
+    let seed = mix(SECRET[2], SECRET[1])
+    let left = data.len()
+    let p: u64 = 0
+    if left > 112 {
+        let see: [u64; 7] = [seed; 7]
+        while left > 112 {
+            for k in 0..7 { see[k] = mix(word_at(data, p + 16 * k) ^ SECRET[k], word_at(data, p + 16 * k + 8) ^ see[k]) }
+            p = p + 112
+            left = left - 112
+        }
+        seed = see[0] ^ see[1] ^ see[6] ^ see[2] ^ see[3] ^ see[4] ^ see[5]
+    }
+    // Which secret goes with each of the last pairs of words.
+    let which: [u64; 6] = [2, 2, 1, 1, 2, 1]
+    for k in 0..6 {
+        if left > 16 * (k + 1) { seed = mix(word_at(data, p + 16 * k) ^ SECRET[which[k]], word_at(data, p + 16 * k + 8) ^ seed) }
+    }
+    let a = word_at(data, p + left - 16) ^ left ^ SECRET[1]
+    let b = word_at(data, p + left - 8) ^ seed
+    mix((a * b) ^ SECRET[7], a.mul_hi(b) ^ SECRET[1] ^ left)
+}

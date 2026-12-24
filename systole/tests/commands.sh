@@ -1,0 +1,462 @@
+#!/bin/sh
+# Plays the coin game and makes every kind of mistake through the real `systole` command.
+# Needs `blood` on the PATH. Run from anywhere: tests/commands.sh
+# Its parts don't share anything, so they run at the same time. `tests/commands.sh coins` runs one.
+cd "$(dirname "$0")/.." || exit 1
+S="$PWD/bin/systole"; HOME_DIR="$PWD"
+if [ -z "$1" ]; then
+  mkdir -p bin && blood build systole_cli.main -o bin/systole || exit 1
+  pids=""; for part in coins pictures trouble files reload parts menu editor busy; do "$0" $part & pids="$pids $!"; done
+  wrong=0; for p in $pids; do wait $p || wrong=1; done
+  exit $wrong
+fi
+# Each part keeps its sessions in a folder of its own.
+T=$(mktemp -d); export TMPDIR="$T"; unset XDG_RUNTIME_DIR; bad=0; n=0
+trap 'for s in coins trouble looks menu mouse words; do "$S" stop --session $s >/dev/null 2>&1; done; rm -rf "$T"' EXIT
+# want EXIT TEXT ARGUMENTS...: the command must exit with EXIT and its reply must contain TEXT.
+want() {
+  code=$1; text=$2; shift 2; n=$((n+1)); out=$("$S" "$@" 2>&1); got=$?
+  case "$out" in *"$text"*) found=yes;; *) found=no;; esac
+  if [ $got != "$code" ] || [ $found = no ]; then
+    bad=$((bad+1)); echo "WRONG: systole $*"; echo "  wanted exit $code and: $text"; echo "  got exit $got: $out" | cut -c1-600
+    # Nothing can work without a game.
+    if [ "$1" = start ] && [ "$code" = 0 ]; then exit 1; fi
+  fi
+}
+
+coins() {
+# The coin game: score 3, twice, with the same fingerprint.
+want 3 '"no_session"' status --session coins
+want 0 '"entities":9' start games/coins
+want 2 '"already_running"' start games/coins
+want 0 '"tick":60' step 60
+want 0 '"met":true' expect 'player.walker.on_ground == true'
+want 0 '"tick":60' input right --ticks 120
+want 0 '"met":true' until 'match.score.points >= 1' --max 120
+want 0 '"met":true' expect 'missing coin-1'
+want 0 '"commands":5' snapshot one-coin
+want 0 '"tick":113' until 'match.score.points >= 3' --max 200
+HASH=$("$S" hash)
+want 0 'picked up coin-3' log
+want 0 '"messages":[]' log
+want 0 '"commands":6' record "$T/run.json"
+want 0 '"same":true' replay "$T/run.json"
+want 0 '"tick":73' restore one-coin
+want 1 '"actual":1' expect 'match.score.points == 3'
+want 0 '"tick":113' until 'match.score.points >= 3' --max 200
+want 0 "$HASH" hash
+want 0 '"same":true' replay games/coins/checks/three-coins.json
+sed 's/"action":"right","ticks":120/"action":"right","ticks":30/' "$T/run.json" > "$T/changed.json"
+want 1 '"command":3' replay "$T/changed.json"
+echo hello > "$T/notes.txt"
+want 2 '"conflict"' record "$T/notes.txt"
+want 2 '"bad_recording"' replay "$T/notes.txt"
+want 0 '"id":"coin-4"' spawn coin --pos -1,0.5,0
+want 0 '"count":2' list --tag coin
+want 0 '"count":1' list --near player 5
+want 0 '"count":2' list --where 'transform.pos.x > 5'
+want 0 '"count":7,"shown":2' list --limit 2
+want 0 '"x":3.5' patch player '{"transform":{"pos":{"x":3.5}}}'
+want 0 '3.5' get player.transform.pos.x
+want 0 '"points":9' patch match '{"score":{"points":9}}'
+want 0 '"draws":"mesh cube"' frame
+want 0 '"speed":"a number, required"' schema
+
+# Mistakes in requests.
+want 2 'did you mean `systole status`' statsu
+want 0 'exists ID' help expect
+want 2 'two numbers' point 3
+want 2 "isn't a key" type --key entr
+want 2 'nothing to type' type
+want 2 'make it first' shot "$T/none.png" --compare
+want 2 "isn't a PNG" shot tests/commands.sh --compare
+want 2 'usage: systole step' step ten
+want 2 'usage: systole step' step 1 2
+want 2 'must be from 1' step 0
+want 2 '`--max` is needed' until 'match.score.points > 1'
+want 2 'needs a value' until 'match.score.points > 1' --max
+want 2 'no option `--maks`' until 'match.score.points > 1' --maks 3
+want 2 'did you mean `score`' expect 'match.scor.points > 1'
+want 0 '"met":true' expect 'player.health.hp > 1'
+want 2 'write `player.health.hp`' expect 'player.game.health.hp > 1'
+want 2 'write `player.transform.pos.x`' get player.pos.x
+want 2 'there is no `state`' get state.score
+want 2 'there is no `state`' expect 'state.score == 3'
+want 2 'there is no `state`' patch state '{"score":1}'
+want 2 '`pos` is inside `transform`' patch player '{"pos":{"x":3}}'
+want 2 'both `transform` and `transform_2d`' patch player '{"transform_2d":{}}'
+want 2 '"nowhere"' list --near match 5
+want 2 'use `==`' expect 'match.score.points = 3'
+want 2 'is a number' expect 'match.score.points == many'
+want 2 'needs one ID' expect 'exists'
+want 2 'holds several values' expect 'player.transform.pos == 3'
+want 1 'there is no entity `playr`; did you mean `player`' expect 'playr.transform.pos.x > 3'
+want 0 '"met":true' expect 'sun.mesh == null'
+want 2 'did you mean `player`' get playr
+want 2 '`sun` has no `mesh`' get sun.mesh
+want 2 'did you mean `right`' input rihgt
+want 2 'did you mean `coin`' spawn coins
+want 2 'three numbers' spawn coin --pos 1,2
+want 2 'did you mean `health`' patch player '{"healht":{"hp":1}}'
+want 2 '`hp` is required' patch sun '{"health":{}}'
+want 2 'whole number' patch match '{"score":{"points":-1}}'
+want 2 '"not_json"' patch player '{pos}'
+want 2 "ID can't be changed" patch player '{"id":"hero"}'
+want 2 "can't have a" patch player '{"parent":"floor"}'
+want 2 '"not_found"' delete nobody
+want 2 '"not_found"' restore nothing
+want 2 '"no_file"' load scenes/other.json
+want 2 '"bad_path"' load ../../README.md
+want 0 '9' get match.score.points
+want 0 '"entities":9' load scenes/main.json
+want 0 '"commands":0' status
+}
+
+pictures() {
+# What is drawn against pictures that were looked at and saved.
+want 0 '"entities":15' start tests/looks
+want 0 '"met":true' shot tests/looks/looks.png --compare
+want 0 '"width":960,"height":540' shot "$T/a.png"
+want 0 '"different":0' shot "$T/a.png" --compare
+want 0 '' patch ball '{"mesh":{"color":"lime"}}'
+want 1 '"met":false' shot "$T/a.png" --compare
+want 0 '"different":0' shot "$T/a.png.new.png" --compare
+want 0 '' patch walker '{"sprite":{"frame":2}}'
+want 0 '' delete camera
+want 2 '"no_camera"' shot "$T/b.png"
+want 0 '' stop
+want 0 '"entities":9' start games/coins
+want 0 '"met":true' shot games/coins/checks/start.png --compare
+want 0 '' input right --ticks 120
+want 0 '"tick":113' step 113
+want 0 '"met":true' shot games/coins/checks/three-coins.png --compare
+want 0 '' stop
+}
+
+trouble() {
+# A second game, which causes trouble inside its own code.
+export SYSTOLE_PATIENCE=2
+want 0 '"entities":7' start tests/trouble
+want 0 '"session":"second"' start tests/trouble --session second
+want 2 '"which_session"' status
+t() { code=$1; text=$2; shift 2; want "$code" "$text" "$@" --session trouble; }
+t 0 '"tick":0' input count --ticks 3
+t 0 '"tick":5' step 5
+t 0 '"presses":1,"held":3' get match.run
+t 0 '"tick":5' snapshot ok
+t 0 '' input spawn
+t 0 '' step
+t 0 '"count":1' list --where 'timer.left >= 0'
+t 0 '' step 4
+t 0 '"count":0' list --has timer
+t 0 '' restore ok
+t 0 '' input spawn-wrong
+t 2 'did you mean `ball`' step 5
+t 0 '"tick":5' status
+t 0 '' input spawn-wrong --ticks 0
+t 0 '"tick":6' step
+t 0 '' input divide
+t 2 '"code":"broken_number","at":"eye.transform.pos"' step 3
+t 0 'about to divide' log
+t 0 '' restore ok
+t 0 '' input divide-state
+t 0 '' step
+t 2 '"code":"cannot_save","at":"match.run.luck"' snapshot broken
+t 0 '' restore ok
+t 0 '' input orphan
+t 0 '' step
+t 2 '"cannot_save"' snapshot orphan
+t 0 '' restore ok
+t 0 '' input next-level
+t 0 '"tick":6' step
+t 0 '"id":"door"' get door
+t 0 '"level":2,"luck":0.0,"presses":1' get match.run
+t 0 '' restore ok
+t 0 '' input no-level
+t 2 "can't read" step
+t 0 '' restore ok
+t 0 '' input outside
+t 2 "isn't inside the game's folder" step
+t 0 '' restore ok
+t 0 '["body","arm","hand"]' delete body
+t 0 '' restore ok
+# `w.only` stops the tick unless there is exactly one.
+t 0 '' input two
+t 4 'the game stopped during tick 5: `w.only(\"run\")` found more than one: `match` and `eye` both have a `run`' step
+t 0 '' restore ok
+t 0 '' input none
+t 4 'no entity has a `run`' step 2
+t 4 'add one to the scene' step 2
+t 0 '' restore ok
+t 0 '' input nowhere
+t 4 '`w.only(\"rnu\")` found nothing' step
+t 0 '' restore ok
+# A crash or an endless loop takes the world back to where it was before the command.
+t 0 '' input count --ticks 9
+t 0 '"tick":8' step 3
+HASH=$("$S" hash --session trouble)
+t 0 '' input crash
+t 4 'during tick 8: bounds_check in trouble' step 4
+t 4 'printed before that:' step 4
+t 4 'the world is back at tick 8' step 4
+t 0 '"tick":8' status
+t 0 '' input crash --ticks 0
+t 0 "$HASH" hash
+t 0 '"tick":9' step
+t 0 '' input hang
+t 4 'for 2 seconds during tick 9' step
+t 0 '' input hang --ticks 0
+t 0 '"tick":10' step
+t 0 '' record "$T/before.json"
+t 0 '"same":true' replay "$T/before.json"
+t 0 '"state":"paused"' status
+t 0 '"tick":10' stop
+want 0 '"session":"second"' status
+want 0 '' stop
+want 3 '"no_session"' step
+}
+
+files() {
+# Mistakes in files.
+# They are made in a copy, so that broken code can't get in the way of the other parts.
+mkdir -p "$T/w/pkg" "$T/w/games/coins" && cp -R pkg/systole pkg/box pkg/bbox3d "$T/w/pkg/" && cp -R games/coins/* "$T/w/games/coins/" && cd "$T/w" || exit 1
+echo 'Workspace { members: ["pkg/*", "games/*"] }' > workspace.blood; B=games/coins
+want 0 '"entities":9' check $B/scenes/main.json
+echo '{"version":1,"entities":[{"id":"a","mesh":{"shpe":"cube"}},{"id":"a","sprite":{"image":"no.png"}}]}' > $B/scenes/bad.json
+want 2 '3 problems' check $B/scenes/bad.json
+echo '{"version":1,"entities":[{"id":"a","sprite":{"image":"no.png"}}]}' > $B/scenes/bad.json
+want 2 '"no_picture","at":"a.sprite.image"' check $B/scenes/bad.json
+echo '{"version":1,"entities":[]}' > $B/scenes/empty.json
+want 0 '"no_camera"' check $B/scenes/empty.json
+echo '{"version":1,"state":{"score":0},"entities":[{"id":"a","pos":{"x":1},"game":{"health":{"hp":1}}},{"id":"b","transform":{},"transform_2d":{}}]}' > $B/scenes/bad.json
+want 2 '4 problems' check $B/scenes/bad.json
+want 2 'there is no `state`' check $B/scenes/bad.json
+want 2 '`pos` is inside `transform`' check $B/scenes/bad.json
+want 2 "aren't inside \`game\`" check $B/scenes/bad.json
+want 2 'both `transform` and `transform_2d`' check $B/scenes/bad.json
+printf '{"version":1,\n"entities":[}' > $B/scenes/bad.json
+want 2 'line 2, column 13' check $B/scenes/bad.json
+sed -i.bak 's/"title"/"titel"/' $B/project.json
+want 2 'did you mean `title`' start $B
+mv $B/project.json.bak $B/project.json
+sed -i.bak 's/vel.x += WALK/vel.q += WALK/' $B/src/game.blood
+want 5 '"build_failed"' start $B
+mv $B/src/game.blood.bak $B/src/game.blood
+sed -i.bak 's/walker: Option<Walker>/sprite: Option<Walker>/; s/game\.walker/game.sprite/g' $B/src/game.blood
+want 2 'the engine already uses that name' start $B
+mv $B/src/game.blood.bak $B/src/game.blood
+want 2 '"no_project"' start pkg
+}
+
+reload() {
+# Changing a game's code while it runs, in a copy.
+mkdir -p "$T/w/pkg" "$T/w/games/coins" && cp -R pkg/systole pkg/box pkg/bbox3d "$T/w/pkg/" && cp -R games/coins/* "$T/w/games/coins/" && cd "$T/w" || exit 1
+echo 'Workspace { members: ["pkg/*", "games/*"] }' > workspace.blood; B=games/coins; G=$B/src/game.blood
+want 0 '"entities":9' start $B
+want 0 '' step 60
+want 0 '' input right --ticks 500
+want 0 '"tick":74' step 14
+want 0 '"commands":3' snapshot old-code
+HASH=$("$S" hash | sed 's/.*"hash":"\([0-9a-f]*\)".*/\1/')
+
+# Different rules, same world.
+sed -i.bak 's/WALK: f64 = 6.0/WALK: f64 = 15.0/' $G
+want 0 "\"tick\":74,\"data\":{\"entities\":8,\"hash\":\"$HASH\"}" reload
+want 0 '"points":1' get match.score
+want 0 'picked up coin-1' log
+want 0 '"commands":0' status
+want 0 '"tick":78' step 4
+want 0 '"met":true' expect 'player.transform.pos.x > 2.39'
+want 0 '"commands":2' record "$T/new.json"
+want 0 '"same":true' replay "$T/new.json"
+
+# Code that doesn't compile.
+cp $G "$T/good"; sed -i.bak 's/points += 1/points += "one"/' $G
+want 5 '"tick":78,"error":{"code":"build_failed"' reload
+want 5 'the old code keeps running' reload
+want 0 '"tick":79' step
+cp "$T/good" $G
+
+# Code that crashes: fix it and carry on.
+sed -i.bak 's/points += 1/points = 1 \/ (points - points)/' $G
+want 0 '"tick":79' reload
+want 1 'the game crashed during tick 6' replay $B/checks/three-coins.json
+want 4 'the world is back at tick 79' step 60
+want 0 '"tick":79' status
+cp "$T/good" $G
+want 0 '"tick":79' reload
+want 0 '"met":true' until 'match.score.points >= 3' --max 60
+
+want 0 '' stop
+}
+
+parts() {
+# Changing what the world is made of, in a copy.
+mkdir -p "$T/w/pkg" "$T/w/games/coins" && cp -R pkg/systole pkg/box pkg/bbox3d "$T/w/pkg/" && cp -R games/coins/* "$T/w/games/coins/" && cd "$T/w" || exit 1
+echo 'Workspace { members: ["pkg/*", "games/*"] }' > workspace.blood; B=games/coins; G=$B/src/game.blood
+want 0 '"entities":9' start $B
+want 0 '' snapshot old-code
+want 0 '' step 60
+want 0 '' input right --ticks 500
+want 0 '"met":true' until 'match.score.points >= 3' --max 60
+
+# New fields and components. The world gets the defaults.
+sed -i.bak 's/{ points: u64 = 0/{ points: u64 = 0, lives: u64 = 3/' $G
+want 0 '' reload
+want 0 '"points":3,"lives":3' get match.score
+cp $G "$T/good"; sed -i.bak 's/lives: u64 = 3/lives: u64 = 3, mood: str/' $G
+want 2 '"code":"missing_field","at":"match.score.mood"' reload
+want 2 'give new fields a default' reload
+cp "$T/good" $G
+
+# A component that is gone, though the world still has it.
+sed -i.bak '/^\/\/\/ Turns the entity/,/^pub struct Spin/d; /spin: Option/d; /game.spin is/d' $G
+want 2 '"code":"unknown_field","at":"prefabs.coin.spin"' reload
+want 2 'add --drop' reload
+want 0 '"speed":2' get big-coin.spin
+want 2 "doesn't take a value" reload --drop=yes
+want 0 '"dropped":["prefabs.coin.spin","big-coin.spin"]' reload --drop
+want 0 '' step
+want 0 '"points":3,"lives":3' get match.score
+want 0 '"id":"coin-4"' spawn coin
+want 2 'made with older code' restore old-code
+want 0 '"id":"coin-4"' get coin-4
+
+# project.json is read again too.
+want 2 '"unknown_action"' input wave
+sed -i.bak 's/"jump"/"wave"/' $B/project.json
+want 0 '' reload
+want 0 '' input wave
+sed -i.bak 's/"title"/"titel"/' $B/project.json
+want 2 'did you mean `title`' reload
+want 0 '' step
+
+# The scene file still has the component that is gone.
+want 2 '"at":"prefabs.coin.spin"' load scenes/main.json
+sed -i.bak '/"spin"/d; s/"trigger": true },/"trigger": true }/' $B/scenes/main.json
+want 0 '"entities":9' load scenes/main.json
+want 0 '"tick":0' stop
+n=$((n+1)); left=$(ls $B/.systole); if [ -n "$left" ]; then bad=$((bad+1)); echo "WRONG: programs were left behind: $left"; fi
+}
+
+menu() {
+# An interface that a scene describes: drawn, used with commands and with the mouse, and checked.
+want 0 '"entities":4' start tests/menu
+want 0 '"met":true' shot tests/menu/settings.png --compare
+want 0 '' act volume 0.25
+want 2 'did you mean `volume`' act volum 1
+want 2 '"wrong_value"' act volume 7
+want 2 'did you mean `hard`' act level hrd
+want 0 '' act level hard
+want 0 '' step
+want 0 '"level":"hard"' get data.menu
+want 0 '"met":true' expect 'data.menu.volume == 0.25'
+want 0 '' point 738,32 --click
+want 0 '' step
+want 0 '"met":true' shot tests/menu/shop.png --compare
+want 0 '' act buy-1
+want 0 '"met":true' until 'data.menu.coins == 11' --max 5
+want 0 '' act settings
+want 0 '' step
+want 2 '"unknown_control"' act buy-1
+want 0 '' point 500,167 --click
+want 0 '' step
+want 0 '' type Bo --key enter
+want 0 '' step
+want 0 '"Bo"' get data.menu.name
+want 2 'did you mean `bg-slate-800`' patch top '{"ui":{"class":"bg-slte-800"}}'
+want 0 '' record "$T/menu.json"
+want 0 '"same":true' replay "$T/menu.json"
+want 0 '' stop
+}
+
+editor() {
+# The level editor, on two copies of the coin game: a coin is moved once with the mouse and once with commands.
+mkdir -p "$T/w/pkg" "$T/a/pkg" "$T/b/pkg" "$T/w/demos/level-editor" && cp -R pkg/systole pkg/box pkg/bbox3d "$T/w/pkg/" && cp -R demos/level-editor/* "$T/w/demos/level-editor/" && cd "$T/w" || exit 1
+echo 'Workspace { members: ["pkg/*", "demos/*"] }' > workspace.blood
+for c in a b; do cp -R pkg/systole pkg/box pkg/bbox3d "$T/$c/pkg/"; mkdir -p "$T/$c/games/coins"; cp -R "$HOME_DIR"/games/coins/* "$T/$c/games/coins/"; echo 'Workspace { members: ["pkg/*", "games/*"] }' > "$T/$c/workspace.blood"; done
+FIRST="$HOME_DIR/games/coins/scenes/main.json"; A="$T/a/games/coins/scenes/main.json"; B="$T/b/games/coins/scenes/main.json"
+"$S" start demos/level-editor --session mouse --edit "$T/a/games/coins" > "$T/m" & "$S" start demos/level-editor --session words --edit "$T/b/games/coins" > "$T/n" & wait
+if ! grep -q '"ok":true' "$T/m" || ! grep -q '"ok":true' "$T/n"; then cat "$T/m" "$T/n" | cut -c1-900; exit 1; fi
+m() { code=$1; text=$2; shift 2; want "$code" "$text" "$@" --session mouse; }
+w() { code=$1; text=$2; shift 2; want "$code" "$text" "$@" --session words; }
+check() { n=$((n+1)); if ! cmp -s "$2" "$3"; then bad=$((bad+1)); echo "WRONG: $1"; diff "$2" "$3" | head -5; fi; }
+m 0 '' step 2
+m 0 '' point 640,370 --click
+m 0 '' step
+m 0 '"coin-2"' get editor.work.selected
+m 0 '' point 700,370 --press
+m 0 '' step
+for x in 715 735 746; do m 0 '' point $x,370; m 0 '' step; done
+m 0 '' point 746,370 --release
+m 0 '' step
+m 0 '"x":5.0' get coin-2.transform.pos
+m 0 '' point 393,24 --click
+m 0 '' step 2
+m 0 '"Saved"' get editor.work.note
+
+w 0 '' step 2
+w 0 '' act pick coin-2
+w 0 '' step
+w 0 '' act x 5
+w 0 '' step
+w 0 '' act save
+w 0 '' step 2
+w 0 '"Saved"' get editor.work.note
+check "the mouse and the commands save the same file" "$A" "$B"
+n=$((n+1)); if [ "$(diff "$FIRST" "$B" | grep -c '^>')" != 1 ]; then bad=$((bad+1)); echo "WRONG: more than one line changed"; diff "$FIRST" "$B" | head; fi
+
+# Undo goes back to the file as it was, and a bad scene isn't saved.
+w 0 '' act undo
+w 0 '' step
+w 0 '"x":4.0' get coin-2.transform.pos
+w 0 '' act redo
+w 0 '' step
+w 0 '"x":5.0' get coin-2.transform.pos
+w 0 '' act pick match
+w 0 '' step
+w 2 '"unknown_control"' act x 1
+w 2 '"nowhere"' act handle '{"x":1}'
+w 0 '' act pick player
+w 0 '' step
+w 0 '' act delete
+w 0 '' step
+w 0 '' act save
+w 0 '' step 2
+w 0 'there is no entity `player`' get editor.work.note
+check "a bad scene leaves the file alone" "$A" "$B"
+for i in 1 2; do w 0 '' act undo; w 0 '' step; done
+w 0 '' act save
+w 0 '' step 2
+check "undoing everything gives the first file again" "$FIRST" "$B"
+w 0 '' act add
+w 0 '' step
+w 0 '"coin-new"' get editor.work.selected
+for path in ../a.json project.json scenes/../../x.json scenes/main.txt /etc/hosts.json; do
+  w 0 '' act file "$path"; w 0 '' act open; w 0 '' step 2; w 0 "can't use" get editor.work.note
+done
+
+# Other data can be opened and saved too, but a link can't lead out of the game's folder.
+mkdir -p "$T/b/games/coins/data"; echo '{"walk":[1,2]}' > "$T/b/games/coins/data/moves.json"; echo '{"secret":1}' > "$T/secret.json"; ln -s "$T/secret.json" "$T/b/games/coins/data/link.json"
+w 0 '' act file data/link.json; w 0 '' act open; w 0 '' step 2; w 0 "isn't inside the game's folder" get editor.work.note
+w 0 '' act file data/moves.json; w 0 '' act open; w 0 '' step 2; w 0 '"walk":[1,2]' get editor.work.doc.value
+w 0 '' act save; w 0 '' step 2; w 0 '"Saved"' get editor.work.note
+
+# A replay has no need of the files, and doesn't touch them.
+w 0 '' record "$T/editing.json"
+echo changed > "$B"
+w 0 '"same":true' replay "$T/editing.json"
+n=$((n+1)); if [ "$(cat "$B")" != changed ]; then bad=$((bad+1)); echo "WRONG: a replay wrote a file"; fi
+cp "$A" "$B"
+# New code for the game that is edited is noticed too.
+sed -i.bak 's/speed: f64/speed: f64, extra: f64 = 1.0/' "$T/b/games/coins/src/game.blood"
+w 0 '' reload
+w 0 '' step
+w 0 '' stop
+m 0 '' stop
+n=$((n+1)); left=$(ls demos/level-editor/.systole "$T/a/games/coins/.systole" "$T/b/games/coins/.systole" | grep '^edited\|^game'); if [ -n "$left" ]; then bad=$((bad+1)); echo "WRONG: programs were left behind: $left"; fi
+}
+
+case "$1" in coins|pictures|trouble|files|reload|parts|menu|editor) "$1";; busy) exec tests/busy.sh;; *) echo "parts: coins, pictures, trouble, files, reload, parts, menu, editor, busy"; exit 2;; esac
+echo "$1: $n commands, $bad wrong"
+[ $bad = 0 ]

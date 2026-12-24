@@ -1,0 +1,123 @@
+/// The set of pairs of shapes that have a contact.
+namespace bbox3d
+
+@derive(Copy)
+priv struct PairItem { key: u64 = 0, hash: u32 = 0 }
+
+/// Open addressing with steps of one. The key 0 stands for an empty place, and no pair has it.
+pub struct PairSet {
+    priv items: Vec<PairItem>
+    priv used: u64
+}
+
+priv const SHAPE_MASK: u64 = MAX_SHAPES.to_u64() - 1
+priv const CHILD_MASK: u64 = MAX_CHILD_SHAPES.to_u64() - 1
+
+/// The key of a pair, the same whichever shape comes first. Keys in order are pairs in the order of their lesser shape.
+@inline
+pub fn pair_key(shape_a: i32, shape_b: i32, child: i32) -> u64 {
+    let a = shape_a.to_u64() & SHAPE_MASK
+    let b = shape_b.to_u64() & SHAPE_MASK
+    let c = child.to_u64() & CHILD_MASK
+    if shape_a < shape_b { (a << (64 - SHAPE_POWER)) | (b << (64 - 2 * SHAPE_POWER)) | c } else {
+        (b << (64 - SHAPE_POWER)) | (a << (64 - 2 * SHAPE_POWER)) | c
+    }
+}
+
+/// The two shapes and the child of a key.
+@inline
+pub fn pair_of_key(key: u64) -> (i32, i32, i32) {
+    (((key >> (64 - SHAPE_POWER)) & SHAPE_MASK).to_i32(), ((key >> (64 - 2 * SHAPE_POWER)) & SHAPE_MASK).to_i32(), (key & CHILD_MASK).to_i32())
+}
+
+/// The least power of two that is not under `x`.
+pub fn round_up_power_of_2(x: u32) -> u32 { if x <= 1 { 1 } else { 1u32 << (32 - (x - 1).leading_zeros()) } }
+
+/// The exponent of that power, and 1 for the least numbers.
+pub fn bounding_power_of_2(x: u32) -> u32 { if x <= 1 { 1 } else { 32 - (x - 1).leading_zeros() } }
+
+/// The exponent of the greatest power of two that is not over `x`.
+pub fn lower_power_of_2_exponent(x: u32) -> u32 requires x > 0 { 31 - x.leading_zeros() }
+
+pub fn PairSet.new(capacity: u32) -> PairSet {
+    let size = if capacity > 16 { round_up_power_of_2(capacity) } else { 16 }
+    PairSet { items: Vec.filled(size.to_u64(), PairItem {}), used: 0 }
+}
+
+/// How many pairs there are.
+pub fn PairSet.len(set: PairSet) -> u64 { set.used }
+
+pub fn PairSet.clear(mut set: PairSet) {
+    set.used = 0
+    for item in mut set.items { item = PairItem {} }
+}
+
+/// Where a key is, or the empty place where it would go.
+@inline
+priv fn find_slot(items: [PairItem], key: u64, hash: u32) -> u64 {
+    let mask = items.len - 1
+    let i = hash.to_u64() & mask
+    while items[i].hash != 0 && items[i].key != key { i = (i + 1) & mask }
+    i
+}
+
+@inline
+pub fn PairSet.contains(set: PairSet, key: u64) -> bool { set.contains_hashed(key, hash_key(key)) }
+
+/// For a caller that has the hash already.
+@inline
+pub fn PairSet.contains_hashed(set: PairSet, key: u64, hash: u32) -> bool {
+    let items: [PairItem] = set.items
+    items[find_slot(items, key, hash)].key == key
+}
+
+@cold
+priv fn grow_set(mut set: PairSet) {
+    let bigger: Vec<PairItem> = Vec.filled(2 * set.items.len(), PairItem {})
+    for item in set.items {
+        if item.hash != 0 {
+            let slot = find_slot(bigger, item.key, item.hash)
+            bigger[slot] = item
+        }
+    }
+    set.items = move bigger
+}
+
+/// Says whether the key was there already.
+pub fn PairSet.add(mut set: PairSet, key: u64) -> bool requires key != 0 {
+    let hash = hash_key(key)
+    let slot = find_slot(set.items, key, hash)
+    if set.items[slot].hash != 0 { return true }
+    if 2 * set.used >= set.items.len() {
+        grow_set(mut set)
+        slot = find_slot(set.items, key, hash)
+    }
+    set.items[slot] = PairItem { key: key, hash: hash }
+    set.used += 1
+    false
+}
+
+/// Says whether the key was there. Keys that had to step over its place move back, so that nothing marks where it was.
+pub fn PairSet.remove(mut set: PairSet, key: u64) -> bool {
+    let i = find_slot(set.items, key, hash_key(key))
+    if set.items[i].hash == 0 { return false }
+    set.items[i] = PairItem {}
+    set.used -= 1
+
+    let mask = set.items.len() - 1
+    let j = i
+    loop {
+        j = (j + 1) & mask
+        let item = set.items[j]
+        if item.hash == 0 { break }
+        // The place that the item at j would like. If it lies between the hole and j, going around, the item stays.
+        let k = item.hash.to_u64() & mask
+        let stays = if i <= j { i < k && k <= j } else { i < k || k <= j }
+        if !stays {
+            set.items[i] = item
+            set.items[j] = PairItem {}
+            i = j
+        }
+    }
+    true
+}

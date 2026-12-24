@@ -1,0 +1,154 @@
+namespace systole
+
+@derive(Copy, std.Json, Part) @std.Json(deny_unknown_fields) struct THealth { hp: i64 }
+@derive(Copy, std.Json, Part) @std.Json(deny_unknown_fields) struct TSpin { speed: f64 }
+@derive(std.Json, Part) @std.Json(deny_unknown_fields) struct TParts { @std.Json(omit_empty) health: Option<THealth> = .None, @std.Json(omit_empty) spin: Option<TSpin> = .None, @std.Json(omit_empty) score: Option<TScore> = .None, @std.Json(omit_empty) menu: Option<TMenu> = .None }
+@derive(std.Json, Part) @std.Json(deny_unknown_fields) struct TScore { points: u64 = 0 }
+
+fn codes(text: str) -> Vec<str> { [ "${p.code} ${p.at}" for p in expand<TParts>(text).problems ] }
+fn scene(entities: str) -> str { "{\"version\":1,\"prefabs\":{\"coin\":{\"tags\":[\"coin\"],\"mesh\":{\"shape\":\"sphere\",\"color\":\"gold\"},\"spin\":{\"speed\":2}}},\"entities\":[$entities]}" }
+
+test "prefabs are copied out and gaps are filled" {
+    let w = load<TParts>(scene("{\"id\":\"coin\",\"prefab\":\"coin\",\"at\":[{\"x\":2},{\"x\":4}]},{\"id\":\"big\",\"prefab\":\"coin\",\"mesh\":{\"color\":\"red\"},\"spin\":null}"))?
+    assert [e.id.clone() for e in w.entities] == ["coin-1", "coin-2", "big"]
+    assert w.entities[1].pos().x == 4.0
+    let .Some(mesh) = w.entities[2].mesh else { assert false; return }
+    assert mesh.color == "red" && mesh.shape is .Sphere
+    assert w.entities[2].game.spin is .None && w.entities[0].game.spin is .Some(_)
+    assert w.random.n > 0
+}
+
+test "every mistake is listed, not just the first" {
+    let found = codes("{\"version\":1,\"sede\":3,\"state\":{\"score\":1},\"entities\":[{\"id\":\"player\",\"healht\":{\"hp\":1},\"mesh\":{\"color\":\"rde\"},\"transform\":{\"pos\":{\"x\":\"a\"}}},{\"id\":\"player\",\"parent\":\"plyer\"},{\"id\":\"Bad ID\"},{}]}")
+    assert found == [
+        "unknown_field state", "unknown_field sede",
+        "unknown_field player.healht", "wrong_type player.transform.pos.x", "wrong_value player.mesh.color", "missing_field player.mesh.shape",
+        "bad_id entities.2", "missing_field entities.3.id",
+        "duplicate_id player", "unknown_entity player.parent",
+    ]
+}
+
+test "hints name the closest match" {
+    let e = expand<TParts>(scene("{\"id\":\"a\",\"prefab\":\"conis\",\"healht\":{\"hp\":1},\"mesh\":{\"shape\":\"cubee\"}}"))
+    assert [p.hint.clone() for p in e.problems] == ["did you mean `coin`?", "did you mean `health`?", "did you mean `cube`?"]
+}
+
+test "prefab, link and copy mistakes" {
+    assert codes(scene("{\"id\":\"a\",\"at\":[{\"x\":1}],\"transform\":{\"pos\":{}}}")) == ["conflict a"]
+    assert codes(scene("{\"id\":\"a\",\"parent\":\"b\"},{\"id\":\"b\",\"parent\":\"a\"}")) == ["parent_loop a.parent", "parent_loop b.parent"]
+    assert codes(scene("{\"id\":\"a\",\"body\":{},\"parent\":\"b\"},{\"id\":\"b\"}")) == ["conflict a"]
+    assert codes(scene("{\"id\":\"coin-1\"},{\"id\":\"coin\",\"prefab\":\"coin\",\"at\":[{}]}")) == ["duplicate_id coin-1"]
+    assert codes(scene("{\"id\":\"c\",\"camera\":{\"look_at\":\"zz\"}}")) == ["unknown_entity c.camera.look_at"]
+    assert codes(scene("{\"id\":\"c\",\"sprite\":{\"image\":\"a.png\",\"rows\":-1}}")) == ["wrong_type c.sprite.rows"]
+    assert codes("{\"entities\":[]}") == ["missing_field version"]
+    assert codes("{\"version\":2,\"entities\":[]}") == ["wrong_version version"]
+    assert codes("{\"version\":1,}").len() == 1
+    assert codes("[]") == ["wrong_type "]
+    assert codes("{\"version\":1,\"prefabs\":{\"a\":{\"prefab\":\"b\",\"id\":\"x\"}},\"entities\":[]}") == ["unknown_field prefabs.a.id", "unknown_field prefabs.a.prefab"]
+    assert codes("{\"version\":1,\"version\":1,\"entities\":[]}") == ["duplicate_field version"]
+}
+
+test "a world that is saved loads back the same" {
+    let w = load<TParts>(scene("{\"id\":\"coin\",\"prefab\":\"coin\",\"at\":[{\"x\":2},{\"x\":4}]}"))?
+    w.random.next()
+    let text = w.text_of()
+    assert load<TParts>(text)?.text_of() == text
+}
+
+test "random numbers repeat and stay in range" {
+    let a = Random.seeded(7)
+    let b = Random.seeded(7)
+    let c = Random.seeded(8)
+    let same: u64 = 0
+    for i in 0..1000u64 {
+        let x = a.unit()
+        assert x == b.unit() && x >= 0.0 && x < 1.0
+        if x == c.unit() { same += 1 }
+        assert a.below(6) < 6
+        b.below(6)
+        c.below(6)
+    }
+    assert same < 5
+}
+
+const FLAT: str = "{\"id\":\"tile\",\"transform_2d\":{\"pos\":{\"x\":1,\"y\":2},\"rot\":90,\"layer\":3},\"sprite\":{\"image\":\"a.png\"}}"
+
+test "something can be in 3D, in 2D, or nowhere" {
+    let w = load<TParts>(scene("$FLAT,{\"id\":\"rock\",\"transform\":{\"pos\":{\"z\":-4}},\"mesh\":{\"shape\":\"cube\"}},{\"id\":\"match\",\"score\":{}},{\"id\":\"bare\",\"mesh\":{\"shape\":\"cube\"}}"))?
+    assert [ "${e.transform is .Some(_)} ${e.transform_2d is .Some(_)}" for e in w.entities ] == ["false true", "true false", "false false", "true false"]
+    assert w.entities[0].pos() == vec3(1.0, 2.0, 3.0) && w.entities[0].rot() == vec3(0.0, 0.0, 90.0) && w.entities[0].scale() == ONE
+    // The layer isn't changed by moving.
+    w.entities[0].set_pos(vec3(5.0, 6.0, 0.0))
+    w.entities[1].set_pos(vec3(5.0, 6.0, 0.0))
+    w.entities[2].set_pos(vec3(5.0, 6.0, 0.0))
+    assert w.entities[0].pos() == vec3(5.0, 6.0, 3.0) && w.entities[1].pos() == vec3(5.0, 6.0, 0.0) && !w.entities[2].is_somewhere()
+    assert w.distance(0, 1) == 3.0
+    w.entities[1].transform = .None
+    w.entities[1].transform_2d = .Some(Transform2d { pos: Vec2 { x: 5.0, y: 6.0 }, layer: 9.0 })
+    assert w.distance(0, 1) == 0.0
+}
+
+test "wrong places are reported" {
+    let both = "\"transform\":{},\"transform_2d\":{}"
+    assert codes(scene("{\"id\":\"a\",$both}")) == ["conflict a"]
+    assert codes("{\"version\":1,\"prefabs\":{\"p\":{$both}},\"entities\":[{\"id\":\"a\",\"prefab\":\"p\"}]}") == ["conflict prefabs.p"]
+    assert codes("{\"version\":1,\"prefabs\":{\"p\":{\"transform\":{}}},\"entities\":[{\"id\":\"a\",\"prefab\":\"p\",\"transform_2d\":{}},{\"id\":\"b\",\"prefab\":\"p\",\"transform\":null,\"transform_2d\":{}}]}") == ["conflict a"]
+    // A flat thing can't be tilted, and has no z.
+    assert codes(scene("{\"id\":\"a\",\"transform_2d\":{\"rot\":{\"x\":3}}}")) == ["wrong_type a.transform_2d.rot"]
+    assert codes(scene("{\"id\":\"a\",\"at\":[{\"x\":1,\"z\":2}],\"transform_2d\":{}}")) == ["unknown_field a.at.0.z"]
+    assert codes(scene("{\"id\":\"a\",\"at\":[{\"x\":1}],\"transform_2d\":{\"pos\":{}}}")) == ["conflict a"]
+}
+
+test "copies are put down in 2D or 3D, and keep their layer" {
+    let w = load<TParts>("{\"version\":1,\"prefabs\":{\"leaf\":{\"transform_2d\":{\"layer\":4,\"rot\":10}}},\"entities\":[{\"id\":\"leaf\",\"prefab\":\"leaf\",\"at\":[{\"x\":1},{\"x\":2}]},{\"id\":\"spot\",\"at\":[{\"z\":7}]}]}")?
+    assert w.entities[1].pos() == vec3(2.0, 0.0, 4.0) && w.entities[1].rot().z == 10.0 && w.entities[2].pos().z == 7.0
+    let id = w.spawn("leaf", .Some(vec3(8.0, 9.0, 1.0)))?
+    assert id == "leaf-3" && w.entities[3].pos() == vec3(8.0, 9.0, 4.0)
+}
+
+test "the old form gets an answer that helps" {
+    let e = expand<TParts>("{\"version\":1,\"state\":{},\"prefabs\":{\"p\":{\"scale\":{\"x\":2}}},\"entities\":[{\"id\":\"a\",\"pos\":{\"x\":1},\"game\":{\"health\":{\"hp\":1}}}]}")
+    assert ["${p.code} ${p.at}" for p in e.problems] == ["unknown_field state", "unknown_field prefabs.p.scale", "unknown_field a.pos", "unknown_field a.game"]
+    assert e.problems[2].message.contains("`transform`") && e.problems[0].hint.contains("match.score.points")
+    for (path, hint) in [("a.pos.x", "write `a.transform.pos.x`"), ("a.game.health.hp", "write `a.health.hp`")] {
+        let .Some(why) = (try shapes<TParts>(false).at(path)).err() else { assert false; return }
+        assert why.hint == hint
+    }
+    let .Some(why) = (try shapes<TParts>(true).at("pos.x")).err() else { assert false; return }
+    assert why.hint == "write `transform.pos.x`"
+}
+
+@derive(std.Json, Part) @std.Json(deny_unknown_fields) struct TTaken { @std.Json(omit_empty) mesh: Option<TSpin> = .None, @std.Json(omit_empty) at: Option<TSpin> = .None, @std.Json(omit_empty) glow: Option<TSpin> = .None }
+
+test "a game can't use a name that is taken" {
+    let e = expand<TTaken>("{\"version\":1,\"entities\":[]}")
+    assert ["${p.code} ${p.at}" for p in e.problems] == ["name_taken Parts.mesh", "name_taken Parts.at"]
+}
+
+test "every component is written, read, listed and found" {
+    let .Object { fields, .. } = entity_outline<TParts>() else { assert false; return }
+    let e: Entity<TParts> = entity_of<TParts>(smallest(entity_outline<TParts>()))?
+    e.keep = true
+    e.parent = "a"
+    e.tags = ["a"]
+    let names = field_names(e.value_of())
+    assert names == [f.name.clone() for f in fields]
+    let labels: Vec<str> = ["id", "parent", "tags", "visible", "keep"]
+    for name in names { if !labels.contains(name) { assert e.has(name) } }
+    let bare = Entity { id: "b", game: TParts {} }
+    for name in names { assert !bare.has(name) }
+    // Without anything of its own there is nothing to put next to the others.
+    assert bare.text_of() == "{\"id\":\"b\",\"visible\":true}"
+}
+
+test "the only one is found, and anything else is a mistake" {
+    let w = load<TParts>(scene("{\"id\":\"a\"},{\"id\":\"match\",\"score\":{\"points\":2}},{\"id\":\"eye\",\"camera\":{}}"))?
+    assert w.only("score") == 1 && w.only("camera") == 2
+    change(mut w.entities[1].game.score) { s => s.points += 5 }
+    assert (w.entities[1].game.score ?? TScore {}).points == 7
+    let .Some(none) = (try w.find_only("scor")).err() else { assert false; return }
+    assert none.message.contains("no entity has a `scor`") && none.hint == "did you mean `score`?"
+    w.entities[0].game.score = .Some(TScore {})
+    let .Some(two) = (try w.find_only("score")).err() else { assert false; return }
+    assert two.message.contains("`a` and `match` both have a `score`")
+}

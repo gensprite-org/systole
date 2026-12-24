@@ -1,0 +1,395 @@
+/// The axis that parts two hulls most, or overlaps them least: a normal of a face, or one across an edge of each. Eight at a
+/// time, after Cairn Overturf's "Improvements to the separating axis test" and with the inscribed spheres of Dirk Gregorius.
+namespace bbox3d
+
+/// The best axis of each kind.
+pub struct AxisQuery {
+    pub face_a: SeparatingAxis = SeparatingAxis {}
+    pub face_b: SeparatingAxis = SeparatingAxis {}
+    pub edge: SeparatingAxis = SeparatingAxis {}
+    /// The first axis that parts them by more than `SPECULATIVE_DISTANCE`, if the search stopped there.
+    pub separated: SeparatingFeature = .Invalid
+}
+
+/// The best axis of all. Its kind is second.
+pub fn AxisQuery.best(q: AxisQuery) -> (SeparatingAxis, SeparatingFeature) {
+    if q.face_a.separation > q.face_b.separation {
+        return if q.edge.separation > q.face_a.separation { (q.edge, .EdgePair) } else { (q.face_a, .FaceA) }
+    }
+    if q.edge.separation > q.face_b.separation { (q.edge, .EdgePair) } else { (q.face_b, .FaceB) }
+}
+
+/// Room for a list with a number for each vertex, face or edge of a hull, and eight more for what goes over the end.
+priv const WIDE_CAPACITY: u64 = 136
+
+/// Lists that a collision of two hulls works in. One serves for any number of them, one after another.
+pub struct CollideScratch {
+    priv dots: [f32; 136] = [0.0; 136]
+    priv plane_dots_a: [f32; 136] = [0.0; 136]
+    priv plane_dots_b: [f32; 136] = [0.0; 136]
+    /// The first halves of the edges that may still make the best axis.
+    priv edges_a: [u32; 136] = [0; 136]
+    priv edges_b: [u32; 136] = [0; 136]
+    /// The normals and vertices of B in the frame of A, negated.
+    priv normal_b: [[f32; 136]; 3] = [[0.0; 136]; 3]
+    priv vertex_b: [[f32; 136]; 3] = [[0.0; 136]; 3]
+    /// For each edge of A: the normals of its faces, its direction, where it starts, and when it counts as parallel.
+    priv n0: [[f32; 136]; 3] = [[0.0; 136]; 3]
+    priv n1: [[f32; 136]; 3] = [[0.0; 136]; 3]
+    priv direction: [[f32; 136]; 3] = [[0.0; 136]; 3]
+    priv start: [[f32; 136]; 3] = [[0.0; 136]; 3]
+    priv tolerance: [f32; 136] = [0.0; 136]
+    priv clip1: [ClipVertex; 264] = [ClipVertex {}; 264]
+    priv clip2: [ClipVertex; 264] = [ClipVertex {}; 264]
+    priv points: [LocalManifoldPoint; 64] = [LocalManifoldPoint {}; 64]
+}
+
+pub fn CollideScratch.new() -> CollideScratch { CollideScratch {} }
+
+/// Bits of an index that goes in the mantissa of a support.
+priv const HULL_BIT_COUNT: u32 = 7
+
+/// How far a hull goes along a direction, and its vertex there. `bias` is just above any such number, so that what is
+/// compared is positive.
+@inline
+priv fn wide_support(soa: [f32], stride: u64, direction: Vec3, bias: f32) -> (f32, u64) {
+    let d = Vec3x8.splat(direction)
+    let wide_bias = std.simd.f32x8.splat(bias)
+    let least = std.simd.f32x8.splat(std.f32.INFINITY)
+    // Three lists of the same length, so that one check does for all.
+    let xs = soa[0..stride]
+    let ys = soa[stride..2 * stride]
+    let zs = soa[2 * stride..3 * stride]
+    let i: u64 = 0
+    while i < stride {
+        let value = wide_bias - d.dot(Vec3x8.load(xs, ys, zs, i))
+        least = std.simd.f32x8.min(least, embed_index_x8(value, i.to_u32(), HULL_BIT_COUNT))
+        i = i + 8
+    }
+    let v = min_index_x8(least, HULL_BIT_COUNT).to_u64()
+    (direction.x * xs[v] + direction.y * ys[v] + direction.z * zs[v], v)
+}
+
+/// How far a face, at `plane_separation` along the opposite of `direction`, is from a hull behind it, and the nearest vertex.
+@inline
+priv fn face_separation(direction: Vec3, plane_separation: f32, soa: [f32], stride: u64, center: Vec3, extents: Vec3) -> (f32, u64) {
+    let bias = direction.dot(center) + 1.0625 * direction.abs().dot(extents)
+    let (support, vertex) = wide_support(soa, stride, direction, bias)
+    (plane_separation - support, vertex)
+}
+
+/// `dot(n, d)` for the normal of every face.
+@inline
+priv fn face_dots(mut dots: [f32; 136], hull: Hull, d: Vec3) {
+    let soa: [f32] = hull.soa_normals
+    let stride = soa_stride(hull.planes.len())
+    let xs = soa[0..stride]
+    let ys = soa[stride..2 * stride]
+    let zs = soa[2 * stride..3 * stride]
+    let wide = Vec3x8.splat(d)
+    let i: u64 = 0
+    while i < stride {
+        std.simd.f32x8.store_slice(Vec3x8.load(xs, ys, zs, i).dot(wide), mut dots, i)
+        i = i + 8
+    }
+}
+
+/// How far a point is in front of every face.
+@inline
+priv fn face_plane_separations(mut separations: [f32; 136], hull: Hull, point: Vec3) {
+    face_dots(mut separations, hull, point)
+    for i in 0..hull.planes.len() { separations[i] = separations[i] - hull.planes[i].offset }
+}
+
+/// Whether some normal on the arc between the two of an edge can reach `bound` along a direction. `a1` and `a2` are how far the
+/// two go along it, and `c` is the cosine between them.
+@inline(always)
+priv fn edge_can_reach(a1: f32, a2: f32, c: f32, bound: f32) -> bool {
+    let hi = max_f32(a1, a2)
+    let lo = min_f32(a1, a2)
+    // With u above zero the arc goes higher than its ends, and there f(t)^2 (1 - c^2) = hi^2 (1 - c^2) + u^2.
+    let u = lo - c * hi
+    let s = 1.0 - c * c
+    let bound_term = (bound - hi) * (bound + hi)
+    hi >= bound || (u >= 0.0 && (u * u >= bound_term * s || s < 1.0e-4))
+}
+
+/// Lists the edges that can reach `bound`, given how far the faces do.
+@inline
+priv fn gather_edges(mut list: [u32; 136], hull: Hull, separations: [f32; 136], bound: f32) -> u64 {
+    let count: u64 = 0
+    for e in 0..hull.edge_cosines.len() {
+        let f1 = hull.edges[2 * e].face.to_u64()
+        let f2 = hull.edges[2 * e + 1].face.to_u64()
+        list[count] = (2 * e).to_u32()
+        if edge_can_reach(separations[f1], separations[f2], hull.edge_cosines[e], bound) { count = count + 1 }
+    }
+    count
+}
+
+/// Keeps those of a list that can.
+priv fn filter_edges(mut list: [u32; 136], count: u64, hull: Hull, separations: [f32; 136], bound: f32) -> u64 {
+    let kept: u64 = 0
+    for k in 0..count {
+        let i = list[k].to_u64()
+        let f1 = hull.edges[i].face.to_u64()
+        let f2 = hull.edges[i + 1].face.to_u64()
+        list[kept] = i.to_u32()
+        if edge_can_reach(separations[f1], separations[f2], hull.edge_cosines[i / 2], bound) { kept = kept + 1 }
+    }
+    kept
+}
+
+@inline
+priv fn index_of_max(xs: [f32], count: u64) -> u64 {
+    let best: u64 = 0
+    let most = xs[0]
+    for i in 1..count {
+        if xs[i] > most {
+            most = xs[i]
+            best = i
+        }
+    }
+    best
+}
+
+/// Turns a list of vectors, moves them by `p`, and negates them.
+@inline
+priv fn negative_transform(mut out: [[f32; 136]; 3], m: Matrix3, p: Vec3, soa: [f32], stride: u64, move_too: bool) {
+    let r0 = Vec3x8.splat(Vec3.new(m.cx.x, m.cy.x, m.cz.x))
+    let r1 = Vec3x8.splat(Vec3.new(m.cx.y, m.cy.y, m.cz.y))
+    let r2 = Vec3x8.splat(Vec3.new(m.cx.z, m.cy.z, m.cz.z))
+    let t = Vec3x8.splat(p)
+    let xs = soa[0..stride]
+    let ys = soa[stride..2 * stride]
+    let zs = soa[2 * stride..3 * stride]
+    let i: u64 = 0
+    while i < stride {
+        let v = Vec3x8.load(xs, ys, zs, i)
+        let w = Vec3x8 { x: r0.dot(v), y: r1.dot(v), z: r2.dot(v) }
+        if move_too { w = w.add(t) }
+        let n = w.neg()
+        std.simd.f32x8.store_slice(n.x, mut out[0], i)
+        std.simd.f32x8.store_slice(n.y, mut out[1], i)
+        std.simd.f32x8.store_slice(n.z, mut out[2], i)
+        i = i + 8
+    }
+}
+
+@inline(always)
+priv fn at3(xs: [[f32; 136]; 3], i: u64) -> Vec3 { Vec3.new(xs[0][i], xs[1][i], xs[2][i]) }
+
+@inline(always)
+priv fn load3(xs: [[f32; 136]; 3], i: u64) -> Vec3x8 { Vec3x8.load(xs[0], xs[1], xs[2], i) }
+
+@inline(always)
+priv fn put3(mut xs: [[f32; 136]; 3], i: u64, v: Vec3) {
+    xs[0][i] = v.x
+    xs[1][i] = v.y
+    xs[2][i] = v.z
+}
+
+@inline
+priv fn clear_tail(mut xs: [[f32; 136]; 3], from: u64) {
+    let zero = std.simd.f32x8.splat(0.0)
+    std.simd.f32x8.store_slice(zero, mut xs[0], from)
+    std.simd.f32x8.store_slice(zero, mut xs[1], from)
+    std.simd.f32x8.store_slice(zero, mut xs[2], from)
+}
+
+@inline
+priv fn soa_at(soa: [f32], i: u64) -> Vec3 {
+    let stride = soa.len() / 3
+    Vec3.new(soa[i], soa[stride + i], soa[2 * stride + i])
+}
+
+/// The best axes of each kind between two hulls. `xf` takes points of B to the frame of A. With `early_return` it stops at the
+/// first axis that parts them, and leaves out what cannot beat what it has.
+pub fn separating_axis(mut scratch: CollideScratch, a: Hull, b: Hull, xf: Transform, early_return: bool) -> AxisQuery {
+    let r = Matrix3.from_quat(xf.q)
+    let inv_r = r.transpose()
+    let q = AxisQuery {}
+
+    // No axis parts them by more than the way between the centers along it, less the radii of the balls inside. A face that
+    // cannot win by this is not looked at. It is loosened a little for rounding.
+    let delta = r.mul_vec(b.center).add(xf.p).sub(a.center)
+    let center_distance = delta.length()
+    let radius = a.inner_radius + b.inner_radius
+    let radius_bound = radius - (LINEAR_SLOP + 0.001 * (center_distance + radius))
+
+    // The faces of A against the vertices of B.
+    let stride_b = soa_stride(b.points.len())
+    let center_b = b.aabb.center()
+    let extents_b = b.aabb.extents()
+    face_dots(mut scratch.dots, a, delta)
+    let seed_a = index_of_max(scratch.dots, a.planes.len())
+    let seed_separation_a = std.f32.NEG_INFINITY
+    let seed_vertex_b: u64 = 0
+    let floor_a = std.f32.NEG_INFINITY
+    if early_return {
+        let plane = a.planes[seed_a]
+        let direction = inv_r.mul_vec(plane.normal).neg()
+        let (s, v) = face_separation(direction, plane.normal.dot(xf.p) - plane.offset, b.soa_points, stride_b, center_b, extents_b)
+        seed_separation_a = s
+        seed_vertex_b = v
+        floor_a = min_f32(s, SPECULATIVE_DISTANCE)
+    }
+    for i in 0..a.planes.len() {
+        if scratch.dots[i] - radius_bound < max_f32(floor_a, q.face_a.separation) { continue }
+        let plane = a.planes[i]
+        let separation = seed_separation_a
+        let vertex = seed_vertex_b
+        if !early_return || i != seed_a {
+            let direction = inv_r.mul_vec(plane.normal).neg()
+            let (s, v) = face_separation(direction, plane.normal.dot(xf.p) - plane.offset, b.soa_points, stride_b, center_b, extents_b)
+            separation = s
+            vertex = v
+        }
+        if separation > q.face_a.separation {
+            q.face_a = SeparatingAxis { normal: plane.normal, separation: separation, index_a: i.to_i32(), index_b: vertex.to_i32() }
+            if separation > SPECULATIVE_DISTANCE && early_return {
+                q.separated = .FaceA
+                return q
+            }
+        }
+    }
+
+    // The faces of B against the vertices of A.
+    let stride_a = soa_stride(a.points.len())
+    let center_a = a.aabb.center()
+    let extents_a = a.aabb.extents()
+    face_dots(mut scratch.dots, b, inv_r.mul_vec(delta).neg())
+    let seed_b = index_of_max(scratch.dots, b.planes.len())
+    let seed_separation_b = std.f32.NEG_INFINITY
+    let seed_vertex_a: u64 = 0
+    let floor_b = std.f32.NEG_INFINITY
+    if early_return {
+        let plane = b.planes[seed_b]
+        let direction = r.mul_vec(plane.normal).neg()
+        let (s, v) = face_separation(direction, direction.dot(xf.p) - plane.offset, a.soa_points, stride_a, center_a, extents_a)
+        seed_separation_b = s
+        seed_vertex_a = v
+        floor_b = min_f32(max_f32(s, q.face_a.separation), SPECULATIVE_DISTANCE)
+    }
+    for i in 0..b.planes.len() {
+        if scratch.dots[i] - radius_bound < max_f32(floor_b, q.face_b.separation) { continue }
+        let plane = b.planes[i]
+        let direction = r.mul_vec(plane.normal).neg()
+        let separation = seed_separation_b
+        let vertex = seed_vertex_a
+        if !early_return || i != seed_b {
+            let (s, v) = face_separation(direction, direction.dot(xf.p) - plane.offset, a.soa_points, stride_a, center_a, extents_a)
+            separation = s
+            vertex = v
+        }
+        if separation > q.face_b.separation {
+            q.face_b = SeparatingAxis { normal: direction, separation: separation, index_a: vertex.to_i32(), index_b: i.to_i32() }
+            if separation > SPECULATIVE_DISTANCE && early_return {
+                q.separated = .FaceB
+                return q
+            }
+        }
+    }
+
+    // The edges that can still beat the faces: first by the center of the other hull and the ball around it, and then by the
+    // vertex of it that is nearest to the best face.
+    let best_face = max_f32(q.face_a.separation, q.face_b.separation)
+    let slack = radius - radius_bound
+    let bound_a = if early_return { best_face + b.inner_radius - slack } else { std.f32.NEG_INFINITY }
+    let bound_b = if early_return { best_face + a.inner_radius - slack } else { std.f32.NEG_INFINITY }
+    face_plane_separations(mut scratch.plane_dots_a, a, r.mul_vec(b.center).add(xf.p))
+    face_plane_separations(mut scratch.plane_dots_b, b, inv_r.mul_vec(a.center.sub(xf.p)))
+    let na = gather_edges(mut scratch.edges_a, a, scratch.plane_dots_a, bound_a)
+    let nb = gather_edges(mut scratch.edges_b, b, scratch.plane_dots_b, bound_b)
+    if early_return && nb * ((na + 3) / 4) >= 10 {
+        let probe_bound = best_face - (0.1 * LINEAR_SLOP + 0.001 * abs_f32(center_distance + radius))
+        let vertex_b = if q.face_a.index_b != -1 { q.face_a.index_b.to_u64() } else { seed_vertex_b }
+        face_plane_separations(mut scratch.plane_dots_a, a, r.mul_vec(soa_at(b.soa_points, vertex_b)).add(xf.p))
+        na = filter_edges(mut scratch.edges_a, na, a, scratch.plane_dots_a, probe_bound)
+        let vertex_a = if q.face_b.index_a != -1 { q.face_b.index_a.to_u64() } else { seed_vertex_a }
+        face_plane_separations(mut scratch.plane_dots_b, b, inv_r.mul_vec(soa_at(a.soa_points, vertex_a).sub(xf.p)))
+        nb = filter_edges(mut scratch.edges_b, nb, b, scratch.plane_dots_b, probe_bound)
+    }
+    if na > 0 && nb > 0 { best_edge_pair(mut scratch, mut q, a, b, xf, r, na, nb, early_return) }
+    q
+}
+
+/// The best axis across an edge of each, of those in the lists.
+priv fn best_edge_pair(
+    mut s: CollideScratch, mut q: AxisQuery, a: Hull, b: Hull, xf: Transform, r: Matrix3, na: u64, nb: u64, early_return: bool,
+) {
+    negative_transform(mut s.normal_b, r, xf.p, b.soa_normals, soa_stride(b.planes.len()), false)
+    negative_transform(mut s.vertex_b, r, xf.p, b.soa_points, soa_stride(b.points.len()), true)
+
+    let squared_tolerance: f32 = PARALLEL_EDGE_TOL * PARALLEL_EDGE_TOL
+    for k in 0..na {
+        let i = s.edges_a[k].to_u64()
+        let edge = a.edges[i]
+        let twin = a.edges[i + 1]
+        let v0 = a.points[edge.origin.to_u64()]
+        let d = a.points[twin.origin.to_u64()].sub(v0)
+        put3(mut s.n0, k, a.planes[edge.face.to_u64()].normal)
+        put3(mut s.n1, k, a.planes[twin.face.to_u64()].normal)
+        put3(mut s.direction, k, d)
+        put3(mut s.start, k, v0)
+        s.tolerance[k] = squared_tolerance * (d.x * d.x + d.y * d.y + d.z * d.z)
+    }
+    clear_tail(mut s.n0, na)
+    clear_tail(mut s.n1, na)
+    clear_tail(mut s.direction, na)
+    clear_tail(mut s.start, na)
+    std.simd.f32x8.store_slice(std.simd.f32x8.splat(0.0), mut s.tolerance, na)
+
+    let eps = std.simd.f32x8.splat(-LINEAR_SLOP * LINEAR_SLOP)
+    let infinity = std.simd.f32x8.splat(std.f32.INFINITY)
+    for j in 0..nb {
+        let i = s.edges_b[j].to_u64()
+        let edge = b.edges[i]
+        let twin = b.edges[i + 1]
+        let p = at3(s.vertex_b, edge.origin.to_u64())
+        let c = Vec3x8.splat(at3(s.normal_b, edge.face.to_u64()))
+        let d = Vec3x8.splat(at3(s.normal_b, twin.face.to_u64()))
+        let dc = Vec3x8.splat(at3(s.vertex_b, twin.origin.to_u64()).sub(p))
+        let start_b = Vec3x8.splat(p)
+        let k: u64 = 0
+        while k < na {
+            let direction = load3(s.direction, k)
+            let cba = c.dot(direction)
+            let dba = d.dot(direction)
+            let adc = load3(s.n0, k).dot(dc)
+            let bdc = load3(s.n1, k).dot(dc)
+            // The arcs between the normals of both edges must cross, and the edges not be parallel.
+            let crossing = (cba * dba < eps) & (adc * bdc < eps) & (cba * bdc < eps)
+            let across = std.simd.f32x8.max(cba * cba, dba * dba) > std.simd.f32x8.load_slice(s.tolerance, k)
+            let mask = crossing & across
+            if mask.any() {
+                // Where they cross is between the two normals of B.
+                let t = -cba / (dba - cba)
+                let n = c.mul_add(t, d.sub(c))
+                let inverse = std.simd.f32x8.splat(1.0) / std.simd.f32x8.sqrt(n.dot(n))
+                n = n.scale(inverse)
+                let support = load3(s.start, k).add(start_b).dot(n)
+                let separation = -blend_x8(infinity, support, mask)
+                if (separation > std.simd.f32x8.splat(q.edge.separation)).any() {
+                    // In the order of the lanes, so that of two alike the first wins.
+                    let found: [f32; 8] = std.simd.f32x8.to_array(separation)
+                    for lane in 0..8 {
+                        if found[lane] > q.edge.separation {
+                            q.edge = SeparatingAxis {
+                                normal: n.lane(lane)
+                                separation: found[lane]
+                                index_a: s.edges_a[k + lane].to_i32()
+                                index_b: i.to_i32()
+                            }
+                            if found[lane] > SPECULATIVE_DISTANCE && early_return {
+                                q.separated = .EdgePair
+                                return
+                            }
+                        }
+                    }
+                }
+            }
+            k = k + 8
+        }
+    }
+}

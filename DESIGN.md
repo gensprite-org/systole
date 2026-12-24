@@ -1,0 +1,768 @@
+# Systole design
+
+Systole (SIS-tuh-lee) is a small 2D and 3D game engine in Blood, built so that coding agents can make, run and check games without a person at the screen.
+
+Status, 24 December 2026: steps 1 to 6 of section 12 are built and tested on a Mac: scenes, commands, code reloading, physics, pictures and a window, interfaces, parts for editors, and all data as components. Next come better pictures (section 10), Linux, Windows and the browser.
+
+Systole is the part of a heartbeat that pushes blood forward. Here, every tick is one beat that moves the world on. The command is `systole`, always written in full, because a short form like `sys` could clash with other tools.
+
+## 1. The idea
+
+- **Scenes are data.** A level is a JSON file of entities. Agents build levels by editing it, without compiling.
+- **Game code is ordinary Blood.** One `tick` function changes the world. There is no separate scripting language.
+- **The engine owns the loop.** An agent can pause, step, rewind and replay any game.
+- **The API is small and flat**, in the spirit of raylib: plain functions, few concepts, examples as documentation.
+- **Everything an agent needs to see is text first**, with pictures when text isn't enough.
+
+### Not in scope
+
+One big editor that does everything (section 11 describes parts for small ones instead), systems for one kind of game such as character animation or city generation (a game or a demo can build those from the parts), an ECS with queries and a scheduler, networking, and running untrusted game code. Game code is compiled and trusted like any other program.
+
+## 2. Main decisions
+
+| Decision | Reason |
+|---|---|
+| An entity is one struct with optional components | "Has a mesh and health" is two `if`s. An entity can be read, saved and changed as one piece of JSON. |
+| Entities have text IDs, such as `coin-3` | Agents, scene files and game code all use the same name for the same thing. |
+| Unknown fields are errors | By default Blood skips a misspelled component without a word. We turn that off everywhere. |
+| Your game and `systole` are separate programs | See section 3. |
+| bgpu draws | It already covers Metal, Vulkan and Direct3D 12 in Blood. We keep a fixed copy in the project. |
+| Physics is written in Blood: bbox3d for 3D, and our own port of Box2D for 2D | Both follow engines that are proven in many games. No C code is left in a game, so a game needs no special permission for it, and there is one language to read and debug. |
+| Interfaces are part of the scene, styled with Tailwind classes | Agents already know both HTML-like trees and Tailwind, so there is no new style language to learn. |
+| Data goes into components, abilities go through `needs` and `provide` | One place for all data means that saves, replays, commands and editors see everything. Blood checks abilities when it compiles, and a test can provide a fake one. So there are no separate resources, no hidden global variables and no other way of injecting things. |
+| The engine only has general parts | An editor, a generator or an animation system for one game belongs to that game. `demos/` shows how to build one. |
+
+So there are two dependencies outside Blood's standard library, both in Blood: bgpu and bbox3d. Both are copied into the project under the MIT license, and nothing is downloaded when building. Our 2D physics is made from parts of Box2D, also under the MIT license.
+
+## 3. Two programs
+
+```text
+agent ──commands──▶ SYSTOLE ──ticks, input, changes──▶ GAME
+                    sessions, snapshots,               world, your tick,
+                    viewer (bgpu)                      physics, no GPU code
+person ◀──window──▶         ◀──replies, what to draw──
+```
+
+**`systole`** is the engine's own program, built once. It answers the agent, keeps snapshots, and turns descriptions into pixels. It only touches the GPU when a window or picture is needed.
+
+**The game** is your code plus a small engine library. It holds the world, and `systole` starts it, talks to it and restarts it.
+
+Splitting them has four benefits:
+
+1. **Fast edits.** On an M2 Pro, `systole start` or `reload` takes about 2 seconds after an edit to the coin game, building included. Building `systole` itself, with bgpu, takes about 20 to 35.
+2. **Safe crashes.** If game code crashes, `systole` keeps running, tells the agent, and starts the game again where it was.
+3. **No GPU for most work.** Rules, movement and scoring can be checked without drawing anything.
+4. **Safer game code.** Game code has no access to files, the network or the clock. It contains no C code, physics included.
+
+The cost is sending a description each frame. It is JSON, which is easy to inspect. With 5,000 moving coins it still manages about 52 frames per second, so there is no binary form yet.
+
+Browser builds put both halves in one WebAssembly file.
+
+### Project layout
+
+```text
+my-game/
+  project.json      title, window size, first scene, input actions
+  package.blood
+  src/game.blood    your components and tick
+  scenes/main.json
+  data/             other JSON files, for the game's own editors
+  assets/           pictures
+  checks/           recorded agent checks
+  .systole/         the built game; made by the engine, safe to delete
+```
+
+## 4. Scene format
+
+```json
+{
+  "version": 1,
+  "prefabs": {
+    "coin": {
+      "tags": ["coin"],
+      "mesh": { "shape": "sphere", "size": { "x": 0.5, "y": 0.5, "z": 0.5 }, "color": "gold" },
+      "collider": { "shape": "sphere", "size": { "x": 0.5, "y": 0.5, "z": 0.5 }, "trigger": true },
+      "spin": { "speed": 2 }
+    }
+  },
+  "entities": [
+    { "id": "match", "keep": true, "score": { "points": 0 } },
+    { "id": "camera", "transform": { "pos": { "y": 5, "z": 10 } }, "camera": { "look_at": "player" } },
+    { "id": "sun", "transform": { "rot": { "x": -50, "y": 30 } }, "light": { "kind": "sun" } },
+    { "id": "floor", "transform": { "pos": { "y": -0.5 } }, "mesh": { "shape": "cube", "size": { "x": 20, "y": 1, "z": 20 } }, "collider": { "size": { "x": 20, "y": 1, "z": 20 } } },
+    { "id": "player", "transform": { "pos": { "y": 3 } }, "mesh": { "shape": "cube", "color": "red" }, "collider": {}, "body": { "friction": 0, "turns": false }, "health": { "hp": 10 }, "walker": {} },
+    { "id": "coin", "prefab": "coin", "at": [{ "x": 2, "y": 0.5 }, { "x": 4, "y": 0.5 }, { "x": 6, "y": 0.5 }] },
+    { "id": "big-coin", "prefab": "coin", "transform": { "pos": { "x": 9, "y": 1 }, "scale": { "x": 2, "y": 2, "z": 2 } }, "mesh": { "color": "orange" } }
+  ]
+}
+```
+
+| Field | Meaning |
+|---|---|
+| `version` | Format version. Required. The engine refuses versions it doesn't know. |
+| `seed` | Optional. Starting point for `w.random`, 1 by default. The same seed gives the same "random" results in every run, which `replay` depends on. Change it to get a different run. A game that uses no random numbers doesn't need it. |
+| `prefabs` | Named entity templates. |
+| `entities` | Everything in the level, in order, and also data that isn't a thing, such as the score. Order is kept and is part of the result. |
+
+### IDs
+
+- Every entity needs an `id`. It may use lowercase letters, digits, `-` and `_`.
+- IDs are unique within the world. A duplicate is an error.
+- Entities spawned while running get `<prefab>-<number>`. The number comes from one counter that is saved with the world and skips IDs already in use, so an ID is never given to a second entity. It starts above the highest number in the scene: after `coin-3`, the first spawned coin is `coin-4`, even if `coin-3` is gone.
+- `parent`, `look_at` and your own references all hold an ID.
+
+### Prefabs
+
+`"prefab": "coin"` starts from the template, then merges the entity's own fields over it:
+
+- objects merge field by field
+- `null` removes a component
+- anything else, including a list, replaces the old value
+
+This is the standard JSON Merge Patch rule (RFC 7386). The `systole patch` command uses the same rule, so there is only one to learn.
+
+`at` makes one copy per position. Above, it creates `coin-1`, `coin-2` and `coin-3`. `at` fills in the position of whichever transform the entity has, so an entity can't have both `at` and a `pos`.
+
+In version 1 a prefab describes a single entity and can't be based on another prefab.
+
+### Units and directions
+
+- Distances are in meters, angles in degrees, time in seconds.
+- Coordinates are right-handed: x is right, y is up, and an unrotated camera looks toward -z.
+- In 3D, `rot` turns around y, then x, then z, each time around the entity's own axes as already turned. So y turns a camera left or right, and x then tilts it up or down.
+- 2D games use the same world: x is right, y is up, and a higher `layer`, which is simply z, is drawn in front. They use an `orthographic` camera.
+
+### Checking
+
+`systole check` and `systole load` apply the same rules and list every problem they find, not just the first:
+
+- unknown or misspelled fields, wrong types, missing required fields
+- an entity that is in 2D and in 3D, and a component of the game with a name that the engine uses
+- anything in the form from before step 6 of section 12, such as `state` or a `pos` outside `transform`, with how to write it now
+- duplicate IDs, unknown prefabs, `parent` or `look_at` that points nowhere, parent loops
+- picture files that don't exist
+- in interfaces: unknown Tailwind classes, conditions and paths that lead nowhere, and controls without a name
+- no camera (a warning, because a game can run without one). A scene with only an interface needs none.
+
+Each problem names the entity and field:
+
+```json
+{ "code": "unknown_field", "at": "player.healht", "message": "there is no field `healht`", "hint": "did you mean `health`?" }
+```
+
+### Snapshots
+
+A snapshot is the same format with everything filled in, plus `tick`, `next_id`, the random number state, the actions being held, what the interface is in the middle of, and how things press on each other. Prefab copies are written out in full, and the prefabs themselves are kept so that spawning still works. Snapshots live in the session's memory and end with it. They are for saving and restoring a run; the scene file remains the thing you edit.
+
+## 5. Built-in components
+
+### On every entity
+
+| Field | Type | Default | Meaning |
+|---|---|---|---|
+| `id` | text | required | See IDs |
+| `parent` | ID | none | Moves with the parent. Deleting a parent deletes its children. |
+| `tags` | list of text | empty | Labels for finding things |
+| `visible` | true/false | true | Hides it and its children; game code and physics still see them |
+| `keep` | true/false | false | Stays when game code loads another scene, unless that scene has an entity with the same ID |
+
+Everything else is a component, and all of them are optional. A game's own components are written next to the built-in ones.
+
+### Where something is
+
+An entity has one of these, or neither:
+
+| Component | Fields |
+|---|---|
+| `transform` | `pos` x, y, z; `rot` x, y, z in degrees; `scale` x, y, z |
+| `transform_2d` | `pos` x, y; `rot`, a single number in degrees; `scale` x, y; `layer`, where a higher one is drawn in front |
+
+```json
+{ "id": "rock", "transform": { "pos": { "x": 2, "y": 1, "z": -4 } }, "mesh": { "shape": "cube" } }
+```
+
+```json
+{ "id": "hero", "transform_2d": { "pos": { "x": 2, "y": 1 }, "rot": 15, "layer": 3 }, "sprite": { "image": "hero.png" } }
+```
+
+```json
+{ "id": "menu", "ui": { "items": [] } }
+```
+
+- Positions, turns and sizes are relative to the parent. What is left out is 0, and 1 for `scale`.
+- Godot also has nodes without a transform, with a 2D one and with a 3D one. Bevy has one optional transform for both, and uses its z for the drawing order in 2D. Two kinds are clearer in a scene file, and a mistake such as tilting a 2D sprite around x can be reported.
+- Both kinds live in the same world, so a 2D label can hang in a 3D scene.
+- Something that has to be somewhere, which is a `mesh`, `sprite`, `text`, `camera`, `light`, `collider` or `body`, gets a `transform` with the defaults if it has neither. That also holds for what a tick adds.
+- A `parent` without a transform moves nothing; its children stay where they are. It can still hide and delete them.
+- `physics` moves things with a `transform`, and `physics_2d` those with a `transform_2d`. They don't feel each other.
+
+### Data that exists once
+
+A score or a setting is a component on an ordinary entity:
+
+```json
+{ "id": "match", "keep": true, "score": { "points": 0 }, "settings": { "volume": 0.6 } }
+```
+
+- `get`, `patch`, `list`, conditions and interfaces work the same for all data: `match.score.points`.
+- In game code, `w.only("score")` finds the one entity that has this component. If there are none or two, the tick stops with a clear message instead of picking one. `w.find_only` leaves that decision to you.
+- `version`, `seed` and `prefabs` are at the top of the file, because they describe the file and the run, not something in the world. The tick, held keys and random numbers of a running world are there too.
+
+### Optional components
+
+**`mesh`: a 3D shape**
+
+| Field | Default | Meaning |
+|---|---|---|
+| `shape` | required | `cube`, `sphere`, `plane` or `cylinder` |
+| `size` | 1, 1, 1 | Full width, height and depth |
+| `color` | `white` | A basic color name, `#rrggbb` or `#rrggbbaa` |
+| `texture` | none | A PNG in `assets/` |
+| `unlit` | false | Ignores lights |
+
+**`sprite`: a flat picture**
+
+| Field | Default | Meaning |
+|---|---|---|
+| `image` | required | A PNG in `assets/` |
+| `width`, `height` | 1, 1 | Size in meters |
+| `color` | `white` | Tint |
+| `columns`, `rows` | 1, 1 | How a sprite sheet is divided |
+| `frame` | 0 | Which cell to show, counted along the rows from the top left |
+| `flip_x` | false | Mirrors it |
+
+**`text`: words in the world**
+
+| Field | Default | Meaning |
+|---|---|---|
+| `value` | required | The text |
+| `size` | 0.5 | Letter height in meters |
+| `color` | `white` | |
+
+**`camera`**
+
+| Field | Default | Meaning |
+|---|---|---|
+| `kind` | `perspective` | Or `orthographic` |
+| `fov` | 60 | Vertical angle, for perspective |
+| `height` | 10 | Meters visible from top to bottom, for orthographic |
+| `near`, `far` | 0.1, 1000 | Closest and farthest distance drawn |
+| `look_at` | none | An entity to face. Overrides `rot`. |
+| `background` | `#a9c1d6` | The color behind everything |
+
+The first visible camera in the list is used.
+
+**`light`**
+
+| Field | Default | Meaning |
+|---|---|---|
+| `kind` | `sun` | `sun` shines along the entity's -z direction; `point` shines all around |
+| `color` | `white` | |
+| `strength` | 1 | |
+| `range` | 10 | Reach in meters, for `point` |
+
+**`collider`: takes up space**
+
+| Field | Default | Meaning |
+|---|---|---|
+| `shape` | `box` | Or `sphere`, whose diameter is `size.x` |
+| `size` | 1, 1, 1 | Matches `mesh.size`, so a default cube fits a default box. Multiplied by `scale`. |
+| `trigger` | false | Reports touches without blocking |
+
+**`body`: moves under physics**
+
+| Field | Default | Meaning |
+|---|---|---|
+| `vel` | 0, 0, 0 | Meters per second |
+| `spin` | 0, 0, 0 | Degrees per second |
+| `gravity` | 1 | Multiplier; 0 floats |
+| `bounce` | 0 | 0 stops, 1 bounces back fully |
+| `friction` | 0.5 | 0 slides |
+| `density` | 1 | Its weight is this times its size |
+| `turns` | true | Off, it can't tip over, which is what characters need |
+
+A collider without a body never moves by itself. Things with a body fall, slide, tip over and push each other.
+
+Limits: a `body` can't have a parent, piles stay steady up to about 15 boxes, and nothing moves faster than 600 meters per second.
+
+**`ui`: an interface on the screen**, described in the next section.
+
+### Interfaces
+
+A `ui` is a tree of elements, like HTML, and Tailwind classes say where each one is and how it looks:
+
+```json
+{ "id": "shop", "ui": { "show": "data.menu.page == shop", "class": "right-4 top-4 w-64 p-4 gap-2 rounded-xl bg-slate-900", "items": [
+  { "kind": "text", "text": "{data.menu.coins} coins", "class": "text-2xl text-amber-300" },
+  { "kind": "slider", "id": "volume", "text": "Volume", "value": "data.menu.volume" },
+  { "each": "data.menu.shop", "items": [
+    { "kind": "button", "id": "buy-{index}", "text": "{item.name}", "class": "hover:bg-blue-600" }
+  ] }
+] } }
+```
+
+| Kind | What it is |
+|---|---|
+| `div` | Holds other elements, one below the other, or side by side with `flex`. The default. |
+| `text`, `image` | Words, which break into lines where they have to, and pictures |
+| `button`, `checkbox`, `slider`, `number`, `input`, `choice`, `list`, `color` | Controls |
+| `timeline`, `curve` | Values that change over time, with marks to drag |
+| `pick`, `handles`, `outline`, `fly` | Tools that work in the world behind the interface; see section 11 |
+
+| Field | Meaning |
+|---|---|
+| `class` | Tailwind classes, and the only way to style |
+| `id` | The name of a control, for `input.did(id)` and `systole act` |
+| `value` | The path of the value that a control shows and changes, such as `match.settings.volume` or `player.transform.pos.x` |
+| `show` | A condition, as in section 8. The element is there only while it is true. |
+| `each` | The path of a list. `items` are repeated for each `item`, and `{index}` counts them. |
+| `options`, `options_from` | What a `choice` or `list` offers |
+| `min`, `max`, `step` | Limits of a number |
+
+`{match.score.points}` in a text or class shows a value of the world.
+
+The classes are those of Tailwind 3 for flexbox, spacing, size, position, text, colors, borders, rounding, opacity and scrolling, with values in brackets such as `w-[120px]`, and with `hover:`, `active:` and `focus:`. The palette is Tailwind's. A class that Systole doesn't have, such as `grid`, `shadow-lg` or `md:flex`, is reported as a mistake with a hint, never silently ignored.
+
+Two things differ from a browser. Text is made of dots, so its height is always a multiple of 9 pixels: `text-xs` is 9, `text-sm` to `text-lg` are 18, and `text-xl` and `text-2xl` are 27. And the outermost elements are always placed on the screen by `left`, `top`, `right` and `bottom`, from the top left if nothing is said.
+
+### Later
+
+Tile maps, particles and sound. Shadows, imported models and effects have their own plan in section 10. Tile maps and particles will each be one component that holds many items, because an entity per tile or particle would be wasteful.
+
+## 6. Game code
+
+Your components and one function:
+
+```blood
+@derive(Copy, std.Json, systole.Part) @std.Json(deny_unknown_fields)
+pub struct Health { hp: i64 }
+
+@derive(Copy, std.Json, systole.Part) @std.Json(deny_unknown_fields)
+pub struct Spin { speed: f64 }
+
+@derive(std.Json, systole.Part) @std.Json(deny_unknown_fields)
+pub struct Score { points: u64 = 0 }
+
+@derive(std.Json, systole.Part) @std.Json(deny_unknown_fields)
+pub struct Parts {
+    @std.Json(omit_empty) health: Option<Health> = .None
+    @std.Json(omit_empty) spin: Option<Spin> = .None
+    @std.Json(omit_empty) score: Option<Score> = .None
+}
+
+pub fn tick(mut w: systole.World<Parts>, input: systole.Input, mut cmd: systole.Commands) {
+    for i in 0..w.entities.len() {
+        if w.entities[i].game.spin is .Some(s) { systole.change(mut w.entities[i].transform) { t => t.rot.y += s.speed } }
+        if w.entities[i].id == "player" {
+            let vel = w.entities[i].vel()
+            vel.x = if input.is_held("right") { 6.0 } else { 0.0 }
+            w.entities[i].set_vel(vel)
+        }
+    }
+    for hit in systole.physics(mut w) {
+        if hit.is_between("player", "coin") {
+            cmd.delete(hit.other)
+            systole.change(mut w.entities[w.only("score")].game.score) { s => s.points += 1 }
+        }
+    }
+}
+
+pub fn main() -> u8 needs { std.sys.Stdio } { systole.run<Parts>(tick) }
+```
+
+`systole.physics` moves things in 3D. A 2D game calls `systole.physics_2d` instead, which leaves layers alone. A game without physics calls neither. `pkg/box` holds both: `flat/` is the port of Box2D, and `solid.blood` hands 3D things to bbox3d.
+
+In game code, your own components are under `game`, because `Parts` is a type of your own: `e.game.spin`. In scenes, commands and conditions there is no `game`.
+
+`systole.change` changes a component where it is, and does nothing if it isn't there. `pos()`, `rot()`, `scale()` and `set_pos(...)`, `set_rot(...)`, `set_scale(...)` work for both kinds of transform, like `vel()` and `set_vel(...)` for a body. `e.has("mesh")` tells whether a component is there.
+
+Every component and `Parts` derive `systole.Part`. It tells the engine their fields, which is how `check` and `schema` can list them. Fields can be numbers, true/false, text, lists, optional values, plain enums, and other structs that derive it. Keep the names as they are in Blood: a field renamed with `@std.Json(rename)` isn't recognized.
+
+The world also offers `index_of(id)`, `only(component)`, `tagged(tag)`, `distance(a, b)`, `place(i)` and `is_shown(i)`. The last three take parents into account. Between two flat things, `distance` ignores their layers.
+
+### Order of one tick
+
+1. Input for this tick is fixed. Controls write the values they stand for, and what was done to them is in `input.acts`.
+2. Your `tick` runs. Physics happens when you call `physics`, and it returns what touched.
+3. `cmd` requests are applied in the order they were made: `spawn`, `delete`, `load_scene`, `log`, `open`, `save`.
+4. The tick number goes up by one.
+
+If a tick fails, for example because it spawns a prefab that doesn't exist or a position stops being a number, the whole command is undone. Its log messages are kept, since they help to find the cause.
+
+`cmd.load_scene` keeps the tick number and held actions, and every entity with `"keep": true`, so a score survives a change of level. If the new scene has an entity with the same ID, that one is used. Something kept can't have a parent that is gone.
+
+`hit.is_between(a, b)` accepts IDs or tags, and `hit.other` is the entity that matched `b`.
+
+Spawning and deleting wait until step 3 so that the list doesn't change while your loop is going through it.
+
+### Drawing
+
+Anything with a `mesh`, `sprite`, `text` or `ui` is drawn automatically. An optional second function adds extras, such as a score or debug lines:
+
+```blood
+pub fn draw(w: systole.World<Parts>, mut d: systole.Draw) {
+    if w.entities[w.only("score")].game.score is .Some(s) { d.label("Score ${s.points}", 16.0, 16.0) }
+}
+
+pub fn main() -> u8 needs { std.sys.Stdio } { systole.run_drawn<Parts>(tick, draw) }
+```
+
+`d` has `box`, `rounded`, `frame`, `picture`, `label`, `text` and `line` for the screen, and `shape`, `words` and `world_line` for the world.
+
+`draw` can't change the world, so looking at a game never affects it.
+
+### Input
+
+`project.json` maps keys to named actions, and game code only sees the names:
+
+```json
+{ "title": "Coins", "width": 1280, "height": 720, "scene": "scenes/main.json",
+  "actions": { "left": ["left", "a"], "right": ["right", "d"], "jump": ["space"] } }
+```
+
+`input` offers `is_held` and `was_pressed` for actions, `pointer` for the mouse, `typed` for letters, and `did(id)` and `act(id)` for controls. A click on the interface doesn't also count as a click in the world. Each `systole input` counts as a new press. People press keys and agents send actions, and the game can't tell the difference.
+
+## 7. Same input, same result
+
+- Time moves in fixed steps, 60 per second. A slow computer runs slower; it doesn't take bigger steps.
+- `tick` has no access to the clock, files, network or outside random numbers. In Blood a function must declare such services, so the compiler enforces this. Random numbers come from `w.random`.
+- Everything that affects the future is in the world, so a snapshot is complete.
+- `systole hash` gives a short fingerprint of the world for comparing runs.
+
+This holds for the same build on the same kind of computer. Different processors can round decimals differently, so matching results between a Mac and a PC are not promised.
+
+## 8. Agent commands
+
+`systole start` launches a game in the background and gives it a session name. Later commands talk to it through a local socket that only the same user can open. Nothing listens on the network. The session holds a file lock for as long as it lives, so a session that was killed is noticed and its name can be used again.
+
+Every command prints one line of JSON:
+
+```json
+{ "ok": true, "tick": 120, "data": { "points": 2 } }
+```
+
+```json
+{ "ok": false, "tick": 120, "error": { "code": "not_found", "at": "coin-9", "message": "there is no entity `coin-9`", "hint": "closest: `coin-1`" } }
+```
+
+A command that fails changes nothing.
+
+A game that doesn't answer for 60 seconds is stopped with the code `stuck`. The reply says which tick it was in. Set `SYSTOLE_PATIENCE` to another number of seconds before `systole start` to change that. One command runs at most 1,000,000 ticks.
+
+| Exit code | Meaning |
+|---|---|
+| 0 | It worked |
+| 1 | A check was false |
+| 2 | The request or file is wrong |
+| 3 | No such session |
+| 4 | The game crashed |
+| 5 | The build failed |
+
+Use `--session NAME` when more than one game is running. `systole help COMMAND` prints a short description and an example.
+
+### Run
+
+| Command | Does |
+|---|---|
+| `systole start [DIR]` | Builds and starts a game, paused at tick 0. `--window` shows it in a window. `--edit GAME` lets an editor work on that game's files. |
+| `systole window` | Shows the session in a window, still paused |
+| `systole status` | Scene, tick, entity count, and whether it is running |
+| `systole stop` | Ends the session |
+| `systole load SCENE` | Replaces the world with a scene |
+| `systole step [N]` | Runs N ticks, 1 by default |
+| `systole until CONDITION --max N` | Steps until something is true, or exits with 1 after N ticks |
+| `systole play` / `systole pause` | Runs in real time in a window, with keyboard and mouse. Other commands keep working. |
+| `systole input ACTION [--ticks N]` | Holds an action for the next N ticks, 1 by default; 0 lets go |
+| `systole act CONTROL [VALUE]` | Uses a control by name, as if by hand: `systole act volume 0.5` |
+| `systole point X,Y [--click]` | Moves the mouse. Also `--press`, `--release`, `--right` and `--scroll N`. |
+| `systole type TEXT [--key KEY]` | Types letters, or a key such as `enter` |
+
+### Look
+
+| Command | Does |
+|---|---|
+| `systole get PATH` | One entity, component or value: `player`, `player.transform.pos.x`, `match.score` |
+| `systole list [filters]` | Entities matching all filters: `--has mesh`, `--tag coin`, `--near player 5`, `--where "health.hp < 5"`. Each comes with its position, tags and component names; `--fields health.hp,tags` picks others. |
+| `systole frame` | What would be drawn, as text: each object, its color, distance and box on the screen, nearest first, and every element of the interface |
+| `systole shot FILE` | Saves a PNG. `--compare` compares with that file instead, and exits with 1 if more than one pixel in a thousand differs. |
+| `systole log` | Messages from the game since the last call |
+| `systole schema` | Every component and field, including the game's own |
+
+`systole frame` needs no GPU. It says whether something is on the screen, but not whether something else covers it; use `systole shot` for that.
+
+`systole list` returns at most 50 entities unless told otherwise, and always gives the full count.
+
+### Change
+
+| Command | Does |
+|---|---|
+| `systole patch ID JSON` | Merges changes into an entity. `null` takes a component away. |
+| `systole spawn PREFAB [--pos X,Y,Z]` | Adds an entity and returns its ID |
+| `systole delete ID` | Removes an entity and its children |
+
+These change the running game only. To change a level for good, edit its scene file and run `systole load`.
+
+### Check and repeat
+
+| Command | Does |
+|---|---|
+| `systole check SCENE` | Checks a scene file without a session |
+| `systole expect CONDITION` | Exits with 0 if true, or 1 and the actual value if not |
+| `systole snapshot NAME` / `systole restore NAME` | Saves and returns to a moment |
+| `systole hash` | Fingerprint of the world |
+| `systole record FILE` / `systole replay FILE` | Saves everything done since the scene was loaded or the code was reloaded, then repeats it in a separate copy of the game and compares |
+| `systole reload` | Rebuilds the game code and carries on from the same tick; `--drop` leaves out what the new code no longer has |
+
+`record` can be decided on afterwards, because a session always remembers what was done. It keeps `step`, `until`, `input`, `act`, `point`, `type`, `patch`, `spawn`, `delete` and `expect`, and the files that an editor opened. `replay` compares the tick, the fingerprint and the outcome of each check, reports the first difference, and exits with 1 if there is one. `record` only overwrites files that are recordings.
+
+### Conditions
+
+A condition is `PATH OP VALUE`, with `==`, `!=`, `<`, `<=`, `>` or `>=`, or it is `exists ID` or `missing ID`. Examples: `match.score.points >= 3`, `player.transform.pos.y < -10`, `missing coin-1`.
+
+A condition that isn't met is a normal answer: `"met": false` with the actual value, and exit code 1. An entity or component that isn't there counts as not met. A field that can't exist, such as `match.scor`, is a mistake and exits with 2.
+
+### A typical session
+
+```text
+systole start my-game
+systole input right --ticks 120
+systole until "match.score.points >= 1" --max 120
+systole expect "missing coin-1"
+systole shot after-coin.png
+systole stop
+```
+
+## 9. Reloading code
+
+`systole reload` does this:
+
+1. Builds the new game program next to the old one. The game can be used during the build. If the build fails, the old code keeps running and the compiler's message is returned.
+2. Reads `project.json` again and starts the new program.
+3. Gives it the running world, checked like a scene.
+4. Switches over if the world fits. Otherwise the old code keeps running.
+
+The tick, the world, held actions, snapshots and unread log messages all carry over.
+
+| Change in the code | What happens |
+|---|---|
+| Different rules | The same world carries on with them |
+| A new component, or a new field with a default | Just works; the world gets the default |
+| A new field without a default | Refused. Give it one. |
+| A component or field is gone, but the world still has it | Refused, with a list of every place. `--drop` leaves them out and lists what was dropped. |
+| A renamed component or field | The same as removing one and adding another, so its values are lost with `--drop` |
+
+`--drop` only changes the running world. The scene file has to be edited too, or `systole load` will refuse it.
+
+A recording made after a reload starts at the reload, because the new code can't be expected to repeat what the old code did. Snapshots from before a reload can be restored if they fit the new code. To find out whether a code change altered the game, replay an older recording.
+
+### After a crash
+
+If game code crashes or never finishes, `systole` starts the game again with the world as it was before that command. The reply has exit code 4, the tick, the line in the code, and up to ten lines that the game printed with `dbg` before it. A tick that `w.only` stopped is reported the same way, with its reason. Held actions come back as well, so the same step crashes again until the code is fixed or the action is let go with `--ticks 0`.
+
+Messages from `cmd.log` survive, except those of the command that crashed. Use `dbg(...)` to look into a crash.
+
+The one exception is a world that already holds something that can't be saved, such as a number divided by zero in a component. Then the session waits for `reload`, `load` or `restore`.
+
+## 10. Rendering
+
+The viewer supports the components in section 5 and nothing more: simple lighting, textures, transparency sorted by distance, sprites and text. Shaders are written once in WGSL, and bgpu translates them for each system. Objects with the same shape and picture are drawn together, so "20 coins" is one draw.
+
+| System | Route | State today |
+|---|---|---|
+| macOS | bgpu, Metal | Built and tested |
+| Linux | bgpu, Vulkan | Not tried by us |
+| Windows | bgpu, Direct3D 12 or Vulkan | Not tried by us; Blood on Windows is experimental |
+| Browser | WebGPU | bgpu doesn't support it, so we write a small drawing layer for the browser |
+
+bgpu handles windows, keyboard and mouse. It has no text drawing, gamepads or sound. Text uses a small font of our own, made of dots, with the letters of an American keyboard. Large and small text is that font enlarged. Other alphabets need a real font later.
+
+### Planned: better pictures
+
+Planned on 24 December 2026, not built yet. These are smaller versions of our own of what Unreal calls Lumen and Nanite, with virtual shadows and a stack of effects. They are built in this order, because each one needs those before it.
+
+Two rules hold for all of them:
+
+1. **Good by default, heavy by choice.** A 3D scene that says nothing about its look gets everything in part 1 below. Virtual shadows, meshlets and bounced light are off until a scene asks for them. `"look": "plain"` on the camera turns part 1 off too. Sprites, text and interfaces always keep the exact colors they were given, so 2D games don't change.
+2. **Pictures stay repeatable.** Bounced light and some smoothing build up over several frames. `systole shot` starts them from nothing and draws a fixed number of frames until the picture has settled, so the same world always gives the same picture and `--compare` keeps working. None of it can change the world.
+
+**1. The default look.** The goal is the look of the sample scenes of Unreal and Unity's HDRP. Three cubes and a floor should already look like a photo of a model, not like a diagram:
+
+- **Physically based materials (PBR).** A surface is described by what it is, and then looks right in any light: `color`, `metal`, `roughness`, `glow`, and a clear `coat`, as on car paint.
+- **Light from the sky.** A scene without its own sky gets a soft daylight one. It lights everything from all sides and shows in shiny things. Without this, metal looks black.
+- **Shadows from the sun**, sharper near the camera, and darker corners where things meet.
+- **A camera like a real one:** colors brighter than white, automatic exposure, film-like tones, a little bloom and smooth edges.
+
+```json
+{ "id": "table", "transform": {}, "mesh": { "shape": "cube", "material": "walnut_dark" } }
+```
+
+```json
+{ "id": "ball", "transform": {}, "mesh": { "shape": "sphere", "material": { "color": "gold", "metal": 1, "roughness": 0.2 } } }
+```
+
+A material is a name or its own values. The names come from `materials`, one of Blood's own packages. It has 20 surfaces, such as brushed brass, walnut, marble, plaster, leather and snow, and it calculates their grain and bumps, so no picture files are needed. It describes surfaces but doesn't draw them; the lighting is our own shader. It isn't part of the standard library or of the toolchain we have, so fixed copies of it and of `noise`, which it uses, would be added like bgpu. Both are under the MIT license.
+
+Much of what makes those sample scenes impressive is their detailed models and scanned surfaces. The default look gives good light and materials; detailed scenes also need part 4.
+
+**2. Effects.** The effects on the camera run after the scene is drawn, in the order of the list:
+
+```json
+{ "id": "camera", "transform": {}, "camera": {}, "effects": [
+  { "kind": "bloom", "strength": 0.3 },
+  { "shader": "effects/heat.wgsl", "values": { "amount": 0.5 } }
+] }
+```
+
+- Built in: everything of the default look, to change or turn off, and color grading, fog, depth of field, vignette and grain.
+- Your own effect is one WGSL file in `effects/`. It gets the picture, the depth, the time in ticks and its `values`. It is checked with the scene, and a mistake is reported with its line. `systole reload` reads it again.
+- Interfaces are drawn after the effects, so text stays sharp.
+
+**3. Virtual shadows.** One very large shadow map per light, in small pages, for point lights too. Only pages that can be seen are drawn, and they are kept until something in them moves.
+
+**4. Models.** glTF files in `assets/` with their materials and pictures. Until then there are only four shapes, so meshlets would have nothing to work on.
+
+**5. Meshlets.** A model is split into clusters of about 100 triangles when it is imported, with coarser versions of groups of clusters. For each frame the GPU skips clusters that can't be seen and picks a level of detail for the rest, without visible seams. Left out: a drawing method of our own for tiny triangles, and loading models piece by piece from disk.
+
+**6. Bounced light.** Probes around the scene collect light that bounces off things and spread it, and what is already on the screen adds fine detail. Lights and things can move. Left out: mirror-sharp reflections.
+
+**What it runs on.** bgpu has compute shaders, drawing driven by the GPU, ray tracing and mesh shaders. But its authors have not tested the last two on a real Mac, and browsers don't have them. So each part has to work without them, and may use them to be faster. The default look and the effects are medium-sized work. Virtual shadows, meshlets and bounced light are each a big project.
+
+## 11. Parts for editors
+
+Systole has no editor of its own. It offers parts, and an agent puts them together into a small editor for one job: place the coins of this level, tune this jump, lay out this city, animate this character. Such an editor can be changed or thrown away when the job is done.
+
+**The engine stops at general parts.** Animating a character and generating buildings were examples of what someone might want, so there are no animation or city features in the engine. A game that needs one builds it with these parts, or it can be a demo in `demos/`.
+
+An editor is an ordinary Systole program with its own `tick`, scenes and components. It is started with the game it works on:
+
+```text
+systole start demos/level-editor --edit games/coins
+systole play
+```
+
+### The parts
+
+| Group | Parts |
+|---|---|
+| Controls | Everything in "Interfaces" in section 5, which games use for their menus too |
+| In the scene | `pick` selects by clicking. `handles` move, turn or resize their `target`, on a grid if they have a `step`. `outline` draws a box around something. `fly` moves a camera with the right mouse button, the wheel and keys. |
+| Time | `timeline` and `curve`, which show and move marks from any list with a `t` |
+| Files | `systole.Doc` holds an open file: `get`, `set`, `undo` and `redo`. `cmd.open(path)` and `cmd.save(doc)` ask for the file, and `doc.follow(input)` takes the answer. |
+| Scenes | `w.show_scene(...)` shows the scene of any game. `doc.learn(w, input)` writes changes back where they belong, such as the second place in the `at` list of `coin`. `put_in` and `take_out` add and remove things. |
+
+`show_scene` needs none of the edited game's code. Something that isn't anywhere, such as a score, is in the list but not in the picture. It leaves out what only that code understands, and the file keeps it untouched.
+
+### Rules
+
+1. **Editors save data files, never code.** A level is still the scene file from section 4. Other data goes into JSON files in the game's `data/` folder, in whatever form the game wants.
+2. **Every action has a name and is also a command.** Dragging a handle and `systole act handle '{"x":5}'` take the same path, so an agent can test the editor it made, and undo, `record` and `replay` cover both. A whole drag is one step for undo.
+3. **An editor's code can't touch files by itself.** It asks `systole`, which only allows `.json` files in `scenes/` and `data/` of the game being edited, and doesn't follow links out of it.
+4. **A scene with mistakes isn't saved.** It is checked with the edited game's own program, as `systole check` does, and the old file stays. Files in `data/` only have to be valid JSON, because only the game knows what they mean.
+5. **Saving changes little.** The order of fields is kept, and each entity stays on one line where it fits, so moving one coin changes one line.
+6. **Replays never touch files.** A recording holds what the editor read.
+
+A generator, for buildings for example, works best as a function in the game's own package that the editor uses too. The file then stores only its settings and a seed, and both show the same result.
+
+### The level editor
+
+`demos/level-editor` is about 70 lines of code and one scene. It opens a scene of any game, lists what is in it, selects, moves, turns, resizes, adds and deletes, and has undo.
+
+### Not decided yet
+
+- What to do when a file changes on disk while an editor has it open. Today the last one to save wins.
+- Editing one copy's rotation or size when several share an entity. Today that changes all of them, because the scene format only gives each copy its own position.
+
+## 12. Build order
+
+Each step ends with something an agent can check.
+
+1. **World without graphics. Built.** Scenes, prefabs, checking, `tick`, and the commands that don't need a picture. *Done when* the coin scene in section 4 can be played to a score of 3 with commands, and replaying it gives the same fingerprint.
+2. **Reload. Built.** *Done when* a code edit takes effect at the same tick, and a build error or crash leaves the game usable.
+3. **Physics. Built.** Boxes, spheres, triggers and gravity. First with Box3D and Box2D in C, since 24 December 2026 in Blood. *Done when* the player lands on the floor and collects coins by touching them.
+4. **Viewer on Mac. Built.** Shapes, sprites, text, lights, `shot` and `--window`. *Done when* the coin scene matches a saved picture.
+5. **Interfaces and editor parts. Built.** Scenes with a `ui`, Tailwind classes, selecting, handles, undo and saving. *Done when* a small level editor made from them can move a coin and save the scene, once with the mouse and once with commands, and both give the same file.
+6. **All data are components. Built.** As section 5 describes: optional transforms in 2D or 3D, and no separate `state`. *Done when* an entity can have either transform or neither, a score lives on an entity, is found with `w.only`, and survives a change of level, wrong combinations are reported with a hint, and all scenes, recordings and tests use the new form.
+7. **The default look**, as section 10 describes, like the other steps up to 12. *Done when* a sample scene with wood, metal, plaster and glass-like coats, which sets nothing but materials, holds up next to a sample scene of Unreal or HDRP in the user's eyes, runs at 60 frames per second on an M2 Pro, and 2D pictures are the same as before.
+8. **Effects.** *Done when* a scene turns on fog and an effect of its own, a mistake in the effect is reported with its line, and pictures still match saved ones.
+9. **Virtual shadows.** *Done when* they match saved pictures, and a scene where nothing moves draws no shadow pages again.
+10. **Models.** *Done when* a glTF file from another program looks right next to its reference picture.
+11. **Meshlets.** *Done when* a scene with many millions of triangles runs at 60 frames per second on an M2 Pro, and looks the same as without them.
+12. **Bounced light.** *Done when* a white wall next to a red one turns reddish, follows a light that moves, and `shot` gives the same picture twice.
+13. **Linux and Windows.**
+14. **Browser.**
+15. **The rest of the "later" list** in section 5, starting with whichever a real game needs first.
+
+Animation and generated shapes used to be a step here. They were taken out on 24 December 2026, because they were only examples of what the editor parts are for.
+
+## 13. Risks
+
+| Risk | What we do |
+|---|---|
+| Blood is pre-alpha, and new versions break code | Use exactly 0.0.22 and upgrade on purpose |
+| bgpu is new, and its API may change | Keep a fixed copy, and use it only inside the viewer part of `systole` |
+| JSON is too slow for frames in big scenes | 5,000 coins run at about 52 frames per second. Switch that one link to binary if a real game needs more. |
+| Bounced light is hard to get both fast and free of flicker | It comes last, stays optional, and is dropped if it can't meet its test |
+| Large drawing features make the engine hard to follow | Each one is separate. A 2D game, or one with the plain look, runs the same few steps as today. |
+| bbox3d is at version 0.1.0 and young | Keep a fixed copy, with its 155 tests. It gave the same results bit for bit as the Box3D version it was made from: see section 14. |
+| Every entity reserves room for every component | Fine for thousands. Tile maps and particles are single components. |
+| Rebuild time grows with the engine | About 2 seconds for the coin game today, also with `--opt 1`, up from 1 before physics and interfaces. Measure again after each step. |
+
+## 14. What has been tested
+
+With Blood 0.0.22 on an M2 Pro:
+
+- The player of the coin game falls, lands, walks and reaches a score of 3 at tick 113, using commands only. Replaying it, and going back to a snapshot and playing on, both give the same fingerprint. The recording is `systole/games/coins/checks/three-coins.json`.
+- 53 tests of the libraries cover scenes, transforms in 2D and 3D, data that exists once and is kept, messages about the old form, checking, saving, random numbers, the camera math, physics, pictures, Tailwind classes, layout, controls, undo and editing scenes.
+- 38 physics scenes have to go exactly as recorded, to the last bit after every one of 600 to 900 ticks: 24 flat ones and 14 in 3D. They fall, tip, slide over tiles, roll, bounce, stand as a tower and a pyramid, pass triggers, hit thin walls with up to 3,000 meters per second, touch 70 to 80 others at once, and pile up in heaps of 150 mixed things. The flat ones gave the same numbers in the C code of Box2D before it was taken out.
+- `systole/tests/commands.sh` runs 357 commands through the real program, in parts that run at the same time: playing, comparing pictures with saved ones, misspellings, broken scenes, code that doesn't compile, crashes, endless loops, changing code while the game runs, an interface, and the level editor.
+- In the level editor, a coin is moved once with the mouse and once with commands. Both save the same file, with one line changed. Undoing everything gives the first file again, letter for letter. Scenes with mistakes and files outside the game's folder are refused.
+- `systole/tests/busy.sh`, which `commands.sh` also runs, sends 40 commands at once, reloads twice at the same moment while more commands arrive, kills a caller in the middle of a request, starts one session twice at the same moment, and kills a session.
+- Two commands may build the same game at the same moment. The new program replaces the old one in a single step, so a game that starts just then always finds one.
+- `systole/tests/playing.py` makes 21 checks of playing in real time.
+
+Speed, with 5,000 coins that all turn:
+
+| What | Time |
+|---|---|
+| One tick within a long `step`, with physics | about 3 milliseconds, saving the world at the end included; 60 ticks per second allow 16.7 |
+| Playing in a window | about 52 ticks per second, measured before interfaces were added |
+| `systole step` for a single tick | about 0.13 seconds, most of it for remembering the world |
+| Loading the scene | about 1.2 seconds; 0.8 before all data became components |
+| `systole frame` | about 0.02 seconds |
+| `systole shot` | about 0.2 seconds |
+
+Flat physics with 1,000 bodies, for one tick, by `systole/tests/speed`:
+
+| What | Box2D in C | In Blood, `--release` | In Blood, `--dev --opt 1` | In Blood, `--dev` |
+|---|---|---|---|---|
+| One row on the ground | 0.8 milliseconds | 0.3 | 0.8 | 4.0 |
+| A heap, 40 wide | 1.5 | 0.7 | 1.5 | 7.1 |
+| A deep heap, 15 wide | 1.5 | 0.8 | 1.7 | 7.4 |
+
+The C code was measured before it was taken out. `systole` builds games with `--dev --opt 1`, because physics in Blood is about 5 times slower without it.
+
+### bbox3d against Box3D in C
+
+This comparison came before the switch to Blood. Tried outside the engine, on this Mac, with 14 scenes: falling, sliding over tiles, rolling, bouncing, a tower and a pyramid, 80 things on one body, triggers, things of up to 3,000 meters per second at thin walls, and four heaps of 150 mixed things. Each ran for 600 ticks, bouncing for 900.
+
+- **Against the version it was made from** (Box3D from 15 December 2026, 56 changes after our copy): the same to the last bit in all 14 scenes, for places, speeds, touches and forces.
+- **Against our copy** (Box3D 0.1.0): different in all 14. Resting piles end up nearly alike, and the tower and the pyramid stand in both. Fast hits and mixed heaps go another way. The difference comes from the newer Box3D, not from the port.
+- **Saved in the middle and loaded again:** the same to the last bit as going on without a break.
+- Its own 155 tests pass here.
+- **In the engine**, measured after the switch, the three scenes in the table below take 6.9, 9.2 and 8.5 milliseconds as games are built, and 2.5, 3.7 and 3.4 with `--release`. Pairs of things that may touch are found in a more direct way than in this comparison, about 10% faster. One tick differs by at most 7 millionths of a meter from the way that was compared, because of rounding.
+
+Typical time for one tick with 1,000 bodies, in milliseconds. At 60 ticks per second there are 16.7 for everything.
+
+| What | Our Box3D in C | bbox3d, `--release` | bbox3d, `--dev --opt 1` | bbox3d, `--dev` |
+|---|---|---|---|---|
+| One layer on a floor | 2.5 | 2.9 | 6.9 | 40 |
+| A heap, 10 by 10 | 4.6 | 4.1 | 9.2 | 59 |
+| A deep heap, 6 by 6 | 4.1 | 3.8 | 8.5 | 52 |
+
+Not tested: anything on Linux, Windows or the web, and other Macs than this one.
+
+To run the tests, with `blood` on the PATH and from the `systole/` folder: `tests/commands.sh`, then `blood test pkg/box pkg/bbox3d pkg/systole pkg/view` and `python3 tests/playing.py`. Together they take about a minute and a half, building included.
+
+## 15. Open questions
+
+1. **Rotation in degrees** is easy to read and edit. Physics tumbles things correctly and writes degrees back, but the three numbers can jump while something rolls, so game code shouldn't compare them from tick to tick.

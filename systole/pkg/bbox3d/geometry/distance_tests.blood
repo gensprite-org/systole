@@ -1,0 +1,117 @@
+/// Distances, casts and times of impact, from `test/test_distance.c` of Box3D.
+namespace bbox3d
+
+priv fn flat_square() -> [Vec3; 4] {
+    [Vec3.new(-1.0, -1.0, 0.0), Vec3.new(1.0, -1.0, 0.0), Vec3.new(1.0, 1.0, 0.0), Vec3.new(-1.0, 1.0, 0.0)]
+}
+
+priv fn upright(x: f32) -> [Vec3; 2] { [Vec3.new(x, -1.0, 0.0), Vec3.new(x, 1.0, 0.0)] }
+
+test "two segments across each other" {
+    let d = segment_distance(Vec3.new(-1.0, -1.0, 0.0), Vec3.new(-1.0, 1.0, 0.0), Vec3.new(2.0, 0.0, 0.0), Vec3.AXIS_X)
+    assert small(d.fraction1 - 0.5, std.f32.EPSILON) && small(d.fraction2 - 1.0, std.f32.EPSILON)
+    assert small3(d.point1, Vec3.new(-1.0, 0.0, 0.0), std.f32.EPSILON) && small3(d.point2, Vec3.AXIS_X, std.f32.EPSILON)
+}
+
+test "a square and a segment beside it are one meter apart" {
+    let square = flat_square()
+    let segment = upright(2.0)
+    let cache = SimplexCache {}
+    let trace: Vec<Simplex> = []
+    let a = ShapeProxy.new(square, 0.0)
+    let b = ShapeProxy.new(segment, 0.0)
+    let d = shape_distance_traced(a, b, Transform.IDENTITY, false, mut cache, mut trace, 20)
+    assert small(d.distance - 1.0, std.f32.EPSILON)
+    assert trace.len() >= 2 && d.simplex_count.to_u64() == trace.len() && trace[0].count == 1
+    // From where it ended there is nothing more to do.
+    let again = shape_distance(a, b, Transform.IDENTITY, false, mut cache)
+    assert again.distance == d.distance && again.iterations <= d.iterations
+    // With radii they are nearer, and never less than touching.
+    let round = shape_distance(ShapeProxy.new(square, 0.25), ShapeProxy.new(segment, 0.5), Transform.IDENTITY, true, mut cache)
+    assert small(round.distance - 0.25, std.f32.EPSILON)
+    let fat = shape_distance(ShapeProxy.new(square, 0.75), ShapeProxy.new(segment, 0.5), Transform.IDENTITY, true, mut cache)
+    assert fat.distance == 0.0
+}
+
+/// Casts a segment at `x`, beside a square that ends at 1.
+priv fn cast_segment(x: f32, translation: Vec3, max_fraction: f32, can_encroach: bool) -> CastOutput {
+    let square = flat_square()
+    let segment = upright(x)
+    shape_cast(ShapeCastPairInput {
+        proxy_a: ShapeProxy.new(square, 0.0)
+        proxy_b: ShapeProxy.new(segment, 0.0)
+        translation_b: translation
+        max_fraction: max_fraction
+        can_encroach: can_encroach
+    })
+}
+
+test "a segment is cast at a square" {
+    let hit = cast_segment(2.0, Vec3.new(-2.0, 0.0, 0.0), 1.0, false)
+    assert hit.hit && small(hit.fraction - 0.5, 0.005)
+}
+
+test "a cast that begins almost touching" {
+    let toward = Vec3.new(-1.0, 0.0, 0.0)
+    // Two millimeters away: free to leave and to slide, and stopped at once going in.
+    assert !cast_segment(1.002, Vec3.AXIS_X, 1.0, true).hit
+    assert !cast_segment(1.002, Vec3.new(0.0, 2.0, 0.0), 1.0, true).hit
+    let closing = cast_segment(1.002, toward, 1.0, true)
+    assert closing.hit && small(closing.fraction, std.f32.EPSILON) && small(closing.normal.x - 1.0, 0.001)
+    // Five millimeters away it goes on for half of them.
+    let graded = cast_segment(1.005, toward, 1.0, true)
+    assert graded.hit && small(graded.fraction - 0.0025, 0.0005) && small(graded.normal.x - 1.0, 0.001)
+    assert !cast_segment(1.005, toward, 0.002, true).hit
+    assert cast_segment(1.005, toward, 0.003, true).hit
+    assert !cast_segment(1.005, Vec3.new(-0.001, 2.0, 0.0), 1.0, true).hit
+    // Without leave to come nearer it hits, and overlapping it always does.
+    assert cast_segment(1.002, Vec3.AXIS_X, 1.0, false).hit
+    assert cast_segment(0.5, Vec3.AXIS_X, 1.0, true).hit
+}
+
+test "a moving segment meets a square" {
+    let square = flat_square()
+    let segment = upright(2.0)
+    let input = ToiInput {
+        proxy_a: ShapeProxy.new(square, 0.0)
+        proxy_b: ShapeProxy.new(segment, 0.0)
+        sweep_a: Sweep {}
+        sweep_b: Sweep { c2: Vec3.new(-2.0, 0.0, 0.0) }
+    }
+    let hit = time_of_impact(input)
+    assert hit.state == .Hit && small(hit.fraction - 0.5, 0.005)
+    let miss = time_of_impact(ToiInput { sweep_b: Sweep { c2: Vec3.new(0.0, 0.0, 2.0) }, ..input })
+    assert miss.state == .Separated && miss.fraction == 1.0
+    let inside = time_of_impact(ToiInput { sweep_b: Sweep { c1: Vec3.new(-2.0, 0.0, 0.0) }, ..input })
+    assert inside.state == .Overlapped && inside.fraction == 0.0
+}
+
+test "a ray meets a sphere, a capsule and a hull where it should" {
+    let ray = RayCastInput { origin: Vec3.new(-5.0, 0.0, 0.0), translation: Vec3.new(10.0, 0.0, 0.0) }
+    let sphere = Sphere { radius: 1.0 }
+    let capsule = Capsule { center1: Vec3.new(0.0, -1.0, 0.0), center2: Vec3.new(0.0, 1.0, 0.0), radius: 1.0 }
+    let box = Hull.from_cube(1.0)
+    for hit in [sphere.ray_cast(ray), capsule.ray_cast(ray), box.ray_cast(ray)] {
+        assert hit.hit && small(hit.fraction - 0.4, 1.0e-6)
+        assert small3(hit.normal, Vec3.new(-1.0, 0.0, 0.0), 1.0e-6) && small3(hit.point, Vec3.new(-1.0, 0.0, 0.0), 1.0e-6)
+    }
+    let above = RayCastInput { origin: Vec3.new(-5.0, 2.5, 0.0), translation: Vec3.new(10.0, 0.0, 0.0) }
+    assert !sphere.ray_cast(above).hit && !capsule.ray_cast(above).hit && !box.ray_cast(above).hit
+    assert ray.is_valid() && !RayCastInput { max_fraction: std.f32.NAN }.is_valid()
+    // From the inside the solid is hit at once, and the hollow one at its surface.
+    let inside = RayCastInput { origin: Vec3.ZERO, translation: Vec3.new(0.5, 0.0, 0.0), max_fraction: 4.0 }
+    assert sphere.ray_cast(inside).hit && sphere.ray_cast(inside).fraction == 0.0
+    assert small(sphere.ray_cast_hollow(inside).fraction - 1.0, 1.0e-6)
+}
+
+test "the mass of round shapes" {
+    let sphere = Sphere { center: Vec3.AXIS_X, radius: 2.0 }.mass(3.0)
+    let volume: f32 = 4.0 / 3.0 * PI * 8.0
+    assert small(sphere.mass / (3.0 * volume) - 1.0, 1.0e-6) && sphere.center == Vec3.AXIS_X
+    assert small(sphere.inertia.cx.x / (0.4 * sphere.mass * 4.0) - 1.0, 1.0e-6)
+    // Along another axis only the inertia turns.
+    let up = Capsule { center1: Vec3.new(0.0, -1.0, 0.0), center2: Vec3.new(0.0, 1.0, 0.0), radius: 0.5 }.mass(1.0)
+    let across = Capsule { center1: Vec3.new(-1.0, 0.0, 0.0), center2: Vec3.new(1.0, 0.0, 0.0), radius: 0.5 }.mass(1.0)
+    assert small(up.mass - across.mass, 1.0e-6) && small(up.inertia.cy.y - across.inertia.cx.x, 1.0e-5)
+    assert small(up.inertia.cx.x - across.inertia.cy.y, 1.0e-5) && up.inertia.cx.x > up.inertia.cy.y
+}

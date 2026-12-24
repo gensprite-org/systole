@@ -1,0 +1,73 @@
+/// What the world keeps of two shapes that are near each other, from one step to the next.
+namespace bbox3d
+
+/// Bits of `Contact.flags`. The first ones are for the world.
+pub const CONTACT_TOUCHING: u32 = 0x1
+/// One of the shapes wants to know when they begin and stop touching.
+pub const CONTACT_ENABLE_EVENTS: u32 = 0x4
+/// One of the bodies is static.
+pub const CONTACT_STATIC: u32 = 0x8
+/// Both bodies let the contact be used again as it was.
+pub const CONTACT_RECYCLE: u32 = 0x10
+/// The rest are for the narrow phase and the solver.
+pub const SIM_TOUCHING: u32 = 0x10000
+/// The boxes no longer overlap: the contact will be destroyed.
+pub const SIM_DISJOINT: u32 = 0x20000
+pub const SIM_STARTED_TOUCHING: u32 = 0x40000
+pub const SIM_STOPPED_TOUCHING: u32 = 0x80000
+pub const SIM_ENABLE_HIT_EVENT: u32 = 0x100000
+pub const SIM_ENABLE_PRE_SOLVE: u32 = 0x200000
+/// The first shape is a mesh, so there can be several manifolds.
+pub const SIM_MESH: u32 = 0x400000
+/// The poses that were kept to use the contact again are good.
+pub const SIM_RELATIVE_TRANSFORM_VALID: u32 = 0x800000
+/// Points are made before the shapes touch.
+pub const SIM_SPECULATIVE: u32 = 0x1000000
+/// Used again as it was in this step. The solver updates the separations when it reads the points.
+pub const SIM_RECYCLED: u32 = 0x2000000
+/// Used again in the last step too.
+pub const SIM_RECYCLE_HINT: u32 = 0x4000000
+
+/// Ties a contact into the list of contacts of a body. A key is twice the id of a contact, plus which side of it.
+@derive(Copy)
+pub struct ContactEdge { pub body: i32 = NONE, pub prev_key: i32 = NONE, pub next_key: i32 = NONE }
+
+/// Its place in `World.contacts` never changes.
+@derive(Copy)
+pub struct Contact {
+    /// The set it is in, or `NONE` if the place is free.
+    pub set_index: i32 = NONE,
+    /// Its color in the constraint graph, if it touches and is awake.
+    pub color_index: i32 = NONE,
+    /// Its place in the set, or in the color.
+    pub local_index: i32 = NONE,
+    pub edges: [ContactEdge; 2] = [ContactEdge {}; 2],
+    pub shape_a: i32 = NONE,
+    pub shape_b: i32 = NONE,
+    pub child_index: i32 = 0,
+    /// Only contacts that touch are in an island.
+    pub island: i32 = NONE,
+    pub island_index: i32 = NONE,
+    pub id: i32 = NONE,
+    /// See `Body.sim_code`.
+    pub sim_code_a: i32 = NONE,
+    pub sim_code_b: i32 = NONE,
+    pub flags: u32 = 0,
+    /// Its run in the pool of manifolds.
+    pub manifold_start: i32 = NONE,
+    pub manifold_count: i32 = 0,
+    /// The rotations and the relative pose when its points were computed, to know whether they can be used again.
+    pub cached_rotation_a: Quat = Quat {},
+    pub cached_rotation_b: Quat = Quat {},
+    pub cached_relative_pose: Transform = Transform {},
+    pub friction: f32 = 0.0,
+    pub restitution: f32 = 0.0,
+    pub rolling_resistance: f32 = 0.0,
+    pub tangent_velocity: Vec3 = Vec3 {},
+    /// Where the search for the points ended, for the next one to start from. The first for two hulls, the other for a hull and
+    /// something round.
+    pub sat_cache: SatCache = SatCache {},
+    pub simplex_cache: SimplexCache = SimplexCache {},
+    /// Counts how many contacts have had this place.
+    pub generation: u32 = 0,
+}

@@ -1,0 +1,246 @@
+/// How much of a shape is under water, and where the middle of that part is. The surface is a plane, with water behind it.
+namespace bbox3d
+
+@derive(Copy)
+pub struct SubmergedVolume { pub volume: f32 = 0.0, pub center: Vec3 = Vec3 {} }
+
+pub fn Geometry.submerged(g: Geometry, hulls: [Hull], surface: Plane) -> SubmergedVolume {
+    match g {
+        .Sphere { sphere } => sphere.submerged(surface),
+        .Capsule { capsule } => capsule.submerged(surface),
+        .Hull { hull } => hulls[hull.to_u64()].submerged(surface),
+    }
+}
+
+pub fn Sphere.submerged(s: Sphere, surface: Plane) -> SubmergedVolume {
+    let radius = s.radius
+    let separation = surface.normal.dot(s.center) - surface.offset
+    if separation >= radius || radius <= 0.0 { return SubmergedVolume {} }
+    if separation <= -radius { return SubmergedVolume { volume: (4.0f32 / 3.0) * PI * radius * radius * radius, center: s.center } }
+    // A cap of the sphere.
+    let depth = radius - separation
+    let a = 2.0 * radius - depth
+    let b = 3.0 * radius - depth
+    SubmergedVolume { volume: (PI / 3.0) * depth * depth * b, center: s.center.mul_sub(0.75 * a * a / b, surface.normal) }
+}
+
+/// Sums tetrahedra from a point of the surface to the part of each face that is under water.
+pub fn Hull.submerged(h: Hull, surface: Plane) -> SubmergedVolume {
+    let depths: [f32; 256] = [0.0; 256]
+    let deepest: u64 = 0
+    let min_depth = std.f32.MAX
+    let max_depth = -std.f32.MAX
+    for i in 0..h.points.len() {
+        let depth = surface.normal.dot(h.points[i]) - surface.offset
+        depths[i] = depth
+        if depth < min_depth {
+            min_depth = depth
+            deepest = i
+        }
+        max_depth = max_f32(max_depth, depth)
+    }
+    if min_depth >= 0.0 { return SubmergedVolume {} }
+    if max_depth <= 0.0 { return SubmergedVolume { volume: h.volume, center: h.center } }
+
+    let origin = h.points[deepest].mul_sub(min_depth, surface.normal)
+    let fan = Fan {}
+    for first in h.face_edges {
+        fan.count = 0
+        let at = first
+        loop {
+            let edge = h.edges[at.to_u64()]
+            let index1 = edge.origin.to_u64()
+            let index2 = h.edges[edge.next.to_u64()].origin.to_u64()
+            let depth1 = depths[index1]
+            let depth2 = depths[index2]
+            let p1 = h.points[index1].sub(origin)
+            if depth1 < 0.0 { fan.add(p1) }
+            if (depth1 < 0.0) != (depth2 < 0.0) { fan.add(p1.lerp(h.points[index2].sub(origin), depth1 / (depth1 - depth2))) }
+            at = edge.next
+            if at == first { break }
+        }
+    }
+    if fan.volume <= std.f32.EPSILON * h.volume { return SubmergedVolume {} }
+    SubmergedVolume { volume: fan.volume, center: origin.mul_add(1.0 / fan.volume, fan.moment) }
+}
+
+/// The corners of a face, one after another, and what the tetrahedra over them sum up to.
+@derive(Copy)
+priv struct Fan { first: Vec3 = Vec3 {}, previous: Vec3 = Vec3 {}, count: u32 = 0, volume: f32 = 0.0, moment: Vec3 = Vec3 {} }
+
+priv fn Fan.add(mut f: Fan, p: Vec3) {
+    if f.count == 0 {
+        f.first = p
+    } else if f.count >= 2 {
+        let volume = f.first.dot(f.previous.cross(p)) / 6.0
+        f.volume = f.volume + volume
+        f.moment = f.moment.mul_add(0.25 * volume, f.first.add(f.previous.add(p)))
+    }
+    f.previous = p
+    f.count = f.count + 1
+}
+
+/// Sums slices across a capsule, by how far along its axis they are from its middle.
+@derive(Copy)
+priv struct CapsuleSlicer {
+    radius: f32
+    /// How far the middle is over the surface, and how much that changes along the axis and across it.
+    phi0: f32
+    axial_slope: f32
+    lateral_slope: f32
+    volume: f32 = 0.0
+    axial_moment: f32 = 0.0
+    lateral_moment: f32 = 0.0
+}
+
+/// A piece of the axis: one of the two caps, or the cylinder between them.
+@derive(Copy)
+priv struct CapsulePiece { lower: f32, upper: f32, cap_center: f32, is_cap: bool }
+
+pub fn Capsule.submerged(capsule: Capsule, surface: Plane) -> SubmergedVolume {
+    let radius = capsule.radius
+    let phi1 = surface.normal.dot(capsule.center1) - surface.offset
+    let phi2 = surface.normal.dot(capsule.center2) - surface.offset
+    if min_f32(phi1, phi2) >= radius || radius <= 0.0 { return SubmergedVolume {} }
+
+    let center = capsule.center1.lerp(capsule.center2, 0.5)
+    let (length, axis) = capsule.center2.sub(capsule.center1).length_and_normal()
+    if length == 0.0 { return Sphere { center: center, radius: radius }.submerged(surface) }
+    if max_f32(phi1, phi2) <= -radius {
+        return SubmergedVolume { volume: PI * radius * radius * (length + (4.0f32 / 3.0) * radius), center: center }
+    }
+
+    let half_length = 0.5 * length
+    let c = surface.normal.dot(axis)
+    let (s, lateral) = surface.normal.mul_sub(c, axis).length_and_normal()
+    let slicer = CapsuleSlicer { radius: radius, phi0: 0.5 * (phi1 + phi2), axial_slope: c, lateral_slope: s }
+
+    let breaks: [f32; 2] = [0.0; 2]
+    let n = slicer.cap_breaks(mut breaks, -half_length)
+    slicer.add_piece(CapsulePiece { lower: -half_length - radius, upper: -half_length, cap_center: -half_length, is_cap: true }, breaks[0..n])
+    n = 0
+    if c != 0.0 {
+        let sr = s * radius
+        breaks[0] = (-sr - slicer.phi0) / c
+        breaks[1] = (sr - slicer.phi0) / c
+        n = 2
+    }
+    slicer.add_piece(CapsulePiece { lower: -half_length, upper: half_length, cap_center: 0.0, is_cap: false }, breaks[0..n])
+    n = slicer.cap_breaks(mut breaks, half_length)
+    slicer.add_piece(CapsulePiece { lower: half_length, upper: half_length + radius, cap_center: half_length, is_cap: true }, breaks[0..n])
+
+    if slicer.volume <= std.f32.MIN_POSITIVE { return SubmergedVolume {} }
+    let inv_volume = 1.0 / slicer.volume
+    SubmergedVolume {
+        volume: slicer.volume,
+        center: center.mul_add(slicer.axial_moment * inv_volume, axis).mul_add(slicer.lateral_moment * inv_volume, lateral),
+    }
+}
+
+/// Where the slices of a cap go from all wet to partly wet, and to dry. Returns how many such places there are.
+priv fn CapsuleSlicer.cap_breaks(slicer: CapsuleSlicer, mut breaks: [f32], cap_center: f32) -> u64 {
+    let c = slicer.axial_slope
+    let phi = slicer.phi0 + c * cap_center
+    let discriminant = (slicer.radius - phi) * (slicer.radius + phi)
+    if discriminant <= 0.0 { return 0 }
+    let root = slicer.lateral_slope * discriminant.sqrt()
+    let tau = -phi * c
+    breaks[0] = cap_center + tau - root
+    breaks[1] = cap_center + tau + root
+    2
+}
+
+/// How large the slices of a piece are, at `t`.
+@inline
+priv fn CapsuleSlicer.slice_radius(slicer: CapsuleSlicer, piece: CapsulePiece, t: f32) -> f32 {
+    if !piece.is_cap { return slicer.radius }
+    let tau = t - piece.cap_center
+    max_f32(0.0, (slicer.radius - tau) * (slicer.radius + tau)).sqrt()
+}
+
+/// Sums a piece in parts, from one break to the next. A part that is only partly wet takes three slices, by the rule of Gauss.
+priv fn CapsuleSlicer.add_piece(mut slicer: CapsuleSlicer, piece: CapsulePiece, breaks: [f32]) {
+    let points: [f32; 4] = [piece.lower, 0.0, 0.0, 0.0]
+    let n: u64 = 1
+    for b in breaks {
+        if b <= piece.lower || piece.upper <= b { continue }
+        let j = n
+        while j > 1 && points[j - 1] > b {
+            points[j] = points[j - 1]
+            j = j - 1
+        }
+        points[j] = b
+        n = n + 1
+    }
+    points[n] = piece.upper
+
+    let node: f32 = 0.774596669
+    let outer_weight: f32 = 5.0f32 / 9.0
+    let inner_weight: f32 = 8.0f32 / 9.0
+    for i in 0..n {
+        let a = points[i]
+        let b = points[i + 1]
+        if b <= a { continue }
+        let mid = 0.5 * (a + b)
+        let half = 0.5 * (b - a)
+        let rho = slicer.slice_radius(piece, mid)
+        let phi = slicer.phi0 + slicer.axial_slope * mid
+        let extent = slicer.lateral_slope * rho
+        if phi >= extent { continue }
+        if phi <= -extent {
+            slicer.add_wet(piece, a, b, mid)
+            continue
+        }
+        let t1 = mid - node * half
+        let t3 = mid + node * half
+        slicer.add_slice(t1, slicer.slice_radius(piece, t1), half * outer_weight)
+        slicer.add_slice(mid, rho, half * inner_weight)
+        slicer.add_slice(t3, slicer.slice_radius(piece, t3), half * outer_weight)
+    }
+}
+
+/// Adds a part that is all under water.
+priv fn CapsuleSlicer.add_wet(mut slicer: CapsuleSlicer, piece: CapsulePiece, a: f32, b: f32, mid: f32) {
+    let radius = slicer.radius
+    if !piece.is_cap {
+        let volume = PI * radius * radius * (b - a)
+        slicer.volume = slicer.volume + volume
+        slicer.axial_moment = slicer.axial_moment + mid * volume
+        return
+    }
+    let ta = a - piece.cap_center
+    let tb = b - piece.cap_center
+    let tm = mid - piece.cap_center
+    let ra2 = max_f32(0.0, (radius - ta) * (radius + ta))
+    let rm2 = max_f32(0.0, (radius - tm) * (radius + tm))
+    let rb2 = max_f32(0.0, (radius - tb) * (radius + tb))
+    let scale = (PI / 6.0) * (tb - ta)
+    let volume = scale * (ra2 + 4.0 * rm2 + rb2)
+    let moment = scale * (ta * ra2 + 4.0 * tm * rm2 + tb * rb2)
+    slicer.volume = slicer.volume + volume
+    slicer.axial_moment = slicer.axial_moment + (piece.cap_center * volume + moment)
+}
+
+/// Adds the wet part of one slice, a disc of radius `rho`.
+priv fn CapsuleSlicer.add_slice(mut slicer: CapsuleSlicer, t: f32, rho: f32, weight: f32) {
+    let phi = slicer.phi0 + slicer.axial_slope * t
+    let extent = slicer.lateral_slope * rho
+    if phi >= extent { return }
+    if phi <= -extent {
+        let area = PI * rho * rho
+        slicer.volume = slicer.volume + weight * area
+        slicer.axial_moment = slicer.axial_moment + weight * t * area
+        return
+    }
+    let y = phi / extent
+    let q2 = max_f32(0.0, (1.0 - y) * (1.0 + y))
+    let q = q2.sqrt()
+    // Near the edge of the disc the difference below would lose all its digits, and a series does not.
+    let segment = if y > 0.99 {
+        q * q2 * ((2.0f32 / 3.0) + q2 * (0.2 + q2 * (3.0f32 / 28.0)))
+    } else { max_f32(0.0, atan2(q, y) - y * q) }
+    let area = rho * rho * segment
+    slicer.volume = slicer.volume + weight * area
+    slicer.axial_moment = slicer.axial_moment + weight * t * area
+    slicer.lateral_moment = slicer.lateral_moment - weight * (2.0f32 / 3.0) * rho * rho * rho * q * q2
+}

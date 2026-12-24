@@ -1,0 +1,85 @@
+/// The corners of the built-in shapes, each one meter across.
+namespace systole_view
+
+/// Adds a corner: where it is, the direction it faces, its place on a picture, and white.
+fn corner(mut out: Vec<f32>, p: [f32; 3], n: [f32; 3], u: f32, v: f32) {
+    for x in p { out.push(x) }
+    for x in n { out.push(x) }
+    for x in [u, v, 1.0f32, 1.0, 1.0, 1.0] { out.push(x) }
+}
+
+/// A square with its middle at `n` times 0.5, spanned by `right` and `up`.
+fn side(mut out: Vec<f32>, n: [f32; 3], right: [f32; 3], up: [f32; 3], out_by: f32) {
+    for (a, b) in [(-0.5f32, -0.5f32), (0.5, -0.5), (0.5, 0.5), (-0.5, -0.5), (0.5, 0.5), (-0.5, 0.5)] {
+        let p = [n[0] * out_by + right[0] * a + up[0] * b, n[1] * out_by + right[1] * a + up[1] * b, n[2] * out_by + right[2] * a + up[2] * b]
+        corner(mut out, p, n, a + 0.5, 0.5 - b)
+    }
+}
+
+const ROUND: u64 = 48
+
+/// The corners of a shape, or nothing if there is no such shape.
+fn corners_of(shape: str) -> Vec<f32> {
+    let out: Vec<f32> = []
+    match shape {
+        "quad" => side(mut out, [0.0, 0.0, 1.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0], 0.0)
+        "plane" => side(mut out, [0.0, 1.0, 0.0], [1.0, 0.0, 0.0], [0.0, 0.0, -1.0], 0.0)
+        "cube" => {
+            side(mut out, [0.0, 0.0, 1.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0], 0.5)
+            side(mut out, [0.0, 0.0, -1.0], [-1.0, 0.0, 0.0], [0.0, 1.0, 0.0], 0.5)
+            side(mut out, [1.0, 0.0, 0.0], [0.0, 0.0, -1.0], [0.0, 1.0, 0.0], 0.5)
+            side(mut out, [-1.0, 0.0, 0.0], [0.0, 0.0, 1.0], [0.0, 1.0, 0.0], 0.5)
+            side(mut out, [0.0, 1.0, 0.0], [1.0, 0.0, 0.0], [0.0, 0.0, -1.0], 0.5)
+            side(mut out, [0.0, -1.0, 0.0], [1.0, 0.0, 0.0], [0.0, 0.0, 1.0], 0.5)
+        }
+        "sphere" => {
+            let rings = ROUND / 2
+            for ring in 0..rings { for i in 0..ROUND {
+                for (di, dr) in [(0u64, 1u64), (1, 1), (1, 0), (0, 1), (1, 0), (0, 0)] {
+                    let (u, v) = ((i + di).to_f32() / ROUND.to_f32(), (ring + dr).to_f32() / rings.to_f32())
+                    let (s, c) = (u * 6.2831853f32).sin_cos()
+                    let (across, up) = (v * 3.14159265f32).sin_cos()
+                    let n = [0.0 - s * across, up, 0.0 - c * across]
+                    corner(mut out, [n[0] * 0.5, n[1] * 0.5, n[2] * 0.5], n, u, v)
+                }
+            } }
+        }
+        "cylinder" => {
+            for i in 0..ROUND {
+                for (di, y) in [(0u64, -0.5f32), (1, -0.5), (1, 0.5), (0, -0.5), (1, 0.5), (0, 0.5)] {
+                    let u = (i + di).to_f32() / ROUND.to_f32()
+                    let (s, c) = (u * 6.2831853f32).sin_cos()
+                    corner(mut out, [s * 0.5, y, c * 0.5], [s, 0.0, c], u, 0.5 - y)
+                }
+                for y in [0.5f32, -0.5] {
+                    corner(mut out, [0.0, y, 0.0], [0.0, y * 2.0, 0.0], 0.5, 0.5)
+                    for di in 0..2u64 {
+                        let (s, c) = ((i + di).to_f32() / ROUND.to_f32() * 6.2831853f32).sin_cos()
+                        corner(mut out, [s * 0.5, y, c * 0.5], [0.0, y * 2.0, 0.0], 0.5 + s * 0.5, 0.5 + c * 0.5)
+                    }
+                }
+            }
+        }
+        _ => {}
+    }
+    out
+}
+
+/// The sheet of built-in letters as a picture.
+fn letter_sheet() -> Image {
+    let (width, height) = (systole.LETTER_WIDTH * systole.LETTERS_IN_ROW, systole.LETTER_LINES * systole.LETTER_STEP)
+    let pixels: Vec<u8> = Vec.with_capacity(width * height * 4)
+    for y in 0..height { for x in 0..width {
+        let inside = y % systole.LETTER_STEP < systole.LETTER_ROWS
+        let on = inside && systole.is_dot(x, y / systole.LETTER_STEP * systole.LETTER_ROWS + y % systole.LETTER_STEP)
+        for c in [255u8, 255, 255, if on { 255 } else { 0 }] { pixels.push(c) }
+    } }
+    Image { width, height, pixels }
+}
+
+/// What stands in for a picture that can't be read: loud squares.
+fn missing_picture() -> Image {
+    let pixels: Vec<u8> = []
+    for y in 0..8u64 { for x in 0..8u64 { for c in if (x + y) % 2 == 0 { [255u8, 0, 200, 255] } else { [30u8, 30, 30, 255] } { pixels.push(c) } } }
+    Image { width: 8, height: 8, pixels }
+}

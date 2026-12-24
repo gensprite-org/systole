@@ -1,0 +1,146 @@
+/// Contacts are made when the boxes of two shapes meet, and destroyed when they part or when one of the shapes goes.
+namespace bbox3d
+
+/// Which of two kinds of shape goes first in a contact.
+@inline
+priv fn rank(g: Geometry) -> i32 {
+    match g {
+        .Sphere { sphere: _ } => 0,
+        .Capsule { capsule: _ } => 1,
+        .Hull { hull: _ } => 2,
+    }
+}
+
+/// Puts one side of a contact at the head of the list of its body.
+priv fn attach_edge(mut w: World, contact: i32, side: i32, body: i32) {
+    let head = w.bodies[body.to_u64()].head_contact_key
+    let key = (contact << 1) | side
+    w.contacts[contact.to_u64()].edges[side.to_u64()] = ContactEdge { body: body, prev_key: NONE, next_key: head }
+    if head != NONE { w.contacts[(head >> 1).to_u64()].edges[(head & 1).to_u64()].prev_key = key }
+    w.bodies[body.to_u64()].head_contact_key = key
+    w.bodies[body.to_u64()].contact_count += 1
+}
+
+/// Takes one side of a contact out of the list of its body.
+priv fn detach_edge(mut w: World, contact: i32, side: i32) {
+    let edge = w.contacts[contact.to_u64()].edges[side.to_u64()]
+    if edge.prev_key != NONE { w.contacts[(edge.prev_key >> 1).to_u64()].edges[(edge.prev_key & 1).to_u64()].next_key = edge.next_key }
+    if edge.next_key != NONE { w.contacts[(edge.next_key >> 1).to_u64()].edges[(edge.next_key & 1).to_u64()].prev_key = edge.prev_key }
+    let body = edge.body.to_u64()
+    if w.bodies[body].head_contact_key == ((contact << 1) | side) { w.bodies[body].head_contact_key = edge.next_key }
+    w.bodies[body].contact_count -= 1
+}
+
+/// Makes a contact, not touching yet.
+pub fn create_contact(mut w: World, first: i32, second: i32, child: i32) {
+    // The kind that goes first is fixed, so that there is one function for each two kinds.
+    let (a, b) = if rank(w.shapes[first.to_u64()].geometry) < rank(w.shapes[second.to_u64()].geometry) { (second, first) } else { (first, second) }
+    let shape_a = w.shapes[a.to_u64()]
+    let shape_b = w.shapes[b.to_u64()]
+    let body_a = w.bodies[shape_a.body.to_u64()]
+    let body_b = w.bodies[shape_b.body.to_u64()]
+
+    // Between bodies that sleep it waits in the disabled set.
+    let set = if body_a.set_index == AWAKE_SET || body_b.set_index == AWAKE_SET { AWAKE_SET } else { DISABLED_SET }
+    let id = w.contact_ids.alloc()
+    if id == count_of(w.contacts) { w.contacts.push(Contact {}) }
+    let at = id.to_u64()
+
+    let flags: u32 = 0
+    if body_a.body_type == .Static || body_b.body_type == .Static { flags = flags | CONTACT_STATIC }
+    let either = shape_a.flags | shape_b.flags
+    let both = shape_a.flags & shape_b.flags
+    if either & SHAPE_CONTACT_EVENTS != 0 { flags = flags | CONTACT_ENABLE_EVENTS }
+    if both & SHAPE_SPECULATIVE != 0 { flags = flags | SIM_SPECULATIVE }
+    if both & SHAPE_SPECULATIVE != 0 && body_a.flags & body_b.flags & BODY_ENABLE_CONTACT_RECYCLING != 0 { flags = flags | CONTACT_RECYCLE }
+    if either & SHAPE_PRE_SOLVE_EVENTS != 0 { flags = flags | SIM_ENABLE_PRE_SOLVE }
+
+    let radius = max_f32(shape_a.geometry.radius(), shape_b.geometry.radius())
+    w.contacts[at] = Contact {
+        id: id, generation: w.contacts[at].generation.wrapping_add(1), set_index: set, local_index: count_of(w.sets[set.to_u64()].contacts),
+        shape_a: a, shape_b: b, child_index: child, sim_code_a: body_a.sim_code(), sim_code_b: body_b.sim_code(), flags: flags,
+        rolling_resistance: max_f32(shape_a.material.rolling_resistance, shape_b.material.rolling_resistance) * radius,
+    }
+    attach_edge(mut w, id, 0, shape_a.body)
+    attach_edge(mut w, id, 1, shape_b.body)
+    w.broad_phase.pairs.add(pair_key(a, b, child))
+    w.sets[set.to_u64()].contacts.push(id)
+}
+
+/// The id of a shape for the user.
+@inline
+pub fn World.shape_id(w: World, shape: i32) -> ShapeId {
+    ShapeId { index1: shape + 1, world: w.world_id, generation: w.shapes[shape.to_u64()].generation }
+}
+
+/// The id of a contact for the user.
+@inline
+pub fn World.contact_id(w: World, contact: i32) -> ContactId {
+    ContactId { index1: contact + 1, world: w.world_id, generation: w.contacts[contact.to_u64()].generation }
+}
+
+/// The id of a body for the user.
+@inline
+pub fn World.body_id(w: World, body: i32) -> BodyId {
+    BodyId { index1: body + 1, world: w.world_id, generation: w.bodies[body.to_u64()].generation }
+}
+
+/// Destroys a contact. With `wake` the bodies wake up if they were touching.
+pub fn destroy_contact(mut w: World, id: i32, wake: bool) {
+    let at = id.to_u64()
+    let contact = w.contacts[at]
+    w.broad_phase.pairs.remove(pair_key(contact.shape_a, contact.shape_b, contact.child_index))
+    w.manifolds.release(contact.manifold_start, contact.manifold_count)
+    w.contacts[at].manifold_start = NONE
+    w.contacts[at].manifold_count = 0
+
+    let touching = contact.flags & CONTACT_TOUCHING != 0
+    if touching && contact.flags & CONTACT_ENABLE_EVENTS != 0 {
+        let event = ContactEndEvent { shape_a: w.shape_id(contact.shape_a), shape_b: w.shape_id(contact.shape_b), contact: w.contact_id(id) }
+        w.end_events[w.end_event_index].push(event)
+    }
+    detach_edge(mut w, id, 0)
+    detach_edge(mut w, id, 1)
+
+    let a = contact.edges[0].body
+    let b = contact.edges[1].body
+    if contact.island != NONE { unlink_contact(mut w, id) }
+    if contact.color_index != NONE {
+        remove_contact_from_graph(mut w, a, b, contact.color_index, contact.local_index, contact.flags)
+    } else {
+        take_contact(mut w, contact.set_index, contact.local_index)
+    }
+    w.contacts[at].id = NONE
+    w.contacts[at].set_index = NONE
+    w.contacts[at].color_index = NONE
+    w.contacts[at].local_index = NONE
+    w.contact_ids.release(id)
+
+    if wake && touching {
+        let _ = wake_body(mut w, a)
+        let _ = wake_body(mut w, b)
+    }
+}
+
+/// Destroys the contacts of a body, or only those of one of its shapes if `shape` is not `NONE`.
+pub fn destroy_contacts_of(mut w: World, body: i32, shape: i32, wake: bool) {
+    let key = w.bodies[body.to_u64()].head_contact_key
+    while key != NONE {
+        let id = key >> 1
+        let contact = w.contacts[id.to_u64()]
+        key = contact.edges[(key & 1).to_u64()].next_key
+        if shape == NONE || contact.shape_a == shape || contact.shape_b == shape { destroy_contact(mut w, id, wake) }
+    }
+}
+
+/// Makes the contacts of a body, or of one of its shapes, compute their points again in the next step.
+pub fn invalidate_recycling(mut w: World, body: i32, shape: i32) {
+    let key = w.bodies[body.to_u64()].head_contact_key
+    while key != NONE {
+        let at = (key >> 1).to_u64()
+        if shape == NONE || w.contacts[at].shape_a == shape || w.contacts[at].shape_b == shape {
+            w.contacts[at].flags = w.contacts[at].flags & ~SIM_RELATIVE_TRANSFORM_VALID
+        }
+        key = w.contacts[at].edges[(key & 1).to_u64()].next_key
+    }
+}

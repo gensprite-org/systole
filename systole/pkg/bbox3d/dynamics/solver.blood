@@ -1,0 +1,133 @@
+/// Solves the contacts of all awake bodies, in sub-steps. The order of what is done here is the order that gives the bits: for
+/// each stage first the overflow and then color by color. Joints have their place in each stage before the contacts of a color.
+namespace bbox3d
+
+/// The times of a step.
+@derive(Copy)
+pub struct StepTimes {
+    pub dt: f32 = 0.0,
+    pub inv_dt: f32 = 0.0,
+    /// Of a sub-step.
+    pub h: f32 = 0.0,
+    pub inv_h: f32 = 0.0,
+    pub sub_steps: i32 = 1,
+}
+
+pub fn StepTimes.new(dt: f32, sub_steps: i32) -> StepTimes {
+    let n = std.num.max(1, sub_steps)
+    if !(dt > 0.0) { return StepTimes { dt: dt, sub_steps: n } }
+    let inv_dt = 1.0 / dt
+    StepTimes { dt: dt, inv_dt: inv_dt, h: dt / n.to_f32(), inv_h: n.to_f32() * inv_dt, sub_steps: n }
+}
+
+/// What the contact solver needs from the settings of the world.
+priv fn contact_step(w: World, t: StepTimes) -> ContactStep {
+    // Contacts cannot be stiffer than the sub-steps let them be.
+    let hertz = min_f32(w.contact_hertz, 0.125 * t.inv_h)
+    ContactStep {
+        inv_h: t.inv_h,
+        contact_speed: w.contact_speed,
+        contact_softness: Softness.new(hertz, w.contact_damping_ratio, t.h),
+        static_softness: Softness.new(2.0 * hertz, 0.5 * w.contact_damping_ratio, t.h),
+        restitution_threshold: w.restitution_threshold,
+        propagate_restitution: w.enable_restitution_propagation,
+    }
+}
+
+/// Gives every color its range of groups of eight.
+priv fn lay_out_colors(mut w: World) {
+    w.step.colors.clear()
+    let start: u64 = 0
+    for i in 0..OVERFLOW_COLOR {
+        let n = w.graph.colors[i.to_u64()].convex.len()
+        if n == 0 { continue }
+        let end = start + (n + 7) / 8
+        w.step.colors.push(ColorRange { color: i, start: start, end: end })
+        start = end
+    }
+    if w.step.wide.len() < start { grow_to(mut w.step.wide, start, empty_wide_contact()) }
+}
+
+priv fn empty_wide_contact() -> WideContact {
+    let zero = splat_x8(0.0)
+    let v = Vec3x8.zero()
+    let m = SymMatrix3x8.zero()
+    let point = WidePoint {
+        anchor_a: v, anchor_b: v, base_separation: zero, normal_impulse: zero, total_normal_impulse: zero, normal_mass: zero, lever_arm: zero,
+        relative_velocity: zero, restitution_impulse: zero,
+    }
+    WideContact {
+        base: WideBase {
+            index_a: [0; 8], index_b: [0; 8], contacts: [NONE; 8], inv_mass_a: zero, inv_mass_b: zero, inv_inertia_a: m, inv_inertia_b: m,
+            rolling_mass: m, friction: zero, rolling_resistance: zero, restitution: zero,
+        },
+        manifold: WideManifold {
+            normal: v, tangent1: v, tangent2: v, center_a: v, center_b: v, twist_mass: zero, twist_impulse: zero,
+            tangent_mass: SymMatrix2x8 { cxx: zero, cxy: zero, cyy: zero }, friction_impulse_x: zero, friction_impulse_y: zero, rolling_impulse: v,
+            rolling_mask: std.simd.boolx8.splat(false), tangent_velocity1: zero, tangent_velocity2: zero, point_count: 0, points: [point; 4],
+        },
+    }
+}
+
+/// Fills the groups of eight from the contacts of each color. Says whether any contact can bounce.
+priv fn prepare_colors(mut w: World, warm: f32) -> bool {
+    let any = false
+    let awake = AWAKE_SET.to_u64()
+    let fixed = STATIC_SET.to_u64()
+    for range in w.step.colors {
+        let ids: [i32] = w.graph.colors[range.color.to_u64()].convex
+        for i in range.start..range.end {
+            let lanes: [i32; 8] = [NONE; 8]
+            let first = 8 * (i - range.start)
+            for lane in 0..std.num.min(8u64, ids.len - first) { lanes[lane] = ids[first + lane] }
+            if prepare_wide_contact(mut w.step.wide[i], lanes, mut w.contacts, mut w.manifolds.runs[0], w.sets[awake].sims, w.sets[fixed].sims,
+                w.sets[awake].states, warm) { any = true }
+        }
+    }
+    any
+}
+
+/// Solves all constraints and leaves in the states how far each body moved.
+pub fn solve_constraints(mut w: World, t: StepTimes) {
+    let awake = AWAKE_SET.to_u64()
+    let fixed = STATIC_SET.to_u64()
+    let overflow = OVERFLOW_COLOR.to_u64()
+    let k = contact_step(w, t)
+    let warm: f32 = if w.enable_warm_starting { 1.0 } else { 0.0 }
+
+    lay_out_colors(mut w)
+    let any_restitution = prepare_colors(mut w, warm)
+    if prepare_overflow(mut w.step.overflow, mut w.step.overflow_manifolds, w.graph.colors[overflow].others, mut w.contacts, mut w.manifolds,
+        w.sets[awake].sims, w.sets[fixed].sims, w.sets[awake].states, k, warm) { any_restitution = true }
+
+    w.step.velocities.clear()
+    for state in w.sets[awake].states { w.step.velocities.push(state.velocity) }
+
+    for _sub_step in 0..t.sub_steps {
+        integrate_velocities(mut w.sets[awake].states, w.sets[awake].sims, w.gravity, t.h)
+
+        warm_start_overflow(mut w.sets[awake].states, w.step.overflow, w.step.overflow_manifolds)
+        for c in w.step.colors { warm_start_wide(mut w.sets[awake].states, w.step.wide[c.start..c.end]) }
+
+        push_overflow(mut w.sets[awake].states, w.step.overflow, mut w.step.overflow_manifolds, k)
+        for c in w.step.colors { push_wide(mut w.sets[awake].states, mut w.step.wide[c.start..c.end], k) }
+
+        integrate_positions(mut w.sets[awake].states, t.h, w.max_linear_speed, t.inv_dt)
+
+        solve_overflow(mut w.sets[awake].states, w.step.overflow, mut w.step.overflow_manifolds, k)
+        for c in w.step.colors { solve_wide(mut w.sets[awake].states, mut w.step.wide[c.start..c.end], k) }
+    }
+
+    if any_restitution {
+        for _round in 0..w.restitution_iterations {
+            restitution_overflow(mut w.sets[awake].states, w.step.overflow, mut w.step.overflow_manifolds, k)
+            for c in w.step.colors { restitution_wide(mut w.sets[awake].states, mut w.step.wide[c.start..c.end], k) }
+        }
+    }
+
+    let groups = if w.step.colors.is_empty() { 0 } else { w.step.colors[w.step.colors.len() - 1].end }
+    w.step.hits.reset(w.contact_ids.capacity().to_u64())
+    let slow = store_overflow(w.step.overflow, w.step.overflow_manifolds, w.contacts, mut w.manifolds, w.hit_event_threshold, mut w.step.hits)
+    let fast = store_wide(w.step.wide[0..groups], w.contacts, mut w.manifolds.runs[0], w.hit_event_threshold, mut w.step.hits)
+    w.step.any_hits = slow || fast
+}

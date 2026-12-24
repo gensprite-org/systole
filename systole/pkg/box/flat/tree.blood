@@ -1,0 +1,181 @@
+/// A tree of boxes, to find quickly what is near something. From `dynamic_tree.c` of Box2D v3.2.0, under the MIT licence in
+/// `LICENSE-Box2D`. The order in which it finds things matters: it decides which of two walls stops something fast.
+namespace systole_box
+
+/// A box around everything below it. Two that belong together are next to each other. A leaf holds one thing.
+@derive(Copy)
+struct Node { box: Bounds, leaf: bool, height: u32, index: u64 }
+
+struct Tree { nodes: Vec<Node> = [], above: Vec<u64> = [] }
+
+const NOWHERE: u64 = 0xffff_ffff_ffff_ffff
+
+/// The node above the pair of nodes that starts at `pair`.
+fn Tree.over(t: Tree, pair: u64) -> Node {
+    let a = t.nodes[pair]
+    let b = t.nodes[pair + 1]
+    Node { box: a.box.around(b.box), leaf: false, height: 1 + std.num.max(a.height, b.height), index: pair }
+}
+
+/// Tells the two below a node where it is now.
+fn Tree.link(mut t: Tree, at: u64) {
+    let n = t.nodes[at]
+    if !n.leaf {
+        t.above[n.index] = at
+        t.above[n.index + 1] = at
+    }
+}
+
+/// The node that makes the tree grow the least if `box` goes next to it.
+fn Tree.beside(t: Tree, box: Bounds) -> u64 {
+    let middle = box.middle()
+    let edge = box.edge()
+    let at: u64 = 0
+    if t.nodes[0].leaf { return 0 }
+    let base = t.nodes[0].box.edge()
+    let direct = t.nodes[0].box.around(box).edge()
+    let handed_down: f32 = 0.0
+    let best: u64 = 0
+    let best_cost = direct
+    loop {
+        let one = t.nodes[at].index
+        let cost = direct + handed_down
+        if cost < best_cost {
+            best = at
+            best_cost = cost
+        }
+        handed_down += direct - base
+        let a = t.nodes[one]
+        let b = t.nodes[one + 1]
+        let low_a: f32 = std.f32.MAX
+        let direct_a = a.box.around(box).edge()
+        let edge_a: f32 = 0.0
+        if a.leaf {
+            let c = direct_a + handed_down
+            if c < best_cost {
+                best = one
+                best_cost = c
+            }
+        } else {
+            edge_a = a.box.edge()
+            low_a = handed_down + direct_a + least(edge - edge_a, 0.0)
+        }
+        let low_b: f32 = std.f32.MAX
+        let direct_b = b.box.around(box).edge()
+        let edge_b: f32 = 0.0
+        if b.leaf {
+            let c = direct_b + handed_down
+            if c < best_cost {
+                best = one + 1
+                best_cost = c
+            }
+        } else {
+            edge_b = b.box.edge()
+            low_b = handed_down + direct_b + least(edge - edge_b, 0.0)
+        }
+        if a.leaf && b.leaf || best_cost <= low_a && best_cost <= low_b { return best }
+        if low_a == low_b && !a.leaf {
+            let da = a.box.middle().minus(middle)
+            let db = b.box.middle().minus(middle)
+            low_a = da.dot(da)
+            low_b = db.dot(db)
+        }
+        if low_a < low_b && !a.leaf {
+            at = one
+            base = edge_a
+            direct = direct_a
+        } else {
+            at = one + 1
+            base = edge_b
+            direct = direct_b
+        }
+    }
+}
+
+/// Swaps one below `at` with one below the other, if that makes a box smaller.
+fn Tree.balance(mut t: Tree, at: u64) {
+    let ib = t.nodes[at].index
+    let ic = ib + 1
+    let b = t.nodes[ib]
+    let c = t.nodes[ic]
+    let down: u64 = 0
+    let up: u64 = 0
+    let gain: f32 = 0.0
+    if !c.leaf {
+        let edge = c.box.edge()
+        for k in 0..2u64 {
+            let d = b.box.around(t.nodes[c.index + 1 - k].box).edge() - edge
+            if d < gain {
+                down = ib
+                up = c.index + k
+                gain = d
+            }
+        }
+    }
+    if !b.leaf {
+        let edge = b.box.edge()
+        for k in 0..2u64 {
+            let d = c.box.around(t.nodes[b.index + 1 - k].box).edge() - edge
+            if d < gain {
+                down = ic
+                up = b.index + k
+                gain = d
+            }
+        }
+    }
+    if up == 0 { return }
+    let moved = t.nodes[down]
+    t.nodes[down] = t.nodes[up]
+    t.nodes[up] = moved
+    t.link(down)
+    t.link(up)
+    let other = down ^ 1
+    t.nodes[other] = t.over(t.nodes[other].index)
+}
+
+fn Tree.add(mut t: Tree, box: Bounds, index: u64) {
+    let leaf = Node { box, leaf: true, height: 0, index }
+    if t.nodes.len() == 0 {
+        // The one next to the root stays unused.
+        t.nodes.push(leaf)
+        t.nodes.push(leaf)
+        t.above.push(NOWHERE)
+        t.above.push(NOWHERE)
+        return
+    }
+    let beside = t.beside(box)
+    let pair = t.nodes.len()
+    let moved = t.nodes[beside]
+    t.nodes.push(moved)
+    t.nodes.push(leaf)
+    t.above.push(beside)
+    t.above.push(beside)
+    t.link(pair)
+    t.nodes[beside] = t.over(pair)
+    let at = beside
+    while at != NOWHERE {
+        t.balance(at)
+        t.nodes[at] = t.over(t.nodes[at].index)
+        at = t.above[at]
+    }
+}
+
+/// Everything whose box meets this one.
+fn Tree.near(t: Tree, box: Bounds) -> Vec<u64> {
+    let found: Vec<u64> = []
+    if t.nodes.len() == 0 { return found }
+    if t.nodes[0].leaf {
+        if t.nodes[0].box.meets(box) { found.push(t.nodes[0].index) }
+        return found
+    }
+    let left: Vec<u64> = [t.nodes[0].index]
+    while left.len() > 0 {
+        let pair = left[left.len() - 1]
+        left.truncate(left.len() - 1)
+        for i in pair..pair + 2 {
+            let n = t.nodes[i]
+            if n.box.meets(box) { if n.leaf { found.push(n.index) } else { left.push(n.index) } }
+        }
+    }
+    found
+}

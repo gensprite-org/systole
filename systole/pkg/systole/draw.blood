@@ -1,0 +1,283 @@
+/// Describing a picture: what is where, in which color. The `systole` program turns the description into pixels.
+namespace systole
+
+/// Things that are drawn in one go because only their places and colors differ. `data` holds 20 numbers for each: three rows
+/// of its place, its color, and which part of the picture it shows. They are 32 bit, in base64.
+@derive(std.Json) pub struct Group { layer: Layer, shape: str, picture: str, lit: bool, count: u64, data: str }
+
+/// Solid things are in front of each other as they are in the world. Clear ones let through what is behind them, so they come
+/// from far to near. Those over the picture hide everything before them.
+@derive(Copy, Eq, std.Json) @std.Json(rename_all: "snake_case") pub enum Layer { Solid, Clear, Over }
+
+/// A shape that a game made: 12 numbers for each corner of its triangles, which are the position, the direction it faces, the
+/// place on a picture and the color. Also 32 bit, in base64.
+@derive(std.Json) pub struct ModelData { key: str, corners: u64, data: str }
+
+/// Everything a viewer needs to draw one picture.
+@derive(std.Json) pub struct Scenery {
+    width: u64
+    height: u64
+    background: Vec<f32>
+    /// Four rows that turn a place in the world into one on the screen, and where the camera is.
+    eye: Vec<f32>
+    /// Eight numbers each: the direction to a sun or the place of a point, 0 or 1 for which of them it is, the color, and the reach.
+    lights: Vec<f32>
+    /// To be drawn in this order.
+    groups: Vec<Group>
+    models: Vec<ModelData>
+}
+
+/// The picture that holds the letters.
+pub const LETTER_PICTURE: str = "*letters"
+/// A line of letters on that picture has one more row than the letters, so that they can't touch.
+pub const LETTER_STEP: u64 = 10
+
+struct Pile { shape: str, picture: str, lit: bool, count: u64, data: Vec<u8> }
+
+fn Pile.is_for(p: Pile, shape: str, picture: str, lit: bool) -> bool { p.lit == lit && p.shape == shape && p.picture == picture }
+fn Pile.sealed(p: Pile, layer: Layer) -> Group { Group { layer, shape: p.shape.clone(), picture: p.picture.clone(), lit: p.lit, count: p.count, data: packed(p.data) } }
+fn packed(data: Vec<u8>) -> str { std.enc.base64_str(data, .Standard) }
+
+fn push_f(mut out: Vec<u8>, x: f64) { out.push_u32_le(x.to_f32().to_bits()) }
+
+/// The part of a picture that something shows: left, top, right and bottom, from 0 to 1.
+@derive(Copy) struct Part4 { left: f64, top: f64, right: f64, bottom: f64 }
+const WHOLE: Part4 = Part4 { left: 0.0, top: 0.0, right: 1.0, bottom: 1.0 }
+
+fn Pile.add(mut p: Pile, at: Place, c: Rgba, part: Part4) {
+    for v in [at.x.x, at.y.x, at.z.x, at.at.x, at.x.y, at.y.y, at.z.y, at.at.y, at.x.z, at.y.z, at.z.z, at.at.z] { push_f(mut p.data, v) }
+    for v in [c.r, c.g, c.b, c.a] { p.data.push_u32_le(v.to_bits()) }
+    for v in [part.left, part.top, part.right, part.bottom] { push_f(mut p.data, v) }
+    p.count += 1
+}
+
+struct Glass { distance: f64, shape: str, picture: str, lit: bool, at: Place, color: Rgba, part: Part4 }
+
+/// What `draw` functions draw on. Places on the screen are in pixels of the project's width and height, from the top left.
+pub struct Draw {
+    width: f64
+    height: f64
+    sight: Sight
+    solid: Vec<Pile>
+    clear: Vec<Glass>
+    over: Vec<Pile>
+    models: Vec<ModelData>
+    /// The models that the viewer already has.
+    known: Vec<str>
+    /// What on-screen drawing is cut to.
+    cut: Option<ScreenBox>
+    /// While a box with round corners is drawn: half its size, the radius, and how thick its edge is.
+    round_box: Option<(f64, f64, f64, f64)>
+}
+
+pub fn Draw.on(move sight: Sight, width: u64, height: u64, known: Vec<str>) -> Draw {
+    Draw { width: width.to_f64(), height: height.to_f64(), sight, solid: [], clear: [], over: [], models: [], known: known.clone(), cut: .None, round_box: .None }
+}
+
+/// Adds one thing to the world part of the picture.
+fn Draw.put(mut d: Draw, shape: str, picture: str, lit: bool, at: Place, color: Rgba, part: Part4, see_through: bool) {
+    if see_through || color.a < 1.0 {
+        let away = at.at.sub(d.sight.eye.at)
+        d.clear.push(Glass { distance: if d.sight.flat { away.dot(d.sight.eye.forward) } else { away.length() }, shape: shape.clone(), picture: picture.clone(), lit, at, color, part })
+        return
+    }
+    for i in 0..d.solid.len() { if d.solid[i].is_for(shape, picture, lit) { d.solid[i].add(at, color, part); return } }
+    let p = Pile { shape: shape.clone(), picture: picture.clone(), lit, count: 0, data: [] }
+    p.add(at, color, part)
+    d.solid.push(p)
+}
+
+/// One of the built-in shapes, somewhere in the world. `at` says where it is and how it is turned.
+pub fn Draw.shape(mut d: Draw, shape: MeshShape, at: Place, size: Vec3, color: str) {
+    d.put(wire_name(shape), "", true, sized(at, size, shape is .Plane), color_of(color), WHOLE, false)
+}
+
+fn sized(p: Place, size: Vec3, flat: bool) -> Place { Place { at: p.at, x: p.x.times(size.x), y: p.y.times(if flat { 1.0 } else { size.y }), z: p.z.times(size.z) } }
+
+/// A picture that stands in the world.
+fn Draw.board(mut d: Draw, picture: str, at: Place, width: f64, height: f64, color: Rgba, part: Part4) {
+    d.put("quad", picture, false, sized(at, vec3(width, height, 1.0), false), color, part, true)
+}
+
+/// How much of a letter's width is drawn: its 5 dots and half of the gap. The next letter on the sheet starts after the gap.
+const LETTER_SEEN: f64 = 5.5
+
+fn letter_part(c: u8) -> Part4 {
+    let (column, line) = letter_place(c)
+    let (wide, high) = ((LETTERS_IN_ROW * LETTER_WIDTH).to_f64(), (LETTER_LINES * LETTER_STEP).to_f64())
+    let (x, y) = ((column * LETTER_WIDTH).to_f64(), (line * LETTER_STEP).to_f64())
+    Part4 { left: x / wide, top: y / high, right: (x + LETTER_SEEN) / wide, bottom: (y + LETTER_ROWS.to_f64()) / high }
+}
+
+/// Words that stand in the world, centered on `at`. A line of them is `size` meters high.
+pub fn Draw.words(mut d: Draw, text: str, at: Place, size: f64, color: str) {
+    let letters = letters_of(text)
+    let step = size * LETTER_WIDTH.to_f64() / LETTER_ROWS.to_f64()
+    let left = 0.0 - text_width(text, size) * 0.5
+    let c = color_of(color)
+    for i in 0..letters.len() {
+        if letters[i] == ' ' { continue }
+        let here = at
+        let wide = size * LETTER_SEEN / LETTER_ROWS.to_f64()
+        here.at = at.point(vec3(left + step * i.to_f64() + wide * 0.5, 0.0, 0.0))
+        d.board(LETTER_PICTURE, here, wide, size, c, letter_part(letters[i]))
+    }
+}
+
+/// Adds a flat thing on top of the picture. `at` is its middle, in pixels, with y down.
+fn Draw.put_over(mut d: Draw, picture: str, at: Place, color: Rgba, part: Part4) {
+    let last = d.over.len()
+    if last == 0 || !d.over[last - 1].is_for("quad", picture, false) { d.over.push(Pile { shape: "quad", picture: picture.clone(), lit: false, count: 0, data: [] }); last += 1 }
+    d.over[last - 1].add(at, color, part)
+}
+
+/// A rectangle of `picture`, cut to what may be drawn on.
+fn Draw.flat(mut d: Draw, picture: str, box: ScreenBox, color: Rgba, part: Part4) {
+    let (left, top, right, bottom) = (box.x, box.y, box.x + box.width, box.y + box.height)
+    if d.cut is .Some(c) {
+        left = std.f64.max(left, c.x)
+        top = std.f64.max(top, c.y)
+        right = std.f64.min(right, c.x + c.width)
+        bottom = std.f64.min(bottom, c.y + c.height)
+    }
+    if right <= left || bottom <= top { return }
+    let (u, v) = ((part.right - part.left) / box.width, (part.bottom - part.top) / box.height)
+    let shown = Part4 { left: part.left + (left - box.x) * u, top: part.top + (top - box.y) * v, right: part.left + (right - box.x) * u, bottom: part.top + (bottom - box.y) * v }
+    // On the screen y goes down, and in the world up.
+    let (half_wide, half_high, radius, border) = d.round_box ?? (0.0, 0.0, 1.0, 0.0)
+    d.put_over(picture, Place { at: vec3((left + right) * 0.5, (top + bottom) * 0.5, border), x: vec3(right - left, 0.0, 0.0), y: vec3(0.0, top - bottom, 0.0), z: vec3(half_wide, half_high, radius) }, color, shown)
+}
+
+pub fn Draw.box(mut d: Draw, x: f64, y: f64, width: f64, height: f64, color: str) { d.flat("", ScreenBox { x, y, width, height }, color_of(color), WHOLE) }
+
+/// Only the edge of a box, `thick` pixels wide and inside of it.
+pub fn Draw.frame(mut d: Draw, x: f64, y: f64, width: f64, height: f64, thick: f64, color: str) {
+    d.box(x, y, width, thick, color)
+    d.box(x, y + height - thick, width, thick, color)
+    d.box(x, y + thick, thick, height - thick * 2.0, color)
+    d.box(x + width - thick, y + thick, thick, height - thick * 2.0, color)
+}
+
+/// A picture from `assets/`.
+pub fn Draw.picture(mut d: Draw, file: str, x: f64, y: f64, width: f64, height: f64) { d.flat(file, ScreenBox { x, y, width, height }, color_of("white"), WHOLE) }
+
+/// White words. Their top left corner is at `x` and `y`.
+pub fn Draw.label(mut d: Draw, text: str, x: f64, y: f64) {
+    // A shadow keeps them readable on anything.
+    d.text(text, x + 2.0, y + 2.0, 27.0, "#00000080")
+    d.text(text, x, y, 27.0, "white")
+}
+
+/// Words with lines `size` pixels high. Letters are sharpest if that is a multiple of 9.
+pub fn Draw.text(mut d: Draw, text: str, x: f64, y: f64, size: f64, color: str) {
+    let step = size * LETTER_WIDTH.to_f64() / LETTER_ROWS.to_f64()
+    let c = color_of(color)
+    let left = x
+    let top = y
+    for line in text.split("\n") {
+        for letter in letters_of(line) {
+            if letter != ' ' { d.flat(LETTER_PICTURE, ScreenBox { x: left, y: top, width: size * LETTER_SEEN / LETTER_ROWS.to_f64(), height: size }, c, letter_part(letter)) }
+            left += step
+        }
+        left = x
+        top += size * 1.25
+    }
+}
+
+pub fn Draw.line(mut d: Draw, from_x: f64, from_y: f64, to_x: f64, to_y: f64, thick: f64, color: str) {
+    let along = vec3(to_x - from_x, to_y - from_y, 0.0)
+    if along.length() == 0.0 { return }
+    let across = vec3(0.0 - along.y, along.x, 0.0).unit().times(thick)
+    d.put_over("", Place { at: vec3((from_x + to_x) * 0.5, (from_y + to_y) * 0.5, 0.0), x: along, y: across, z: vec3(0.0, 0.0, 1.0) }, color_of(color), WHOLE)
+}
+
+/// A line between two places in the world, always on top.
+pub fn Draw.world_line(mut d: Draw, from_: Vec3, to: Vec3, thick: f64, color: str) {
+    if d.sight.cut_line(from_, to) is .Some((a, b)) { d.line(a.x, a.y, b.x, b.y, thick, color) }
+}
+
+/// Where a place in the world is on the screen, unless it is behind the camera. `z` is how far away it is.
+pub fn Draw.on_screen(d: Draw, p: Vec3) -> Option<Vec3> { d.sight.point(p) }
+
+/// The see-through things from far to near, with neighbors that match put together.
+fn Draw.sorted_glass(mut d: Draw) -> Vec<Pile> {
+    d.clear.sort_by { a, b => if a.distance > b.distance { .Less } else if a.distance < b.distance { .Greater } else { .Equal } }
+    let out: Vec<Pile> = []
+    for g in d.clear {
+        let last = out.len()
+        if last == 0 || !out[last - 1].is_for(g.shape, g.picture, g.lit) { out.push(Pile { shape: g.shape.clone(), picture: g.picture.clone(), lit: g.lit, count: 0, data: [] }); last += 1 }
+        out[last - 1].add(g.at, g.color, g.part)
+    }
+    out
+}
+
+/// Every entity that can be seen.
+fn Draw.world<G>(mut d: Draw, w: World<G>) {
+    for i in 0..w.entities.len() {
+        let has_any = w.entities[i].mesh is .Some(_) || w.entities[i].sprite is .Some(_) || w.entities[i].text is .Some(_)
+        if !has_any || !w.is_shown(i) { continue }
+        let p = w.place(i)
+        if w.entities[i].mesh is .Some(m) { d.put(wire_name(m.shape), m.texture, !m.unlit, sized(p, m.size, m.shape is .Plane), color_of(m.color), WHOLE, false) }
+        if w.entities[i].sprite is .Some(s) { d.board(s.image, p, s.width, s.height, color_of(s.color), sprite_part(s)) }
+        if w.entities[i].text is .Some(t) { d.words(t.value, p, t.size, t.color) }
+    }
+}
+
+fn sprite_part(s: Sprite) -> Part4 {
+    let columns = std.num.max(s.columns, 1)
+    let rows = std.num.max(s.rows, 1)
+    let (wide, high) = (1.0 / columns.to_f64(), 1.0 / rows.to_f64())
+    let left = (s.frame % columns).to_f64() * wide
+    let top = (s.frame / columns % rows).to_f64() * high
+    if s.flip_x { Part4 { left: left + wide, top, right: left, bottom: top + high } } else { Part4 { left, top, right: left + wide, bottom: top + high } }
+}
+
+/// The lights of the world. Without any, a sun stands behind the viewer's shoulder, so that things can be seen.
+fn World.lights<G>(w: World<G>) -> Vec<f32> {
+    let out: Vec<f32> = []
+    for i in 0..w.entities.len() {
+        let .Some(l) = w.entities[i].light else { continue }
+        if !w.is_shown(i) { continue }
+        let p = w.place(i)
+        let c = color_of(l.color)
+        let from = if l.kind is .Sun { p.z.unit() } else { p.at }
+        for v in [from.x, from.y, from.z, if l.kind is .Sun { 0.0 } else { 1.0 }, c.r.to_f64() * l.strength, c.g.to_f64() * l.strength, c.b.to_f64() * l.strength, l.range] { out.push(v.to_f32()) }
+    }
+    if out.len() == 0 { for v in [0.35f32, 0.8, 0.5, 0.0, 1.0, 1.0, 1.0, 0.0] { out.push(v) } }
+    out
+}
+
+/// Describes what the camera sees, with what `draw` adds.
+pub fn World.scenery<G: std.Json + Part>(w: World<G>, width: u64, height: u64, known: Vec<str>, draw: (World<G>, mut Draw) -> ()) -> Scenery fails { Refusal } {
+    let d = Draw.on(w.sight(width, height)?, width, height, known)
+    d.world(w)
+    draw(w, mut d)
+    d.interface(w, w.interface(d.width, d.height))
+    let b = color_of(d.sight.background)
+    let groups = [p.sealed(.Solid) for p in d.solid]
+    for p in d.sorted_glass() { groups.push(p.sealed(.Clear)) }
+    for p in d.over { groups.push(p.sealed(.Over)) }
+    Scenery {
+        width, height, background: [b.r, b.g, b.b, 1.0], eye: d.sight.rows(), lights: w.lights()
+        groups, models: d.models
+    }
+}
+
+/// A picture of nothing but a message, for when there is no other.
+pub fn message_picture(text: str, width: u64, height: u64) -> Scenery {
+    let place = turned(Vec3 {})
+    let eye = Eye { at: Vec3 {}, right: place.x, up: place.y, forward: vec3(0.0, 0.0, -1.0) }
+    let d = Draw.on(Sight { camera: "", eye, flat: true, width: width.to_f64(), height: height.to_f64(), half_wide: 1.0, half_high: 1.0, near: 0.1, far: 10.0, background: "#20242c" }, width, height, [])
+    let across = std.num.max((width - std.num.min(width, 80)) / 12, 10)
+    let y = 40.0
+    for paragraph in text.split("\n") {
+        let line = ""
+        for word in paragraph.split(" ") {
+            if line != "" && line.len() + 1 + word.len() > across { d.text(line, 40.0, y, 18.0, "white"); y += 26.0; line = "" }
+            line = if line == "" { word.clone() } else { "$line $word" }
+        }
+        d.text(line, 40.0, y, 18.0, "white")
+        y += 26.0
+    }
+    Scenery { width, height, background: [0.014, 0.018, 0.026, 1.0], eye: d.sight.rows(), lights: [], groups: [p.sealed(.Over) for p in d.over], models: [] }
+}

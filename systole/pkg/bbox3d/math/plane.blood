@@ -1,0 +1,45 @@
+/// Planes.
+namespace bbox3d
+
+/// The points `p` with `dot(normal, p) == offset`.
+@derive(Copy, Eq)
+pub struct Plane { pub normal: Vec3 = Vec3 {}, pub offset: f32 = 0.0 }
+
+@inline(always)
+pub fn Plane.from_normal_and_point(normal: Vec3, point: Vec3) -> Plane { Plane { normal: normal, offset: normal.dot(point) } }
+
+/// The plane of a triangle, whose points turn left seen from its front.
+@inline
+pub fn Plane.from_points(point1: Vec3, point2: Vec3, point3: Vec3) -> Plane {
+    Plane.from_normal_and_point(normal_from_points(point1, point2, point3), point1)
+}
+
+/// The unit normal of a triangle, or zero when it has no area.
+@inline
+pub fn normal_from_points(point1: Vec3, point2: Vec3, point3: Vec3) -> Vec3 {
+    point2.sub(point1).cross(point3.sub(point1)).normalize()
+}
+
+@inline
+pub fn Plane.normalize(plane: Plane) -> Plane {
+    let inv_length = 1.0 / plane.normal.length()
+    Plane { normal: plane.normal.scale(inv_length), offset: inv_length * plane.offset }
+}
+
+@inline(always)
+pub fn Plane.transform(plane: Plane, t: Transform) -> Plane {
+    let normal = t.q.rotate(plane.normal)
+    Plane { normal: normal, offset: plane.offset + normal.dot(t.p) }
+}
+
+/// How far a point is above the plane. Below zero under it.
+@inline(always)
+pub fn Plane.separation(plane: Plane, point: Vec3) -> f32 { plane.normal.dot(point) - plane.offset }
+
+/// No NaN, no infinity, and a normal of unit length.
+@inline
+pub fn Plane.is_valid(a: Plane) -> bool { a.normal.is_valid() && a.normal.is_normalized() && a.offset.is_finite() }
+
+/// Six times the volume between a triangle and `p`. Below zero when `p` is under the triangle.
+@inline
+pub fn signed_volume(v1: Vec3, v2: Vec3, v3: Vec3, p: Vec3) -> f32 { v2.sub(v1).cross(v3.sub(v1)).dot(p.sub(v1)) }

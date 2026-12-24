@@ -1,0 +1,200 @@
+namespace systole
+
+const FLOOR: str = "{\"id\":\"floor\",\"transform\":{\"pos\":{\"y\":-0.5}},\"collider\":{\"size\":{\"x\":20,\"y\":1,\"z\":20}}}"
+
+fn world(entities: str) -> World<TParts> fails { Refusal } { load<TParts>(scene(entities))? }
+
+/// The same things in 3D, or flat.
+fn world_in(flat: bool, entities: str) -> World<TParts> fails { Refusal } {
+    let w = world(entities)?
+    if flat { for i in 0..w.entities.len() { if w.entities[i].transform is .Some(t) {
+        w.entities[i].transform_2d = .Some(Transform2d { pos: Vec2 { x: t.pos.x, y: t.pos.y }, rot: t.rot.z, scale: Vec2 { x: t.scale.x, y: t.scale.y }, layer: t.pos.z })
+        w.entities[i].transform = .None
+    } } }
+    w
+}
+
+fn after(mut w: World<TParts>, ticks: u64) -> Vec<Hit> {
+    let last: Vec<Hit> = []
+    for i in 0..ticks { last = physics(mut w) }
+    last
+}
+
+fn after_2d(mut w: World<TParts>, ticks: u64) -> Vec<Hit> {
+    let last: Vec<Hit> = []
+    for i in 0..ticks { last = physics_2d(mut w) }
+    last
+}
+
+fn about(a: f64, b: f64, by: f64) -> bool { std.f64.abs(a - b) <= by }
+
+test "a box falls, lands on the floor and stays there" {
+    for flat in [false, true] {
+        let w = world_in(flat, "$FLOOR,{\"id\":\"a\",\"transform\":{\"pos\":{\"y\":3}},\"collider\":{},\"body\":{}}")?
+        if flat { after_2d(mut w, 20) } else { after(mut w, 20) }
+        // One third of a second of falling covers about half a meter.
+        assert about(w.entities[1].pos().y, 2.44, 0.03)
+        let hits = if flat { after_2d(mut w, 80) } else { after(mut w, 80) }
+        assert about(w.entities[1].pos().y, 0.5, 0.001) && about(w.entities[1].vel().y, 0.0, 0.001)
+        assert hits.len() == 2 && hits[1].is_between("a", "floor") && hits[1].is_ground() && !hits[0].is_ground()
+    }
+}
+
+test "bouncing gets lower and ends" {
+    let w = world("$FLOOR,{\"id\":\"a\",\"transform\":{\"pos\":{\"y\":3}},\"collider\":{\"shape\":\"sphere\"},\"body\":{\"bounce\":0.6}}")?
+    let top: Vec<f64> = []
+    let up = false
+    for i in 0..600u64 {
+        physics(mut w)
+        let v = w.entities[1].vel().y
+        if up && v <= 0.0 { top.push(w.entities[1].pos().y) }
+        up = v > 0.0
+    }
+    assert top.len() >= 2 && top[0] > 1.0 && top[0] < 1.6 && top[1] < top[0]
+    assert about(w.entities[1].pos().y, 0.5, 0.001) && about(w.entities[1].vel().y, 0.0, 0.001)
+}
+
+test "nothing goes through a thin wall, however fast" {
+    for speed in [3.0f64, 60.0, 300.0, 900.0, 30000.0] {
+        for shape in ["box", "sphere"] {
+            for flat in [false, true] {
+                let w = world_in(flat, "{\"id\":\"wall\",\"transform\":{\"pos\":{\"x\":5}},\"collider\":{\"size\":{\"x\":0.02,\"y\":9,\"z\":9}}},{\"id\":\"a\",\"collider\":{\"shape\":\"$shape\",\"size\":{\"x\":0.2,\"y\":0.2,\"z\":0.2}},\"body\":{\"gravity\":0}}")?
+                w.entities[1].set_vel(vec3(speed, 0.0, 0.0))
+                for i in 0..150u64 { if flat { physics_2d(mut w) } else { physics(mut w) } }
+                assert w.entities[1].pos().x < 4.9 && w.entities[1].vel().x < 0.01
+            }
+        }
+    }
+}
+
+test "a character that can't tip over slides over tiles and along a wall of blocks without catching on their edges" {
+    for flat in [false, true] {
+        for speed in [1.0f64, 6.0, 15.0] {
+            let floor = std.text.join([ "{\"x\":$i}" for i in 0..40u64 ], ",")
+            let w = world_in(flat, "{\"id\":\"tile\",\"at\":[$floor],\"collider\":{}},{\"id\":\"a\",\"transform\":{\"pos\":{\"y\":1}},\"collider\":{},\"body\":{\"friction\":0,\"turns\":false}}")?
+            for i in 0..120u64 {
+                let v = w.entities[40].vel()
+                v.x = speed
+                w.entities[40].set_vel(v)
+                if flat { physics_2d(mut w) } else { physics(mut w) }
+                assert about(w.entities[40].pos().y, 1.0, 0.01)
+            }
+            assert about(w.entities[40].pos().x, speed * 2.0, 0.05)
+        }
+        let blocks = std.text.join([ "{\"x\":1,\"y\":-$i}" for i in 0..30u64 ], ",")
+        let w = world_in(flat, "{\"id\":\"block\",\"at\":[$blocks],\"collider\":{}},{\"id\":\"a\",\"collider\":{},\"body\":{\"friction\":0,\"turns\":false}}")?
+        for i in 0..90u64 {
+            let v = w.entities[30].vel()
+            v.x = 6.0
+            w.entities[30].set_vel(v)
+            if flat { physics_2d(mut w) } else { physics(mut w) }
+        }
+        // One and a half seconds of falling, all the while pressing against the wall.
+        assert about(w.entities[30].pos().y, -11.1, 0.2) && about(w.entities[30].pos().x, 0.0, 0.05)
+    }
+}
+
+test "friction stops things on the ground, but not in the air" {
+    let w = world("$FLOOR,{\"id\":\"a\",\"transform\":{\"pos\":{\"y\":0.5}},\"collider\":{},\"body\":{\"vel\":{\"x\":3},\"turns\":false}},{\"id\":\"b\",\"transform\":{\"pos\":{\"y\":50}},\"collider\":{},\"body\":{\"vel\":{\"x\":3}}}")?
+    after(mut w, 60)
+    assert about(w.entities[1].vel().x, 0.0, 0.001) && about(w.entities[1].pos().x, 0.9, 0.1)
+    assert about(w.entities[2].vel().x, 3.0, 0.001)
+}
+
+test "a trigger reports touches from both sides and doesn't block, however fast something goes through it" {
+    for flat in [false, true] {
+        let w = world_in(flat, "{\"id\":\"coin\",\"tags\":[\"coin\"],\"transform\":{\"pos\":{\"x\":2}},\"collider\":{\"shape\":\"sphere\",\"trigger\":true}},{\"id\":\"a\",\"collider\":{},\"body\":{\"gravity\":0,\"vel\":{\"x\":250}}}")?
+        let hits = if flat { physics_2d(mut w) } else { physics(mut w) }
+        assert [ "${h.id} ${h.other}" for h in hits ] == ["coin a", "a coin"]
+        assert hits[1].is_between("a", "coin") && hits[1].trigger && w.entities[1].vel().x == 250.0
+        assert (if flat { after_2d(mut w, 1) } else { after(mut w, 1) }).len() == 0
+    }
+}
+
+test "things without a body still touch triggers" {
+    let w = world("{\"id\":\"coin\",\"at\":[{},{\"x\":0.1}],\"collider\":{\"trigger\":true}},{\"id\":\"wall\",\"at\":[{\"x\":0.5},{\"x\":0.6}],\"collider\":{}}")?
+    // Four pairs, each from both sides. The two coins and the two walls say nothing about each other.
+    assert physics(mut w).len() == 8
+}
+
+test "a pile of ten boxes stands" {
+    let boxes = std.text.join([ "{\"y\":${i.to_f64() + 0.5}}" for i in 0..10u64 ], ",")
+    for flat in [false, true] {
+        let w = world_in(flat, "$FLOOR,{\"id\":\"a\",\"at\":[$boxes],\"collider\":{},\"body\":{}}")?
+        if flat { after_2d(mut w, 600) } else { after(mut w, 600) }
+        for i in 0..10u64 { assert about(w.entities[i + 1].pos().y, i.to_f64() + 0.5, 0.05) && about(w.entities[i + 1].pos().x, 0.0, 0.05) }
+    }
+}
+
+test "pushing passes speed on, and heavy things give way less" {
+    let two = "{\"id\":\"a\",\"collider\":{},\"body\":{\"gravity\":0,\"vel\":{\"x\":4}}},{\"id\":\"b\",\"transform\":{\"pos\":{\"x\":1.5}},\"collider\":{},\"body\":{\"gravity\":0,\"density\":DENSITY}}"
+    let w = world(two.replace("DENSITY", "1"))?
+    after(mut w, 60)
+    assert about(w.entities[0].vel().x, 2.0, 0.05) && about(w.entities[1].vel().x, 2.0, 0.05)
+    let h = world(two.replace("DENSITY", "9"))?
+    after(mut h, 60)
+    assert about(h.entities[1].vel().x, 0.4, 0.05)
+}
+
+test "a box over an edge tips and falls, unless it can't turn" {
+    let edge = "{\"id\":\"table\",\"collider\":{\"size\":{\"x\":4,\"y\":1,\"z\":4}}},{\"id\":\"a\",\"transform\":{\"pos\":{\"x\":2.1,\"y\":1}},\"collider\":{},\"body\":{\"turns\":TURNS}}"
+    for flat in [false, true] {
+        let w = world_in(flat, edge.replace("TURNS", "true"))?
+        if flat { after_2d(mut w, 90) } else { after(mut w, 90) }
+        assert w.entities[1].pos().y < 0.0 && std.f64.abs(w.entities[1].rot().z) > 20.0
+        let u = world_in(flat, edge.replace("TURNS", "false"))?
+        if flat { after_2d(mut u, 90) } else { after(mut u, 90) }
+        assert about(u.entities[1].pos().y, 1.0, 0.01) && u.entities[1].rot() == Vec3 {}
+    }
+}
+
+test "saving in the middle of a collapse and loading again changes nothing" {
+    for flat in [false, true] {
+        let boxes = std.text.join([ "{\"x\":${(i % 3).to_f64() * 0.3},\"y\":${i.to_f64() * 1.1 + 0.5}}" for i in 0..12u64 ], ",")
+        let w = world_in(flat, "$FLOOR,{\"id\":\"a\",\"at\":[$boxes],\"collider\":{},\"body\":{}},{\"id\":\"ball\",\"transform\":{\"pos\":{\"x\":-6,\"y\":3}},\"collider\":{\"shape\":\"sphere\"},\"body\":{\"vel\":{\"x\":9}}}")?
+        for part in 0..8u64 {
+            if flat { after_2d(mut w, 17) } else { after(mut w, 17) }
+            let again = load<TParts>(save(w)?)?
+            if flat { after_2d(mut again, 23); after_2d(mut w, 23) } else { after(mut again, 23); after(mut w, 23) }
+            assert fingerprint(again) == fingerprint(w)
+        }
+    }
+}
+
+test "something that starts inside a wall is pushed out" {
+    let w = world("{\"id\":\"wall\",\"collider\":{\"size\":{\"x\":2,\"y\":8,\"z\":8}}},{\"id\":\"a\",\"transform\":{\"pos\":{\"x\":1.2}},\"collider\":{},\"body\":{\"gravity\":0}}")?
+    after(mut w, 60)
+    assert w.entities[1].pos().x > 1.49
+}
+
+test "colliders follow their parent, turns and size" {
+    let w = world("{\"id\":\"base\",\"transform\":{\"pos\":{\"x\":10},\"rot\":{\"y\":90},\"scale\":{\"x\":2,\"y\":2,\"z\":2}}},{\"id\":\"wall\",\"parent\":\"base\",\"transform\":{\"pos\":{\"z\":1}},\"collider\":{\"size\":{\"x\":4,\"y\":1,\"z\":0.5}}}")?
+    let t = w.thing(1, w.entities[1].collider ?? Collider {}, false)
+    assert about(t.pos[0].to_f64(), 12.0, 0.0001) && about(t.half[0].to_f64(), 4.0, 0.0001) && about(t.half[1].to_f64(), 1.0, 0.0001) && about(t.half[2].to_f64(), 0.5, 0.0001)
+}
+
+test "angles survive the way to the libraries and back" {
+    for x in [-90.0f64, -60.0, 0.0, 30.0, 90.0] {
+        for y in [-170.0f64, 0.0, 45.0, 135.0] {
+            for z in [-120.0f64, 0.0, 10.0, 180.0] {
+                let p = turned(vec3(x, y, z))
+                let q = turn_of(p)
+                let again = turned(angles_of([q[0].to_f64(), q[1].to_f64(), q[2].to_f64(), q[3].to_f64()]))
+                assert again.x.sub(p.x).length() < 0.001 && again.y.sub(p.y).length() < 0.001 && again.z.sub(p.z).length() < 0.001
+            }
+        }
+    }
+}
+
+test "things in 3D and flat things live in one world without knowing of each other" {
+    let w = world("$FLOOR,{\"id\":\"a\",\"transform\":{\"pos\":{\"y\":2}},\"collider\":{},\"body\":{}},{\"id\":\"ground\",\"transform_2d\":{\"pos\":{\"y\":-3.5}},\"collider\":{\"size\":{\"x\":20,\"y\":1}}},{\"id\":\"b\",\"transform_2d\":{\"pos\":{\"y\":2},\"layer\":7},\"collider\":{},\"body\":{}}")?
+    after(mut w, 100)
+    assert about(w.entities[1].pos().y, 0.5, 0.001) && w.entities[3].pos() == vec3(0.0, 2.0, 7.0)
+    for i in 0..150u64 { physics_2d(mut w); physics(mut w) }
+    assert about(w.entities[1].pos().y, 0.5, 0.001) && about(w.entities[3].pos().y, -2.5, 0.001) && w.entities[3].pos().z == 7.0
+    assert [c.b.clone() for c in w.contacts].len() == 2
+    // Both kinds of contacts are saved and used again.
+    let again = load<TParts>(save(w)?)?
+    for i in 0..20u64 { physics_2d(mut w); physics(mut w); physics_2d(mut again); physics(mut again) }
+    assert fingerprint(again) == fingerprint(w)
+}

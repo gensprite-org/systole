@@ -1,0 +1,63 @@
+/// The nearest point of a triangle.
+namespace bbox3d
+
+/// The part of a triangle or of a hull that a contact comes from.
+@derive(Copy, Eq)
+pub enum TriangleFeature {
+    None
+    TriangleFace
+    HullFace
+    /// From the first vertex to the second.
+    Edge1
+    /// From the second vertex to the third.
+    Edge2
+    /// From the third vertex to the first.
+    Edge3
+    Vertex1
+    Vertex2
+    Vertex3
+}
+
+/// A point of a triangle, and the part of it where that is.
+@derive(Copy, Eq)
+pub struct TrianglePoint { pub point: Vec3, pub feature: TriangleFeature }
+
+/// The point of the triangle nearest to `p`.
+pub fn closest_point_on_triangle(a: Vec3, b: Vec3, c: Vec3, p: Vec3) -> TrianglePoint {
+    let ab = b.sub(a)
+    let ac = c.sub(a)
+    let ap = p.sub(a)
+    let d1 = ab.dot(ap)
+    let d2 = ac.dot(ap)
+    if d1 <= 0.0 && d2 <= 0.0 { return TrianglePoint { point: a, feature: .Vertex1 } }
+
+    let bp = p.sub(b)
+    let d3 = ab.dot(bp)
+    let d4 = ac.dot(bp)
+    if d3 >= 0.0 && d4 <= d3 { return TrianglePoint { point: b, feature: .Vertex2 } }
+
+    let vc = d1 * d4 - d3 * d2
+    if vc <= 0.0 && d1 >= 0.0 && d3 <= 0.0 {
+        return TrianglePoint { point: a.mul_add(d1 / (d1 - d3), ab), feature: .Edge1 }
+    }
+
+    let cp = p.sub(c)
+    let d5 = ab.dot(cp)
+    let d6 = ac.dot(cp)
+    if d6 >= 0.0 && d5 <= d6 { return TrianglePoint { point: c, feature: .Vertex3 } }
+
+    let vb = d5 * d2 - d1 * d6
+    if vb <= 0.0 && d2 >= 0.0 && d6 <= 0.0 {
+        return TrianglePoint { point: a.mul_add(d2 / (d2 - d6), ac), feature: .Edge3 }
+    }
+
+    let va = d3 * d6 - d5 * d4
+    if va <= 0.0 && d4 >= d3 && d5 >= d6 {
+        let t = (d4 - d3) / ((d4 - d3) + (d5 - d6))
+        return TrianglePoint { point: b.mul_add(t, c.sub(b)), feature: .Edge2 }
+    }
+
+    let t1 = vb / (va + vb + vc)
+    let t2 = vc / (va + vb + vc)
+    TrianglePoint { point: a.mul_add(t1, ab).mul_add(t2, ac), feature: .TriangleFace }
+}

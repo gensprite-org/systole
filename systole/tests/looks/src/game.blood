@@ -1,0 +1,19 @@
+/// Everything that can be drawn, for comparing with a saved picture.
+namespace looks
+
+@derive(std.Json, systole.Part) @std.Json(deny_unknown_fields) pub struct Score { points: u64 = 1234 }
+@derive(std.Json, systole.Part) @std.Json(deny_unknown_fields) pub struct Parts { @std.Json(omit_empty) score: Option<Score> = .None }
+
+pub fn tick(mut w: systole.World<Parts>, input: systole.Input, mut cmd: systole.Commands) {}
+
+pub fn draw(w: systole.World<Parts>, mut d: systole.Draw) {
+    if w.entities[w.only("score")].game.score is .Some(s) { d.label("Score ${s.points}", 20.0, 16.0) }
+    d.box(700.0, 20.0, 240.0, 70.0, "#00000080")
+    d.frame(700.0, 20.0, 240.0, 70.0, 2.0, "gold")
+    d.text("abcdefghijklmnop\nqrstuvwxyz ,;[]{}", 712.0, 32.0, 18.0, "lime")
+    d.line(20.0, 520.0, 300.0, 440.0, 4.0, "red")
+    d.world_line(systole.vec3(-6.0, 0.0, 4.0), systole.vec3(6.0, 0.0, 4.0), 3.0, "cyan")
+    d.picture("bricks.png", 880.0, 460.0, 64.0, 64.0)
+}
+
+pub fn main() -> u8 needs { std.sys.Stdio } { systole.run_drawn<Parts>(tick, draw) }

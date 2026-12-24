@@ -1,0 +1,14 @@
+namespace systole
+
+@derive(Copy, Eq, std.Json, Part) @std.Json(rename_all: "snake_case") enum Mood { Happy, VerySad }
+@derive(std.Json, Part) struct Pet { name: str, age: i64 = 1, mood: Option<Mood> = .None, toys: Vec<str> = [] }
+
+test "a derived outline lists fields, defaults and choices" {
+    let .Object { name, fields } = Pet.outline() else { assert false; return }
+    assert name == "Pet"
+    assert [f.name.clone() for f in fields] == ["name", "age", "mood", "toys"]
+    assert fields[0].required && !fields[1].required && !fields[3].required
+    let .Maybe { inner } = fields[2].outline else { assert false; return }
+    let .Choice { options } = inner[0] else { assert false; return }
+    assert options == ["happy", "very_sad"]
+}

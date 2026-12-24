@@ -1,0 +1,334 @@
+/// Hulls, from `test/test_hull.c` of Box3D.
+namespace bbox3d
+
+/// The numbers that the tests of Box3D draw: xorshift with 32 bits.
+@derive(Copy)
+priv struct TestRandom { state: u32 = 12345 }
+
+@overflow(wrap)
+priv fn TestRandom.next(mut r: TestRandom) -> u32 {
+    r.state = r.state ^ (r.state << 13)
+    r.state = r.state ^ (r.state >> 17)
+    r.state = r.state ^ (r.state << 5)
+    r.state & 32767
+}
+
+/// In [lo, hi].
+priv fn random_in(mut r: TestRandom, lo: f32, hi: f32) -> f32 { (hi - lo) * (r.next().to_f32() / 32767.0) + lo }
+
+priv fn random_vec3(mut r: TestRandom, lo: f32, hi: f32) -> Vec3 {
+    let x = random_in(mut r, lo, hi)
+    let y = random_in(mut r, lo, hi)
+    let z = random_in(mut r, lo, hi)
+    Vec3.new(x, y, z)
+}
+
+priv fn random_quat(mut r: TestRandom) -> Quat {
+    let u1 = random_in(mut r, 0.0, 1.0)
+    let c2 = cos_sin(random_in(mut r, 0.0, 2.0 * PI))
+    let c3 = cos_sin(random_in(mut r, 0.0, 2.0 * PI))
+    let a = (1.0 - u1).sqrt()
+    let b = u1.sqrt()
+    Quat.new(a * c2.sine, a * c2.cosine, b * c3.sine, b * c3.cosine).normalize()
+}
+
+priv fn cube_corners() -> Vec<Vec3> {
+    let points: Vec<Vec3> = []
+    for z in [1.0f32, -1.0] {
+        points.push(Vec3.new(1.0, 1.0, z))
+        points.push(Vec3.new(-1.0, 1.0, z))
+        points.push(Vec3.new(-1.0, -1.0, z))
+        points.push(Vec3.new(1.0, -1.0, z))
+    }
+    points
+}
+
+priv fn hull_of(points: [Vec3], max_vertices: u64) -> Hull {
+    let .Some(hull) = Hull.from_points(points, max_vertices) else {
+        assert false
+        return Hull {}
+    }
+    assert hull.is_valid()
+    hull
+}
+
+priv fn assert_unit_cube(hull: Hull) needs { std.test.Asserts } {
+    let box = Hull.from_cube(1.0)
+    assert box.is_valid()
+    assert hull.vertex_count() == 8 && hull.edge_count() == 24 && hull.face_count() == 6
+    assert small(hull.volume - box.volume, 1.0e-4) && small(hull.surface_area - box.surface_area, 1.0e-4)
+    assert small(hull.inner_radius - box.inner_radius, std.f32.EPSILON) && small3(hull.center, box.center, 1.0e-5)
+    assert small3(hull.aabb.lower_bound, Vec3.splat(-1.0), std.f32.EPSILON)
+    assert small3(hull.aabb.upper_bound, Vec3.ONE, std.f32.EPSILON)
+    let d = hull.central_inertia.sub(box.central_inertia)
+    assert small3(d.cx, Vec3.ZERO, 1.0e-4) && small3(d.cy, Vec3.ZERO, 1.0e-4) && small3(d.cz, Vec3.ZERO, 1.0e-4)
+}
+
+test "eight corners make a cube, and points inside change nothing" {
+    let corners = cube_corners()
+    assert_unit_cube(hull_of(corners, 8))
+    let more = corners.clone()
+    more.push(Vec3.ONE)
+    more.push(Vec3.ONE)
+    for p in [Vec3.ZERO, Vec3.new(0.5, 0.0, 0.0), Vec3.new(0.0, 0.5, 0.0), Vec3.new(0.0, 0.0, 0.5), Vec3.splat(0.25), Vec3.splat(0.5)] {
+        more.push(p)
+        more.push(p.neg())
+    }
+    assert_unit_cube(hull_of(more, 8))
+}
+
+test "a tetrahedron has the sizes of the books" {
+    let hull = hull_of([Vec3.ZERO, Vec3.AXIS_X, Vec3.AXIS_Y, Vec3.AXIS_Z], 4)
+    assert hull.vertex_count() == 4 && hull.edge_count() == 12 && hull.face_count() == 4
+    assert small(hull.volume - 1.0 / 6.0, 1.0e-5)
+    assert small(hull.surface_area - (1.5 + 0.5 * 3.0f32.sqrt()), 1.0e-5)
+    assert small(hull.inner_radius - 0.25 / 3.0f32.sqrt(), 1.0e-5)
+    assert small3(hull.center, Vec3.splat(0.25), 1.0e-5)
+    assert hull.aabb == AABB.new(Vec3.ZERO, Vec3.ONE)
+}
+
+test "the same points give the same hull and the same hash" {
+    let a = hull_of(cube_corners(), 8)
+    let b = hull_of(cube_corners(), 8)
+    assert a.hash != 0 && a.hash == b.hash && a.same(b)
+    assert !a.same(Hull.from_cube(1.5))
+}
+
+test "no hull has more vertices than it is allowed" {
+    let points: Vec<Vec3> = []
+    for i in 0..6 {
+        let theta = PI * i.to_f32() / 5.0
+        for j in 0..6 {
+            let phi = 2.0 * PI * j.to_f32() / 6.0
+            points.push(Vec3.new(std.f32.sin(theta) * std.f32.cos(phi), std.f32.sin(theta) * std.f32.sin(phi), std.f32.cos(theta)))
+        }
+    }
+    assert hull_of(points, 8).vertex_count() <= 8
+    for limit in [1u64, 1000] {
+        let count = hull_of(points, limit).vertex_count()
+        assert count >= 4 && count <= 128
+    }
+}
+
+test "a cylinder is a prism" {
+    let sides: f32 = 8.0
+    let .Some(hull) = Hull.from_cylinder(2.0, 1.0, 0.0, 8) else { assert false; return }
+    assert hull.is_valid() && hull.vertex_count() == 16 && hull.edge_count() == 48 && hull.face_count() == 10
+    let half_angle = PI / sides
+    let cap = sides * 0.5 * std.f32.sin(2.0 * half_angle)
+    let around = sides * 2.0 * std.f32.sin(half_angle) * 2.0
+    assert small((hull.volume - cap * 2.0) / (cap * 2.0), 1.0e-4)
+    assert small((hull.surface_area - (2.0 * cap + around)) / (2.0 * cap + around), 1.0e-4)
+    assert small(hull.inner_radius - std.f32.cos(half_angle), 1.0e-5)
+    assert small3(hull.center, Vec3.AXIS_Y, 1.0e-5)
+    assert small3(hull.aabb.lower_bound, Vec3.new(-1.0, 0.0, -1.0), std.f32.EPSILON)
+    assert small3(hull.aabb.upper_bound, Vec3.new(1.0, 2.0, 1.0), std.f32.EPSILON)
+
+    let .Some(cone) = Hull.from_cone(2.0, 1.0, 0.5, 6) else { assert false; return }
+    assert cone.is_valid() && cone.vertex_count() == 12 && cone.face_count() == 8
+    let .Some(rock) = Hull.from_rock(1.0) else { assert false; return }
+    let .Some(complex) = Hull.from_complex(1.0) else { assert false; return }
+    assert rock.is_valid() && rock.vertex_count() == 10 && complex.is_valid() && complex.vertex_count() == 32
+}
+
+priv fn sphere_sample(count: u32, seed: u32) -> Vec<Vec3> {
+    let r = TestRandom { state: seed }
+    let points: Vec<Vec3> = []
+    for _ in 0..count {
+        let u1 = random_in(mut r, 0.0, 1.0)
+        let u2 = 2.0 * PI * random_in(mut r, 0.0, 1.0)
+        let u3 = 2.0 * PI * random_in(mut r, 0.0, 1.0)
+        let a = (1.0 - u1).sqrt()
+        points.push(Vec3.new(a * std.f32.sin(u2), a * std.f32.cos(u2), u1.sqrt() * std.f32.sin(u3)))
+    }
+    points
+}
+
+test "many points on a sphere are cut down to few" {
+    assert hull_of(sphere_sample(64, 12345), 20).vertex_count() <= 20
+    for seed in [12345u32, 1, 0xdeadbeef, 0xcafef00d] {
+        let points = sphere_sample(512, seed)
+        for limit in [16u64, 24, 32] {
+            let hull = hull_of(points, limit)
+            assert hull.vertex_count() >= 4 && hull.vertex_count() <= limit && hull.face_count() >= 4
+        }
+    }
+}
+
+test "thousands of points in a cube merge into its six faces" {
+    for seed in [12345u32, 0xdeadbeef] {
+        let r = TestRandom { state: seed }
+        let points: Vec<Vec3> = []
+        for _ in 0..4088 { points.push(random_vec3(mut r, -1.0, 1.0)) }
+        points.append_copy(cube_corners())
+        let hull = hull_of(points, 64)
+        assert hull.vertex_count() == 8 && hull.edge_count() == 24 && hull.face_count() == 6
+    }
+}
+
+test "a box is where its transform puts it" {
+    let h = Vec3.new(0.25, 0.5, 0.3)
+    let half: f32 = 0.125 * PI
+    let turn_y = Quat.new(0.0, std.f32.sin(half), 0.0, std.f32.cos(half))
+    let turn_z = Quat.new(0.0, 0.0, std.f32.sin(half), std.f32.cos(half))
+    for xf in [
+        Transform.IDENTITY, Transform { p: Vec3.new(0.4, -0.7, 0.1), q: Quat.IDENTITY },
+        Transform { p: Vec3.ZERO, q: turn_y }, Transform { p: Vec3.new(3.0, -2.0, 1.5), q: turn_z },
+    ] {
+        let box = Hull.from_transformed_box(h.x, h.y, h.z, xf)
+        assert box.is_valid()
+        let corners = cube_corners()
+        for i in 0..8 {
+            assert small3(box.points[i], xf.point(corners[i].mul(h)), 1.0e-5)
+            assert box.soa_points[i] == box.points[i].x && box.soa_points[8 + i] == box.points[i].y
+            assert box.soa_points[16 + i] == box.points[i].z
+        }
+        let axes = [Vec3.AXIS_X, Vec3.AXIS_Y, Vec3.AXIS_Z]
+        for i in 0..6 {
+            let axis = axes[i / 2]
+            let n = xf.q.rotate(if i % 2 == 0 { axis.neg() } else { axis })
+            assert small3(box.planes[i].normal, n, 1.0e-5)
+            assert small(box.planes[i].offset - (h.dot(axis) + n.dot(xf.p)), 1.0e-5)
+            assert box.soa_normals[i] == box.planes[i].normal.x && box.soa_normals[16 + i] == box.planes[i].normal.z
+        }
+        assert box.soa_normals[6] == 0.0 && box.soa_normals[23] == 0.0
+        assert box.aabb.contains(AABB.from_points(box.points, 0.0))
+    }
+}
+
+test "what is flat or thin makes no hull" {
+    let line = [Vec3.new(i.to_f32(), 0.0, 0.0) for i in 0u32..8]
+    let empty: Vec<Vec3> = []
+    let same: Vec<Vec3> = Vec.filled(8, Vec3.new(1.0, 2.0, 3.0))
+    assert Hull.from_points(empty, 8) is .None && Hull.from_points(line[0..3], 8) is .None
+    assert Hull.from_points(line, 8) is .None && Hull.from_points(same, 8) is .None
+    let flat = [Vec3.ZERO, Vec3.AXIS_X, Vec3.AXIS_Y, Vec3.new(1.0, 1.0, 0.0), Vec3.new(2.0, 0.5, 0.0), Vec3.new(0.5, 2.0, 0.0)]
+    assert Hull.from_points(flat, 8) is .None
+
+    for thickness in [2.0e-5f32, 1.0e-4, 1.5e-4, 3.0e-4, 1.0e-3, 5.0e-3, 0.05, 0.2, 1.0] {
+        let thin = thickness < 0.01
+        for seed in 1u32..11 {
+            let state = seed
+            let points: Vec<Vec3> = []
+            let count: u32 = if thin { 400 } else { 40 }
+            for _ in 0..count {
+                let x = slab_random(mut state) * 10.0 - 5.0
+                let y = (slab_random(mut state) - 0.5) * thickness
+                let z = slab_random(mut state) * 10.0 - 5.0
+                points.push(Vec3.new(x, y, z))
+            }
+            if thin { assert Hull.from_points(points, 128) is .None } else { assert hull_of(points, 128).face_count() >= 4 }
+        }
+    }
+    for share in [0.4f32, 0.6] {
+        let h = share * LINEAR_SLOP
+        let points = [p.mul(Vec3.new(0.5, h, 0.5)) for p in cube_corners()]
+        if share < 0.5 { assert Hull.from_points(points, 8) is .None } else { assert hull_of(points, 8).face_count() == 6 }
+    }
+}
+
+@overflow(wrap)
+priv fn slab_random(mut state: u32) -> f32 {
+    state = state * 1664525 + 1013904223
+    (state >> 8).to_f32() / 16777216.0
+}
+
+test "a mirrored hull has its faces the right way out" {
+    let .Some(rock) = Hull.from_rock(1.0) else { assert false; return }
+    for scale in [Vec3.new(-1.0, 1.0, 1.0), Vec3.new(2.0, -0.5, 1.0), Vec3.new(-1.0, -2.0, -3.0), Vec3.new(1.0, 2.0, 3.0)] {
+        let xf = Transform { p: Vec3.new(1.0, 2.0, 3.0), q: Quat.from_axis_angle(Vec3.AXIS_X, 0.5) }
+        let .Some(hull) = rock.transformed(xf, scale) else { assert false; return }
+        assert hull.is_valid()
+        assert small(hull.volume / (rock.volume * abs_f32(scale.x * scale.y * scale.z)) - 1.0, 1.0e-4)
+    }
+}
+
+priv fn points_2d(input: [Vec2]) -> Vec<Point2D> {
+    let points: Vec<Point2D> = []
+    for p in input { points.push(Point2D { p: p, original_index: points.len().to_u32() }) }
+    points
+}
+
+priv fn area_2d(hull: [Point2D]) -> f32 {
+    let sum: f32 = 0.0
+    for i in 0..hull.len() { sum = sum + hull[i].p.cross(hull[(i + 1) % hull.len()].p) }
+    0.5 * sum
+}
+
+/// Which points of the input are on the hull, as bits.
+priv fn on_hull(input: [Vec2], options: Hull2DOptions) -> (u32, u64) {
+    let points = points_2d(input)
+    let hull: Vec<Point2D> = []
+    hull_2d(mut points, mut hull, options)
+    let bits: u32 = 0
+    for h in hull { bits = bits | (1u32 << h.original_index) }
+    (bits, hull.len())
+}
+
+test "the hull of points in a plane" {
+    let square = [
+        Vec2.new(-1.0, -1.0), Vec2.new(1.0, -1.0), Vec2.new(1.0, 1.0), Vec2.new(-1.0, 1.0), Vec2.new(0.0, 0.0), Vec2.new(0.5, 0.25),
+        Vec2.new(-0.3, 0.6), Vec2.new(0.1, -0.4),
+    ]
+    assert on_hull(square, Hull2DOptions {}) == (15u32, 4u64)
+    let points = points_2d(square)
+    let hull: Vec<Point2D> = []
+    hull_2d(mut points, mut hull, Hull2DOptions {})
+    assert area_2d(hull) == 4.0
+    simplify_hull_2d(mut hull, 8)
+    assert hull.len() == 4
+    simplify_hull_2d(mut hull, 4)
+    assert hull.len() == 4
+
+    let line = [Vec2.new(i.to_f32(), 0.0) for i in 0u32..5]
+    assert on_hull(line, Hull2DOptions {}).1 == 2 && on_hull(line, Hull2DOptions { keep_collinear: true }).1 == 5
+    let grid = [Vec2.new((i % 3).to_f32(), (i / 3).to_f32()) for i in 0u32..9]
+    assert on_hull(grid, Hull2DOptions {}).1 == 4
+    assert on_hull(grid, Hull2DOptions { keep_collinear: true }) == (0b111101111u32, 8u64)
+    // Three points nearly on a line: none may come twice.
+    let near = [
+        Vec2.new(0.42742428183555603, -0.9914372563362122), Vec2.new(0.8582707643508911, -0.7915351390838623),
+        Vec2.new(1.5856003761291504, -0.45407217741012573),
+    ]
+    let found = on_hull(near, Hull2DOptions {})
+    assert found.1 >= 2 && found.0.popcount().to_u64() == found.1
+}
+
+test "points on one place are joined" {
+    let offset: f32 = 0.1 * LINEAR_SLOP
+    let corners = [Vec2.new(-1.0, -1.0), Vec2.new(1.0, -1.0), Vec2.new(1.0, 1.0), Vec2.new(-1.0, 1.0), Vec2.new(-1.0 + offset, -1.0 + offset)]
+    assert on_hull(corners, Hull2DOptions {}) == (15u32, 4u64)
+    corners[4] = corners[0]
+    for depth in [2.0f32, 0.5] {
+        let points = points_2d(corners)
+        points[4].separation = -depth * LINEAR_SLOP
+        let hull: Vec<Point2D> = []
+        hull_2d(mut points, mut hull, Hull2DOptions { exact_merge: true })
+        assert hull.len() == 4 && [h.original_index for h in hull].contains(if depth > 1.0 { 4 } else { 0 })
+    }
+}
+
+test "the order of the points does not choose the hull, and it can be given in it" {
+    let input = [
+        Vec2.new(-2.0, -1.0), Vec2.new(0.0, -1.5), Vec2.new(2.0, -1.0), Vec2.new(2.5, 0.5), Vec2.new(1.0, 2.0), Vec2.new(-1.0, 1.8),
+        Vec2.new(-2.5, 0.4), Vec2.new(0.2, 0.1),
+    ]
+    let order: [u64; 8] = [5, 2, 7, 0, 4, 6, 1, 3]
+    let shuffled = [input[i] for i in order]
+    assert on_hull(input, Hull2DOptions {}) == (0b01111111u32, 7u64)
+    assert on_hull(shuffled, Hull2DOptions {}) == (0b11111011u32, 7u64)
+    let points = points_2d(shuffled)
+    let hull: Vec<Point2D> = []
+    hull_2d(mut points, mut hull, Hull2DOptions { index_order: true })
+    for i in 1..hull.len() { assert hull[i - 1].original_index < hull[i].original_index }
+}
+
+test "a round hull in a plane is cut down to a target" {
+    let circle = [Vec2.new(std.f32.cos(2.0 * PI * i.to_f32() / 20.0), std.f32.sin(2.0 * PI * i.to_f32() / 20.0)) for i in 0u32..20]
+    let points = points_2d(circle)
+    let hull: Vec<Point2D> = []
+    hull_2d(mut points, mut hull, Hull2DOptions {})
+    assert hull.len() == 20
+    simplify_hull_2d(mut hull, 6)
+    assert hull.len() == 6 && area_2d(hull) > 0.0
+}

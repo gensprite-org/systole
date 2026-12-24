@@ -1,0 +1,184 @@
+/// Eight contacts at once, for the solver: what is prepared for them once in a step, and their bodies.
+namespace bbox3d
+
+/// A symmetric 3x3 matrix in each lane.
+@derive(Copy)
+pub struct SymMatrix3x8 {
+    pub cxx: simd<f32, 8>, pub cxy: simd<f32, 8>, pub cxz: simd<f32, 8>,
+    pub cyy: simd<f32, 8>, pub cyz: simd<f32, 8>, pub czz: simd<f32, 8>,
+}
+
+/// A symmetric 2x2 matrix in each lane.
+@derive(Copy)
+pub struct SymMatrix2x8 { pub cxx: simd<f32, 8>, pub cxy: simd<f32, 8>, pub cyy: simd<f32, 8> }
+
+/// The velocities and the deltas of eight bodies.
+@derive(Copy)
+pub struct BodyStatex8 {
+    pub v: Vec3x8,
+    pub w: Vec3x8,
+    pub dp: Vec3x8,
+    /// How far it turned: the vector and the scalar part of a quaternion.
+    pub dq_v: Vec3x8,
+    pub dq_s: simd<f32, 8>,
+}
+
+@derive(Copy)
+pub struct WidePoint {
+    pub anchor_a: Vec3x8,
+    pub anchor_b: Vec3x8,
+    pub base_separation: simd<f32, 8>,
+    pub normal_impulse: simd<f32, 8>,
+    pub total_normal_impulse: simd<f32, 8>,
+    pub normal_mass: simd<f32, 8>,
+    /// From the friction center, for friction against turning.
+    pub lever_arm: simd<f32, 8>,
+    /// Along the normal, before the step.
+    pub relative_velocity: simd<f32, 8>,
+    pub restitution_impulse: simd<f32, 8>,
+}
+
+@derive(Copy)
+pub struct WideManifold {
+    pub normal: Vec3x8,
+    pub tangent1: Vec3x8,
+    pub tangent2: Vec3x8,
+    /// Friction acts at one point: the mean of the contact points, by how near they are.
+    pub center_a: Vec3x8,
+    pub center_b: Vec3x8,
+    pub twist_mass: simd<f32, 8>,
+    pub twist_impulse: simd<f32, 8>,
+    pub tangent_mass: SymMatrix2x8,
+    pub friction_impulse_x: simd<f32, 8>,
+    pub friction_impulse_y: simd<f32, 8>,
+    pub rolling_impulse: Vec3x8,
+    /// Set where there is rolling resistance and a contact.
+    pub rolling_mask: simd<bool, 8>,
+    pub tangent_velocity1: simd<f32, 8>,
+    pub tangent_velocity2: simd<f32, 8>,
+    /// The most points of any lane. The others have a mass of zero there.
+    pub point_count: i32,
+    pub points: [WidePoint; 4],
+}
+
+/// One contact in each lane.
+@derive(Copy)
+pub struct WideBase {
+    /// One more than the place of each body in the awake set. 0 for a static body, and for a lane without a contact.
+    pub index_a: [u32; 8],
+    pub index_b: [u32; 8],
+    /// The id of each contact, or `NONE`.
+    pub contacts: [i32; 8],
+    pub inv_mass_a: simd<f32, 8>,
+    pub inv_mass_b: simd<f32, 8>,
+    pub inv_inertia_a: SymMatrix3x8,
+    pub inv_inertia_b: SymMatrix3x8,
+    pub rolling_mass: SymMatrix3x8,
+    pub friction: simd<f32, 8>,
+    pub rolling_resistance: simd<f32, 8>,
+    pub restitution: simd<f32, 8>,
+}
+
+/// Eight contacts of convex shapes, which have one manifold each.
+@derive(Copy)
+pub struct WideContact { pub base: WideBase, pub manifold: WideManifold }
+
+@inline(always)
+pub fn splat_x8(s: f32) -> simd<f32, 8> { std.simd.f32x8.splat(s) }
+
+/// `m * a`. The sums are in another order than those of `Matrix3.mul_vec`.
+@inline(always)
+pub fn SymMatrix3x8.mul_vec(m: SymMatrix3x8, a: Vec3x8) -> Vec3x8 {
+    Vec3x8 {
+        x: m.cxx * a.x + (m.cxy * a.y + m.cxz * a.z),
+        y: m.cxy * a.x + (m.cyy * a.y + m.cyz * a.z),
+        z: m.cxz * a.x + (m.cyz * a.y + m.czz * a.z),
+    }
+}
+
+@inline(always)
+pub fn SymMatrix3x8.add(a: SymMatrix3x8, b: SymMatrix3x8) -> SymMatrix3x8 {
+    SymMatrix3x8 { cxx: a.cxx + b.cxx, cxy: a.cxy + b.cxy, cxz: a.cxz + b.cxz, cyy: a.cyy + b.cyy, cyz: a.cyz + b.cyz, czz: a.czz + b.czz }
+}
+
+pub fn SymMatrix3x8.zero() -> SymMatrix3x8 {
+    let zero = splat_x8(0.0)
+    SymMatrix3x8 { cxx: zero, cxy: zero, cxz: zero, cyy: zero, cyz: zero, czz: zero }
+}
+
+/// The least determinant that is divided by.
+pub const MIN_DETERMINANT: f32 = 1000.0 * std.f32.MIN_POSITIVE
+
+/// The inverse, or zero where there is none.
+@inline(always)
+pub fn SymMatrix3x8.invert(m: SymMatrix3x8) -> SymMatrix3x8 {
+    let cxx = m.cyy * m.czz - m.cyz * m.cyz
+    let cxy = m.cxz * m.cyz - m.cxy * m.czz
+    let cxz = m.cxy * m.cyz - m.cxz * m.cyy
+    let cyy = m.cxx * m.czz - m.cxz * m.cxz
+    let cyz = m.cxy * m.cxz - m.cxx * m.cyz
+    let czz = m.cxx * m.cyy - m.cxy * m.cxy
+    let det = m.cxx * cxx + (m.cxy * cxy + m.cxz * cxz)
+    let inv_det = keep_x8(splat_x8(1.0) / det, std.simd.f32x8.abs(det) > splat_x8(MIN_DETERMINANT))
+    SymMatrix3x8 { cxx: inv_det * cxx, cxy: inv_det * cxy, cxz: inv_det * cxz, cyy: inv_det * cyy, cyz: inv_det * cyz, czz: inv_det * czz }
+}
+
+/// Turns `a` back by a quaternion.
+@inline(always)
+pub fn inv_rotate_x8(q_v: Vec3x8, q_s: simd<f32, 8>, a: Vec3x8) -> Vec3x8 {
+    let c = q_v.cross(a)
+    let t = Vec3x8 { x: c.x + c.x, y: c.y + c.y, z: c.z + c.z }
+    let u = q_v.cross(t)
+    Vec3x8 { x: (a.x - q_s * t.x) + u.x, y: (a.y - q_s * t.y) + u.y, z: (a.z - q_s * t.z) + u.z }
+}
+
+/// Zero in every lane, whatever its sign.
+@inline(always)
+pub fn all_zero_x8(a: simd<f32, 8>) -> bool { (a == splat_x8(0.0)).all() }
+
+/// `true` where a number is not zero.
+@inline(always)
+pub fn mask_of(xs: [i32; 8]) -> simd<bool, 8> { std.simd.i32x8.from_array(xs) != std.simd.i32x8.splat(0) }
+
+/// Set in the lanes whose contact has a side that does not move.
+@inline(always)
+pub fn is_still_x8(index_a: [u32; 8], index_b: [u32; 8]) -> simd<bool, 8> {
+    let zero = std.simd.u32x8.splat(0)
+    (std.simd.u32x8.from_array(index_a) == zero) | (std.simd.u32x8.from_array(index_b) == zero)
+}
+
+/// The bodies of eight lanes. Index 0 gives one that does not move.
+@inline(always)
+pub fn gather_bodies(states: [BodyState], index: [u32; 8]) -> BodyStatex8 {
+    let velocities: [simd<f32, 8>; 8] = [splat_x8(0.0); 8]
+    let still = BodyState.identity(0).delta
+    let deltas: [simd<f32, 8>; 8] = [still; 8]
+    for i in 0..8u64 {
+        // For index 0 this is beyond the end.
+        let at = index[i].to_u64().wrapping_sub(1)
+        if at < states.len {
+            velocities[i] = states[at].velocity
+            deltas[i] = states[at].delta
+        }
+    }
+    let a = transpose_x8(velocities)
+    let b = transpose_x8(deltas)
+    BodyStatex8 {
+        v: Vec3x8 { x: a[0], y: a[1], z: a[2] },
+        w: Vec3x8 { x: a[4], y: a[5], z: a[6] },
+        dp: Vec3x8 { x: b[0], y: b[1], z: b[2] },
+        dq_v: Vec3x8 { x: b[4], y: b[5], z: b[6] },
+        dq_s: b[7],
+    }
+}
+
+/// Writes the velocities back, only to dynamic bodies. Two contacts of a color can share any other body.
+@inline(always)
+pub fn scatter_bodies(mut states: [BodyState], index: [u32; 8], v: Vec3x8, w: Vec3x8) {
+    let zero = splat_x8(0.0)
+    let rows = transpose_x8([v.x, v.y, v.z, zero, w.x, w.y, w.z, zero])
+    for i in 0..8u64 {
+        let at = index[i].to_u64().wrapping_sub(1)
+        if at < states.len && states[at].flags() & BODY_DYNAMIC != 0 { states[at].velocity = rows[i] }
+    }
+}

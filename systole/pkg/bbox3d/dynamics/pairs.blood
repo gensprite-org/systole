@@ -1,0 +1,112 @@
+/// The first part of a step: makes contacts for the pairs of shapes whose boxes began to overlap.
+///
+/// Two trees, or two branches of one, are gone through together, and only where something moved in one of the two. That grows with the number
+/// of shapes that moved, and not with that of all shapes for each.
+namespace bbox3d
+
+@derive(Copy)
+priv struct NodePair { a: i32, b: i32 }
+
+/// What finding pairs needs, kept between steps.
+pub struct PairBuffers {
+    /// The new pairs, to be sorted: the order of contacts does not depend on how the trees are made.
+    priv keys: Vec<u64> = []
+    priv stack: Vec<NodePair> = []
+}
+
+pub fn update_pairs<H: StepHooks>(mut w: World, mut hooks: H) {
+    if !w.broad_phase.trees[0].has_moved() && !w.broad_phase.trees[1].needs_rebuild() && !w.broad_phase.trees[2].needs_rebuild() { return }
+    let found = PairBuffers {}
+    std.mem.swap(mut found, mut w.step.pairs)
+    found.keys.clear()
+    for other in 0..2u64 { collide_branches(w, mut hooks, mut found, w.broad_phase.trees[2].nodes, w.broad_phase.trees[other].nodes, 0, 0) }
+    collide_with_itself(w, mut hooks, mut found, w.broad_phase.trees[2].nodes, w.broad_phase.trees[2].node_end().to_u64())
+    w.broad_phase.trees[0].clear_moved()
+    found.keys.sort_unstable()
+    for key in found.keys {
+        let (a, b, child) = pair_of_key(key)
+        create_contact(mut w, a, b, child)
+    }
+    std.mem.swap(mut found, mut w.step.pairs)
+    let _ = w.broad_phase.trees[2].rebuild(false)
+    let _ = w.broad_phase.trees[1].rebuild(false)
+}
+
+/// Every two nodes that are together in a box, against each other. No pair is found twice, for two shapes are apart in only one place.
+priv fn collide_with_itself<H: StepHooks>(w: World, mut hooks: H, mut found: PairBuffers, nodes: [TreeNode], end: u64) {
+    let pair: u64 = 2
+    while pair < end {
+        if (nodes[pair].flag_index | nodes[pair + 1].flag_index) & MOVED_NODE != 0 {
+            collide_branches(w, mut hooks, mut found, nodes, nodes, pair, pair + 1)
+        }
+        pair = pair + 2
+    }
+}
+
+/// Finds the pairs of a shape under one node with a shape under another, but not those of two shapes under the same.
+priv fn collide_branches<H: StepHooks>(
+    w: World, mut hooks: H, mut found: PairBuffers, nodes_a: [TreeNode], nodes_b: [TreeNode], root_a: u64, root_b: u64,
+) {
+    visit_nodes(w, mut hooks, mut found, nodes_a, nodes_b, root_a, root_b)
+    while found.stack.try_pop() is .Some(pair) {
+        for i in 0..2u64 {
+            for j in 0..2u64 { visit_nodes(w, mut hooks, mut found, nodes_a, nodes_b, pair.a.to_u64() + i, pair.b.to_u64() + j) }
+        }
+    }
+}
+
+@inline(always)
+priv fn visit_nodes<H: StepHooks>(
+    w: World, mut hooks: H, mut found: PairBuffers, nodes_a: [TreeNode], nodes_b: [TreeNode], a: u64, b: u64,
+) {
+    let node_a = nodes_a[a]
+    let node_b = nodes_b[b]
+    if (node_a.flag_index | node_b.flag_index) & MOVED_NODE == 0 { return }
+    if !BoxV.from_aabb(node_a.aabb).overlaps(BoxV.from_aabb(node_b.aabb)) { return }
+    if node_a.is_leaf() && node_b.is_leaf() {
+        add_pair(w, mut hooks, mut found, node_a.height, node_b.height)
+    } else if node_a.is_leaf() {
+        collide_leaf(w, mut hooks, mut found, node_a, nodes_b, node_b.index())
+    } else if node_b.is_leaf() {
+        collide_leaf(w, mut hooks, mut found, node_b, nodes_a, node_a.index())
+    } else {
+        found.stack.push(NodePair { a: node_a.index(), b: node_b.index() })
+    }
+}
+
+/// Finds the pairs of one shape with those in the two nodes at `pair`.
+priv fn collide_leaf<H: StepHooks>(w: World, mut hooks: H, mut found: PairBuffers, leaf: TreeNode, nodes: [TreeNode], pair: i32) {
+    let box = BoxV.from_aabb(leaf.aabb)
+    let moved = leaf.flag_index & MOVED_NODE
+    // Below this are the nodes of who called.
+    let bottom = found.stack.len()
+    found.stack.push(NodePair { a: pair, b: pair })
+    while found.stack.len() > bottom {
+        let .Some(at) = found.stack.try_pop() else { return }
+        for i in at.a.to_u64()..at.a.to_u64() + 2 {
+            let node = nodes[i]
+            if (node.flag_index | moved) & MOVED_NODE == 0 || !box.overlaps(BoxV.from_aabb(node.aabb)) { continue }
+            if node.is_leaf() {
+                add_pair(w, mut hooks, mut found, leaf.height, node.height)
+            } else {
+                found.stack.push(NodePair { a: node.index(), b: node.index() })
+            }
+        }
+    }
+}
+
+priv fn add_pair<H: StepHooks>(w: World, mut hooks: H, mut found: PairBuffers, shape_a: i32, shape_b: i32) {
+    let a = std.num.min(shape_a, shape_b)
+    let b = std.num.max(shape_a, shape_b)
+    let key = pair_key(a, b, 0)
+    if !w.broad_phase.pairs.contains(key) && should_make_pair(w, mut hooks, a, b) { found.keys.push(key) }
+}
+
+/// Whether two shapes whose boxes overlap can have a contact. What is asked does not depend on where they are.
+priv fn should_make_pair<H: StepHooks>(w: World, mut hooks: H, a: i32, b: i32) -> bool {
+    let shape_a = w.shapes[a.to_u64()]
+    let shape_b = w.shapes[b.to_u64()]
+    if shape_a.body == shape_b.body || !shape_a.filter.should_collide(shape_b.filter) || !should_bodies_collide(w, shape_a.body, shape_b.body) { return false }
+    if (shape_a.flags | shape_b.flags) & SHAPE_CUSTOM_FILTERING == 0 { return true }
+    hooks.should_collide(w.shape_id(a), w.shape_id(b))
+}

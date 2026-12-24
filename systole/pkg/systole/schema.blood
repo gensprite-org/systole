@@ -1,0 +1,72 @@
+/// A list of every component and field, with what it accepts and what it is when left out.
+namespace systole
+
+/// The smallest value that fits: used to find out what the defaults are.
+fn smallest(o: Outline) -> std.json.Value {
+    match o {
+        .Bool => .Bool { value: false }
+        .Number | .Integer { .. } => .Number { value: std.json.Number { text: "0" } }
+        .Text => text_value("")
+        .Choice { options } => text_value(options[0])
+        .List { .. } => { let none: Vec<std.json.Value> = []; .List { items: none.items } }
+        .Maybe { inner } => smallest(inner[0])
+        .Any => .Null
+        .Element => empty_object()
+        .Object { name: _, fields } => {
+            let v = empty_object()
+            for f in fields { if f.required || f.outline is .Maybe { .. } { v = with_field(v, f.name, smallest(f.outline)) } }
+            v
+        }
+    }
+}
+
+fn default_text(v: std.json.Value) -> str {
+    match v {
+        .Str { value } => if value == "" { "none" } else { value.clone() }
+        .List { items } => if items.len() == 0 { "empty" } else { std.json.encode(v) }
+        .Object { keys: _, values } => {
+            let list = ""
+            for i in 0..values.len() { if i > 0 { list = list.concat(", ") }; list = list.concat(std.json.encode(values[i])) }
+            list
+        }
+        _ => std.json.encode(v)
+    }
+}
+
+/// `sample` is a filled-in value of this type, which shows the defaults.
+fn explain(o: Outline, required: bool, sample: std.json.Value) -> std.json.Value {
+    match o {
+        .Maybe { inner } => explain(inner[0], required, sample)
+        .Element => explain(element_outline(), required, sample)
+        .Object { name, fields } => {
+            if name == "Vec3" || name == "Vec2" { let what = if name == "Vec3" { "{x, y, z}" } else { "{x, y}" }; return text_value(if required { "$what numbers, required" } else { "$what numbers, default ${default_text(sample)}" }) }
+            let v = empty_object()
+            for f in fields { v = with_field(v, f.name, explain(f.outline, f.required, field(sample, f.name) ?? .Null)) }
+            v
+        }
+        .List { item } => if item[0] is .Element { text_value("list of UI elements like this one, default empty") } else if item[0] is .Object { .. } { with_field(empty_object(), "list of", explain(item[0], true, .Null)) } else { text_value("list of ${item[0].accepts()}, default empty") }
+        _ => {
+            let what = o.accepts()
+            text_value(if required { "$what, required" } else if sample is .Null { "$what, may be left out" } else { "$what, default ${default_text(sample)}" })
+        }
+    }
+}
+
+pub fn schema<G: std.Json + Part>() -> std.json.Value {
+    let shape: Outline = entity_outline<G>()
+    let entity: Option<std.json.Value> = match try entity_of<G>(smallest(shape)) { .Ok(e) => .Some(e.value_of()), .Err(_) => .None }
+    let own = field_names_of(Part.outline<G>())
+    let sample = entity ?? .Null
+    let common = empty_object()
+    let parts = empty_object()
+    let game = empty_object()
+    if shape is .Object { name: _, fields } {
+        for f in fields {
+            let e = explain(f.outline, f.required, field(sample, f.name) ?? (if f.name == "tags" || f.name == "parent" { text_value("") } else if f.name == "keep" { .Bool { value: false } } else { .Null }))
+            if own.contains(f.name) { game = with_field(game, f.name, e) } else if f.outline is .Maybe { .. } { parts = with_field(parts, f.name, e) } else { common = with_field(common, f.name, e) }
+        }
+    }
+    let out = with_field(empty_object(), "every_entity", common)
+    out = with_field(out, "components", parts)
+    with_field(out, "own_components", game)
+}

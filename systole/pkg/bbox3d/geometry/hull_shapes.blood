@@ -1,0 +1,150 @@
+/// Hulls of common shapes.
+namespace bbox3d
+
+priv const BOX_VERTEX_EDGES: [u8; 8] = [8, 1, 0, 9, 13, 3, 5, 11]
+priv const BOX_FACE_EDGES: [u8; 6] = [0, 8, 16, 20, 19, 21]
+
+/// The half edges of a box: next, twin, origin and face.
+priv const BOX_EDGES: [(u8, u8, u8, u8); 24] = [
+    (2, 1, 2, 0), (17, 0, 1, 5), (4, 3, 1, 0), (20, 2, 5, 3), (6, 5, 5, 0), (23, 4, 6, 4),
+    (0, 7, 6, 0), (18, 6, 2, 2), (10, 9, 0, 1), (21, 8, 3, 5), (12, 11, 3, 1), (16, 10, 7, 2),
+    (14, 13, 7, 1), (19, 12, 4, 4), (8, 15, 4, 1), (22, 14, 0, 3), (7, 17, 3, 2), (9, 16, 2, 5),
+    (11, 19, 6, 2), (5, 18, 7, 4), (15, 21, 1, 3), (1, 20, 0, 5), (3, 23, 4, 3), (13, 22, 5, 4),
+]
+
+/// A box around the origin, from half of its widths.
+pub fn Hull.from_box(hx: f32, hy: f32, hz: f32) -> Hull { Hull.from_transformed_box(hx, hy, hz, Transform.IDENTITY) }
+
+/// A cube around the origin.
+pub fn Hull.from_cube(half_width: f32) -> Hull { Hull.from_box(half_width, half_width, half_width) }
+
+/// A box around `offset`.
+pub fn Hull.from_offset_box(hx: f32, hy: f32, hz: f32, offset: Vec3) -> Hull {
+    Hull.from_transformed_box(hx, hy, hz, Transform { p: offset, q: Quat.IDENTITY })
+}
+
+/// A box, turned and moved. A side of almost nothing is made a little thicker.
+pub fn Hull.from_transformed_box(hx: f32, hy: f32, hz: f32, transform: Transform) -> Hull {
+    let h = Vec3.splat(0.2 * LINEAR_SLOP).max(Vec3.new(hx, hy, hz))
+    let volume = 8.0 * h.x * h.y * h.z
+    let hull = Hull {
+        aabb: AABB { lower_bound: h.neg(), upper_bound: h }.transform(transform)
+        surface_area: 8.0 * (h.x * h.y + h.x * h.z + h.y * h.z)
+        volume: volume
+        inner_radius: min_f32(h.x, min_f32(h.y, h.z))
+        center: transform.p
+        central_inertia: rotate_inertia(transform.q, box_inertia(volume, h.neg(), h))
+        vertex_edges: BOX_VERTEX_EDGES[..].to_vec()
+        face_edges: BOX_FACE_EDGES[..].to_vec()
+        // All at right angles, exactly.
+        edge_cosines: Vec.filled(12, 0.0f32)
+    }
+    for e in BOX_EDGES { hull.edges.push(HullHalfEdge { next: e.0, twin: e.1, origin: e.2, face: e.3 }) }
+    let lower = h.neg()
+    for axis in [Vec3.AXIS_X, Vec3.AXIS_Y, Vec3.AXIS_Z] {
+        hull.planes.push(Plane.from_normal_and_point(axis.neg(), lower).transform(transform))
+        hull.planes.push(Plane.from_normal_and_point(axis, h).transform(transform))
+    }
+    for z in [h.z, -h.z] {
+        hull.points.push(transform.point(Vec3.new(h.x, h.y, z)))
+        hull.points.push(transform.point(Vec3.new(-h.x, h.y, z)))
+        hull.points.push(transform.point(Vec3.new(-h.x, -h.y, z)))
+        hull.points.push(transform.point(Vec3.new(h.x, -h.y, z)))
+    }
+    fill_soa(mut hull)
+    set_hash(mut hull)
+    hull
+}
+
+/// A box, turned, moved and then scaled along the axes of its parent. See `scale_box`.
+pub fn Hull.from_scaled_box(half_widths: Vec3, transform: Transform, post_scale: Vec3) -> Hull {
+    let (h, xf) = scale_box(half_widths, transform, post_scale, 4.0 * LINEAR_SLOP)
+    Hull.from_transformed_box(h.x, h.y, h.z, xf)
+}
+
+/// The box nearest to a turned box that is then scaled, which would not be a box if the scale is not even: half of its widths,
+/// none under `min_half_width`, and its place. The scale can mirror.
+pub fn scale_box(half_widths: Vec3, transform: Transform, post_scale: Vec3, min_half_width: f32) -> (Vec3, Transform) {
+    let q = transform.q
+    if post_scale.x < 0.0 || post_scale.y < 0.0 || post_scale.z < 0.0 {
+        // Two mirrors make a turn: mirror the axes, and then each against itself.
+        let m = Matrix3.from_quat(q)
+        m = Matrix3 { cx: m.cx.mul(post_scale).normalize(), cy: m.cy.mul(post_scale).normalize(), cz: m.cz.mul(post_scale).normalize() }
+        if post_scale.x < 0.0 { m.cx = m.cx.neg() }
+        if post_scale.y < 0.0 { m.cy = m.cy.neg() }
+        if post_scale.z < 0.0 { m.cz = m.cz.neg() }
+        q = Quat.from_matrix(m)
+    }
+    let abs_scale = post_scale.abs()
+    let p1 = q.inv_rotate(abs_scale.mul(q.rotate(half_widths.neg())))
+    let p2 = q.inv_rotate(abs_scale.mul(q.rotate(half_widths)))
+    let h = p1.max(p2).sub(p1.min(p2)).scale(0.5).max(Vec3.splat(min_half_width))
+    (h, Transform { p: post_scale.mul(transform.p), q: q })
+}
+
+/// Points in circles at both ends of the y axis, from `y1` to `y2`.
+priv fn ring_points(sides: u64, radius1: f32, y1: f32, radius2: f32, y2: f32) -> Vec<Vec3> {
+    let points: Vec<Vec3> = Vec.with_capacity<Vec3>(2 * sides)
+    let alpha: f32 = 0.0
+    let delta: f32 = 2.0 * PI / sides.to_f32()
+    for _ in 0..sides {
+        let cs = cos_sin(alpha)
+        points.push(Vec3.new(radius1 * cs.cosine, y1, radius1 * cs.sine))
+        points.push(Vec3.new(radius2 * cs.cosine, y2, radius2 * cs.sine))
+        alpha = alpha + delta
+    }
+    points
+}
+
+/// A cylinder along y that stands on `y_offset`, with 3 to 32 sides.
+pub fn Hull.from_cylinder(height: f32, radius: f32, y_offset: f32, sides: u64) -> Option<Hull> requires sides >= 3 && sides <= 32 {
+    Hull.from_points(ring_points(sides, radius, y_offset, radius, y_offset + height), 2 * sides)
+}
+
+/// A cone along y that stands on the origin, cut at the top, with 4 to 32 sides.
+pub fn Hull.from_cone(height: f32, radius1: f32, radius2: f32, sides: u64) -> Option<Hull> requires sides >= 4 && sides <= 32 {
+    Hull.from_points(ring_points(sides, radius1, 0.0, radius2, height), 2 * sides)
+}
+
+/// Ten points spread over a sphere by the golden angle.
+pub fn Hull.from_rock(radius: f32) -> Option<Hull> {
+    let phi: f32 = (1.0 + 5.0f32.sqrt()) / 2.0
+    let delta = cos_sin(2.0 * PI / phi)
+    let cs = CosSin { cosine: 1.0, sine: 0.0 }
+    let points: Vec<Vec3> = []
+    for i in 0..10 {
+        let z: f32 = 1.0 - (2.0 * i.to_f32() + 1.0) / 10.0
+        let radius_xy = (1.0 - z * z).sqrt()
+        points.push(Vec3.new(radius * radius_xy * cs.cosine, radius * radius_xy * cs.sine, radius * z))
+        cs = CosSin {
+            cosine: delta.cosine * cs.cosine - delta.sine * cs.sine
+            sine: delta.sine * cs.cosine + delta.cosine * cs.sine
+        }
+    }
+    Hull.from_points(points, 10)
+}
+
+/// 32 points at random on a sphere, always the same ones: a hull with much to do for the narrow phase.
+pub fn Hull.from_complex(radius: f32) -> Option<Hull> {
+    let state: u32 = 42
+    let points: Vec<Vec3> = []
+    for _ in 0..32 {
+        let p = Vec3.ZERO
+        loop {
+            let x = small_random(mut state)
+            let y = small_random(mut state)
+            let z = small_random(mut state)
+            p = Vec3.new(x, y, z)
+            if !(p.dot(p) > 0.25) { break }
+        }
+        points.push(p.normalize().scale(radius))
+    }
+    Hull.from_points(points, 32)
+}
+
+/// In [-0.5, 0.5].
+@overflow(wrap)
+priv fn small_random(mut state: u32) -> f32 {
+    state = state * 2147001325 + 715136305
+    (state & 0xffff).to_f32() / 65535.0 - 0.5
+}

@@ -1,0 +1,165 @@
+/// The tests of Box3D for rays at spheres, capsules and hulls, of `test_shape.c`.
+namespace bbox3d
+
+priv const UNIT_BALL: Sphere = Sphere { center: Vec3 { x: 0.0, y: 0.0, z: 0.0 }, radius: 1.0 }
+/// Along x, from -2 to 2.
+priv const BAR: Capsule = Capsule { center1: Vec3 { x: -2.0, y: 0.0, z: 0.0 }, center2: Vec3 { x: 2.0, y: 0.0, z: 0.0 }, radius: 1.0 }
+
+priv fn ray(origin: [f32; 3], translation: [f32; 3]) -> RayCastInput {
+    RayCastInput {
+        origin: Vec3.new(origin[0], origin[1], origin[2]), translation: Vec3.new(translation[0], translation[1], translation[2]), max_fraction: 1.0
+    }
+}
+
+priv fn is_small(v: Vec3, tolerance: f32) -> bool { abs_f32(v.x) <= tolerance && abs_f32(v.y) <= tolerance && abs_f32(v.z) <= tolerance }
+
+/// Whether it hits there, and the point is on the ray.
+priv fn hits_at(out: CastOutput, input: RayCastInput, point: [f32; 3], normal: [f32; 3], fraction: f32, tolerance: f32) -> bool {
+    out.hit && abs_f32(out.fraction - fraction) <= tolerance && is_small(out.point.sub(Vec3.new(point[0], point[1], point[2])), tolerance) &&
+        is_small(out.normal.sub(Vec3.new(normal[0], normal[1], normal[2])), tolerance) &&
+        out.point.distance(input.origin.mul_add(out.fraction, input.translation)) <= tolerance
+}
+
+/// What a ray that begins inside gives.
+priv fn is_inside(out: CastOutput, input: RayCastInput) -> bool {
+    out.hit && out.fraction == 0.0 && out.point.distance(input.origin) <= std.f32.EPSILON && out.normal == Vec3.ZERO
+}
+
+test "a ray hits a ball" {
+    let x = ray([-4.0, 0.0, 0.0], [8.0, 0.0, 0.0])
+    assert hits_at(UNIT_BALL.ray_cast(x), x, [-1.0, 0.0, 0.0], [-1.0, 0.0, 0.0], 0.375, 1.0e-5)
+    let y = ray([0.0, 4.0, 0.0], [0.0, -8.0, 0.0])
+    assert hits_at(UNIT_BALL.ray_cast(y), y, [0.0, 1.0, 0.0], [0.0, 1.0, 0.0], 0.375, 1.0e-5)
+    let z = ray([0.0, 0.0, -4.0], [0.0, 0.0, 8.0])
+    assert hits_at(UNIT_BALL.ray_cast(z), z, [0.0, 0.0, -1.0], [0.0, 0.0, -1.0], 0.375, 1.0e-5)
+    let far = ray([0.0, 0.0, 0.0], [10.0, 0.0, 0.0])
+    assert hits_at(Sphere { center: Vec3.new(5.0, 0.0, 0.0), radius: 2.0 }.ray_cast(far), far, [3.0, 0.0, 0.0], [-1.0, 0.0, 0.0], 0.3, 1.0e-5)
+    let k: f32 = 0.70710678
+    let across = ray([-3.0, -3.0, 0.0], [6.0, 6.0, 0.0])
+    assert hits_at(UNIT_BALL.ray_cast(across), across, [-k, -k, 0.0], [-k, -k, 0.0], 0.382149, 1.0e-4)
+}
+
+test "a ray misses a ball" {
+    assert !UNIT_BALL.ray_cast(ray([-4.0, 0.0, 0.0], [-8.0, 0.0, 0.0])).hit
+    assert !UNIT_BALL.ray_cast(ray([-4.0, 3.0, 0.0], [8.0, 0.0, 0.0])).hit
+    let straight = ray([-4.0, 0.0, 0.0], [8.0, 0.0, 0.0])
+    assert !UNIT_BALL.ray_cast(RayCastInput { max_fraction: 0.3, ..straight }).hit
+    // Just before the ball, and just after its surface.
+    assert !UNIT_BALL.ray_cast(RayCastInput { max_fraction: 0.374, ..straight }).hit
+    let out = UNIT_BALL.ray_cast(RayCastInput { max_fraction: 0.376, ..straight })
+    assert out.hit && abs_f32(out.fraction - 0.375) <= 1.0e-5
+    // Just over the ball, and just through it.
+    assert UNIT_BALL.ray_cast(ray([-4.0, 0.999, 0.0], [8.0, 0.0, 0.0])).hit
+    assert !UNIT_BALL.ray_cast(ray([-4.0, 1.001, 0.0], [8.0, 0.0, 0.0])).hit
+}
+
+test "a ray hits the side of a capsule" {
+    let y = ray([0.0, 3.0, 0.0], [0.0, -6.0, 0.0])
+    assert hits_at(BAR.ray_cast(y), y, [0.0, 1.0, 0.0], [0.0, 1.0, 0.0], 1.0f32 / 3.0, 1.0e-5)
+    let z = ray([0.0, 0.0, 3.0], [0.0, 0.0, -6.0])
+    assert hits_at(BAR.ray_cast(z), z, [0.0, 0.0, 1.0], [0.0, 0.0, 1.0], 1.0f32 / 3.0, 1.0e-5)
+    let near_end = ray([-1.0, 3.0, 0.0], [0.0, -6.0, 0.0])
+    assert hits_at(BAR.ray_cast(near_end), near_end, [-1.0, 1.0, 0.0], [0.0, 1.0, 0.0], 1.0f32 / 3.0, 1.0e-5)
+    let slanted = ray([-3.0, 3.0, 0.0], [4.0, -4.0, 0.0])
+    assert hits_at(BAR.ray_cast(slanted), slanted, [-1.0, 1.0, 0.0], [0.0, 1.0, 0.0], 0.5, 1.0e-4)
+}
+
+test "a ray hits the ends of a capsule" {
+    let k: f32 = 0.70710678
+    let along = ray([5.0, 0.0, 0.0], [-8.0, 0.0, 0.0])
+    assert hits_at(BAR.ray_cast(along), along, [3.0, 0.0, 0.0], [1.0, 0.0, 0.0], 0.25, 1.0e-5)
+    let right = ray([4.0, 2.0, 0.0], [-4.0, -4.0, 0.0])
+    assert hits_at(BAR.ray_cast(right), right, [2.0 + k, k, 0.0], [k, k, 0.0], 0.323223, 1.0e-4)
+    let left = ray([-4.0, 2.0, 0.0], [4.0, -4.0, 0.0])
+    assert hits_at(BAR.ray_cast(left), left, [-2.0 - k, k, 0.0], [-k, k, 0.0], 0.323223, 1.0e-4)
+    // With no length it is a ball.
+    let x = ray([-4.0, 0.0, 0.0], [8.0, 0.0, 0.0])
+    assert hits_at(Capsule { radius: 1.0 }.ray_cast(x), x, [-1.0, 0.0, 0.0], [-1.0, 0.0, 0.0], 0.375, 1.0e-5)
+}
+
+test "a ray misses a capsule" {
+    // Away from it, past it, short of it, along it, and past its end.
+    for r in [
+        ray([0.0, 3.0, 0.0], [0.0, 4.0, 0.0]), ray([0.0, 4.0, 2.0], [0.0, -8.0, 0.0]), ray([0.0, 5.0, 0.0], [0.0, -1.0, 0.0]),
+        ray([0.0, 3.0, 0.0], [8.0, 0.0, 0.0]), ray([4.0, 3.0, 0.0], [0.0, -6.0, 0.0]),
+    ] { assert !BAR.ray_cast(r).hit }
+    let down = ray([0.0, 3.0, 0.0], [0.0, -6.0, 0.0])
+    assert !BAR.ray_cast(RayCastInput { max_fraction: 0.3, ..down }).hit
+    let out = BAR.ray_cast(RayCastInput { max_fraction: 0.5, ..down })
+    assert out.hit && abs_f32(out.fraction - 1.0f32 / 3.0) <= 1.0e-5
+}
+
+/// How far a point is from the surface of a capsule.
+priv fn off_surface(c: Capsule, p: Vec3) -> f32 {
+    let d = c.center2.sub(c.center1)
+    let t = clamp_f32(p.sub(c.center1).dot(d) / d.dot(d), 0.0, 1.0)
+    abs_f32(p.distance(c.center1.mul_add(t, d)) - c.radius)
+}
+
+test "a ray almost along a capsule still hits it" {
+    let up = Capsule { center2: Vec3.new(0.0, 10.0, 0.0), radius: 1.0 }
+    let down = ray([1.0001, 100.0, 0.0], [-0.001, -200.0, 0.0])
+    let a = up.ray_cast(down)
+    assert a.hit && off_surface(up, a.point) <= 1.0e-3 && a.point.distance(down.origin.mul_add(a.fraction, down.translation)) <= 1.0e-3
+    let b = BAR.ray_cast(ray([-1000.0, 1.0001, 0.0], [2000.0, -0.001, 0.0]))
+    assert b.hit && off_surface(BAR, b.point) <= 1.0e-3
+}
+
+test "a ray that begins inside hits at once, and one of no length hits only from inside" {
+    let along = [8.0f32, 0.0, 0.0]
+    let none = [0.0f32, 0.0, 0.0]
+    for translation in [along, none] {
+        for x in [0.2f32, 0.3, 0.5] {
+            let r = ray([x, 0.0, 0.0], translation)
+            assert is_inside(UNIT_BALL.ray_cast(r), r) && is_inside(BAR.ray_cast(r), r)
+        }
+        // On the axis, and in an end.
+        for x in [0.0f32, 2.5] {
+            let r = ray([x, 0.0, 0.0], translation)
+            assert is_inside(BAR.ray_cast(r), r)
+        }
+        let r = ray([0.3, 0.2, 0.1], translation)
+        assert is_inside(Hull.from_cube(1.0).ray_cast(r), r)
+    }
+    assert !UNIT_BALL.ray_cast(ray([3.0, 0.0, 0.0], none)).hit && !BAR.ray_cast(ray([0.0, 3.0, 0.0], none)).hit
+    assert !Hull.from_cube(1.0).ray_cast(ray([3.0, 0.0, 0.0], none)).hit
+}
+
+/// The distance from a point to where the ray meets the ball at 0, or with `along_x` the endless cylinder around the x axis, reckoned in
+/// twice the precision. A miss is as far as can be.
+priv fn ray_error(out: CastOutput, input: RayCastInput, along_x: bool) -> f64 {
+    if !out.hit { return 1.0e30 }
+    let o = [input.origin.x.to_f64(), input.origin.y.to_f64(), input.origin.z.to_f64()]
+    let d = [input.translation.x.to_f64(), input.translation.y.to_f64(), input.translation.z.to_f64()]
+    let length = (d[0] * d[0] + d[1] * d[1] + d[2] * d[2]).sqrt()
+    for i in 0..3 { d[i] = d[i] / length }
+    let first: u64 = if along_x { 1 } else { 0 }
+    let a: f64 = 0.0
+    let b: f64 = 0.0
+    let c: f64 = -1.0
+    for i in first..3 {
+        a = a + d[i] * d[i]
+        b = b + 2.0 * o[i] * d[i]
+        c = c + o[i] * o[i]
+    }
+    let t = (-b - (b * b - 4.0 * a * c).sqrt()) / (2.0 * a)
+    let x = out.point.x.to_f64() - (o[0] + t * d[0])
+    let y = out.point.y.to_f64() - (o[1] + t * d[1])
+    let z = out.point.z.to_f64() - (o[2] + t * d[2])
+    (x * x + y * y + z * z).sqrt()
+}
+
+test "a ray from far away hits almost as well as one from near" {
+    for distance in [1.0e1f32, 1.0e2, 1.0e3, 1.0e4, 1.0e5, 1.0e6] {
+        let most = 16.0 * distance.to_f64() * std.f32.EPSILON.to_f64() + 2.0e-6
+        for a in [-0.7f32, 0.0, 0.7] {
+            for b in [-0.7f32, 0.0, 0.7] {
+                let u = Vec3.new(a, b, 1.0).normalize()
+                let input = RayCastInput { origin: Vec3.AXIS_Z.mul_add(distance, u), translation: u.scale(-2.0 * distance), max_fraction: 1.0 }
+                let ball = ray_error(UNIT_BALL.ray_cast(input), input, false)
+                let bar = ray_error(BAR.ray_cast(input), input, true)
+                assert ball < most && bar < most && ball < 0.5 && bar < 0.5
+            }
+        }
+    }
+}

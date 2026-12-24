@@ -1,0 +1,231 @@
+/// Simplexes: the few points that a search for the nearest points of two shapes keeps.
+namespace bbox3d
+
+/// The simplex that a search ended with. Give it to the next one for the same two shapes and it may end sooner. Start with an
+/// empty one.
+@derive(Copy, Eq)
+pub struct SimplexCache {
+    /// The length, area or volume it had, to tell whether it still is much the same.
+    pub metric: f32 = 0.0
+    pub count: u32 = 0
+    pub index_a: [u8; 4] = [0; 4]
+    pub index_b: [u8; 4] = [0; 4]
+}
+
+/// A vertex of the difference of two shapes.
+@derive(Copy)
+pub struct SimplexVertex {
+    /// The point of shape A.
+    pub w_a: Vec3 = Vec3 {}
+    /// The point of shape B.
+    pub w_b: Vec3 = Vec3 {}
+    /// `w_b - w_a`
+    pub w: Vec3 = Vec3 {}
+    /// Its weight in the nearest point.
+    pub a: f32 = 0.0
+    pub index_a: u32 = 0
+    pub index_b: u32 = 0
+}
+
+/// One to four vertices.
+@derive(Copy)
+pub struct Simplex { pub vertices: [SimplexVertex; 4] = [SimplexVertex {}; 4], pub count: u32 = 0 }
+
+/// Weights of the ends of a segment for the point nearest to the origin, and what to divide them by.
+@inline(always)
+priv fn edge_weights(a: Vec3, b: Vec3) -> [f32; 3] {
+    let ab = b.sub(a)
+    let divisor = ab.dot(ab)
+    [b.dot(ab), -a.dot(ab), divisor]
+}
+
+/// The same for the corners of a triangle.
+@inline(always)
+priv fn triangle_weights(a: Vec3, b: Vec3, c: Vec3) -> [f32; 4] {
+    let ab = b.sub(a)
+    let ac = c.sub(a)
+    let n = ab.cross(ac)
+    let divisor = n.dot(n)
+    [b.cross(c).dot(n), c.cross(a).dot(n), a.cross(b).dot(n), divisor]
+}
+
+/// The same for the corners of a tetrahedron. The divisor is not negative.
+@inline(always)
+priv fn tetrahedron_weights(a: Vec3, b: Vec3, c: Vec3, d: Vec3) -> [f32; 5] {
+    let divisor = b.sub(a).triple(c.sub(a), d.sub(a))
+    let sign: f32 = if divisor < 0.0 { -1.0 } else { 1.0 }
+    [
+        sign * b.triple(c, d), sign * a.triple(d, c), sign * a.triple(b, d), sign * a.triple(c, b), sign * divisor,
+    ]
+}
+
+/// The length, area or volume of a simplex.
+priv fn simplex_metric(s: Simplex) -> f32 {
+    let a = s.vertices[0].w
+    let b = s.vertices[1].w
+    let c = s.vertices[2].w
+    match s.count {
+        2 => a.distance(b)
+        3 => b.sub(a).cross(c.sub(a)).length() / 2.0
+        4 => b.sub(a).triple(c.sub(a), s.vertices[3].w.sub(a)) / 6.0
+        _ => 0.0
+    }
+}
+
+priv fn write_cache(mut cache: SimplexCache, s: Simplex) {
+    cache.metric = simplex_metric(s)
+    cache.count = s.count
+    for i in 0..std.num.min(s.count, 4).to_u64() {
+        cache.index_a[i] = s.vertices[i].index_a.to_u8()
+        cache.index_b[i] = s.vertices[i].index_b.to_u8()
+    }
+}
+
+/// Keeps one vertex.
+@inline(always)
+priv fn keep1(mut s: Simplex, v: SimplexVertex) -> bool {
+    s.count = 1
+    s.vertices[0] = v
+    s.vertices[0].a = 1.0
+    true
+}
+
+/// Keeps two vertices with their weights. False if they are on the same point.
+@inline(always)
+priv fn keep2(mut s: Simplex, v0: SimplexVertex, v1: SimplexVertex, w: [f32; 3]) -> bool {
+    s.count = 2
+    s.vertices[0] = v0
+    s.vertices[1] = v1
+    let divisor = w[2]
+    if divisor <= 0.0 { return false }
+    s.vertices[0].a = w[0] / divisor
+    s.vertices[1].a = w[1] / divisor
+    true
+}
+
+/// Keeps three vertices with their weights. False if they are on one line.
+@inline(always)
+priv fn keep3(mut s: Simplex, v0: SimplexVertex, v1: SimplexVertex, v2: SimplexVertex, w: [f32; 4]) -> bool {
+    s.count = 3
+    s.vertices[0] = v0
+    s.vertices[1] = v1
+    s.vertices[2] = v2
+    let divisor = w[3]
+    if divisor <= 0.0 { return false }
+    s.vertices[0].a = w[0] / divisor
+    s.vertices[1].a = w[1] / divisor
+    s.vertices[2].a = w[2] / divisor
+    true
+}
+
+// Each of these leaves the part of a simplex that is nearest to the origin, with the weights of the nearest point. They
+// give false when the simplex has no length, area or volume left to divide by.
+
+priv fn solve2(mut s: Simplex) -> bool {
+    let v0 = s.vertices[0]
+    let v1 = s.vertices[1]
+    let w = edge_weights(v0.w, v1.w)
+    if w[1] <= 0.0 { return keep1(mut s, v0) }
+    if w[0] <= 0.0 { return keep1(mut s, v1) }
+    if w[2] <= 0.0 { return false }
+    let denominator = 1.0 / w[2]
+    s.vertices[0].a = denominator * w[0]
+    s.vertices[1].a = denominator * w[1]
+    true
+}
+
+priv fn solve3(mut s: Simplex) -> bool {
+    let v1 = s.vertices[0]
+    let v2 = s.vertices[1]
+    let v3 = s.vertices[2]
+
+    // The corners.
+    let ab = edge_weights(v1.w, v2.w)
+    let bc = edge_weights(v2.w, v3.w)
+    let ca = edge_weights(v3.w, v1.w)
+    if ab[1] <= 0.0 && ca[0] <= 0.0 { return keep1(mut s, v1) }
+    if bc[1] <= 0.0 && ab[0] <= 0.0 { return keep1(mut s, v2) }
+    if ca[1] <= 0.0 && bc[0] <= 0.0 { return keep1(mut s, v3) }
+
+    // The edges.
+    let abc = triangle_weights(v1.w, v2.w, v3.w)
+    if abc[2] <= 0.0 && ab[0] > 0.0 && ab[1] > 0.0 { return keep2(mut s, v1, v2, ab) }
+    if abc[0] <= 0.0 && bc[0] > 0.0 && bc[1] > 0.0 { return keep2(mut s, v2, v3, bc) }
+    if abc[1] <= 0.0 && ca[0] > 0.0 && ca[1] > 0.0 { return keep2(mut s, v3, v1, ca) }
+
+    // The face.
+    let divisor = abc[3]
+    if divisor <= 0.0 { return false }
+    s.vertices[0].a = abc[0] / divisor
+    s.vertices[1].a = abc[1] / divisor
+    s.vertices[2].a = abc[2] / divisor
+    true
+}
+
+priv fn solve4(mut s: Simplex) -> bool {
+    let va = s.vertices[0]
+    let vb = s.vertices[1]
+    let vc = s.vertices[2]
+    let vd = s.vertices[3]
+
+    // The corners.
+    let ab = edge_weights(va.w, vb.w)
+    let ac = edge_weights(va.w, vc.w)
+    let ad = edge_weights(va.w, vd.w)
+    let bc = edge_weights(vb.w, vc.w)
+    let cd = edge_weights(vc.w, vd.w)
+    let db = edge_weights(vd.w, vb.w)
+    if ab[1] <= 0.0 && ac[1] <= 0.0 && ad[1] <= 0.0 { return keep1(mut s, va) }
+    if ab[0] <= 0.0 && db[0] <= 0.0 && bc[1] <= 0.0 { return keep1(mut s, vb) }
+    if ac[0] <= 0.0 && bc[0] <= 0.0 && cd[1] <= 0.0 { return keep1(mut s, vc) }
+    if ad[0] <= 0.0 && cd[0] <= 0.0 && db[1] <= 0.0 { return keep1(mut s, vd) }
+
+    // The edges.
+    let acb = triangle_weights(va.w, vc.w, vb.w)
+    let abd = triangle_weights(va.w, vb.w, vd.w)
+    let adc = triangle_weights(va.w, vd.w, vc.w)
+    let bcd = triangle_weights(vb.w, vc.w, vd.w)
+    if abd[2] <= 0.0 && acb[1] <= 0.0 && ab[0] > 0.0 && ab[1] > 0.0 { return keep2(mut s, va, vb, ab) }
+    if acb[2] <= 0.0 && adc[1] <= 0.0 && ac[0] > 0.0 && ac[1] > 0.0 { return keep2(mut s, va, vc, ac) }
+    if adc[2] <= 0.0 && abd[1] <= 0.0 && ad[0] > 0.0 && ad[1] > 0.0 { return keep2(mut s, va, vd, ad) }
+    if acb[0] <= 0.0 && bcd[2] <= 0.0 && bc[0] > 0.0 && bc[1] > 0.0 { return keep2(mut s, vb, vc, bc) }
+    if adc[0] <= 0.0 && bcd[0] <= 0.0 && cd[0] > 0.0 && cd[1] > 0.0 { return keep2(mut s, vc, vd, cd) }
+    if abd[0] <= 0.0 && bcd[1] <= 0.0 && db[0] > 0.0 && db[1] > 0.0 { return keep2(mut s, vd, vb, db) }
+
+    // The faces.
+    let abcd = tetrahedron_weights(va.w, vb.w, vc.w, vd.w)
+    if abcd[3] < 0.0 && acb[0] > 0.0 && acb[1] > 0.0 && acb[2] > 0.0 { return keep3(mut s, va, vc, vb, acb) }
+    if abcd[2] < 0.0 && abd[0] > 0.0 && abd[1] > 0.0 && abd[2] > 0.0 { return keep3(mut s, va, vb, vd, abd) }
+    if abcd[1] < 0.0 && adc[0] > 0.0 && adc[1] > 0.0 && adc[2] > 0.0 { return keep3(mut s, va, vd, vc, adc) }
+    if abcd[0] < 0.0 && bcd[0] > 0.0 && bcd[1] > 0.0 && bcd[2] > 0.0 { return keep3(mut s, vb, vc, vd, bcd) }
+
+    // The inside.
+    let divisor = abcd[4]
+    if divisor <= 0.0 { return false }
+    s.vertices[0].a = abcd[0] / divisor
+    s.vertices[1].a = abcd[1] / divisor
+    s.vertices[2].a = abcd[2] / divisor
+    s.vertices[3].a = abcd[3] / divisor
+    true
+}
+
+/// The nearest points of both shapes. One and the same when the origin is inside.
+priv fn witness_points(s: Simplex) -> (Vec3, Vec3) {
+    let v0 = s.vertices[0]
+    let v1 = s.vertices[1]
+    let v2 = s.vertices[2]
+    match s.count {
+        1 => (v0.w_a, v0.w_b)
+        2 => (blend2(v0.a, v0.w_a, v1.a, v1.w_a), blend2(v0.a, v0.w_b, v1.a, v1.w_b))
+        3 => (
+            blend3(v0.a, v0.w_a, v1.a, v1.w_a, v2.a, v2.w_a),
+            blend3(v0.a, v0.w_b, v1.a, v1.w_b, v2.a, v2.w_b),
+        )
+        4 => {
+            let v3 = s.vertices[3]
+            let sum = blend2(v0.a, v0.w_a, v1.a, v1.w_a).add(blend2(v2.a, v2.w_a, v3.a, v3.w_a))
+            (sum, sum)
+        }
+        _ => (Vec3.ZERO, Vec3.ZERO)
+    }
+}

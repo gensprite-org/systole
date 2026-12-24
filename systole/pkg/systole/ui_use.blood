@@ -1,0 +1,436 @@
+/// Using an interface: what the mouse, the keyboard and `systole act` do to it before each tick.
+namespace systole
+
+/// What a tick hears about the interface.
+struct Used { acts: Vec<Act>, on_ui: bool, typing: bool }
+
+fn number_value(x: f64) -> std.json.Value {
+    let n = std.f64.round(x)
+    .Number { value: std.json.Number { text: if n == x && std.f64.abs(n) < 1000000000000.0 { "${n.to_i64()}" } else { "$x" } } }
+}
+
+fn vec3_of(v: std.json.Value, otherwise: Vec3) -> Vec3 {
+    vec3(number_of(field(v, "x") ?? .Null) ?? otherwise.x, number_of(field(v, "y") ?? .Null) ?? otherwise.y, number_of(field(v, "z") ?? .Null) ?? otherwise.z)
+}
+
+/// `v` with something else at `parts`, from the one called `from_` on.
+pub fn put_at(v: std.json.Value, parts: Vec<str>, from_: u64, new: std.json.Value) -> std.json.Value {
+    if from_ >= parts.len() { return new.clone() }
+    if v is .List { items } {
+        let n = std.num.parse_u64(parts[from_]) ?? items.len()
+        let out: Vec<std.json.Value> = []
+        for i in 0..items.len() { if i != n { out.push(items[i].clone()) } else { let one = put_at(items[i], parts, from_ + 1, new); if !(one is .Null) { out.push(one) } } }
+        if n == items.len() { out.push(put_at(.Null, parts, from_ + 1, new)) }
+        return .List { items: out.items }
+    }
+    let inner = put_at(field(v, parts[from_]) ?? .Null, parts, from_ + 1, new)
+    if inner is .Null { without_field(if v is .Object { .. } { v.clone() } else { empty_object() }, parts[from_]) } else { with_field(v, parts[from_], inner) }
+}
+
+/// What is at `path` inside of `v`, or `null`.
+pub fn value_at(v: std.json.Value, path: str) -> std.json.Value {
+    if path == "" { return v.clone() }
+    if walk_value(v, path.split("."), 0) is .Here { value } { value.clone() } else { .Null }
+}
+
+/// Puts a value at a path of the world, after the same checks that `systole patch` makes.
+pub fn World.write<G: std.Json + Part>(mut w: World<G>, path: str, value: std.json.Value) fails { Refusal } {
+    shapes<G>(false).at(path)?
+    let parts = path.split(".")
+    if parts.len() == 1 { w.patch(path, value)?; return }
+    let .Some(i) = w.index_of(parts[0]) else { fail no_entity(w, parts[0]) }
+    let e = entity_from<G>(put_at(w.entities[i].value_of(), parts, 1, value), parts[0])?
+    check_entity_links(w, e)?
+    w.entities[i] = e
+}
+
+/// Words as the kind of value that belongs at `path`.
+fn fitting<G: Part>(path: str, text: str) -> std.json.Value {
+    if path == "" { return text_value(text) }
+    let o = (try shapes<G>(false).at(path)).ok() ?? Outline.Any
+    if o is .Maybe { inner } { let next = inner[0].clone(); o = next }
+    match o {
+        .Number | .Integer { .. } => if (try std.num.parse_f64(text)).ok() is .Some(x) { number_value(x) } else { text_value(text) }
+        .Bool => .Bool { value: text == "true" }
+        _ => text_value(text)
+    }
+}
+
+/// Where the control itself is, without its caption.
+fn Laid.control_box(l: Laid) -> ScreenBox {
+    if l.ui.text == "" || l.ui.kind is .Button | .Checkbox | .List | .Curve { return l.box }
+    let left = std.f64.max(text_width(l.ui.text, l.style.size) + GAP, l.box.width * 0.4)
+    ScreenBox { x: l.box.x + left, y: l.box.y, width: std.f64.max(l.box.width - left, 1.0), height: l.box.height }
+}
+
+fn Laid.low(l: Laid) -> f64 { l.ui.min ?? 0.0 }
+fn Laid.high(l: Laid) -> f64 { l.ui.max ?? (l.low() + 1.0) }
+fn Laid.seconds(l: Laid) -> f64 { std.f64.max(l.ui.length ?? 1.0, 0.001) }
+
+/// `x` as this control would take it: on a step, and not beyond its ends.
+fn Laid.allowed(l: Laid, x: f64) -> f64 {
+    let v = snapped(x, l.ui.step ?? 0.0, 10000.0)
+    if l.ui.min is .Some(low) { v = std.f64.max(v, low) }
+    if l.ui.max is .Some(high) { v = std.f64.min(v, high) }
+    v
+}
+
+/// The rows under a control that is open: words for a `choice`, or colors.
+struct Popup { box: ScreenBox, row: f64, columns: u64, options: Vec<str> }
+
+fn Laid.popup(l: Laid, screen_height: f64) -> Popup {
+    let c = l.control_box()
+    let colors = l.ui.kind is .Color
+    let options = if colors { [n.clone() for n in color_names() if n != "grey"] } else { l.options.clone() }
+    let columns: u64 = if colors { 6 } else { 1 }
+    let row = if colors { 26.0 } else { l.list_row() }
+    let high = ((options.len() + columns - 1) / columns).to_f64() * row + 4.0
+    let below = c.y + c.height + 2.0
+    let top = if below + high > screen_height && c.y - high - 2.0 > 0.0 { c.y - high - 2.0 } else { below }
+    Popup { box: ScreenBox { x: c.x, y: top, width: if colors { 6.0 * 26.0 + 4.0 } else { c.width }, height: std.f64.min(high, std.f64.max(screen_height - top, row)) }, row, columns, options }
+}
+
+fn Popup.under(p: Popup, x: f64, y: f64) -> Option<str> {
+    if !p.box.holds(x, y) || y < p.box.y + 2.0 || x < p.box.x + 2.0 { return .None }
+    let column = if p.columns == 1 { 0 } else { ((x - p.box.x - 2.0) / 26.0).to_u64() }
+    let i = ((y - p.box.y - 2.0) / p.row).to_u64() * p.columns + column
+    if column < p.columns && i < p.options.len() { .Some(p.options[i].clone()) } else { .None }
+}
+
+fn Laid.seen_at(l: Laid, x: f64, y: f64) -> bool { l.box.holds(x, y) && l.cut.holds(x, y) }
+
+/// The topmost element that the mouse can touch, as its position in the list.
+fn touched(flat: Vec<Laid>, x: f64, y: f64) -> Option<u64> {
+    for back in 0..flat.len() {
+        let i = flat.len() - 1 - back
+        let solid = flat[i].ui.is_control() || (flat[i].style.background != "" && flat[i].style.background != "#00000000")
+        if solid && flat[i].seen_at(x, y) { return .Some(i) }
+    }
+    .None
+}
+
+fn position_of(flat: Vec<Laid>, key: str) -> Option<u64> { for i in 0..flat.len() { if flat[i].key == key { return .Some(i) } }; .None }
+
+/// Collects what is done to controls, and leaves out what changes nothing.
+struct Doing { acts: Vec<Act>, stroke: u64 }
+
+fn Doing.set(mut d: Doing, l: Laid, value: std.json.Value) {
+    let before = l.value.clone()
+    let given = value.clone()
+    if l.ui.kind is .Handles && !(given is .Number { .. }) { before = to_value(vec3_of(before, Vec3 {})); given = to_value(vec3_of(value, Vec3 {})) }
+    if before is .Number { .. } { if number_of(before) == number_of(given) { return } } else if before == given { return }
+    d.acts.push(Act { id: l.name(), value: value.clone(), path: l.path.clone(), stroke: d.stroke })
+}
+fn Doing.tell(mut d: Doing, l: Laid, value: std.json.Value) { d.acts.push(Act { id: l.name(), value: value.clone(), stroke: d.stroke }) }
+
+/// What was typed into a control, if it can be used.
+fn Laid.typed<G: Part>(l: Laid, w: World<G>, draft: str) -> Option<std.json.Value> {
+    match l.ui.kind {
+        .Number => if (try std.num.parse_f64(draft.trim())).ok() is .Some(x) { if std.f64.is_finite(x) { .Some(number_value(l.allowed(x))) } else { .None } } else { .None }
+        .Color => if is_color(draft.trim()) { .Some(text_value(draft.trim())) } else { .None }
+        _ => .Some(fitting<G>(l.path, draft))
+    }
+}
+
+fn time_mark(l: Laid, box: ScreenBox, x: f64) -> f64 { std.f64.clamp((x - box.x - 8.0) / std.f64.max(box.width - 16.0, 1.0), 0.0, 1.0) * l.seconds() }
+fn time_x(l: Laid, box: ScreenBox, t: f64) -> f64 { box.x + 8.0 + t / l.seconds() * (box.width - 16.0) }
+
+/// The lowest and highest value that a curve shows.
+fn Laid.curve_range(l: Laid) -> (f64, f64) {
+    let low = l.ui.min ?? 1000000000.0
+    let high = l.ui.max ?? -1000000000.0
+    for m in l.marks { if l.ui.min is .None { low = std.f64.min(low, m.value) }; if l.ui.max is .None { high = std.f64.max(high, m.value) } }
+    if low > high { return (0.0, 1.0) }
+    if l.ui.min is .None { low -= std.f64.max((high - low) * 0.15, 0.1) }
+    if l.ui.max is .None { high += std.f64.max((high - low) * 0.15, 0.1) }
+    (low, high)
+}
+fn Laid.curve_y(l: Laid, v: f64) -> f64 { let (low, high) = l.curve_range(); l.box.y + 8.0 + (high - v) / (high - low) * (l.box.height - 16.0) }
+
+fn mark_value(l: Laid, i: u64, t: f64, value: f64) -> std.json.Value {
+    let v = with_field(with_field(empty_object(), "mark", number_value(i.to_f64())), "t", number_value(t))
+    if l.ui.kind is .Curve { with_field(v, "value", number_value(value)) } else { v }
+}
+
+fn UiState.scroll(mut u: UiState, key: str, by: f64, most: f64) {
+    let at = std.f64.clamp(u.scroll_of(key) + by, 0.0, most)
+    u.scrolled.retain { s => s.id != key }
+    if at > 0.0 { u.scrolled.push(Scrolled { id: key.clone(), by: at }) }
+}
+
+/// Does what the mouse and the keyboard ask for, writes the values that controls stand for, and says what was done.
+fn World.use_interface<G: std.Json + Part>(mut w: World<G>, width: f64, height: f64) -> Used {
+    let used = Used { acts: [], on_ui: false, typing: false }
+    let any = w.ui is .Some(_)
+    for e in w.entities { if e.ui is .Some(_) { any = true } }
+    if !any { return used }
+    let u = w.ui.clone() ?? UiState {}
+    let d = Doing { acts: u.acts.clone(), stroke: u.stroke }
+    u.acts = []
+    let flat = w.interface(width, height)
+    let p = w.pointer ?? Pointer {}
+    let sight = (try w.sight(width.to_u64(), height.to_u64())).ok()
+    let hit = touched(flat, p.x, p.y)
+    used.on_ui = hit is .Some(_) || u.open != ""
+    // A control that is gone can't be held or typed in.
+    if u.grab != "" && position_of(flat, u.grab) is .None { u.grab = "" }
+    if u.focus != "" && position_of(flat, u.focus) is .None { u.focus = "" }
+    if u.open != "" && position_of(flat, u.open) is .None { u.open = "" }
+
+    if p.pressed {
+        u.stroke += 1
+        d.stroke = u.stroke
+        if u.focus != "" { if position_of(flat, u.focus) is .Some(f) { if !flat[f].seen_at(p.x, p.y) || u.open != "" {
+            if !u.whole { if flat[f].typed(w, u.draft) is .Some(v) { d.set(flat[f], v) } }
+            u.focus = ""
+        } } }
+        if u.open != "" {
+            if position_of(flat, u.open) is .Some(o) { if flat[o].popup(height).under(p.x, p.y) is .Some(option) { d.set(flat[o], fitting<G>(flat[o].path, option)) } }
+            u.open = ""
+        } else if hit is .Some(h) { w.press(flat[h], mut u, mut d, p) }
+        else if sight is .Some(s) { w.press_tool(flat, s, mut u, mut d, p) }
+    }
+    if (p.down || p.pressed) && u.grab != "" { if position_of(flat, u.grab) is .Some(g) { w.drag(flat[g], sight, mut u, mut d, p) } }
+    if u.grab != "" { used.on_ui = true }
+    if p.released {
+        if u.grab != "" { if position_of(flat, u.grab) is .Some(g) { if flat[g].ui.kind is .Button && flat[g].seen_at(p.x, p.y) {
+            if flat[g].path != "" && flat[g].options.len() > 0 { d.acts.push(Act { id: flat[g].name(), value: fitting<G>(flat[g].path, flat[g].options[0]), path: flat[g].path.clone(), stroke: d.stroke }) }
+            else { d.tell(flat[g], .Null) }
+        } } }
+        u.grab = ""
+        u.from = []
+    }
+    if p.scroll != 0.0 {
+        for back in 0..flat.len() {
+            let i = flat.len() - 1 - back
+            if flat[i].over > 0.0 && flat[i].seen_at(p.x, p.y) { u.scroll(flat[i].key, 0.0 - p.scroll * 24.0, flat[i].over); used.on_ui = true; break }
+        }
+    }
+    if u.focus != "" { used.typing = true; if position_of(flat, u.focus) is .Some(f) { w.type_in(flat[f], mut u, mut d) } }
+
+    for l in flat { if l.ui.kind is .Fly {
+        let .Some(i) = w.index_of(l.path) else { continue }
+        let (dx, dy) = if p.right && u.last.len() == 2 { (p.x - u.last[0], p.y - u.last[1]) } else { (0.0f64, 0.0f64) }
+        let held = if used.typing { [] } else { [h.action.clone() for h in w.held] }
+        if w.flown(i, dx, dy, if used.on_ui { 0.0 } else { p.scroll }, held) is .Some((pos, rot)) {
+            let flat = w.entities[i].is_flat()
+            let to = with_field(with_field(empty_object(), "pos", handle_value(pos, "move", flat)), "rot", handle_value(rot, "turn", flat))
+            d.tell(l, with_field(empty_object(), if flat { "transform_2d" } else { "transform" }, to))
+            d.acts[d.acts.len() - 1].path = l.path.clone()
+        }
+    } }
+    u.last = if p.right && !(hit is .Some(_) && u.last.len() == 0) { [p.x, p.y] } else { [] }
+
+    for a in d.acts {
+        // What doesn't fit is as good as not done.
+        if a.path != "" { if (try w.write(a.path, a.value)) is .Err(_) { continue } }
+        used.acts.push(a.clone())
+    }
+    let idle = UiState { stroke: u.stroke }
+    w.ui = if u.stroke == 0 && std.json.encode(u) == std.json.encode(idle) { .None } else { .Some(u) }
+    used
+}
+
+/// The mouse went down on a control.
+fn World.press<G: std.Json + Part>(w: World<G>, l: Laid, mut u: UiState, mut d: Doing, p: Pointer) {
+    if !l.ui.is_control() { return }
+    let c = l.control_box()
+    match l.ui.kind {
+        .Checkbox => d.set(l, .Bool { value: !(l.value is .Bool { value: true }) })
+        .Choice => { u.open = l.key.clone() }
+        .List => {
+            let row = (p.y - l.box.y - 2.0 + std.f64.min(u.scroll_of(l.key), l.over)) / l.list_row()
+            if row >= 0.0 && row.to_u64() < l.options.len() { d.set(l, fitting<G>(l.path, l.options[row.to_u64()])) }
+        }
+        .Number | .Input | .Color => {
+            if l.ui.kind is .Number && p.x >= c.x + c.width - 48.0 {
+                let step = l.ui.step ?? 1.0
+                d.set(l, number_value(l.allowed((number_of(l.value) ?? 0.0) + (if p.x >= c.x + c.width - 24.0 { step } else { 0.0 - step }))))
+                u.focus = ""
+                return
+            }
+            if !c.holds(p.x, p.y) { return }
+            if u.focus != l.key { u.focus = l.key.clone(); u.draft = shown(l.value); u.whole = true } else { u.whole = false }
+            if l.ui.kind is .Color && p.x >= c.x + c.width - 30.0 { u.open = l.key.clone(); u.focus = "" }
+        }
+        .Timeline | .Curve => {
+            u.grab = l.key.clone()
+            u.from = []
+            let best = 8.0
+            for i in 0..l.marks.len() {
+                let away = std.f64.abs(time_x(l, c, l.marks[i].t) - p.x)
+                if l.ui.kind is .Curve { away = std.f64.max(away, std.f64.abs(l.curve_y(l.marks[i].value) - p.y)) }
+                if away < best { best = away; u.from = [i.to_f64(), l.marks[i].t, l.marks[i].value] }
+            }
+            if u.from.len() > 0 { d.tell(l, mark_value(l, u.from[0].to_u64(), l.marks[u.from[0].to_u64()].t, l.marks[u.from[0].to_u64()].value)) }
+        }
+        _ => { u.grab = l.key.clone() }
+    }
+}
+
+/// The mouse went down in the world: on a handle, or on something to select.
+fn World.press_tool<G>(w: World<G>, flat: Vec<Laid>, s: Sight, mut u: UiState, mut d: Doing, p: Pointer) {
+    for l in flat {
+        if !(l.ui.kind is .Handles) { continue }
+        let .Some(i) = w.index_of(l.ui.target) else { continue }
+        let .Some(g) = w.grips(s, i, l.ui.mode) else { continue }
+        let .Some(part) = g.under(s, l.ui.mode, p.x, p.y) else { continue }
+        let .Some(r) = g.reading(s, l.ui.mode, part, p.x, p.y) else { continue }
+        let v = w.entities[i].handled(l.ui.mode)
+        u.grab = l.key.clone()
+        // The handles move along, so where they were is needed too.
+        u.from = [part.to_f64(), r.x, r.y, r.z, v.x, v.y, v.z, g.at.x, g.at.y, g.at.z]
+        return
+    }
+    for l in flat {
+        if !(l.ui.kind is .Pick) { continue }
+        let id = if w.pick(s, p.x, p.y, l.ui.target) is .Some(i) { w.entities[i].id.clone() } else { "" }
+        d.set(l, text_value(id))
+        return
+    }
+}
+
+/// The mouse holds something.
+fn World.drag<G: std.Json + Part>(w: World<G>, l: Laid, sight: Option<Sight>, mut u: UiState, mut d: Doing, p: Pointer) {
+    let c = l.control_box()
+    match l.ui.kind {
+        .Slider => {
+            let part = std.f64.clamp((p.x - c.x - 8.0) / std.f64.max(c.width - 64.0 - 16.0, 1.0), 0.0, 1.0)
+            let x = l.low() + part * (l.high() - l.low())
+            d.set(l, number_value(l.allowed(if l.ui.step is .Some(_) { x } else { round(x, 1000.0) })))
+        }
+        .Timeline | .Curve => {
+            let t = snapped(time_mark(l, c, p.x), l.ui.step ?? 0.0, 1000.0)
+            t = std.f64.min(t, l.seconds())
+            if u.from.len() == 0 { if l.ui.kind is .Timeline { d.set(l, number_value(t)) }; return }
+            let v = u.from[2]
+            if l.ui.kind is .Curve {
+                // The range is as it was when the mouse went down only if it is given, so a drag moves by the present one.
+                let (low, high) = l.curve_range()
+                v = std.f64.clamp(round(high - (p.y - c.y - 8.0) / std.f64.max(c.height - 16.0, 1.0) * (high - low), 100.0), low, high)
+            }
+            if p.pressed || (t == u.from[1] && v == u.from[2]) { return }
+            u.from[1] = t
+            u.from[2] = v
+            d.tell(l, mark_value(l, u.from[0].to_u64(), t, v))
+        }
+        .Handles => {
+            let .Some(s) = sight else { return }
+            let .Some(i) = w.index_of(l.ui.target) else { return }
+            if p.pressed || u.from.len() < 10 { return }
+            let .Some(g) = w.grips(s, i, l.ui.mode) else { return }
+            g.at = vec3(u.from[7], u.from[8], u.from[9])
+            let part = u.from[0].to_u64()
+            let .Some(now) = g.reading(s, l.ui.mode, part, p.x, p.y) else { return }
+            d.set(l, handle_value(dragged(g, l.ui.mode, part, vec3(u.from[4], u.from[5], u.from[6]), vec3(u.from[1], u.from[2], u.from[3]), now, l.ui.step ?? 0.0), l.ui.mode, g.flat))
+        }
+        _ => {}
+    }
+}
+
+/// The keyboard goes to one control.
+fn World.type_in<G: std.Json + Part>(w: World<G>, l: Laid, mut u: UiState, mut d: Doing) {
+    for key in w.typed {
+        match key {
+            "enter" | "tab" => {
+                u.stroke += 1
+                d.stroke = u.stroke
+                if l.typed(w, u.draft) is .Some(v) { d.set(l, v) }
+                u.focus = ""
+                u.draft = ""
+                return
+            }
+            "escape" => { u.focus = ""; u.draft = ""; return }
+            "backspace" => { if u.whole { u.draft = "" } else if u.draft.len() > 0 { let b = std.bytes.of_str(u.draft); u.draft = std.text.from_utf8_lossy(b[0..b.len() - 1]) }; u.whole = false }
+            _ => { if key.len() == 1 { u.draft = if u.whole { key.clone() } else { "${u.draft}$key" }; u.whole = false } }
+        }
+    }
+}
+
+/// Does something to a control by name, as `systole act` asks. The next tick hears of it.
+pub fn World.act<G: std.Json + Part + std.Clone>(mut w: World<G>, id: str, value: std.json.Value, width: f64, height: f64) fails { Refusal } {
+    let flat = w.interface(width, height)
+    let names: Vec<str> = []
+    let found: Option<Laid> = .None
+    for l in flat {
+        if !l.ui.is_control() && !(l.ui.kind is .Pick | .Handles | .Fly) { continue }
+        if l.name() == id && found is .None { found = .Some(l.clone()) }
+        if l.name() != "" && !names.contains(l.name()) { names.push(l.name()) }
+    }
+    let .Some(l) = found else { fail Refusal { code: "unknown_control", at: id.clone(), message: "there is no control `$id` right now", hint: if names.len() == 0 { "nothing in this scene has a `ui` with controls that are shown" } else { hint_for(id, names) } } }
+    let given = l.accept<G>(w, value)?
+    let path = if value is .Object { .. } && l.ui.kind is .Timeline { "" } else { l.path.clone() }
+    if path != "" && !(given is .Null) { let trial = w.clone(); trial.write(path, given)? }
+    let u = w.ui.clone() ?? UiState {}
+    u.stroke += 1
+    u.acts.push(Act { id: l.name(), value: given.clone(), path: if given is .Null { "" } else { path }, stroke: u.stroke })
+    w.ui = .Some(u)
+}
+
+fn needs_value(l: Laid, what: str) -> Refusal { Refusal { code: "wrong_value", at: l.name(), message: "`${l.name()}` is a ${wire_name(l.ui.kind)}, so it needs $what", hint: "for example `systole act ${l.name()} VALUE`" } }
+
+/// The value that a control would have, or why it can't.
+fn Laid.accept<G: std.Json + Part>(l: Laid, w: World<G>, v: std.json.Value) -> std.json.Value fails { Refusal } {
+    match l.ui.kind {
+        .Button => {
+            if !(v is .Null) { fail Refusal { code: "wrong_value", at: l.name(), message: "`${l.name()}` is a button, so it takes no value" } }
+            if l.path != "" && l.options.len() > 0 { fitting<G>(l.path, l.options[0]) } else { .Null }
+        }
+        .Checkbox => if v is .Bool { .. } { v.clone() } else { fail needs_value(l, "true or false") }
+        .Slider | .Number => {
+            let .Some(x) = number_of(v) else { fail needs_value(l, "a number") }
+            let low: Option<f64> = if l.ui.kind is .Slider { .Some(l.low()) } else { l.ui.min }
+            let high: Option<f64> = if l.ui.kind is .Slider { .Some(l.high()) } else { l.ui.max }
+            if low is .Some(n) { if x < n { fail Refusal { code: "wrong_value", at: l.name(), message: "$x is less than `${l.name()}` allows", hint: "it takes $n or more" } } }
+            if high is .Some(n) { if x > n { fail Refusal { code: "wrong_value", at: l.name(), message: "$x is more than `${l.name()}` allows", hint: "it takes $n or less" } } }
+            number_value(x)
+        }
+        .Color => if is_color(shown(v)) { v.clone() } else { fail needs_value(l, "a color, like `red` or `#ff8800`") }
+        .Input => if v is .Null { fail needs_value(l, "text") } else { fitting<G>(l.path, shown(v)) }
+        .Choice | .List => {
+            if !l.options.contains(shown(v)) { fail Refusal { code: "wrong_value", at: l.name(), message: "`${shown(v)}` isn't one of the options of `${l.name()}`", hint: hint_for(shown(v), l.options) } }
+            fitting<G>(l.path, shown(v))
+        }
+        .Pick => {
+            let id = shown(v)
+            if id != "" {
+                let .Some(i) = w.index_of(id) else { fail no_entity(w, id) }
+                if l.ui.target != "" && !w.entities[i].tags.contains(l.ui.target) { fail Refusal { code: "wrong_value", at: l.name(), message: "`$id` can't be picked, because it doesn't have the tag `${l.ui.target}`" } }
+            }
+            text_value(id)
+        }
+        .Handles => {
+            let .Some(i) = w.index_of(l.ui.target) else { fail Refusal { code: "nothing_selected", at: l.name(), message: "these handles aren't on anything", hint: "select something first" } }
+            if l.path == "" { fail Refusal { code: "nowhere", at: l.name(), message: "`${l.ui.target}` isn't anywhere, because it has no `transform`" } }
+            let flat = w.entities[i].is_flat()
+            let shape: Outline = if !flat { Vec3.outline() } else if l.ui.mode == "turn" { .Number } else { Vec2.outline() }
+            let problems: Vec<Problem> = []
+            check_fields(shape, v, l.name(), false, mut problems)
+            if problems.len() > 0 { fail Refusal.of_all("wrong_value", "the value", problems) }
+            if v is .Number { .. } { v.clone() } else { handle_value(vec3_of(v, vec3_of(l.value, Vec3 {})), l.ui.mode, flat) }
+        }
+        .Timeline => {
+            if v is .Object { .. } { return l.accept_mark(v)? }
+            let .Some(x) = number_of(v) else { fail needs_value(l, "a time in seconds, or a mark and its new time, like {\"mark\": 0, \"t\": 0.5}") }
+            if x < 0.0 || x > l.seconds() { fail Refusal { code: "wrong_value", at: l.name(), message: "$x is outside of the ${l.seconds()} seconds that `${l.name()}` has" } }
+            number_value(x)
+        }
+        .Curve => l.accept_mark(v)?
+        .Fly => {
+            if !(v is .Object { .. }) || field_names(v).len() == 0 { fail needs_value(l, "a place, like {\"pos\": {\"x\": 3}}") }
+            for name in field_names(v) { if name != "pos" && name != "rot" { fail needs_value(l, "only `pos` and `rot`") } }
+            let flat = if w.index_of(l.path) is .Some(i) { w.entities[i].is_flat() } else { false }
+            with_field(empty_object(), if flat { "transform_2d" } else { "transform" }, v.clone())
+        }
+        _ => .Null
+    }
+}
+
+fn Laid.accept_mark(l: Laid, v: std.json.Value) -> std.json.Value fails { Refusal } {
+    let n = number_of(field(v, "mark") ?? .Null) ?? -1.0
+    if n < 0.0 || n >= l.marks.len().to_f64() || n != std.f64.floor(n) { fail Refusal { code: "wrong_value", at: "${l.name()}.mark", message: "`${l.name()}` has ${l.marks.len()} marks, counted from 0", hint: "say which one, like {\"mark\": 0, \"t\": 0.5}" } }
+    let m = l.marks[n.to_u64()]
+    let t = number_of(field(v, "t") ?? .Null) ?? m.t
+    if t < 0.0 || t > l.seconds() { fail Refusal { code: "wrong_value", at: "${l.name()}.t", message: "$t is outside of the ${l.seconds()} seconds that `${l.name()}` has" } }
+    mark_value(l, n.to_u64(), t, number_of(field(v, "value") ?? .Null) ?? m.value)
+}

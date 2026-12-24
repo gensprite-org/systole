@@ -1,0 +1,256 @@
+/// What interfaces look like, as a picture and as text.
+namespace systole
+
+const INK: str = "#f1f5f9"
+const FAINT: str = "#94a3b8"
+const LINES: str = "#334155"
+const LIT: str = "#ffffff18"
+
+fn Draw.fill(mut d: Draw, b: ScreenBox, color: str) { d.box(b.x, b.y, b.width, b.height, color) }
+
+/// A box with round corners, or with `border` only its edge.
+pub fn Draw.rounded(mut d: Draw, x: f64, y: f64, width: f64, height: f64, radius: f64, border: f64, color: str) {
+    if width <= 0.0 || height <= 0.0 { return }
+    let (w, h) = (width * 0.5, height * 0.5)
+    // The part of a picture says where on the box a pixel is, from its middle. The third direction has no use on the screen, so
+    // it holds the rest of what is needed.
+    d.round_box = .Some((w, h, std.f64.min(radius, std.f64.min(w, h)), border))
+    d.flat("", ScreenBox { x, y, width, height }, color_of(color), Part4 { left: 0.0 - w, top: 0.0 - h, right: w, bottom: h })
+    d.round_box = .None
+}
+
+/// The background and the border of an element.
+fn Draw.surface(mut d: Draw, b: ScreenBox, s: Style) {
+    if s.background != "" && s.background != "#00000000" { d.rounded(b.x, b.y, b.width, b.height, s.radius, 0.0, faded(s.background, s.opacity)) }
+    if s.border > 0.0 { d.rounded(b.x, b.y, b.width, b.height, s.radius, s.border, faded(s.border_color, s.opacity)) }
+}
+
+/// A line of text in the middle of a box's height. Letters are seven ninths of a line high.
+fn Draw.in_box(mut d: Draw, text: str, b: ScreenBox, pad: f64, size: f64, color: str) {
+    d.text(text, std.f64.round(b.x + pad), std.f64.round(b.y + (b.height - size * 7.0 / 9.0) * 0.5), size, color)
+}
+
+fn Draw.interface<G>(mut d: Draw, w: World<G>, flat: Vec<Laid>) {
+    let state = w.ui.clone() ?? UiState {}
+    let p = w.pointer ?? Pointer { x: -1000.0, y: -1000.0 }
+    let hit = touched(flat, p.x, p.y)
+    // What is under the mouse, and everything that it is in, is being hovered over.
+    let hovered = if hit is .Some(h) { if state.open == "" { flat[h].key.clone() } else { "" } } else { "" }
+    for l in flat { if l.ui.is_tool() { d.tool(w, l, state) } }
+    for i in 0..flat.len() {
+        if flat[i].ui.is_tool() || flat[i].box.width <= 0.0 { continue }
+        let l = flat[i].clone()
+        let over = hovered == l.key || hovered.starts_with("${l.key}.")
+        if over {
+            let faint = l.style.opacity
+            l.style = style_of(l.ui.kind, l.ui.class, Moment { hover: true, active: state.grab == l.key || state.open == l.key, focus: state.focus == l.key })
+            l.style.opacity = faint
+        }
+        d.cut = .Some(l.cut)
+        d.element(l, state, hovered == l.key, p)
+    }
+    d.cut = .None
+    if state.open != "" { if position_of(flat, state.open) is .Some(o) { d.popup(flat[o], p) } }
+}
+
+fn Draw.tool<G>(mut d: Draw, w: World<G>, l: Laid, state: UiState) {
+    let .Some(i) = w.index_of(l.ui.target) else { return }
+    match l.ui.kind {
+        .Handles => {
+            let held: Option<u64> = if state.grab == l.key && state.from.len() > 0 { .Some(state.from[0].to_u64()) } else { .None }
+            if w.grips(d.sight, i, l.ui.mode) is .Some(g) { d.grips(g, l.ui.mode, held) }
+        }
+        .Outline => { if w.entities[i].size() is .Some(size) { d.edges(w.place(i), size, if l.ui.class == "" { "#facc15" } else { l.style.color.clone() }) } }
+        _ => {}
+    }
+}
+
+fn Draw.element(mut d: Draw, l: Laid, state: UiState, over: bool, p: Pointer) {
+    let (b, s) = (l.box, l.style.clone())
+    let line = s.size
+    let ink = faded(s.color, s.opacity)
+    let c = l.control_box()
+    match l.ui.kind {
+        .Div => {
+            d.surface(b, s)
+            if l.over > 0.0 { d.scroll_bar(b, l.over, state.scroll_of(l.key)) }
+        }
+        .Text => {
+            d.surface(b, s)
+            if s.clip { d.cut = .Some(l.cut.both(b)) }
+            let y = b.y + s.border + s.pad.top
+            for t in l.lines {
+                let left = b.x + s.border + s.pad.left
+                let spare = b.width - s.around().0 - text_width(t, line)
+                let x = std.f64.round(match s.text_at { .Center => left + spare * 0.5, .End => left + spare, _ => left })
+                y = std.f64.round(y)
+                d.text(t, x, y, line, ink)
+                if s.bold { d.text(t, x + std.f64.round(line / 18.0), y, line, ink) }
+                y += line * 1.25
+            }
+        }
+        .Image => {
+            d.surface(b, s)
+            if l.ui.image != "" { d.picture(l.ui.image, b.x + s.border + s.pad.left, b.y + s.border + s.pad.top, b.width - s.around().0, b.height - s.around().1) }
+        }
+        .Button => {
+            // A button that puts a value somewhere shows whether it is there already.
+            if l.path != "" && l.options.len() > 0 && shown(l.value) == l.options[0] { s.background = s.accent.clone() }
+            d.surface(b, s)
+            let spare = b.width - text_width(l.ui.text, line)
+            let pad = std.f64.round(match s.text_at { .Start | .Stretch => s.border + s.pad.left, .Center => spare * 0.5, .End => spare - s.border - s.pad.right })
+            d.in_box(l.ui.text, b, pad, line, ink)
+            if s.bold { d.in_box(l.ui.text, b, pad + 1.0, line, ink) }
+        }
+        .Checkbox => {
+            let side = line + 2.0
+            let mark = ScreenBox { x: b.x, y: std.f64.round(b.y + (b.height - side) * 0.5), width: side, height: side }
+            let on = l.value is .Bool { value: true }
+            if on { s.background = s.accent.clone() }
+            s.radius = 4.0
+            d.surface(mark, s)
+            if on { d.line(mark.x + side * 0.22, mark.y + side * 0.5, mark.x + side * 0.43, mark.y + side * 0.73, 2.5, "white"); d.line(mark.x + side * 0.43, mark.y + side * 0.73, mark.x + side * 0.8, mark.y + side * 0.26, 2.5, "white") }
+            d.in_box(l.ui.text, b, side + 8.0, line, ink)
+        }
+        _ => {
+            if l.ui.text != "" && !(l.ui.kind is .List | .Curve) { d.in_box(l.ui.text, b, 0.0, line, faded(s.color, s.opacity * 0.7)) }
+            match l.ui.kind { .Slider => d.slider(l, c, over || state.grab == l.key), .List => d.list(l, state, over, p), .Timeline | .Curve => d.over_time(l, c), _ => d.entry(l, c, state) }
+        }
+    }
+}
+
+fn Draw.scroll_bar(mut d: Draw, b: ScreenBox, over: f64, scrolled: f64) {
+    let bar = b.height * b.height / (b.height + over)
+    d.rounded(b.x + b.width - 6.0, b.y + 2.0 + (b.height - bar - 4.0) * std.f64.min(scrolled, over) / over, 4.0, bar, 2.0, 0.0, "#94a3b8a0")
+}
+
+fn Draw.slider(mut d: Draw, l: Laid, c: ScreenBox, lit: bool) {
+    let s = l.style.clone()
+    let (left, wide) = (c.x + 8.0, std.f64.max(c.width - 80.0, 1.0))
+    let x = number_of(l.value) ?? l.low()
+    let part = std.f64.clamp((x - l.low()) / std.f64.max(l.high() - l.low(), 0.000001), 0.0, 1.0)
+    let middle = c.y + c.height * 0.5
+    d.rounded(left, middle - 3.0, wide, 6.0, 3.0, 0.0, s.background)
+    d.rounded(left, middle - 3.0, wide * part, 6.0, 3.0, 0.0, s.accent)
+    d.rounded(std.f64.round(left + wide * part - 8.0), middle - 8.0, 16.0, 16.0, 8.0, 0.0, if lit { "white" } else { "#cbd5e1" })
+    d.in_box(shown(number_value(round(x, 100.0))), ScreenBox { x: c.x + c.width - 56.0, y: c.y, width: 56.0, height: c.height }, 0.0, s.size, s.color)
+}
+
+/// The controls that hold a value in a box: `number`, `input`, `color` and `choice`.
+fn Draw.entry(mut d: Draw, l: Laid, c: ScreenBox, state: UiState) {
+    let s = l.style.clone()
+    let line = s.size
+    d.surface(c, s)
+    let typing = state.focus == l.key
+    let text = if typing { state.draft.clone() } else { shown(l.value) }
+    let side = match l.ui.kind { .Number => 48.0, .Color => 30.0, .Choice => 24.0, _ => 0.0 }
+    let cut = d.cut
+    d.cut = .Some(l.cut.both(ScreenBox { x: c.x + 1.0, y: c.y, width: std.f64.max(c.width - side - 3.0, 0.0), height: c.height }))
+    // The end of what is being typed stays in sight.
+    let late = if typing { std.f64.max(text_width(text, line) - (c.width - side - 20.0), 0.0) } else { 0.0 }
+    if typing && state.whole && text != "" { d.box(c.x + 6.0, c.y + 5.0, text_width(text, line) + 3.0, c.height - 10.0, s.accent) }
+    d.in_box(text, c, 8.0 - late, line, s.color)
+    if typing && !state.whole { d.box(c.x + 8.0 - late + text_width(text, line), c.y + 6.0, 2.0, c.height - 12.0, s.color) }
+    d.cut = cut
+    let (right, middle) = (c.x + c.width, c.y + c.height * 0.5)
+    match l.ui.kind {
+        .Number => {
+            d.box(right - 48.0, c.y + 1.0, 1.0, c.height - 2.0, s.border_color)
+            d.box(right - 24.0, c.y + 1.0, 1.0, c.height - 2.0, s.border_color)
+            d.box(right - 41.0, middle - 1.0, 10.0, 2.0, s.color)
+            d.box(right - 17.0, middle - 1.0, 10.0, 2.0, s.color)
+            d.box(right - 13.0, middle - 5.0, 2.0, 10.0, s.color)
+        }
+        .Color => { if is_color(shown(l.value)) { d.rounded(right - 27.0, c.y + 5.0, 21.0, c.height - 10.0, 3.0, 0.0, shown(l.value)) } }
+        .Choice => { let x = right - 14.0; d.line(x - 5.0, middle - 2.5, x, middle + 2.5, 2.0, s.color); d.line(x, middle + 2.5, x + 5.0, middle - 2.5, 2.0, s.color) }
+        _ => {}
+    }
+}
+
+fn Draw.list(mut d: Draw, l: Laid, state: UiState, over: bool, p: Pointer) {
+    let (b, s) = (l.box, l.style.clone())
+    d.surface(b, s)
+    let row = l.list_row()
+    d.cut = .Some(l.cut.both(b.within(1.0)))
+    let scrolled = std.f64.min(state.scroll_of(l.key), l.over)
+    for i in 0..l.options.len() {
+        let r = ScreenBox { x: b.x + 2.0, y: b.y + 2.0 + i.to_f64() * row - scrolled, width: b.width - 4.0, height: row }
+        if r.y > b.y + b.height || r.y + row < b.y { continue }
+        if shown(l.value) == l.options[i] { d.rounded(r.x, r.y, r.width, r.height, 3.0, 0.0, s.accent) } else if over && r.holds(p.x, p.y) { d.rounded(r.x, r.y, r.width, r.height, 3.0, 0.0, LIT) }
+        d.in_box(l.options[i], r, 8.0, s.size, s.color)
+    }
+    if l.over > 0.0 { d.scroll_bar(b, l.over, scrolled) }
+}
+
+/// `timeline` and `curve`.
+fn Draw.over_time(mut d: Draw, l: Laid, c: ScreenBox) {
+    let s = l.style.clone()
+    d.surface(c, s)
+    d.seconds(l, c)
+    let curve = l.ui.kind is .Curve
+    if curve {
+        for i in 0..l.marks.len() {
+            let m = l.marks[i]
+            if i == 0 { d.line(c.x + 8.0, l.curve_y(m.value), time_x(l, c, m.t), l.curve_y(m.value), 1.5, FAINT) }
+            if i + 1 == l.marks.len() { d.line(time_x(l, c, m.t), l.curve_y(m.value), c.x + c.width - 8.0, l.curve_y(m.value), 1.5, FAINT); continue }
+            let n = l.marks[i + 1]
+            for k in 0..16u64 {
+                let (t0, t1) = (k.to_f64() / 16.0, (k + 1).to_f64() / 16.0)
+                d.line(time_x(l, c, m.t + (n.t - m.t) * t0), l.curve_y(m.value + (n.value - m.value) * m.ease.at(t0)), time_x(l, c, m.t + (n.t - m.t) * t1), l.curve_y(m.value + (n.value - m.value) * m.ease.at(t1)), 2.0, s.accent)
+            }
+        }
+        if l.ui.text != "" { d.text(l.ui.text, c.x + 8.0, c.y + 6.0, s.size, FAINT) }
+    }
+    if l.path != "" { d.box(time_x(l, c, std.f64.clamp(number_of(l.value) ?? 0.0, 0.0, l.seconds())) - 1.0, c.y + 1.0, 2.0, c.height - 2.0, "#ffffffc0") }
+    for m in l.marks { d.diamond(time_x(l, c, m.t), if curve { l.curve_y(m.value) } else { c.y + c.height * 0.5 }, "#fbbf24") }
+}
+
+/// A thin line for every tenth of a second, or for every second if there are many.
+fn Draw.seconds(mut d: Draw, l: Laid, b: ScreenBox) {
+    let every = if l.seconds() <= 4.0 { 0.1 } else if l.seconds() <= 60.0 { 1.0 } else { 10.0 }
+    let n = std.f64.floor(l.seconds() / every + 0.001).to_u64()
+    for i in 0..n + 1 { let strong = every < 0.5 && i % 10 == 0; d.box(time_x(l, b, i.to_f64() * every), b.y + 1.0, 1.0, b.height - 2.0, if strong { "#64748b" } else { LINES }) }
+}
+
+fn Draw.diamond(mut d: Draw, x: f64, y: f64, color: str) { d.line(x - 4.0, y - 4.0, x + 4.0, y + 4.0, 11.3, color) }
+
+fn Draw.popup(mut d: Draw, l: Laid, p: Pointer) {
+    let o = l.popup(d.height)
+    d.rounded(o.box.x, o.box.y, o.box.width, o.box.height, 4.0, 0.0, "#0f172a")
+    d.rounded(o.box.x, o.box.y, o.box.width, o.box.height, 4.0, 1.0, "#3b82f6")
+    let over = o.under(p.x, p.y) ?? ""
+    for i in 0..o.options.len() {
+        let (column, row) = (i % o.columns, i / o.columns)
+        let r = ScreenBox { x: o.box.x + 2.0 + column.to_f64() * 26.0, y: o.box.y + 2.0 + row.to_f64() * o.row, width: if o.columns == 1 { o.box.width - 4.0 } else { 26.0 }, height: o.row }
+        if r.y + r.height > o.box.y + o.box.height + 1.0 { break }
+        if o.columns > 1 { d.fill(r.within(3.0), o.options[i]); if over == o.options[i] { d.frame(r.x + 1.0, r.y + 1.0, r.width - 2.0, r.height - 2.0, 1.0, "white") }; continue }
+        if shown(l.value) == o.options[i] { d.fill(r, l.style.accent) } else if over == o.options[i] { d.fill(r, LIT) }
+        d.in_box(o.options[i], r, 6.0, l.style.size, INK)
+    }
+}
+
+/// An element in `systole frame`.
+@derive(std.Json) pub struct UiItem {
+    /// The name for `systole act`, if it is a control.
+    @std.Json(omit_empty) id: str = ""
+    kind: UiKind
+    @std.Json(omit_empty) text: str = ""
+    @std.Json(omit_empty) value: Option<std.json.Value> = .None
+    @std.Json(omit_empty) options: Vec<str> = []
+    marks: u64 = 0
+    box: ScreenBox
+}
+
+/// Everything in the interface that says something or can be used, as text.
+fn World.ui_items<G: std.Json + Part>(w: World<G>, width: f64, height: f64) -> Vec<UiItem> {
+    let out: Vec<UiItem> = []
+    for l in w.interface(width, height) {
+        if l.ui.is_holder() { continue }
+        let v = l.cut.both(l.box)
+        if !l.ui.is_tool() && (v.width <= 0.0 || v.height <= 0.0) { continue }
+        let value: Option<std.json.Value> = if l.value is .Null { .None } else { .Some(l.value.clone()) }
+        let id = if l.ui.kind is .Text | .Image | .Outline { "" } else { l.name() }
+        out.push(UiItem { id, kind: l.ui.kind, text: if l.ui.kind is .Image { l.ui.image.clone() } else { l.ui.text.clone() }, value, options: l.options.clone(), marks: l.marks.len(), box: ScreenBox { x: round(v.x, 1.0), y: round(v.y, 1.0), width: round(v.width, 1.0), height: round(v.height, 1.0) } })
+    }
+    out
+}

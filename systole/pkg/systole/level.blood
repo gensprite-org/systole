@@ -1,0 +1,132 @@
+/// For editors of scenes: shows what is in an open scene file, and takes in what is changed about it.
+///
+/// The file stays as it was written, with its prefabs and its lists of places. What is shown is only a copy, without anything
+/// that would make it move, so an editor needs none of the edited game's code.
+namespace systole
+
+/// The tag of everything that `show_scene` made. A `pick` with it as its `target` finds only those.
+pub const SHOWN: str = "shown"
+
+/// One thing in a scene file, and where it is written.
+pub struct Placed {
+    id: str
+    prefab: str
+    /// The path of the entity, like `entities.4`.
+    path: str
+    /// The path of its position: `entities.4.transform.pos`, or `entities.4.at.1` for one of several copies.
+    pos: str
+    /// It and its prefab together.
+    whole: std.json.Value
+}
+
+/// Everything in a scene file, with one entry for each copy that `at` makes.
+pub fn placed(scene: std.json.Value) -> Vec<Placed> {
+    let out: Vec<Placed> = []
+    if value_at(scene, "entities") is .List { items } { for i in 0..items.len() {
+        let own = items[i].clone()
+        let (id, prefab) = (text_field(own, "id"), text_field(own, "prefab"))
+        let template = if prefab == "" { empty_object() } else { value_at(scene, "prefabs.$prefab") }
+        let whole = merge(if template is .Object { .. } { template } else { empty_object() }, without_field(without_field(own, "prefab"), "at"))
+        let kind = if is_flat_value(whole) { "transform_2d" } else { "transform" }
+        if field(own, "at") is .Some(.List { items: spots }) {
+            for n in 0..spots.len() { out.push(Placed { id: "$id-${n + 1}", prefab: prefab.clone(), path: "entities.$i", pos: "entities.$i.at.$n", whole: placed_at(whole, spots[n]) }) }
+        } else { out.push(Placed { id, prefab, path: "entities.$i", pos: "entities.$i.$kind.pos", whole }) }
+    } }
+    out
+}
+
+/// Takes away what was shown before and shows this scene. Something that can't be seen in the game, such as a camera, gets a
+/// small box to click on, and something that isn't anywhere, such as a score, has only its name. The editor's own entities
+/// stay, and win if an ID is used twice, so start theirs with `editor`. Answers what couldn't be shown, and why.
+pub fn World.show_scene<G: std.Json + Part>(mut w: World<G>, scene: std.json.Value) -> Vec<str> {
+    let hidden: Vec<str> = []
+    w.entities.retain { e => !e.tags.contains(SHOWN) }
+    let own = [e.id.clone() for e in w.entities]
+    for p in placed(scene) {
+        if own.contains(p.id) { hidden.push("${p.id}: the editor uses this ID itself"); continue }
+        let marker = if field(p.whole, "camera") is .Some(_) { "#38bdf8" } else if field(p.whole, "light") is .Some(_) { "yellow" } else { "gray" }
+        // Its `tags`, what makes it move, and the components of the other game stay out.
+        let v = empty_object()
+        let mistakes: Vec<Problem> = []
+        let whole = settled(p.whole, p.id, mut mistakes)
+        for part in ["parent", "visible", "transform", "transform_2d", "mesh", "sprite", "text", "light", "collider"] { if field(whole, part) is .Some(x) { v = with_field(v, part, x.clone()) } }
+        let tags: Vec<std.json.Value> = [text_value(SHOWN)]
+        v = with_field(with_field(v, "id", text_value(p.id)), "tags", .List { items: tags.items })
+        if has_place(v) && field(v, "mesh") is .None && field(v, "sprite") is .None && field(v, "text") is .None {
+            let side = number_value(0.4)
+            let size = with_field(with_field(with_field(empty_object(), "x", side.clone()), "y", side.clone()), "z", side)
+            v = with_field(v, "mesh", with_field(with_field(with_field(empty_object(), "shape", text_value("cube")), "size", size), "color", text_value(marker)))
+        }
+        match try entity_from<G>(v, p.id) {
+            .Ok(e) => w.entities.push(e)
+            .Err(why) => hidden.push(if why.problems.len() > 0 { "${why.problems[0].at}: ${why.problems[0].message}" } else { "${p.id}: ${why.message}" })
+        }
+    }
+    let ids = [e.id.clone() for e in w.entities]
+    for i in 0..w.entities.len() { if w.entities[i].parent != "" && !ids.contains(w.entities[i].parent) { w.entities[i].parent = "" } }
+    hidden
+}
+
+fn written(v: Vec3, flat: bool, all: bool) -> std.json.Value {
+    let out = empty_object()
+    for (name, x) in [("x", v.x), ("y", v.y), ("z", v.z)] { if (all || x != 0.0) && !(flat && name == "z") { out = with_field(out, name, number_value(x)) } }
+    out
+}
+
+/// Puts what controls and handles changed about shown things into the document. Answers whether anything was.
+pub fn Doc.learn<G>(mut d: Doc, w: World<G>, input: Input) -> bool {
+    let any = false
+    for a in input.acts {
+        let cut = a.path.split_once(".") ?? std.text.Pair { before: "", after: "" }
+        let .Some(i) = w.index_of(cut.before) else { continue }
+        if !w.entities[i].tags.contains(SHOWN) { continue }
+        for p in placed(d.value) {
+            if p.id != cut.before { continue }
+            // These are written whole, so that it makes no difference whether a handle or a single number was changed.
+            let flat = w.entities[i].is_flat()
+            let parts = cut.after.split(".")
+            let field = if parts.len() > 1 && parts[0].starts_with("transform") { parts[1].clone() } else { "" }
+            match field {
+                "pos" => d.set(p.pos, written(w.entities[i].pos(), flat, false), a.stroke)
+                "rot" => d.set("${p.path}.${parts[0]}.rot", if flat { number_value(w.entities[i].rot().z) } else { written(w.entities[i].rot(), false, false) }, a.stroke)
+                "scale" => d.set("${p.path}.${parts[0]}.scale", written(w.entities[i].scale(), flat, true), a.stroke)
+                _ => d.set("${p.path}.${cut.after}", a.value, a.stroke)
+            }
+            any = true
+            break
+        }
+    }
+    any
+}
+
+/// Takes one thing out of the document: one copy, or the whole entity.
+pub fn Doc.take_out(mut d: Doc, id: str, stroke: u64) -> bool {
+    for p in placed(d.value) {
+        if p.id != id { continue }
+        let copies: u64 = if d.get("${p.path}.at") is .List { items } { items.len() } else { 0 }
+        d.set(if copies > 1 { p.pos.clone() } else { p.path.clone() }, .Null, stroke)
+        return true
+    }
+    false
+}
+
+/// Adds a copy of a prefab to the document, and answers its ID: the prefab's name, with a number if there is one already.
+pub fn Doc.put_in(mut d: Doc, prefab: str, pos: Vec3, stroke: u64) -> str {
+    let taken: Vec<str> = []
+    for p in placed(d.value) { taken.push(p.id.clone()) }
+    let count: u64 = if d.get("entities") is .List { items } { items.len() } else { 0 }
+    let id = "$prefab-new"
+    let n: u64 = 1
+    while taken.contains(id) { n += 1; id = "$prefab-new-$n" }
+    let e = with_field(with_field(empty_object(), "id", text_value(id)), "prefab", text_value(prefab))
+    let flat = is_flat_value(d.get("prefabs.$prefab"))
+    d.set("entities.$count", with_field(e, if flat { "transform_2d" } else { "transform" }, with_field(empty_object(), "pos", written(pos, flat, false))), stroke)
+    id
+}
+
+/// The names of the prefabs in the document.
+pub fn Doc.prefabs(d: Doc) -> Vec<str> {
+    let out: Vec<str> = []
+    if d.get("prefabs") is .Object { keys, .. } { for i in 0..keys.len() { out.push(keys[i].clone()) } }
+    out
+}

@@ -1,0 +1,37 @@
+/// Lists that things leave by swapping places with the last one, and the index that stands for nothing.
+namespace bbox3d
+
+/// The index of nothing. Indices are kept as `i32`, since some ties are broken by comparing one with this.
+pub const NONE: i32 = -1
+
+/// How many items a list has, as an index.
+@inline
+pub fn count_of<T: ?Discard>(items: Vec<T>) -> i32 { items.len().to_i32() }
+
+/// Takes item `i` out and puts the last one in its place. Says where that one was, or `NONE` if `i` was the last.
+@inline
+pub fn remove_swap<T: std.Copy>(mut items: Vec<T>, i: i32) -> i32 {
+    let last = items.len() - 1
+    let at = i.to_u64()
+    if at == last {
+        items.truncate(last)
+        return NONE
+    }
+    items[at] = items[last].clone()
+    items.truncate(last)
+    last.to_i32()
+}
+
+/// Makes a list at least `n` long. What was there stays, and what is new is `fill`. For the lists of a step, which are
+/// written before they are read and never shrink.
+@inline
+pub fn grow_to<T: std.Copy>(mut items: Vec<T>, n: u64, fill: T) {
+    if items.len() < n { grow_slowly(mut items, n, fill) }
+}
+
+@cold
+priv fn grow_slowly<T: std.Copy>(mut items: Vec<T>, n: u64, fill: T) {
+    let target = std.num.max(n, 2 * items.len())
+    items.reserve(target - items.len())
+    while items.len() < target { items.push(fill.clone()) }
+}

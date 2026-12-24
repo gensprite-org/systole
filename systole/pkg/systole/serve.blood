@@ -1,0 +1,299 @@
+/// The game's side of the conversation with the `systole` program: one JSON request per line in, one reply per line out.
+namespace systole
+
+/// What `systole` can ask a game to do.
+@derive(std.Json) @std.Json(tag: "do", rename_all: "snake_case", deny_unknown_fields)
+pub enum Request {
+    /// Sets up the project. Comes first.
+    Open { actions: Vec<str>, width: u64, height: u64 }
+    Check { scene: str }
+    /// With `drop`, fields that this code doesn't have are left out instead of being mistakes.
+    Load { scene: str, drop: bool = false }
+    Step { ticks: u64 = 1 }
+    Until { condition: str, max: u64 }
+    Input { action: str, ticks: u64 = 1 }
+    /// Moves the mouse. `press` and `release` are for the left button; `right` says whether the right one is down.
+    Point { x: f64, y: f64, press: bool = false, release: bool = false, right: bool = false, scroll: f64 = 0.0 }
+    Type { keys: Vec<str> }
+    /// Does something to a control of the interface.
+    Act { id: str, value: std.json.Value = .Null }
+    Get { path: str }
+    List { filter: Filter = Filter {} }
+    Frame { limit: u64 = 50 }
+    /// Describes what the camera sees for a viewer that already has these shapes.
+    Picture { known: Vec<str> }
+    Log
+    Schema
+    Patch { id: str, change: std.json.Value }
+    Spawn { prefab: str, pos: Option<Vec3> = .None }
+    Delete { id: str }
+    Expect { condition: str }
+    Save
+    /// The world as it is, unchecked, with its fingerprint.
+    Keep
+    Hash
+    Status
+}
+
+@derive(std.Json) pub struct Failure {
+    code: str
+    @std.Json(omit_empty) at: str = ""
+    message: str
+    @std.Json(omit_empty) hint: str = ""
+    @std.Json(omit_empty) problems: Vec<Problem> = []
+}
+
+@derive(std.Json) struct GoodReply { ok: bool, tick: u64, @std.Json(raw) data: str }
+@derive(std.Json) struct BadReply { ok: bool, tick: u64, error: Failure }
+
+pub fn good_reply(tick: u64, data: str) -> str { std.json.encode(GoodReply { ok: true, tick, data: data.clone() }) }
+pub fn bad_reply(tick: u64, r: Refusal) -> str {
+    std.json.encode(BadReply { ok: false, tick, error: Failure { code: r.code.clone(), at: r.at.clone(), message: r.message.clone(), hint: r.hint.clone(), problems: r.problems.clone() } })
+}
+
+/// The most ticks that one command may run.
+pub const MAX_TICKS: u64 = 1000000
+/// How many log messages are kept until someone reads them.
+const MAX_LOG: u64 = 1000
+
+@derive(std.Json) struct CheckData { entities: u64, warnings: Vec<Problem>, pictures: Vec<Picture>, @std.Json(omit_empty) dropped: Vec<str> = [] }
+@derive(std.Json) struct KeepData { hash: str, @std.Json(raw) world: str }
+@derive(std.Json) struct StatusData { entities: u64, held: Vec<Hold> }
+@derive(Copy, std.Json) struct StepData { steps: u64, logs: u64 }
+@derive(std.Json) struct UntilData { met: bool, steps: u64, actual: std.json.Value, @std.Json(omit_empty) why: str = "" }
+@derive(std.Json) struct ExpectData { met: bool, actual: std.json.Value, @std.Json(omit_empty) why: str = "" }
+@derive(std.Json) pub struct LogData { messages: Vec<LogEntry>, dropped: u64 }
+@derive(std.Json) pub struct LogEntry { tick: u64, text: str }
+
+/// A game that is running: its world, and what has to be remembered besides it.
+pub struct Running<G> {
+    world: Option<World<G>>
+    log: Vec<LogLine>
+    dropped: u64
+    actions: Vec<str>
+    width: u64
+    height: u64
+}
+
+pub fn Running.new<G>() -> Running<G> { Running { world: .None, log: [], dropped: 0, actions: [], width: 1280, height: 720 } }
+
+fn nothing_loaded() -> Refusal { Refusal { code: "no_scene", message: "no scene is loaded", hint: "use `systole load SCENE`" } }
+
+fn check_ticks(n: u64) fails { Refusal } {
+    if n == 0 || n > MAX_TICKS { fail Refusal { code: "bad_request", at: "$n", message: "the number of ticks must be from 1 to $MAX_TICKS" } }
+}
+
+/// Answers one request with the JSON of its data. If it fails, the world is as it was before.
+pub fn Running.answer<G: std.Json + Part + std.Clone + std.Storable>(mut r: Running<G>, request: Request, tick: (mut World<G>, Input, mut Commands) -> (), draw: (World<G>, mut Draw) -> ()) -> str needs { Outside } fails { Refusal } {
+    match request {
+        .Open { actions, width, height } => {
+            r.actions = actions.clone()
+            r.width = width
+            r.height = height
+            return "{}"
+        }
+        .Schema => { return std.json.encode(schema<G>()) }
+        .Check { scene } => {
+            let e = expand<G>(scene)
+            let w = build<G>(e)?
+            return std.json.encode(CheckData { entities: w.entities.len(), warnings: e.warnings.clone(), pictures: e.pictures.clone() })
+        }
+        .Load { scene, drop } => {
+            let d = if drop { without_unknown<G>(scene) } else { Dropped { text: scene.clone(), dropped: [] } }
+            let e = expand<G>(d.text)
+            let w = build<G>(e)?
+            let n = w.entities.len()
+            r.world = .Some(w)
+            return std.json.encode(CheckData { entities: n, warnings: e.warnings.clone(), pictures: e.pictures.clone(), dropped: d.dropped.clone() })
+        }
+        .Log => {
+            let messages = [LogEntry { tick: l.tick, text: l.text.clone() } for l in r.log]
+            let dropped = r.dropped
+            r.log = []
+            r.dropped = 0
+            return std.json.encode(LogData { messages, dropped })
+        }
+        _ => {}
+    }
+
+    // Everything below works on a copy, so a request that fails halfway leaves no trace.
+    let .Some(w) = r.world.clone() else { fail nothing_loaded() }
+    let changed = true
+    let data = match request {
+        .Step { ticks } => {
+            check_ticks(ticks)?
+            let log: Vec<LogLine> = []
+            // Messages are kept even when a tick fails, because they may say why.
+            for i in 0..ticks { if (try advance(mut w, mut log, r.width, r.height, tick)) is .Err(why) { r.keep_log(move log); fail why.clone() } }
+            let logs = log.len()
+            r.keep_log(move log)
+            std.json.encode(StepData { steps: ticks, logs })
+        }
+        .Until { condition: text, max } => {
+            check_ticks(max)?
+            let c = condition<G>(text)?
+            let log: Vec<LogLine> = []
+            let v = w.judge(c)?
+            let steps: u64 = 0
+            while !v.met && steps < max {
+                if (try advance(mut w, mut log, r.width, r.height, tick)) is .Err(why) { r.keep_log(move log); fail why.clone() }
+                steps += 1
+                v = w.judge(c)?
+            }
+            r.keep_log(move log)
+            std.json.encode(UntilData { met: v.met, steps, actual: v.actual.clone(), why: v.why.clone() })
+        }
+        .Input { action, ticks } => {
+            if ticks > 0 { check_ticks(ticks)? }
+            if !r.actions.contains(action) { fail Refusal { code: "unknown_action", at: action.clone(), message: "there is no action `$action`", hint: if r.actions.len() == 0 { "add it to `actions` in project.json" } else { hint_for(action, r.actions) } } }
+            w.hold(action, ticks)
+            "{}"
+        }
+        .Point { x, y, press, release, right, scroll } => {
+            for v in [x, y, scroll] { if !std.f64.is_finite(v) { fail Refusal { code: "bad_request", message: "the mouse can't go there" } } }
+            w.point(x, y, press, release, right, scroll)
+            "{}"
+        }
+        .Type { keys } => { for k in keys { w.typed.push(k.clone()) }; "{}" }
+        .Act { id, value } => { w.act(id, value, r.width.to_f64(), r.height.to_f64())?; "{}" }
+        .Picture { known } => { changed = false; std.json.encode(w.scenery(r.width, r.height, known, draw)?) }
+        .Patch { id, change } => { w.patch(id, change)?; whole_of(w, id)? }
+        .Spawn { prefab, pos } => {
+            let id = w.spawn(prefab, pos)?
+            std.json.encode(with_field(empty_object(), "id", text_value(id)))
+        }
+        .Delete { id } => {
+            if w.index_of(id) is .None { fail no_entity(w, id) }
+            std.json.encode(with_field(empty_object(), "deleted", to_value(w.delete(id))))
+        }
+        other => { changed = false; look_only(w, other, r.width, r.height)? }
+    }
+    if changed { r.world = .Some(w) }
+    data
+}
+
+fn no_entity<G>(w: World<G>, id: str) -> Refusal {
+    if id == "state" { return Refusal { code: "not_found", at: id.clone(), message: NO_STATE, hint: INSTEAD_OF_STATE } }
+    Refusal { code: "not_found", at: id.clone(), message: "there is no entity `$id`", hint: hint_for(id, [e.id.clone() for e in w.entities]) }
+}
+
+fn whole_of<G: std.Json>(w: World<G>, id: str) -> str fails { Refusal } {
+    let .Some(i) = w.index_of(id) else { fail no_entity(w, id) }
+    w.entities[i].text_of()
+}
+
+/// The requests that can't change anything.
+fn look_only<G: std.Json + Part>(w: World<G>, request: Request, width: u64, height: u64) -> str fails { Refusal } {
+    match request {
+        .Get { path } => match w.look(path)? {
+            .Here { value } => std.json.encode(value)
+            .Absent { why, hint } => fail Refusal { code: "not_found", at: path.clone(), message: why.clone(), hint: hint.clone() }
+        }
+        .List { filter } => std.json.encode(w.list(filter)?)
+        .Frame { limit } => std.json.encode(w.frame(width, height, limit)?)
+        .Expect { condition: text } => {
+            let v = w.judge(condition<G>(text)?)?
+            std.json.encode(ExpectData { met: v.met, actual: v.actual.clone(), why: v.why.clone() })
+        }
+        .Save => save(w)?
+        .Keep => {
+            let world = w.text_of()
+            std.json.encode(KeepData { hash: fingerprint_of(world), world })
+        }
+        .Hash => std.json.encode(with_field(empty_object(), "hash", text_value(fingerprint(w))))
+        .Status => std.json.encode(StatusData { entities: w.entities.len(), held: w.held.clone() })
+        _ => fail Refusal { code: "bad_request", message: "the game can't do that" }
+    }
+}
+
+fn Running.keep_log<G>(mut r: Running<G>, move more: Vec<LogLine>) {
+    for line in more { if r.log.len() < MAX_LOG { r.log.push(line.clone()) } else { r.dropped += 1 } }
+}
+
+/// Merges a change into one entity.
+pub fn World.patch<G: std.Json + Part>(mut w: World<G>, id: str, change: std.json.Value) fails { Refusal } {
+    if !(change is .Object { .. }) { fail Refusal { code: "wrong_type", at: id.clone(), message: "a change must be an object, not ${describe(change)}", hint: "for example {\"transform\": {\"pos\": {\"y\": 2}}}" } }
+    let problems: Vec<Problem> = []
+    let .Some(i) = w.index_of(id) else { fail no_entity(w, id) }
+    if field(change, "id") is .Some(_) { fail Refusal { code: "conflict", at: "$id.id", message: "an entity's ID can't be changed", hint: "spawn a new entity and delete this one" } }
+    let shape: Outline = entity_outline<G>()
+    check_fields(shape, without_moved(shape, change, id, mut problems), id, true, mut problems)
+    if problems.len() > 0 { fail Refusal.of_all("bad_change", "the change", problems) }
+    let e = entity_from<G>(merge(w.entities[i].value_of(), change), id)?
+    check_entity_links(w, e)?
+    if field(change, "ui") is .Some(_) { if e.ui is .Some(u) {
+        let pictures: Vec<Picture> = []
+        check_ui<G>(u, "$id.ui", false, mut problems, mut pictures)
+        if problems.len() > 0 { fail Refusal.of_all("bad_change", "the change", problems) }
+    } }
+    w.entities[i] = e
+}
+
+/// Reads one line from `systole`, or nothing when it has gone.
+fn read_line() -> Option<str> needs { std.sys.Stdio } {
+    let line = std.bytes.Bytes.new()
+    loop {
+        let n = std.sys.Stdio.read_in(mut line) ?? 0
+        if n == 0 { return .None }
+        if line.len() > 0 && line.view_of()[line.len() - 1] == '\n' { return (try line.to_str()).ok() }
+    }
+}
+
+fn write_line(text: str) needs { std.sys.Stdio } {
+    let bytes = std.bytes.of_str(text)
+    bytes.push('\n')
+    let _sent = try std.sys.Stdio.write_out(bytes)
+}
+
+/// A question to `systole`: a scene of this game, or a file of the game that is being edited to `open` or `save`.
+@derive(std.Json) pub struct Wanted { want: str, @std.Json(omit_empty) file: str = "", @std.Json(omit_empty) text: str = "" }
+@derive(Copy, std.Json) struct Reached { at: u64 }
+@derive(std.Json) pub struct Fetched { @std.Json(omit_empty) scene: Option<str> = .None, @std.Json(omit_empty) error: Option<Failure> = .None }
+
+fn ask_outside(w: Wanted) -> str needs { std.sys.Stdio } fails { Refusal } {
+    write_line(std.json.encode(w))
+    let got = std.json.decode<Fetched>(read_line() ?? "") ?? Fetched {}
+    if got.scene is .Some(text) { return text.clone() }
+    let f = got.error.clone() ?? Failure { code: "no_file", message: "`systole` didn't answer" }
+    fail Refusal { code: f.code.clone(), at: f.at.clone(), message: f.message.clone(), hint: f.hint.clone(), problems: f.problems.clone() }
+}
+
+/// Talks to the `systole` program in the middle of a request.
+pub layer Outside.Pipe: Outside needs { std.sys.Stdio } {
+    fn reached(tick: u64) { write_line(std.json.encode(Reached { at: tick })) }
+    fn read(path: str) -> str fails { Refusal } {
+        let r = try ask_outside(Wanted { want: path.clone() })
+        match r {
+            .Ok(text) => text
+            .Err(why) => fail Refusal { code: "no_file", at: path.clone(), message: why.message.clone(), hint: "scene paths start at the game's folder, like scenes/main.json" }
+        }
+    }
+    fn open(path: str) -> str fails { Refusal } { ask_outside(Wanted { want: "open", file: path.clone() })? }
+    fn save(path: str, text: str) fails { Refusal } { let _done = ask_outside(Wanted { want: "save", file: path.clone(), text: text.clone() })? }
+}
+
+/// Runs a game: the whole of a game's `main`.
+pub fn run<G: std.Json + Part + std.Clone + std.Storable>(tick: (mut World<G>, Input, mut Commands) -> ()) -> u8 needs { std.sys.Stdio } {
+    run_drawn<G>(tick, { _w, _d => () })
+}
+
+/// The same for a game that draws more than its entities, such as a score. `draw` runs for every picture and can't change
+/// the world.
+pub fn run_drawn<G: std.Json + Part + std.Clone + std.Storable>(tick: (mut World<G>, Input, mut Commands) -> (), draw: (World<G>, mut Draw) -> ()) -> u8 needs { std.sys.Stdio } {
+    let r = Running.new<G>()
+    provide { Outside.Pipe } {
+        while read_line() is .Some(line) {
+            let reply = match try std.json.decode<Request>(line) {
+                .Ok(request) => match try r.answer(request, tick, draw) {
+                    .Ok(data) => good_reply(r.now(), data)
+                    .Err(refusal) => bad_reply(r.now(), refusal)
+                }
+                .Err(b) => bad_reply(r.now(), Refusal { code: "bad_request", message: "the game didn't understand: ${b.format()}" })
+            }
+            write_line(reply)
+        }
+    }
+    0
+}
+
+fn Running.now<G>(r: Running<G>) -> u64 { if r.world is .Some(w) { w.tick } else { 0 } }

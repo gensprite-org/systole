@@ -1,0 +1,176 @@
+/// What the camera would show, worked out without drawing it.
+namespace systole
+
+/// A rectangle in pixels, measured from the top left corner of the picture.
+@derive(Copy, Eq, std.Json) pub struct ScreenBox { x: f64, y: f64, width: f64, height: f64 }
+
+@derive(std.Json) pub struct FrameItem {
+    id: str
+    draws: str
+    color: str
+    /// How far from the camera, in meters.
+    distance: f64
+    box: ScreenBox
+}
+
+@derive(std.Json) pub struct Frame {
+    camera: str
+    width: u64
+    height: u64
+    /// How many things are on the screen. `items` has the nearest of them.
+    count: u64
+    items: Vec<FrameItem>
+    /// The interface: its words and its controls, with what `systole act` calls them.
+    @std.Json(omit_empty) ui: Vec<UiItem>
+    /// Things that would be drawn but are out of the picture.
+    off_screen: Vec<str>
+}
+
+/// Which way a camera at `at` looks: right, up and forward, each of length 1.
+@derive(Copy) struct Eye { at: Vec3, right: Vec3, up: Vec3, forward: Vec3 }
+
+fn World.eye<G>(w: World<G>, index: u64, look_at: str) -> Eye {
+    let p = w.place(index)
+    if look_at != "" {
+        if w.index_of(look_at) is .Some(t) {
+            let forward = w.place(t).at.sub(p.at).unit()
+            let right = forward.cross(vec3(0.0, 1.0, 0.0))
+            // Straight up or down has no "right" of its own.
+            if right.length() < 0.000001 { right = vec3(1.0, 0.0, 0.0) }
+            right = right.unit()
+            if forward.length() > 0.0 { return Eye { at: p.at, right, up: right.cross(forward), forward } }
+        }
+    }
+    Eye { at: p.at, right: p.x.unit(), up: p.y.unit(), forward: p.z.times(-1.0).unit() }
+}
+
+/// The parts of a box's corners and edges that are in front of the camera, as right, up and forward distances.
+fn visible_points(p: Place, half: Vec3, s: Sight) -> Vec<Vec3> {
+    let corners: Vec<Vec3> = []
+    for i in 0..8u64 {
+        let v = vec3(if i & 1 == 0 { 0.0 - half.x } else { half.x }, if i & 2 == 0 { 0.0 - half.y } else { half.y }, if i & 4 == 0 { 0.0 - half.z } else { half.z })
+        corners.push(s.from_eye(p.point(v)))
+    }
+    let out: Vec<Vec3> = []
+    for i in 0..8u64 {
+        if corners[i].z >= s.near { out.push(corners[i]) }
+        for bit in [1u64, 2, 4] {
+            let j = i | bit
+            if j == i { continue }
+            let a = corners[i]
+            let b = corners[j]
+            // An edge that goes through the near plane is cut where it does.
+            if (a.z < s.near) != (b.z < s.near) { out.push(a.add(b.sub(a).times((s.near - a.z) / (b.z - a.z)))) }
+        }
+    }
+    out
+}
+
+/// The camera that is in use, and how it turns places into pixels.
+pub struct Sight { camera: str, eye: Eye, flat: bool, width: f64, height: f64, half_wide: f64, half_high: f64, near: f64, far: f64, background: str }
+
+/// The view through the first visible camera, on a picture of this size.
+pub fn World.sight<G>(w: World<G>, width: u64, height: u64) -> Sight fails { Refusal } {
+    for i in 0..w.entities.len() {
+        let .Some(cam) = w.entities[i].camera else { continue }
+        if !w.is_shown(i) { continue }
+        let (wide, high) = (width.to_f64(), height.to_f64())
+        // Half of what is visible, one meter away or, for an orthographic camera, at any distance.
+        let half_high = if cam.kind is .Perspective { std.f64.tan(cam.fov * 0.5 * 0.017453292519943295) } else { cam.height * 0.5 }
+        return Sight { camera: w.entities[i].id.clone(), eye: w.eye(i, cam.look_at), flat: cam.kind is .Orthographic, width: wide, height: high, half_wide: half_high * wide / high, half_high, near: cam.near, far: cam.far, background: cam.background.clone() }
+    }
+    // An interface needs no camera, for example that of a menu.
+    for e in w.entities { if e.ui is .Some(_) {
+        let eye = Eye { at: vec3(0.0, 0.0, 10.0), right: vec3(1.0, 0.0, 0.0), up: vec3(0.0, 1.0, 0.0), forward: vec3(0.0, 0.0, -1.0) }
+        return Sight { camera: "", eye, flat: true, width: width.to_f64(), height: height.to_f64(), half_wide: 5.0 * width.to_f64() / height.to_f64(), half_high: 5.0, near: 0.1, far: 1000.0, background: "#14171c" }
+    } }
+    fail Refusal { code: "no_camera", message: "nothing has a visible `camera`, so there is nothing to look through", hint: "add a `camera` to an entity" }
+}
+
+/// `p` as distances right, up and forward from the camera.
+fn Sight.from_eye(s: Sight, p: Vec3) -> Vec3 {
+    let d = p.sub(s.eye.at)
+    vec3(d.dot(s.eye.right), d.dot(s.eye.up), d.dot(s.eye.forward))
+}
+
+/// The pixel for a place given from the camera. It must not be behind it.
+fn Sight.pixel(s: Sight, v: Vec3) -> Vec3 {
+    let depth = if s.flat { 1.0 } else { v.z }
+    vec3((v.x / (depth * s.half_wide) + 1.0) * 0.5 * s.width, (1.0 - v.y / (depth * s.half_high)) * 0.5 * s.height, v.z)
+}
+
+pub fn Sight.point(s: Sight, p: Vec3) -> Option<Vec3> {
+    let v = s.from_eye(p)
+    if v.z < s.near { .None } else { .Some(s.pixel(v)) }
+}
+
+/// Both ends of a line on the screen, after cutting off what is behind the camera.
+fn Sight.cut_line(s: Sight, from_: Vec3, to: Vec3) -> Option<(Vec3, Vec3)> {
+    let a = s.from_eye(from_)
+    let b = s.from_eye(to)
+    if a.z < s.near && b.z < s.near { return .None }
+    if a.z < s.near { a = a.add(b.sub(a).times((s.near - a.z) / (b.z - a.z))) }
+    if b.z < s.near { b = b.add(a.sub(b).times((s.near - b.z) / (a.z - b.z))) }
+    .Some((s.pixel(a), s.pixel(b)))
+}
+
+/// A line from the camera through a pixel: where it starts and its direction.
+@derive(Copy) pub struct Ray { from_: Vec3, along: Vec3 }
+
+pub fn Sight.ray(s: Sight, x: f64, y: f64) -> Ray {
+    let side = s.eye.right.times((x / s.width * 2.0 - 1.0) * s.half_wide).add(s.eye.up.times((1.0 - y / s.height * 2.0) * s.half_high))
+    if s.flat { Ray { from_: s.eye.at.add(side), along: s.eye.forward } } else { Ray { from_: s.eye.at, along: s.eye.forward.add(side).unit() } }
+}
+
+/// Four rows that take a place in the world to one on the screen the way a graphics card wants it, and the camera's place.
+fn Sight.rows(s: Sight) -> Vec<f32> {
+    let out: Vec<f32> = []
+    let e = s.eye
+    let deep = 1.0 / (s.far - s.near)
+    let rows: [(Vec3, f64); 4] = [
+        (e.right.times(1.0 / s.half_wide), 0.0), (e.up.times(1.0 / s.half_high), 0.0)
+        (e.forward.times(if s.flat { deep } else { s.far * deep }), 0.0 - s.near * (if s.flat { deep } else { s.far * deep }))
+        (if s.flat { Vec3 {} } else { e.forward }, if s.flat { 1.0 } else { 0.0 })
+    ]
+    for (v, more) in rows { for x in [v.x, v.y, v.z, more - v.dot(e.at)] { out.push(x.to_f32()) } }
+    for x in [e.at.x, e.at.y, e.at.z, if s.flat { 1.0 } else { 0.0 }] { out.push(x.to_f32()) }
+    out
+}
+
+/// Every drawable thing and where it lands on a picture of this size.
+pub fn World.frame<G: std.Json + Part>(w: World<G>, width: u64, height: u64, limit: u64) -> Frame fails { Refusal } {
+    let sight = w.sight(width, height)?
+    let (wide, high) = (sight.width, sight.height)
+    let items: Vec<FrameItem> = []
+    let off: Vec<str> = []
+    for i in 0..w.entities.len() {
+        let things: Vec<(str, str, Vec3)> = []
+        if w.entities[i].mesh is .Some(m) { things.push(("mesh ${wire_name(m.shape)}", m.color.clone(), if m.shape is .Plane { vec3(m.size.x, 0.0, m.size.z) } else { m.size })) }
+        if w.entities[i].sprite is .Some(s) { things.push(("sprite ${s.image}", s.color.clone(), vec3(s.width, s.height, 0.0))) }
+        if w.entities[i].text is .Some(t) { things.push(("text ${t.value}", t.color.clone(), vec3(text_width(t.value, t.size), t.size, 0.0))) }
+        if things.len() == 0 || !w.is_shown(i) { continue }
+        let p = w.place(i)
+        for thing in things {
+            let points = visible_points(p, thing.2.times(0.5), sight)
+            let low = vec3(1000000000.0, 1000000000.0, 1000000000.0)
+            let top = low.times(-1.0)
+            for v in points {
+                let on = sight.pixel(v)
+                low = vec3(std.f64.min(low.x, on.x), std.f64.min(low.y, on.y), std.f64.min(low.z, v.z))
+                top = vec3(std.f64.max(top.x, on.x), std.f64.max(top.y, on.y), std.f64.max(top.z, v.z))
+            }
+            if points.len() == 0 || low.x >= wide || top.x <= 0.0 || low.y >= high || top.y <= 0.0 || low.z > sight.far { off.push(w.entities[i].id.clone()); continue }
+            let left = std.f64.max(low.x, 0.0)
+            let upper = std.f64.max(low.y, 0.0)
+            items.push(FrameItem {
+                id: w.entities[i].id.clone(), draws: thing.0.clone(), color: thing.1.clone()
+                distance: round(p.at.sub(sight.eye.at).length(), 100.0)
+                box: ScreenBox { x: round(left, 1.0), y: round(upper, 1.0), width: round(std.f64.min(top.x, wide) - left, 1.0), height: round(std.f64.min(top.y, high) - upper, 1.0) }
+            })
+        }
+    }
+    items.sort_by { a, b => if a.distance < b.distance { .Less } else if a.distance > b.distance { .Greater } else { a.id.cmp(b.id) } }
+    let count = items.len()
+    items.truncate(limit)
+    Frame { camera: sight.camera.clone(), width, height, count, items, ui: w.ui_items(wide, high), off_screen: off }
+}

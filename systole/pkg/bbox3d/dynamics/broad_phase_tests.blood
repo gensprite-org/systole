@@ -1,0 +1,178 @@
+/// The tests of Box3D for finding pairs: `test_broad_phase.c` with hulls for its terrain and no joints, and one of `test_world.c`.
+namespace bbox3d
+
+/// Whether each two shapes that are near each other have a contact, and no others. Right after a step of no time, which finds contacts and
+/// lets go of old ones, and moves nothing. Returns how many contacts there are.
+priv fn check_pairs(w: World) -> i32 {
+    let n: i32 = 0
+    for i in 0..w.shapes.len() {
+        let a = w.shapes[i]
+        if a.id == NONE || a.proxy_key == NONE { continue }
+        for j in i + 1..w.shapes.len() {
+            let b = w.shapes[j]
+            if b.id == NONE || b.proxy_key == NONE || a.body == b.body { continue }
+            let wanted = a.filter.should_collide(b.filter) && should_bodies_collide(w, a.body, b.body) && w.fat_aabbs[i].overlaps(w.fat_aabbs[j])
+            let has = w.broad_phase.pairs.contains(pair_key(i.to_i32(), j.to_i32(), 0))
+            // Contacts that sleep are not looked at, so with sleep there can be old ones, but none can be missing.
+            assert has == wanted || (has && w.enable_sleep)
+            if has { n += 1 }
+        }
+    }
+    n
+}
+
+priv struct Swarm {
+    w: World
+    /// The state of a small random number generator.
+    seed: u32
+    bodies: [Option<BodyId>; 64]
+    statics: Vec<BodyId>
+}
+
+priv fn Swarm.next(mut s: Swarm) -> u32 {
+    s.seed = s.seed ^ (s.seed << 13)
+    s.seed = s.seed ^ (s.seed >> 17)
+    s.seed = s.seed ^ (s.seed << 5)
+    s.seed
+}
+priv fn Swarm.below(mut s: Swarm, n: u32) -> u32 { s.next() % n }
+priv fn Swarm.vector(mut s: Swarm, most: f32) -> Vec3 {
+    let v: [f32; 3] = [0.0; 3]
+    for i in 0..3 { v[i] = -most + 2.0 * most * ((s.next() & 0xFFFFFF).to_f32() / 16777216.0) }
+    Vec3.new(v[0], v[1], v[2])
+}
+/// Far from the middle of the world.
+priv fn swarm_center() -> Pos { Pos.new(-1900.0, 0.0, 1330.0) }
+priv fn Swarm.place(mut s: Swarm) -> Pos { swarm_center().offset(s.vector(12.0)) }
+/// Now and then so fast that continuous collision is needed.
+priv fn Swarm.velocity(mut s: Swarm) -> Vec3 {
+    let most: f32 = if s.below(4) == 0 { 40.0 } else { 12.0 }
+    s.vector(most)
+}
+
+priv fn Swarm.add(mut s: Swarm, slot: u64) fails { WorldError } {
+    let kind: BodyType = if s.below(10) == 0 { .Kinematic } else { .Dynamic }
+    let def = BodyDef { body_type: kind, position: s.place(), linear_velocity: s.velocity(), is_bullet: s.below(3) == 0, gravity_scale: 0.0 }
+    let id = s.w.create_body(def)?
+    let filter = Filter { category_bits: 1u64 << s.below(3), mask_bits: if s.below(4) == 0 { 5 } else { DEFAULT_MASK_BITS } }
+    for _ in 0..1 + s.below(2) {
+        if s.below(2) == 0 {
+            let ball = Sphere { center: Vec3.new(s.vector(1.0).x, 0.0, 0.0), radius: 0.85 + 0.65 * s.vector(1.0).x }
+            let _ = s.w.create_sphere(id, ShapeDef { filter: filter }, ball)?
+        } else { let _ = s.w.create_hull(id, ShapeDef { filter: filter }, Hull.from_box(0.95, 0.6, 2.2))? }
+    }
+    s.bodies[slot] = Option.Some(id)
+}
+
+/// Does one of all the things that change what is in the trees.
+priv fn Swarm.disturb(mut s: Swarm) fails { WorldError } {
+    let slot = s.below(64).to_u64()
+    let action = s.below(12)
+    let .Some(id) = s.bodies[slot] else {
+        if action < 6 { s.add(slot)? }
+        return
+    }
+    match action {
+        0 => {
+            s.w.destroy_body(id)?
+            s.bodies[slot] = .None
+        }
+        1 | 2 => s.w.set_transform(id, s.place(), Quat.IDENTITY)?
+        3 => s.w.set_linear_velocity(id, s.velocity())?
+        4 => s.w.disable_body(id)?
+        5 => s.w.enable_body(id)?
+        6 => s.w.set_bullet(id, s.below(2) == 0)?
+        7 => {
+            let kind: BodyType = match s.below(3) { 0 => .Static, 1 => .Kinematic, _ => .Dynamic }
+            s.w.set_body_type(id, kind)?
+            if kind != .Static { s.w.set_linear_velocity(id, s.velocity())? }
+        }
+        8 | 9 => {
+            let at = s.below(60).to_u64()
+            s.w.set_transform(s.statics[at], s.place(), Quat.IDENTITY)?
+        }
+        10 => s.w.rebuild_static_tree()
+        _ => ()
+    }
+}
+
+/// Steps a swarm of bodies that come, go and change, and looks at all pairs after each step.
+priv fn stress(seed: u32, sleep: bool) fails { WorldError } {
+    let s = Swarm { w: World.new(WorldDef { gravity: Vec3.ZERO, enable_sleep: sleep })?, seed: seed, bodies: [.None; 64], statics: [] }
+    for i in 0..9 {
+        let at = Pos.new(-3072.0 + 1024.0 * (i % 3).to_f32(), -30.0, 1024.0 * (i / 3).to_f32())
+        let tile = s.w.create_body(BodyDef { position: at })?
+        let _ = s.w.create_hull(tile, ShapeDef { enable_speculative_contact: false }, Hull.from_box(512.0, 1.0, 512.0))?
+    }
+    for i in 0..60 {
+        let id = s.w.create_body(BodyDef { position: s.place() })?
+        let def = ShapeDef { invoke_contact_creation: i % 4 == 0, enable_speculative_contact: i % 2 == 0 }
+        let _ = s.w.create_hull(id, def, if i % 3 == 0 { Hull.from_box(4.0, 0.25, 4.0) } else { Hull.from_box(3.0, 0.5, 3.0) })?
+        s.statics.push(id)
+    }
+    for i in 0..64 { if s.below(4) != 0 { s.add(i)? } }
+
+    let contacts: i32 = 0
+    for _ in 0..400 {
+        for _ in 0..s.below(4) { s.disturb()? }
+        // Back to the others, for whoever went too far.
+        for slot in 0..64 {
+            let .Some(id) = s.bodies[slot] else { continue }
+            if !s.w.is_body_enabled(id)? { continue }
+            if s.w.body_position(id)?.sub(swarm_center()).abs().max_element() > 24.0 {
+                s.w.set_transform(id, s.place(), Quat.IDENTITY)?
+                s.w.set_linear_velocity(id, s.velocity())?
+            }
+        }
+        s.w.step(DT, 4)?
+        s.w.step(0.0, 1)?
+        assert s.w.find_fault() is .None
+        contacts += check_pairs(s.w)
+    }
+    assert contacts > 1000
+}
+
+test "a swarm that comes and goes finds every pair" { for seed in [12345u32, 0xC0FFEE, 777] { stress(seed, false)? } }
+
+test "a swarm that sleeps misses no pair" { for seed in [12345u32, 0xC0FFEE, 777] { stress(seed, true)? } }
+
+/// Moves the ground under a ball, or gives it a shape there, and makes the tree anew before the step that must see it.
+priv fn rebuilt_before_step(new_shape: bool) -> i32 fails { WorldError } {
+    let w = World.new(WorldDef { gravity: Vec3.ZERO })?
+    let ball = w.create_body(BodyDef { body_type: .Dynamic, position: Pos.new(0.0, 1.0, 0.0) })?
+    let _ = w.create_sphere(ball, ShapeDef {}, Sphere { radius: 0.5 })?
+    let ground = w.create_body(BodyDef { position: Pos.new(100.0, 0.0, 0.0) })?
+    if !new_shape { let _ = w.create_hull(ground, ShapeDef {}, Hull.from_box(2.0, 0.5, 2.0))? }
+    step_checked(mut w, 3)?
+    w.set_transform(ground, Pos.ZERO, Quat.IDENTITY)?
+    if new_shape { let _ = w.create_hull(ground, ShapeDef { invoke_contact_creation: true }, Hull.from_box(2.0, 0.5, 2.0))? }
+    w.rebuild_static_tree()
+    step_checked(mut w, 1)?
+    w.counters().contact_count
+}
+
+test "making the static tree anew forgets nothing that moved" { assert rebuilt_before_step(false)? == 1 && rebuilt_before_step(true)? == 1 }
+
+/// How many nodes of the tree of dynamic bodies are marked as moved.
+priv fn moved_nodes(w: World) -> i32 {
+    let n: i32 = 0
+    for node in w.broad_phase.trees[2].nodes { if node.is_moved() && !node.is_empty() { n += 1 } }
+    n
+}
+
+test "a body that was moving leaves the tree in order when it is destroyed" {
+    let w = World.new(WorldDef { gravity: Vec3.ZERO })?
+    let ball = Sphere { radius: 0.25 }
+    for i in 0..8 {
+        let id = w.create_body(BodyDef { body_type: .Dynamic, position: Pos.new(2.0 * i.to_f32(), 0.0, 0.0) })?
+        let _ = w.create_sphere(id, ShapeDef {}, ball)?
+    }
+    let mover = w.create_body(BodyDef { body_type: .Dynamic, position: Pos.new(7.0, 1.0, 0.0), linear_velocity: Vec3.new(6.0, 0.0, 0.0) })?
+    let _ = w.create_sphere(mover, ShapeDef {}, ball)?
+    w.step(DT, 4)?
+    assert moved_nodes(w) > 0
+    w.destroy_body(mover)?
+    assert moved_nodes(w) == 0
+    w.step(DT, 4)?
+    assert moved_nodes(w) == 0 && !w.broad_phase.trees[2].needs_rebuild()
+}

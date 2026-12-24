@@ -1,0 +1,379 @@
+/// Contacts that found no color, solved one after another. A body with very many contacts makes them. The sums are not in the
+/// order of `contact_solve.blood`: each order is that of the original.
+namespace bbox3d
+
+@derive(Copy)
+priv struct OverflowPoint {
+    r_a: Vec3 = Vec3 {}, r_b: Vec3 = Vec3 {},
+    base_separation: f32 = 0.0,
+    relative_velocity: f32 = 0.0,
+    normal_impulse: f32 = 0.0,
+    total_normal_impulse: f32 = 0.0,
+    restitution_impulse: f32 = 0.0,
+    normal_mass: f32 = 0.0,
+    lever_arm: f32 = 0.0,
+}
+
+@derive(Copy)
+pub struct OverflowManifold {
+    priv points: [OverflowPoint; 4] = [OverflowPoint {}; 4],
+    priv point_count: i32 = 0,
+    priv normal: Vec3 = Vec3 {}, priv tangent1: Vec3 = Vec3 {}, priv tangent2: Vec3 = Vec3 {},
+    priv center_a: Vec3 = Vec3 {}, priv center_b: Vec3 = Vec3 {},
+    priv twist_mass: f32 = 0.0, priv twist_impulse: f32 = 0.0,
+    priv tangent_mass: Matrix2 = Matrix2 {}, priv friction_impulse: Vec2 = Vec2 {},
+    priv rolling_impulse: Vec3 = Vec3 {},
+    priv tangent_velocity1: f32 = 0.0, priv tangent_velocity2: f32 = 0.0,
+}
+
+@derive(Copy)
+pub struct OverflowContact {
+    priv contact: i32 = NONE,
+    /// Its run in the list of manifolds that goes with this one.
+    priv start: i32 = 0, priv count: i32 = 0,
+    /// Places in the awake set, or `NONE`.
+    priv index_a: i32 = NONE, priv index_b: i32 = NONE,
+    priv inv_mass_a: f32 = 0.0, priv inv_mass_b: f32 = 0.0,
+    priv inv_i_a: Matrix3 = Matrix3 {}, priv inv_i_b: Matrix3 = Matrix3 {},
+    priv softness: Softness = Softness {},
+    priv rolling_mass: Matrix3 = Matrix3 {},
+    priv friction: f32 = 0.0, priv restitution: f32 = 0.0, priv rolling_resistance: f32 = 0.0,
+}
+
+/// The velocities of the two bodies of a contact while it is solved, and how they moved in the step.
+@derive(Copy)
+priv struct Pair { v_a: Vec3, w_a: Vec3, dq_a: Quat, v_b: Vec3, w_b: Vec3, dq_b: Quat, dp: Vec3 }
+
+@inline
+priv fn state_of(states: [BodyState], index: i32) -> BodyState { if index == NONE { BodyState.identity(0) } else { states[index.to_u64()] } }
+
+@inline
+priv fn load_pair(states: [BodyState], c: OverflowContact) -> Pair {
+    let a = state_of(states, c.index_a)
+    let b = state_of(states, c.index_b)
+    Pair {
+        v_a: a.linear_velocity(), w_a: a.angular_velocity(), dq_a: a.delta_rotation(),
+        v_b: b.linear_velocity(), w_b: b.angular_velocity(), dq_b: b.delta_rotation(),
+        dp: b.delta_position().sub(a.delta_position()),
+    }
+}
+
+@inline
+priv fn store_velocity(mut states: [BodyState], index: i32, v: Vec3, w: Vec3) {
+    if index == NONE { return }
+    if states[index.to_u64()].flags() & BODY_DYNAMIC != 0 { states[index.to_u64()].set_velocities(v, w) }
+}
+
+@inline
+priv fn store_pair(mut states: [BodyState], c: OverflowContact, p: Pair) {
+    store_velocity(mut states, c.index_a, p.v_a, p.w_a)
+    store_velocity(mut states, c.index_b, p.v_b, p.w_b)
+}
+
+/// How far apart a point is now.
+@inline
+priv fn separation_now(p: Pair, normal: Vec3, cp: OverflowPoint) -> f32 {
+    p.dp.add(p.dq_b.rotate(cp.r_b).sub(p.dq_a.rotate(cp.r_a))).dot(normal) + cp.base_separation
+}
+
+@inline
+priv fn relative_velocity(p: Pair, r_a: Vec3, r_b: Vec3) -> Vec3 { p.v_b.add(p.w_b.cross(r_b)).sub(p.v_a.add(p.w_a.cross(r_a))) }
+
+@inline
+priv fn apply(mut p: Pair, c: OverflowContact, r_a: Vec3, r_b: Vec3, impulse: Vec3) {
+    p.v_a = p.v_a.mul_sub(c.inv_mass_a, impulse)
+    p.w_a = p.w_a.sub(c.inv_i_a.mul_vec(r_a.cross(impulse)))
+    p.v_b = p.v_b.mul_add(c.inv_mass_b, impulse)
+    p.w_b = p.w_b.add(c.inv_i_b.mul_vec(r_b.cross(impulse)))
+}
+
+@inline
+priv fn apply_angular(mut p: Pair, c: OverflowContact, impulse: Vec3) {
+    p.w_a = p.w_a.sub(c.inv_i_a.mul_vec(impulse))
+    p.w_b = p.w_b.add(c.inv_i_b.mul_vec(impulse))
+}
+
+/// Fills `cs` and `ms` from the contacts `ids`. Says whether any of them can bounce.
+pub fn prepare_overflow(mut cs: Vec<OverflowContact>, mut ms: Vec<OverflowManifold>, ids: [i32], mut contacts: Vec<Contact>, mut pool: ManifoldPool,
+    sims: [BodySim], static_sims: [BodySim], states: [BodyState], step: ContactStep, warm: f32) -> bool {
+    cs.clear()
+    ms.clear()
+    let any_restitution = false
+    for id in ids {
+        let at = id.to_u64()
+        prepare_recycled_contact(mut contacts[at], mut pool, sims, static_sims)
+        let contact = contacts[at]
+        let index_a = awake_index_of_code(contact.sim_code_a)
+        let index_b = awake_index_of_code(contact.sim_code_b)
+        let sim_flags: u32 = 0
+        let c = OverflowContact {
+            contact: id, start: count_of(ms), count: contact.manifold_count, index_a: index_a, index_b: index_b,
+            softness: if contact.flags & CONTACT_STATIC != 0 { step.static_softness } else { step.contact_softness },
+            friction: contact.friction, restitution: contact.restitution, rolling_resistance: contact.rolling_resistance,
+        }
+        if index_a != NONE {
+            c.inv_mass_a = sims[index_a.to_u64()].inv_mass
+            c.inv_i_a = sims[index_a.to_u64()].inv_inertia_world
+            sim_flags = sim_flags | sims[index_a.to_u64()].flags
+        }
+        if index_b != NONE {
+            c.inv_mass_b = sims[index_b.to_u64()].inv_mass
+            c.inv_i_b = sims[index_b.to_u64()].inv_inertia_world
+            sim_flags = sim_flags | sims[index_b.to_u64()].flags
+        }
+        c.rolling_mass = c.inv_i_a.add(c.inv_i_b).invert()
+        let floor = if sim_flags & BODY_HAD_TIME_OF_IMPACT != 0 { TOI_RIGID_SEPARATION } else { -std.f32.MAX }
+
+        let bounces = contact.restitution > 0.0
+        let hits = contact.flags & SIM_ENABLE_HIT_EVENT != 0
+        let pair = load_pair(states, c)
+        if !(bounces || hits) { pair = Pair { v_a: Vec3.ZERO, w_a: Vec3.ZERO, v_b: Vec3.ZERO, w_b: Vec3.ZERO, ..pair } }
+        any_restitution = any_restitution || bounces
+
+        let k = (contact.manifold_count - 1).to_u64()
+        for i in 0..contact.manifold_count {
+            ms.push(prepare_manifold(c, contact.tangent_velocity, mut pool.runs[k][(contact.manifold_start + i).to_u64()], pair, floor, warm, bounces || hits, hits))
+        }
+        cs.push(c)
+    }
+    any_restitution
+}
+
+priv fn prepare_manifold(c: OverflowContact, surface: Vec3, mut m: Manifold, pair: Pair, floor: f32, warm: f32, sample: bool, hits: bool) -> OverflowManifold {
+    let inv_tau = 1.0 / SPECULATIVE_DISTANCE
+    let normal = m.normal
+    let tangent1 = normal.perp()
+    let tangent2 = tangent1.cross(normal)
+    let out = OverflowManifold {
+        point_count: m.point_count, normal: normal, tangent1: tangent1, tangent2: tangent2,
+        tangent_velocity1: surface.dot(tangent1), tangent_velocity2: surface.dot(tangent2),
+    }
+    let center_a = Vec3.ZERO
+    let center_b = Vec3.ZERO
+    let total_weight: f32 = 0.0
+    for j in 0..m.point_count.to_u64() {
+        let r_a = m.points[j].anchor_a
+        let r_b = m.points[j].anchor_b
+        let s = m.points[j].separation
+        if s > TOI_RIGID_SEPARATION_LIMIT { s = max_f32(s, floor) }
+        let rn_a = r_a.cross(normal)
+        let rn_b = r_b.cross(normal)
+        let k_normal = c.inv_mass_a + c.inv_mass_b + rn_a.dot(c.inv_i_a.mul_vec(rn_a)) + rn_b.dot(c.inv_i_b.mul_vec(rn_b))
+        let vn: f32 = 0.0
+        if sample { vn = normal.dot(relative_velocity(pair, r_a, r_b)) }
+        m.points[j].normal_velocity = if hits { vn } else { 0.0 }
+        out.points[j] = OverflowPoint {
+            r_a: r_a, r_b: r_b,
+            base_separation: s - r_b.sub(r_a).dot(normal),
+            relative_velocity: vn,
+            normal_impulse: warm * m.points[j].normal_impulse,
+            normal_mass: if k_normal > 0.0 { 1.0 / k_normal } else { 0.0 },
+        }
+        let weight = clamp_f32(2.0 - s * inv_tau, MIN_FRICTION_WEIGHT, 1.0)
+        center_a = center_a.mul_add(weight, r_a)
+        center_b = center_b.mul_add(weight, r_b)
+        total_weight += weight
+    }
+    let inv_weight = 1.0 / total_weight
+    center_a = center_a.scale(inv_weight)
+    center_b = center_b.scale(inv_weight)
+    out.center_a = center_a
+    out.center_b = center_b
+    for j in 0..m.point_count.to_u64() { out.points[j].lever_arm = out.points[j].r_a.distance(center_a) }
+
+    let rt_a1 = center_a.cross(tangent1)
+    let rt_a2 = center_a.cross(tangent2)
+    let rt_b1 = center_b.cross(tangent1)
+    let rt_b2 = center_b.cross(tangent2)
+    let mass = c.inv_mass_a + c.inv_mass_b
+    let kxx = mass + rt_a1.dot(c.inv_i_a.mul_vec(rt_a1)) + rt_b1.dot(c.inv_i_b.mul_vec(rt_b1))
+    let kyy = mass + rt_a2.dot(c.inv_i_a.mul_vec(rt_a2)) + rt_b2.dot(c.inv_i_b.mul_vec(rt_b2))
+    let kxy = rt_a1.dot(c.inv_i_a.mul_vec(rt_a2)) + rt_b1.dot(c.inv_i_b.mul_vec(rt_b2))
+    out.tangent_mass = (Matrix2 { cx: Vec2.new(kxx, kxy), cy: Vec2.new(kxy, kyy) }).invert()
+    out.friction_impulse = Vec2.new(warm * m.friction_impulse.dot(tangent1), warm * m.friction_impulse.dot(tangent2))
+
+    let k_twist = normal.dot(c.inv_i_a.add(c.inv_i_b).mul_vec(normal))
+    out.twist_mass = if k_twist > 0.0 { 1.0 / k_twist } else { 0.0 }
+    out.twist_impulse = warm * m.twist_impulse
+    out.rolling_impulse = m.rolling_impulse.scale(warm)
+    out
+}
+
+pub fn warm_start_overflow(mut states: [BodyState], cs: [OverflowContact], ms: [OverflowManifold]) {
+    for c in cs {
+        let linear = Vec3.ZERO
+        let angular_a = Vec3.ZERO
+        let angular_b = Vec3.ZERO
+        for i in 0..c.count {
+            let m = ms[(c.start + i).to_u64()]
+            let total: f32 = 0.0
+            let moment_a = Vec3.ZERO
+            let moment_b = Vec3.ZERO
+            for j in 0..m.point_count.to_u64() {
+                total += m.points[j].normal_impulse
+                moment_a = moment_a.mul_add(m.points[j].normal_impulse, m.points[j].r_a)
+                moment_b = moment_b.mul_add(m.points[j].normal_impulse, m.points[j].r_b)
+            }
+            let friction = m.tangent1.scale(m.friction_impulse.x).mul_add(m.friction_impulse.y, m.tangent2)
+            linear = linear.add(friction.mul_add(total, m.normal))
+            let twist = m.normal.scale(m.twist_impulse)
+            let a = moment_a.cross(m.normal).add(m.center_a.cross(friction)).add(twist)
+            let b = moment_b.cross(m.normal).add(m.center_b.cross(friction)).add(twist)
+            angular_a = angular_a.add(a.add(m.rolling_impulse))
+            angular_b = angular_b.add(b.add(m.rolling_impulse))
+        }
+        let a = state_of(states, c.index_a)
+        let b = state_of(states, c.index_b)
+        store_velocity(mut states, c.index_a, a.linear_velocity().mul_sub(c.inv_mass_a, linear), a.angular_velocity().sub(c.inv_i_a.mul_vec(angular_a)))
+        store_velocity(mut states, c.index_b, b.linear_velocity().mul_add(c.inv_mass_b, linear), b.angular_velocity().add(c.inv_i_b.mul_vec(angular_b)))
+    }
+}
+
+pub fn push_overflow(mut states: [BodyState], cs: [OverflowContact], mut ms: [OverflowManifold], step: ContactStep) {
+    for c in cs {
+        let p = load_pair(states, c)
+        for i in 0..c.count { push_manifold(mut p, c, mut ms[(c.start + i).to_u64()], step) }
+        store_pair(mut states, c, p)
+    }
+}
+
+priv fn push_manifold(mut p: Pair, c: OverflowContact, mut m: OverflowManifold, step: ContactStep) {
+    let normal = m.normal
+    for j in 0..m.point_count.to_u64() {
+        let cp = m.points[j]
+        let s = separation_now(p, normal, cp)
+        let bias = s * step.inv_h
+        let mass_scale: f32 = 1.0
+        let impulse_scale: f32 = 0.0
+        if !(s > 0.0) {
+            bias = max_f32(c.softness.mass_scale * c.softness.bias_rate * s, -step.contact_speed)
+            mass_scale = c.softness.mass_scale
+            impulse_scale = c.softness.impulse_scale
+        }
+        let vn = relative_velocity(p, cp.r_a, cp.r_b).dot(normal)
+        let wanted = -cp.normal_mass * (mass_scale * vn + bias) - impulse_scale * cp.normal_impulse
+        let new = max_f32(cp.normal_impulse + wanted, 0.0)
+        m.points[j].normal_impulse = new
+        apply(mut p, c, cp.r_a, cp.r_b, normal.scale(new - cp.normal_impulse))
+    }
+}
+
+pub fn solve_overflow(mut states: [BodyState], cs: [OverflowContact], mut ms: [OverflowManifold], step: ContactStep) {
+    for c in cs {
+        let p = load_pair(states, c)
+        for i in 0..c.count { solve_manifold(mut p, c, mut ms[(c.start + i).to_u64()], step.inv_h) }
+        store_pair(mut states, c, p)
+    }
+}
+
+priv fn solve_manifold(mut p: Pair, c: OverflowContact, mut m: OverflowManifold, inv_h: f32) {
+    let normal = m.normal
+    let total_normal: f32 = 0.0
+    let total_twist: f32 = 0.0
+    for j in 0..m.point_count.to_u64() {
+        let cp = m.points[j]
+        let s = separation_now(p, normal, cp)
+        let bias = if s > 0.0 { s * inv_h } else { 0.0 }
+        let vn = relative_velocity(p, cp.r_a, cp.r_b).dot(normal)
+        let new = max_f32(cp.normal_impulse + -cp.normal_mass * (vn + bias), 0.0)
+        m.points[j].normal_impulse = new
+        m.points[j].total_normal_impulse += new
+        total_normal += new
+        total_twist += cp.lever_arm * new
+        apply(mut p, c, cp.r_a, cp.r_b, normal.scale(new - cp.normal_impulse))
+    }
+
+    {
+        let speed = normal.dot(p.w_b.sub(p.w_a))
+        let most = c.friction * total_twist
+        let old = m.twist_impulse
+        m.twist_impulse = clamp_f32(old + -m.twist_mass * speed, -most, most)
+        apply_angular(mut p, c, normal.scale(m.twist_impulse - old))
+    }
+
+    if c.rolling_resistance > 0.0 {
+        let old = m.rolling_impulse
+        let new = old.add(c.rolling_mass.mul_vec(p.w_b.sub(p.w_a)).neg())
+        let most = c.rolling_resistance * total_normal
+        let length_squared = new.dot(new)
+        if length_squared > most * most + std.f32.EPSILON { new = new.scale(most / length_squared.sqrt()) }
+        m.rolling_impulse = new
+        apply_angular(mut p, c, new.sub(old))
+    }
+
+    let vr = relative_velocity(p, m.center_a, m.center_b)
+    let vt = Vec2.new(vr.dot(m.tangent1) - m.tangent_velocity1, vr.dot(m.tangent2) - m.tangent_velocity2)
+    let tm = m.tangent_mass.mul_vec(vt)
+    let new = Vec2.new(m.friction_impulse.x + -tm.x, m.friction_impulse.y + -tm.y)
+    let most = c.friction * total_normal
+    let length_squared = new.dot(new)
+    if length_squared > most * most {
+        let scale = most / length_squared.sqrt()
+        new = Vec2.new(new.x * scale, new.y * scale)
+    }
+    let delta = new.sub(m.friction_impulse)
+    m.friction_impulse = new
+    apply(mut p, c, m.center_a, m.center_b, blend2(delta.x, m.tangent1, delta.y, m.tangent2))
+}
+
+pub fn restitution_overflow(mut states: [BodyState], cs: [OverflowContact], mut ms: [OverflowManifold], step: ContactStep) {
+    for c in cs {
+        if !step.propagate_restitution && c.restitution == 0.0 { continue }
+        let p = load_pair(states, c)
+        for i in 0..c.count { bounce_manifold(mut p, c, mut ms[(c.start + i).to_u64()], step) }
+        store_pair(mut states, c, p)
+    }
+}
+
+priv fn bounce_manifold(mut p: Pair, c: OverflowContact, mut m: OverflowManifold, step: ContactStep) {
+    let normal = m.normal
+    for j in 0..m.point_count.to_u64() {
+        let cp = m.points[j]
+        let compression = cp.total_normal_impulse - cp.restitution_impulse
+        let armed = c.restitution > 0.0 && cp.relative_velocity < -step.restitution_threshold && compression > 0.0
+        let bias = c.restitution * cp.relative_velocity
+        if !armed {
+            let s = separation_now(p, normal, cp)
+            bias = if s > 0.0 { s * step.inv_h } else { 0.0 }
+        }
+        let vn = relative_velocity(p, cp.r_a, cp.r_b).dot(normal)
+        let impulse = -cp.normal_mass * (vn + bias)
+        impulse = max_f32(cp.normal_impulse + impulse, 0.0) - cp.normal_impulse
+        let approach = min_f32(max_f32(-cp.normal_mass * vn, 0.0), max_f32(impulse, 0.0))
+        if armed {
+            let allowance = c.restitution * (compression + approach) - cp.restitution_impulse
+            impulse = min_f32(impulse, approach + max_f32(allowance, 0.0))
+        }
+        m.points[j].normal_impulse = cp.normal_impulse + impulse
+        m.points[j].restitution_impulse = cp.restitution_impulse + (impulse - approach)
+        m.points[j].total_normal_impulse = cp.total_normal_impulse + impulse
+        apply(mut p, c, cp.r_a, cp.r_b, normal.scale(impulse))
+    }
+}
+
+/// As `store_wide`.
+pub fn store_overflow(cs: [OverflowContact], ms: [OverflowManifold], contacts: [Contact], mut pool: ManifoldPool, hit_threshold: f32, mut hits: BitSet) -> bool {
+    let any = false
+    for c in cs {
+        let contact = contacts[c.contact.to_u64()]
+        let k = (c.count - 1).to_u64()
+        let fast = false
+        for i in 0..c.count {
+            let at = (contact.manifold_start + i).to_u64()
+            let m = ms[(c.start + i).to_u64()]
+            pool.runs[k][at].twist_impulse = m.twist_impulse
+            pool.runs[k][at].friction_impulse = blend2(m.friction_impulse.x, m.tangent1, m.friction_impulse.y, m.tangent2)
+            pool.runs[k][at].rolling_impulse = m.rolling_impulse
+            for j in 0..m.point_count.to_u64() {
+                pool.runs[k][at].points[j].normal_impulse = m.points[j].normal_impulse
+                pool.runs[k][at].points[j].total_normal_impulse = m.points[j].total_normal_impulse
+            }
+            fast = fast || hits_faster_than(pool.runs[k][at], hit_threshold)
+        }
+        if fast && contact.flags & SIM_ENABLE_HIT_EVENT != 0 {
+            hits.set(c.contact)
+            any = true
+        }
+    }
+    any
+}

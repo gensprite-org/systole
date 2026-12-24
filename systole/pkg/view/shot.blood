@@ -1,0 +1,49 @@
+/// Drawing one picture without a window.
+namespace systole_view
+
+/// Reads a picture of the game, or a stand-in if it can't be read. `folders` are where the game's pictures are.
+pub fn picture_file(folders: Vec<str>, name: str) -> Image needs { std.sys.Fs } {
+    for folder in folders { let file: Vec<u8> = std.sys.Fs.read(std.path.join(folder, name)) ?? []; if (try read_png(file)).ok() is .Some(m) { return m } }
+    missing_picture()
+}
+
+/// Draws the picture that `s` describes. `assets` are the folders with the game's pictures.
+pub fn draw_image(s: systole.Scenery, assets: Vec<str>) -> Image needs { Painting } fails { Trouble } {
+    try { draw_off_screen(s, assets)? } catch { bgpu.Error { message, .. } => fail Trouble { message: message.clone() } }
+}
+
+fn draw_off_screen(s: systole.Scenery, assets: Vec<str>) -> Image needs { Painting } fails { bgpu.Error } {
+    let instance = bgpu.Instance.from_env()
+    defer instance.close()
+    let adapter = instance.request_adapter()?
+    defer adapter.close()
+    let d = adapter.request_device(required_limits: bgpu_types.Limits.downlevel_defaults().using_resolution(adapter.limits()))?
+    defer d.close()
+    let (width, height) = (s.width.to_u32(), s.height.to_u32())
+    let format = bgpu_types.TextureFormat.Rgba8UnormSrgb
+    let p = Painter.new(d, format)
+    for name in p.wanted(s) { p.add_picture(d, name, picture_file(assets, name)) }
+    let target = d.create_texture(size: .{ width: width, height: height }, format: format, usage: bgpu_types.TextureUsages.RENDER_ATTACHMENT | bgpu_types.TextureUsages.COPY_SRC)
+    p.paint(d, s, d.create_view(target), width, height)
+
+    read_back(d, target, width.to_u64(), height.to_u64())?
+}
+
+/// The pixels of a texture that the GPU has drawn on.
+pub fn read_back(d: bgpu.Device, texture: bgpu.Texture, width: u64, height: u64) -> Image needs { Gpu } fails { bgpu.Error } {
+    // The GPU wants each row to start at a multiple of 256 bytes.
+    let row = (width * 4 + 255) / 256 * 256
+    let buffer = d.create_buffer(size: row * height, usage: bgpu_types.BufferUsages.COPY_DST | bgpu_types.BufferUsages.MAP_READ)
+    let encoder = d.create_command_encoder()
+    encoder.copy_texture_to_buffer(.{ texture: texture }, .{ buffer: buffer, layout: .{ bytes_per_row: .Some(row.to_u32()) } }, texture.size())
+    let _ = d.submit([encoder.finish()])
+    let all = d.read_buffer(buffer)?
+    d.drop(buffer)
+    let swapped = texture.format() is .Bgra8Unorm | .Bgra8UnormSrgb
+    let pixels: Vec<u8> = Vec.with_capacity(width * height * 4)
+    for y in 0..height { for x in 0..width {
+        let at = y * row + x * 4
+        for c in if swapped { [2u64, 1, 0, 3] } else { [0u64, 1, 2, 3] } { pixels.push(all[at + c]) }
+    } }
+    Image { width, height, pixels }
+}

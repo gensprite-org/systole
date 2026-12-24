@@ -1,0 +1,299 @@
+/// Finding boxes in a tree: those that touch a box, a ray or a moving box, and those nearest to a point.
+///
+/// Each of these takes a function that is given what it finds. They come as methods of `DynamicTree`, and as functions of a list of
+/// nodes for trees that are kept otherwise.
+namespace bbox3d
+
+/// How much work a query was.
+@derive(Copy, Eq)
+pub struct TreeStats { pub node_visits: i32 = 0, pub leaf_visits: i32 = 0 }
+
+/// What is still to be looked at. It asks for memory only in a tree of more levels than any good one has.
+priv struct TreeStack { near: [i32; 64], count: u64 = 0, more: Vec<i32> = [] }
+
+@inline(always)
+priv fn new_tree_stack(first: i32) -> TreeStack {
+    let near: [i32; 64] = [0; 64]
+    near[0] = first
+    TreeStack { near: near, count: 1 }
+}
+
+@inline(always)
+priv fn push_node(mut s: TreeStack, node: i32) {
+    if s.count < 64 { s.near[s.count] = node } else { s.more.push(node) }
+    s.count = s.count + 1
+}
+
+@inline(always)
+priv fn pop_node(mut s: TreeStack) -> i32 {
+    s.count = s.count - 1
+    if s.count < 64 { return s.near[s.count] }
+    let node = s.more[s.count - 64]
+    s.more.truncate(s.count - 64)
+    node
+}
+
+/// A box in two registers. The fourth lanes mean nothing.
+@derive(Copy)
+pub struct BoxV { pub lower: simd<f32, 4>, pub upper: simd<f32, 4> }
+
+@inline(always)
+pub fn BoxV.from_aabb(a: AABB) -> BoxV {
+    BoxV {
+        lower: std.simd.f32x4.from_array([a.lower_bound.x, a.lower_bound.y, a.lower_bound.z, a.upper_bound.x])
+        upper: std.simd.f32x4.from_array([a.upper_bound.x, a.upper_bound.y, a.upper_bound.z, a.upper_bound.z])
+    }
+}
+
+/// The box of a node. What comes after it in the node goes in the fourth lanes, so that it is read by two whole loads.
+@inline(always)
+pub fn BoxV.from_node(nodes: [TreeNode], i: u64) -> BoxV {
+    let l = nodes[i].aabb.lower_bound
+    let u = nodes[i].aabb.upper_bound
+    BoxV {
+        lower: std.simd.f32x4.from_array([l.x, l.y, l.z, u.x])
+        upper: std.simd.f32x4.from_array([u.x, u.y, u.z, std.f32.from_bits(nodes[i].flag_index)])
+    }
+}
+
+/// Boxes that only touch overlap.
+@inline(always)
+pub fn BoxV.overlaps(a: BoxV, b: BoxV) -> bool { ((a.lower <= b.upper) & (b.lower <= a.upper)).bitmask() & 7 == 7 }
+
+/// Where to begin: the root itself if it is a leaf, or else the first pair.
+@inline(always)
+priv fn root_pair(nodes: [TreeNode]) -> i32 { if nodes[0].is_leaf() { 0 } else { nodes[0].index() } }
+
+@inline(always)
+priv fn passes(category_bits: u64, mask_bits: u64, all: bool) -> bool {
+    if all { category_bits & mask_bits == mask_bits } else { category_bits & mask_bits != 0 }
+}
+
+/// The user data of a leaf, or `.None` if the mask leaves it out. Without a list of proxies nothing is left out, and what there is of the
+/// user data is its low half.
+@inline(always)
+priv fn leaf_data(node: TreeNode, proxies: [TreeProxy], mask_bits: u64, all: bool) -> Option<u64> {
+    if proxies.len() == 0 { return .Some(node.height.to_u32().to_u64()) }
+    let proxy = proxies[node.index().to_u64()]
+    if passes(proxy.category_bits, mask_bits, all) { .Some(proxy.user_data) } else { .None }
+}
+
+/// Gives `found` the proxy and user data of each leaf that overlaps `box` and has a bit of the mask, or `all` of them. It goes on for as
+/// long as that returns true.
+@inline
+pub fn query_nodes(
+    nodes: [TreeNode], proxies: [TreeProxy], box: AABB, mask_bits: u64, all: bool, found: |i32, u64| -> bool,
+) -> TreeStats {
+    let stats = TreeStats {}
+    if nodes[0].is_empty() { return stats }
+    let stack = new_tree_stack(root_pair(nodes))
+    let wide = BoxV.from_aabb(box)
+    while stack.count > 0 {
+        let pair = pop_node(mut stack).to_u64()
+        stats.node_visits = stats.node_visits + 1
+        for i in pair..pair + 2 {
+            if !wide.overlaps(BoxV.from_node(nodes, i)) { continue }
+            if !nodes[i].is_leaf() {
+                push_node(mut stack, nodes[i].index())
+                continue
+            }
+            let .Some(data) = leaf_data(nodes[i], proxies, mask_bits, all) else { continue }
+            let go_on = found(nodes[i].index(), data)
+            stats.leaf_visits = stats.leaf_visits + 1
+            if !go_on { return stats }
+        }
+    }
+    stats
+}
+
+/// The squared distance from a point to the box of a node.
+@inline(always)
+priv fn node_distance_sqr(nodes: [TreeNode], node: i32, point: Vec3) -> f32 {
+    let r = point.sub(nodes[node.to_u64()].aabb.closest_point(point))
+    r.dot(r)
+}
+
+/// Puts a pair on the stack, so that the nearer one is looked at first.
+@inline(always)
+priv fn push_pair(mut stack: TreeStack, nodes: [TreeNode], pair: i32, point: Vec3) {
+    let second_is_nearer = node_distance_sqr(nodes, pair + 1, point) < node_distance_sqr(nodes, pair, point)
+    push_node(mut stack, if second_is_nearer { pair } else { pair + 1 })
+    push_node(mut stack, if second_is_nearer { pair + 1 } else { pair })
+}
+
+/// Gives `measure` the leaves that may be nearer to a point than the square root of `least_sqr`, the likeliest first. It returns the squared
+/// distance to what is in the leaf, and the least of them ends up in `least_sqr`.
+pub fn query_nodes_closest(
+    mut least_sqr: f32, nodes: [TreeNode], proxies: [TreeProxy], point: Vec3, mask_bits: u64, all: bool,
+    measure: |f32, i32, u64| -> f32,
+) -> TreeStats {
+    let stats = TreeStats {}
+    if nodes[0].is_empty() { return stats }
+    let stack = new_tree_stack(0)
+    if !nodes[0].is_leaf() {
+        let _ = pop_node(mut stack)
+        push_pair(mut stack, nodes, nodes[0].index(), point)
+    }
+    while stack.count > 0 {
+        let at = pop_node(mut stack)
+        stats.node_visits = stats.node_visits + 1
+        if node_distance_sqr(nodes, at, point) >= least_sqr { continue }
+        let node = nodes[at.to_u64()]
+        if !node.is_leaf() {
+            push_pair(mut stack, nodes, node.index(), point)
+            continue
+        }
+        let .Some(data) = leaf_data(node, proxies, mask_bits, all) else { continue }
+        let distance_sqr = measure(least_sqr, node.index(), data)
+        if distance_sqr < least_sqr { least_sqr = distance_sqr }
+        stats.leaf_visits = stats.leaf_visits + 1
+    }
+    stats
+}
+
+/// The box around what is left of a ray, or of the way of a box.
+@inline(always)
+priv fn swept_box(box: AABB, translation: Vec3, max_fraction: f32) -> BoxV {
+    let t = translation.scale(max_fraction)
+    BoxV.from_aabb(AABB {
+        lower_bound: box.lower_bound.min(box.lower_bound.add(t))
+        upper_bound: box.upper_bound.max(box.upper_bound.add(t))
+    })
+}
+
+/// The nodes of a pair that a ray from `start` meets, as the bits 1 and 2. With `grow` they are larger by `extension`: a box moves like a ray
+/// from its center to boxes grown by its size.
+@inline(always)
+priv fn pair_hits(nodes: [TreeNode], pair: u64, swept: BoxV, start: Vec3V, delta: Vec3V, extension: Vec3V, grow: bool) -> u32 {
+    let hits: u32 = 0
+    for i in 0..2 {
+        let box = BoxV.from_node(nodes, pair + i)
+        if !swept.overlaps(box) { continue }
+        let lower = Vec3V { v: box.lower }
+        let upper = Vec3V { v: box.upper }
+        if grow {
+            lower = lower.sub(extension)
+            upper = upper.add(extension)
+        }
+        if test_bounds_ray_overlap(lower, upper, start, delta) { hits = hits | (1u32 << i.to_u32()) }
+    }
+    hits
+}
+
+/// Whether the second of a pair is farther from a point, so that the first should be looked at first.
+@inline(always)
+priv fn first_is_nearer(nodes: [TreeNode], pair: u64, point: Vec3) -> bool {
+    nodes[pair].aabb.center().distance_squared(point) < nodes[pair + 1].aabb.center().distance_squared(point)
+}
+
+/// Gives `hit` the leaves whose box a ray meets, with the ray as far as it still goes. It returns the fraction where the ray ends now: 0 stops
+/// the search, a fraction no larger than what is left clips the ray, and any other, such as -1, changes nothing.
+@inline
+pub fn ray_cast_nodes(
+    nodes: [TreeNode], proxies: [TreeProxy], input: RayCastInput, mask_bits: u64, all: bool, hit: |RayCastInput, i32, u64| -> f32,
+) -> TreeStats {
+    let stats = TreeStats {}
+    if nodes[0].is_empty() { return stats }
+    let p1 = input.origin
+    let start = Vec3V.from_vec3(p1)
+    let delta = Vec3V.from_vec3(input.translation)
+    let left = input
+    let swept = ray_box(left)
+    let stack = new_tree_stack(root_pair(nodes))
+    while stack.count > 0 {
+        let pair = pop_node(mut stack).to_u64()
+        stats.node_visits = stats.node_visits + 1
+        let hits = pair_hits(nodes, pair, swept, start, delta, start, false)
+        // The nearer one goes on the stack last.
+        let turn = if hits == 3 && !nodes[pair].is_leaf() && !nodes[pair + 1].is_leaf() && first_is_nearer(nodes, pair, p1) { 1u64 } else { 0 }
+        for k in 0..2 {
+            let i = k ^ turn
+            if (hits >> i.to_u32()) & 1 == 0 { continue }
+            let node = nodes[pair + i]
+            if !node.is_leaf() {
+                push_node(mut stack, node.index())
+                continue
+            }
+            let .Some(data) = leaf_data(node, proxies, mask_bits, all) else { continue }
+            let value = hit(left, node.index(), data)
+            stats.leaf_visits = stats.leaf_visits + 1
+            if value == 0.0 { return stats }
+            if 0.0 < value && value <= left.max_fraction {
+                left.max_fraction = value
+                swept = ray_box(left)
+            }
+        }
+    }
+    stats
+}
+
+@inline(always)
+priv fn ray_box(ray: RayCastInput) -> BoxV {
+    let p2 = ray.origin.mul_add(ray.max_fraction, ray.translation)
+    BoxV.from_aabb(AABB { lower_bound: ray.origin.min(p2), upper_bound: ray.origin.max(p2) })
+}
+
+/// The same for a box that moves.
+@inline
+pub fn box_cast_nodes(
+    nodes: [TreeNode], proxies: [TreeProxy], input: BoxCastInput, mask_bits: u64, all: bool, hit: |BoxCastInput, i32, u64| -> f32,
+) -> TreeStats {
+    let stats = TreeStats {}
+    if nodes[0].is_empty() { return stats }
+    let p1 = input.box.center()
+    let start = Vec3V.from_vec3(p1)
+    let delta = Vec3V.from_vec3(input.translation)
+    let extension = Vec3V.from_vec3(input.box.extents())
+    let left = input
+    let swept = swept_box(left.box, left.translation, left.max_fraction)
+    let stack = new_tree_stack(root_pair(nodes))
+    while stack.count > 0 {
+        let pair = pop_node(mut stack).to_u64()
+        stats.node_visits = stats.node_visits + 1
+        let hits = pair_hits(nodes, pair, swept, start, delta, extension, true)
+        let turn = if hits == 3 && !nodes[pair].is_leaf() && !nodes[pair + 1].is_leaf() && first_is_nearer(nodes, pair, p1) { 1u64 } else { 0 }
+        for k in 0..2 {
+            let i = k ^ turn
+            if (hits >> i.to_u32()) & 1 == 0 { continue }
+            let node = nodes[pair + i]
+            if !node.is_leaf() {
+                push_node(mut stack, node.index())
+                continue
+            }
+            let .Some(data) = leaf_data(node, proxies, mask_bits, all) else { continue }
+            let value = hit(left, node.index(), data)
+            stats.leaf_visits = stats.leaf_visits + 1
+            if value == 0.0 { return stats }
+            if 0.0 < value && value < left.max_fraction {
+                left.max_fraction = value
+                swept = swept_box(left.box, left.translation, left.max_fraction)
+            }
+        }
+    }
+    stats
+}
+
+/// See `query_nodes`.
+@inline
+pub fn DynamicTree.query(t: DynamicTree, box: AABB, mask_bits: u64, all: bool, found: |i32, u64| -> bool) -> TreeStats {
+    query_nodes(t.nodes, t.proxies, box, mask_bits, all) { proxy, data => found(proxy, data) }
+}
+
+/// See `query_nodes_closest`.
+pub fn DynamicTree.query_closest(
+    t: DynamicTree, mut least_sqr: f32, point: Vec3, mask_bits: u64, all: bool, measure: |f32, i32, u64| -> f32,
+) -> TreeStats {
+    query_nodes_closest(mut least_sqr, t.nodes, t.proxies, point, mask_bits, all) { least, proxy, data => measure(least, proxy, data) }
+}
+
+/// See `ray_cast_nodes`.
+@inline
+pub fn DynamicTree.ray_cast(t: DynamicTree, input: RayCastInput, mask_bits: u64, all: bool, hit: |RayCastInput, i32, u64| -> f32) -> TreeStats {
+    ray_cast_nodes(t.nodes, t.proxies, input, mask_bits, all) { left, proxy, data => hit(left, proxy, data) }
+}
+
+/// See `box_cast_nodes`.
+@inline
+pub fn DynamicTree.box_cast(t: DynamicTree, input: BoxCastInput, mask_bits: u64, all: bool, hit: |BoxCastInput, i32, u64| -> f32) -> TreeStats {
+    box_cast_nodes(t.nodes, t.proxies, input, mask_bits, all) { left, proxy, data => hit(left, proxy, data) }
+}

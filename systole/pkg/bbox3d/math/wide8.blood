@@ -1,0 +1,101 @@
+/// Eight vectors at once, one in each lane, and what the solver and the manifolds do with eight numbers at once.
+namespace bbox3d
+
+/// Eight vectors: their x, their y and their z.
+@derive(Copy)
+pub struct Vec3x8 { pub x: simd<f32, 8>, pub y: simd<f32, 8>, pub z: simd<f32, 8> }
+
+/// Reads the vectors from `i` on out of three lists.
+@inline(always)
+pub fn Vec3x8.load(xs: [f32], ys: [f32], zs: [f32], i: u64) -> Vec3x8 {
+    Vec3x8 { x: std.simd.f32x8.load_slice(xs, i), y: std.simd.f32x8.load_slice(ys, i), z: std.simd.f32x8.load_slice(zs, i) }
+}
+
+/// Writes the vectors from `i` on into three lists.
+@inline(always)
+pub fn Vec3x8.store(v: Vec3x8, mut xs: [f32], mut ys: [f32], mut zs: [f32], i: u64) {
+    std.simd.f32x8.store_slice(v.x, mut xs, i)
+    std.simd.f32x8.store_slice(v.y, mut ys, i)
+    std.simd.f32x8.store_slice(v.z, mut zs, i)
+}
+
+/// The same vector in every lane.
+@inline(always)
+pub fn Vec3x8.splat(v: Vec3) -> Vec3x8 { Vec3x8 { x: std.simd.f32x8.splat(v.x), y: std.simd.f32x8.splat(v.y), z: std.simd.f32x8.splat(v.z) } }
+
+/// Zero in every lane.
+@inline(always)
+pub fn Vec3x8.zero() -> Vec3x8 { Vec3x8.splat(Vec3.ZERO) }
+
+/// The vector in one lane.
+@inline(always)
+pub fn Vec3x8.lane(v: Vec3x8, i: u64) -> Vec3 { Vec3 { x: v.x.lane(i), y: v.y.lane(i), z: v.z.lane(i) } }
+
+@inline(always)
+pub fn Vec3x8.neg(a: Vec3x8) -> Vec3x8 { Vec3x8 { x: -a.x, y: -a.y, z: -a.z } }
+
+@inline(always)
+pub fn Vec3x8.add(a: Vec3x8, b: Vec3x8) -> Vec3x8 { Vec3x8 { x: a.x + b.x, y: a.y + b.y, z: a.z + b.z } }
+
+@inline(always)
+pub fn Vec3x8.sub(a: Vec3x8, b: Vec3x8) -> Vec3x8 { Vec3x8 { x: a.x - b.x, y: a.y - b.y, z: a.z - b.z } }
+
+/// `s * a`
+@inline(always)
+pub fn Vec3x8.scale(a: Vec3x8, s: simd<f32, 8>) -> Vec3x8 { Vec3x8 { x: s * a.x, y: s * a.y, z: s * a.z } }
+
+/// `a + s * b`
+@inline(always)
+pub fn Vec3x8.mul_add(a: Vec3x8, s: simd<f32, 8>, b: Vec3x8) -> Vec3x8 {
+    Vec3x8 { x: a.x + s * b.x, y: a.y + s * b.y, z: a.z + s * b.z }
+}
+
+/// `a - s * b`
+@inline(always)
+pub fn Vec3x8.mul_sub(a: Vec3x8, s: simd<f32, 8>, b: Vec3x8) -> Vec3x8 {
+    Vec3x8 { x: a.x - s * b.x, y: a.y - s * b.y, z: a.z - s * b.z }
+}
+
+@inline(always)
+pub fn Vec3x8.dot(a: Vec3x8, b: Vec3x8) -> simd<f32, 8> { a.x * b.x + a.y * b.y + a.z * b.z }
+
+@inline(always)
+pub fn Vec3x8.cross(a: Vec3x8, b: Vec3x8) -> Vec3x8 {
+    Vec3x8 { x: a.y * b.z - a.z * b.y, y: a.z * b.x - a.x * b.z, z: a.x * b.y - a.y * b.x }
+}
+
+/// `a` where the mask is set, and zero elsewhere.
+@inline(always)
+pub fn keep_x8(a: simd<f32, 8>, mask: simd<bool, 8>) -> simd<f32, 8> { std.simd.f32x8.select(mask, a, std.simd.f32x8.splat(0.0)) }
+
+/// `b` where the mask is set, and `a` elsewhere.
+@inline(always)
+pub fn blend_x8(a: simd<f32, 8>, b: simd<f32, 8>, mask: simd<bool, 8>) -> simd<f32, 8> { std.simd.f32x8.select(mask, b, a) }
+
+/// Set where either index is zero: the lanes whose contact has a side that does not move.
+@inline(always)
+pub fn soft_mask_x8(index_a: [i32], index_b: [i32], i: u64) -> simd<bool, 8> {
+    let zero = std.simd.i32x8.splat(0)
+    (std.simd.i32x8.load_slice(index_a, i) == zero) | (std.simd.i32x8.load_slice(index_b, i) == zero)
+}
+
+/// Each number with `base`, a multiple of 8, and its lane in its lowest `bits` bits, so that the least of them says where it was. For
+/// numbers that are not negative: they keep their order, and of two that were alike the first is the least.
+@inline(always)
+pub fn embed_index_x8(value: simd<f32, 8>, base: u32, bits: u32) -> simd<f32, 8> {
+    let clear = std.simd.u32x8.splat(~((1u32 << bits) - 1))
+    let index = std.simd.u32x8.splat(base) | std.simd.u32x8.from_array([0, 1, 2, 3, 4, 5, 6, 7])
+    from_bits_x8((to_bits_x8(value) & clear) | index)
+}
+
+/// The index that `embed_index_x8` put in the least of the lanes.
+@inline(always)
+pub fn min_index_x8(a: simd<f32, 8>, bits: u32) -> u32 {
+    let v: [f32; 8] = std.simd.f32x8.to_array(a)
+    let a0 = min_f32(v[0], v[4])
+    let a1 = min_f32(v[1], v[5])
+    let a2 = min_f32(v[2], v[6])
+    let a3 = min_f32(v[3], v[7])
+    let least = min_f32(min_f32(a3, a2), min_f32(a1, a0))
+    least.to_bits() & ((1u32 << bits) - 1)
+}

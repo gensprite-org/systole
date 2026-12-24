@@ -1,0 +1,130 @@
+/// Sessions: where their sockets are, and how to reach one.
+namespace systole_cli
+
+/// This user's number, as the system sees it.
+fn my_uid() -> u32 needs { std.sys.Unix, std.sys.Net } fails { std.sys.IoError } {
+    let (a, b) = std.sys.Unix.pair()?
+    let peer = try std.sys.Unix.peer(a)
+    std.sys.Net.close_quiet(move a)
+    std.sys.Net.close_quiet(move b)
+    match peer { .Ok(p) => p.uid(), .Err(e) => fail e }
+}
+
+fn no_folder(dir: str, why: str) -> systole.Refusal { refuse("no_folder", dir, "can't use `$dir` for sessions: $why", "") }
+
+/// The folder that holds this user's sockets. No other user can open it.
+pub fn sessions_dir() -> str needs { std.sys.Unix, std.sys.Net, std.sys.Env, std.sys.Fs } fails { systole.Refusal } {
+    let uid = match try my_uid() { .Ok(u) => u, .Err(e) => fail no_folder("", io_words(e)) }
+    let base = std.sys.Env.var("XDG_RUNTIME_DIR") ?? std.sys.Env.var("TMPDIR") ?? "/tmp"
+    let dir = std.path.join(base, "systole-$uid")
+    match try std.sys.Fs.create_dir_mode(dir, 448) {
+        .Ok(_) => {}
+        .Err(e) => {
+            if !(e.kind is .Exists) { fail no_folder(dir, io_words(e)) }
+            // 448 is rwx for the owner alone, and 63 is every right of everyone else.
+            match try std.sys.Fs.stat(dir) {
+                .Ok(s) => { if !(s.kind is .Dir) || s.mode & 63 != 0 { fail no_folder(dir, "other users can get into it") } }
+                .Err(why) => fail no_folder(dir, io_words(why))
+            }
+        }
+    }
+    dir
+}
+
+pub fn socket_path(dir: str, name: str) -> str { std.path.join(dir, "$name.sock") }
+
+/// Tries to take the lock that a session holds for as long as it lives. The system lets go of it however the session
+/// ends, so a session is alive exactly when nobody else can have its lock. The file itself stays.
+pub fn try_lock(dir: str, name: str) -> Option<std.os.Fd> needs { std.sys.Fs } {
+    match try std.sys.Fs.open(std.path.join(dir, "$name.lock"), .ReadWriteCreateNoFollow) {
+        .Ok(fd) => if (try std.sys.Fs.lock(fd, .ExclusiveNonBlocking)).is_ok() { .Some(move fd) } else { let _closed = try std.sys.Fs.close(move fd); .None }
+        .Err(_) => .None
+    }
+}
+
+pub fn is_running(dir: str, name: str) -> bool needs { std.sys.Fs } {
+    if !(std.sys.Fs.exists(std.path.join(dir, "$name.lock")) ?? false) { return false }
+    match try_lock(dir, name) {
+        .Some(fd) => { let _closed = try std.sys.Fs.close(move fd); false }
+        .None => true
+    }
+}
+
+/// The names of the sessions that are alive.
+fn session_names(dir: str) -> Vec<str> needs { std.sys.Fs } {
+    let names: Vec<str> = []
+    let entries: Vec<std.sys.DirEntry> = std.sys.Fs.list(dir) ?? []
+    for e in entries {
+        if !e.name.ends_with(".sock") { continue }
+        let name = e.name.strip_suffix(".sock") ?? ""
+        if is_running(dir, name) { names.push(name) }
+    }
+    names.sort()
+    names
+}
+
+/// Connects to a session. If many commands are waiting already, it keeps trying for a while.
+fn reach(dir: str, name: str) -> Option<std.os.Fd> needs { std.sys.Unix, std.sys.Net, std.sys.Fs, std.sys.Clock } {
+    for turn in 0..1500u64 {
+        match try std.sys.Unix.connect(socket_path(dir, name)) {
+            .Ok(fd) => {
+                let mine = try my_uid()
+                let theirs = try std.sys.Unix.peer(fd)
+                let same = false
+                if mine is .Ok(a) { if theirs is .Ok(b) { same = a == b.uid() } }
+                if same { return .Some(move fd) }
+                std.sys.Net.close_quiet(move fd)
+                return .None
+            }
+            .Err(_) => {
+                if !is_running(dir, name) { return .None }
+                std.sys.Clock.sleep(std.time.millis(20))
+            }
+        }
+    }
+    .None
+}
+
+/// The session a command is for: the one that was named, or the only one there is.
+pub fn pick_session(dir: str, named: str) -> str needs { std.sys.Fs } fails { systole.Refusal } {
+    let alive = session_names(dir)
+    if named != "" {
+        if alive.contains(named) { return named.clone() }
+        fail refuse("no_session", named, "there is no session `$named`", if alive.len() == 0 { "start one with `systole start DIR`" } else { systole.hint_for(named, alive) })
+    }
+    if alive.len() == 0 { fail refuse("no_session", "", "no game is running", "start one with `systole start DIR`") }
+    if alive.len() > 1 { fail refuse("which_session", "", "${alive.len()} games are running", "add --session with one of: ${std.text.join(alive, ", ")}") }
+    alive[0].clone()
+}
+
+/// Reads up to the end of a line, or answers nothing if the other side has gone.
+pub fn receive_line(fd: std.os.Fd) -> Option<str> needs { std.sys.Net } {
+    let line = std.bytes.Bytes.new()
+    loop {
+        let n = std.sys.Net.recv(fd, mut line) ?? 0
+        if n == 0 { return .None }
+        if line.view_of()[line.len() - 1] == '\n' { return (try line.to_str_range(0, line.len() - 1)).ok() }
+    }
+}
+
+pub fn send_line(fd: std.os.Fd, line: str) -> bool needs { std.sys.Net } {
+    let bytes = std.bytes.of_str(line)
+    bytes.push('\n')
+    (try std.sys.Net.send(fd, bytes)).is_ok()
+}
+
+/// Sends one request to a session and answers its reply.
+pub fn call(dir: str, name: str, line: str) -> str needs { std.sys.Unix, std.sys.Net, std.sys.Fs, std.sys.Clock } fails { systole.Refusal } {
+    match reach(dir, name) {
+        .None => fail refuse("no_session", name, "there is no session `$name`", "start one with `systole start DIR`")
+        .Some(fd) => {
+            let sent = send_line(fd, line)
+            let reply: Option<str> = if sent { receive_line(fd) } else { .None }
+            std.sys.Net.close_quiet(move fd)
+            match reply {
+                .Some(text) => text.clone()
+                .None => fail refuse("no_session", name, "the session `$name` ended without answering", "")
+            }
+        }
+    }
+}

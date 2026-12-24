@@ -1,0 +1,160 @@
+/// What the world keeps of a body, in three parts: what it is, what a step needs to know of it, and what the solver changes.
+namespace bbox3d
+
+/// Bits of `Body.flags`, `BodySim.flags` and `BodyState.flags`.
+pub const BODY_FIXED_ROTATION: u32 = 0x1
+/// Moved far enough in this step to need continuous collision. Only in `BodySim`.
+pub const BODY_IS_FAST: u32 = 0x2
+pub const BODY_IS_BULLET: u32 = 0x4
+/// The speed was cut in this step.
+pub const BODY_IS_SPEED_CAPPED: u32 = 0x8
+/// Stopped in the middle of this step because it would have gone through something. Only in `BodySim`.
+pub const BODY_HAD_TIME_OF_IMPACT: u32 = 0x10
+pub const BODY_ALLOW_FAST_ROTATION: u32 = 0x20
+/// A bullet whose box in the tree must grow. Bullets move after the trees were updated.
+pub const BODY_ENLARGE_BULLET_BOUNDS: u32 = 0x40
+/// The solver can write to it.
+pub const BODY_DYNAMIC: u32 = 0x80
+pub const BODY_ENABLE_SLEEP: u32 = 0x100
+pub const BODY_ENABLE_CONTACT_RECYCLING: u32 = 0x200
+/// Shapes were added and the mass was not computed yet.
+pub const BODY_DIRTY_MASS: u32 = 0x400
+pub const BODY_GYROSCOPIC_TORQUE: u32 = 0x800
+/// The flags that are only for one step.
+pub const BODY_TRANSIENT: u32 = BODY_IS_SPEED_CAPPED | BODY_HAD_TIME_OF_IMPACT
+
+/// What a body is and what hangs from it. Its place in `World.bodies` never changes.
+@derive(Copy)
+pub struct Body {
+    pub user_data: u64 = 0,
+    /// The set that has its `BodySim`, or `NONE` if the place is free.
+    pub set_index: i32 = NONE,
+    pub local_index: i32 = NONE,
+    /// The first of its contacts: twice the id of the contact, plus which side of it this body is.
+    pub head_contact_key: i32 = NONE,
+    pub contact_count: i32 = 0,
+    pub head_shape: i32 = NONE,
+    pub shape_count: i32 = 0,
+    /// As with contacts, for joints.
+    pub head_joint_key: i32 = NONE,
+    pub joint_count: i32 = 0,
+    /// Every body that moves and is enabled is in an island.
+    pub island: i32 = NONE,
+    pub island_index: i32 = NONE,
+    pub sleep_threshold: f32 = 0.0,
+    /// How long it has been still.
+    pub sleep_time: f32 = 0.0,
+    pub sleep_velocity: f32 = 0.0,
+    pub safety_factor: f32 = 0.0,
+    pub mass: f32 = 0.0,
+    /// Its place among the move events of the last step.
+    pub move_index: i32 = NONE,
+    pub id: i32 = NONE,
+    pub flags: u32 = 0,
+    pub body_type: BodyType = .Static,
+    /// Counts how many bodies have had this place.
+    pub generation: u16 = 0,
+}
+
+/// What the solver changes, for awake bodies only. Two registers: the linear and the angular velocity, then how far the body
+/// moved in this step, its flags, and how far it turned. Deltas lose less far from the origin.
+@derive(Copy)
+pub struct BodyState { pub velocity: simd<f32, 8>, pub delta: simd<f32, 8> }
+
+/// What a step needs to know of a body to move it and to collide its shapes.
+@derive(Copy)
+pub struct BodySim {
+    /// Of the origin of the body.
+    pub transform: WorldTransform = WorldTransform {},
+    /// The center of mass.
+    pub center: Pos = Pos {},
+    pub flags: u32 = 0,
+    pub min_extent: f32 = 0.0,
+    pub max_extent: Vec3 = Vec3 {},
+    /// Where the center and the rotation were at the start of the step, for continuous collision.
+    pub rotation0: Quat = Quat {},
+    pub center0: Pos = Pos {},
+    /// The center of mass from the origin of the body.
+    pub local_center: Vec3 = Vec3 {},
+    pub force: Vec3 = Vec3 {},
+    pub torque: Vec3 = Vec3 {},
+    pub inv_mass: f32 = 0.0,
+    pub inertia: Matrix3 = Matrix3 {},
+    pub inv_inertia_local: Matrix3 = Matrix3 {},
+    /// Must follow the rotation.
+    pub inv_inertia_world: Matrix3 = Matrix3 {},
+    pub linear_damping: f32 = 0.0,
+    pub angular_damping: f32 = 0.0,
+    pub gravity_scale: f32 = 0.0,
+    pub body: i32 = NONE,
+}
+
+@inline(always)
+pub fn BodyState.new(linear: Vec3, angular: Vec3, flags: u32) -> BodyState {
+    BodyState {
+        velocity: std.simd.f32x8.from_array([linear.x, linear.y, linear.z, 0.0, angular.x, angular.y, angular.z, 0.0]),
+        delta: std.simd.f32x8.from_array([0.0, 0.0, 0.0, std.f32.from_bits(flags), 0.0, 0.0, 0.0, 1.0]),
+    }
+}
+
+/// A state that does not move. Stands for a static body in the solver.
+@inline(always)
+pub fn BodyState.identity(flags: u32) -> BodyState { BodyState.new(Vec3.ZERO, Vec3.ZERO, flags) }
+
+@inline(always)
+pub fn BodyState.linear_velocity(s: BodyState) -> Vec3 { Vec3 { x: s.velocity.lane(0), y: s.velocity.lane(1), z: s.velocity.lane(2) } }
+
+@inline(always)
+pub fn BodyState.angular_velocity(s: BodyState) -> Vec3 { Vec3 { x: s.velocity.lane(4), y: s.velocity.lane(5), z: s.velocity.lane(6) } }
+
+@inline(always)
+pub fn BodyState.delta_position(s: BodyState) -> Vec3 { Vec3 { x: s.delta.lane(0), y: s.delta.lane(1), z: s.delta.lane(2) } }
+
+@inline(always)
+pub fn BodyState.delta_rotation(s: BodyState) -> Quat {
+    Quat { v: Vec3 { x: s.delta.lane(4), y: s.delta.lane(5), z: s.delta.lane(6) }, s: s.delta.lane(7) }
+}
+
+@inline(always)
+pub fn BodyState.flags(s: BodyState) -> u32 { s.delta.lane(3).to_bits() }
+
+@inline(always)
+pub fn BodyState.set_velocities(mut s: BodyState, linear: Vec3, angular: Vec3) {
+    s.velocity = std.simd.f32x8.from_array([linear.x, linear.y, linear.z, 0.0, angular.x, angular.y, angular.z, 0.0])
+}
+
+@inline(always)
+pub fn BodyState.set_linear_velocity(mut s: BodyState, v: Vec3) { s.set_velocities(v, s.angular_velocity()) }
+
+@inline(always)
+pub fn BodyState.set_angular_velocity(mut s: BodyState, w: Vec3) { s.set_velocities(s.linear_velocity(), w) }
+
+@inline(always)
+pub fn BodyState.set_deltas(mut s: BodyState, position: Vec3, rotation: Quat, flags: u32) {
+    s.delta = std.simd.f32x8.from_array([position.x, position.y, position.z, std.f32.from_bits(flags), rotation.v.x, rotation.v.y, rotation.v.z, rotation.s])
+}
+
+@inline(always)
+pub fn BodyState.set_flags(mut s: BodyState, flags: u32) { s.set_deltas(s.delta_position(), s.delta_rotation(), flags) }
+
+/// Where a contact finds the `BodySim` of a body: its place in the awake set, or two more than its place in the static set,
+/// negated, or `NONE` if it is neither. Saves the narrow phase from reading `Body`.
+@inline
+pub fn Body.sim_code(body: Body) -> i32 {
+    if body.set_index == AWAKE_SET { body.local_index } else if body.set_index == STATIC_SET { -(body.local_index + 2) } else { NONE }
+}
+
+@inline(always)
+pub fn is_static_code(code: i32) -> bool { code < NONE }
+
+/// The place in the awake set, or `NONE`.
+@inline(always)
+pub fn awake_index_of_code(code: i32) -> i32 { if code >= 0 { code } else { NONE } }
+
+/// The code of a body once what is awake went to sleep.
+@inline(always)
+pub fn sleep_code(code: i32) -> i32 { if code >= 0 { NONE } else { code } }
+
+/// The place in the static set of a static code.
+@inline(always)
+pub fn static_index_of_code(code: i32) -> u64 { (-code - 2).to_u64() }

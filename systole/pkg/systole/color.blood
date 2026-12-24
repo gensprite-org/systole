@@ -1,0 +1,49 @@
+/// Colors: names, and how a screen wants them.
+namespace systole
+
+/// The names that a color can have, and what each stands for.
+pub const NAMED_COLORS: [(str, u32); 18] = [
+    ("white", 0xffffff), ("black", 0x000000), ("gray", 0x8d8d8d), ("grey", 0x8d8d8d), ("silver", 0xc8ccd0), ("red", 0xe5484d),
+    ("green", 0x46a758), ("blue", 0x3e82f7), ("yellow", 0xffd60a), ("orange", 0xf76b15), ("purple", 0x8e4ec6), ("pink", 0xf472b6),
+    ("brown", 0x8b5e3c), ("gold", 0xf5b301), ("cyan", 0x22b8cf), ("magenta", 0xd6249f), ("lime", 0xa3e635), ("navy", 0x1e2a5a),
+]
+
+/// Red, green, blue and how solid it is, each from 0 to 1, as amounts of light. Light adds up; the numbers in `#rrggbb` don't.
+@derive(Copy, Eq) pub struct Rgba { r: f32, g: f32, b: f32, a: f32 }
+
+fn hex_pair(c: str, at: u64) -> u8 {
+    let high = std.enc.hex_nibble(std.text.byte(c, at)) ?? 0
+    let low = std.enc.hex_nibble(std.text.byte(c, at + 1)) ?? 0
+    high * 16 + low
+}
+
+/// The amount of light for one number of `#rrggbb`.
+fn light_of(x: u8) -> f32 {
+    let v = x.to_f64() / 255.0
+    (if v <= 0.04045 { v / 12.92 } else { std.f64.pow((v + 0.055) / 1.055, 2.4) }).to_f32()
+}
+
+fn rgba(r: u8, g: u8, b: u8, a: u8) -> Rgba { Rgba { r: light_of(r), g: light_of(g), b: light_of(b), a: a.to_f32() / 255.0 } }
+
+/// Reads a name, `#rrggbb` or `#rrggbbaa`. Anything else becomes a loud pink, so that it is noticed.
+pub fn color_of(c: str) -> Rgba {
+    for (name, x) in NAMED_COLORS { if name == c { return rgba((x >> 16).to_u8(), (x >> 8 & 255).to_u8(), (x & 255).to_u8(), 255) } }
+    if !is_color(c) { return rgba(255, 0, 200, 255) }
+    rgba(hex_pair(c, 1), hex_pair(c, 3), hex_pair(c, 5), if c.len() == 9 { hex_pair(c, 7) } else { 255 })
+}
+
+pub fn is_color(c: str) -> bool {
+    for (name, _) in NAMED_COLORS { if name == c { return true } }
+    if !c.starts_with("#") || (c.len() != 7 && c.len() != 9) { return false }
+    for i in 1..c.len() { if !std.text.is_ascii_hexdigit(std.text.byte(c, i)) { return false } }
+    true
+}
+
+pub fn color_names() -> Vec<str> { [name.clone() for (name, _) in NAMED_COLORS] }
+
+test "colors can be named or written as numbers" {
+    assert color_of("white") == Rgba { r: 1.0, g: 1.0, b: 1.0, a: 1.0 }
+    assert color_of("#000000") == color_of("black")
+    assert color_of("#ff000080").r == 1.0 && color_of("#ff000080").a > 0.5 && color_of("#ff000080").a < 0.51
+    assert is_color("navy") && !is_color("nvay") && !is_color("#12345")
+}

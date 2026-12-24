@@ -1,0 +1,261 @@
+/// Making a tree good again after its boxes have moved: new boxes from those inside, or new nodes for the parts that changed.
+namespace bbox3d
+
+/// Sorts the centers around the middle of their longest side, and the indices with them. Returns how many are in the first half.
+priv fn partition_mid(mut indices: [i32], mut centers: [Vec3]) -> u64 {
+    let count = centers.len()
+    if count <= 2 { return count / 2 }
+    let lower = centers[0]
+    let upper = centers[0]
+    for i in 1..count {
+        lower = lower.min(centers[i])
+        upper = upper.max(centers[i])
+    }
+    let d = upper.sub(lower)
+    let c = lower.add(upper).scale(0.5)
+    let i1 = if d.x >= d.y && d.x >= d.z {
+        partition_by(mut indices, mut centers, c.x) { v => v.x }
+    } else if d.y >= d.z {
+        partition_by(mut indices, mut centers, c.y) { v => v.y }
+    } else {
+        partition_by(mut indices, mut centers, c.z) { v => v.z }
+    }
+    if i1 > 0 && i1 < count { i1 } else { count / 2 }
+}
+
+priv fn partition_by(mut indices: [i32], mut centers: [Vec3], pivot: f32, side: |Vec3| -> f32) -> u64 {
+    let i1: u64 = 0
+    let i2 = centers.len()
+    while i1 < i2 {
+        while i1 < i2 && side(centers[i1]) < pivot { i1 = i1 + 1 }
+        while i1 < i2 && side(centers[i2 - 1]) >= pivot { i2 = i2 - 1 }
+        if i1 < i2 {
+            i2 = i2 - 1
+            let index = indices[i1]
+            indices[i1] = indices[i2]
+            indices[i2] = index
+            let center = centers[i1]
+            centers[i1] = centers[i2]
+            centers[i2] = center
+            i1 = i1 + 1
+        }
+    }
+    i1
+}
+
+@inline
+priv fn bump_pair(mut t: DynamicTree, parent: i32) -> i32 {
+    let pair = t.node_end
+    t.node_end = pair + 2
+    t.parents[pair.to_u64()] = parent
+    t.parents[pair.to_u64() + 1] = parent
+    pair
+}
+
+@inline
+priv fn with_index(node: TreeNode, pair: i32) -> TreeNode {
+    TreeNode { flag_index: (node.flag_index & ~NODE_INDEX_MASK) | pair.to_u32(), ..node }
+}
+
+/// Puts a leaf at a place of the new list, or a node that did not change with all that is inside, first ones first.
+priv fn place_leaf(mut t: DynamicTree, leaf: TreeNode, at: i32) {
+    if leaf.is_leaf() {
+        t.swap_nodes[at.to_u64()] = leaf
+        t.proxies[leaf.index().to_u64()].node = at
+        return
+    }
+    let stack = new_tree_stack(at)
+    t.swap_nodes[at.to_u64()] = leaf
+    // A node on the stack is in the new list, but still says where its pair was in the old one.
+    while stack.count > 0 {
+        let parent = pop_node(mut stack)
+        let node = t.swap_nodes[parent.to_u64()]
+        let old = node.index().to_u64()
+        let pair = bump_pair(mut t, parent)
+        t.swap_nodes[parent.to_u64()] = with_index(node, pair)
+        let i = pair.to_u64()
+        t.swap_nodes[i] = t.nodes[old]
+        t.swap_nodes[i + 1] = t.nodes[old + 1]
+        for k in [i + 1, i] {
+            let child = t.swap_nodes[k]
+            if child.is_leaf() {
+                t.proxies[child.index().to_u64()].node = k.to_i32()
+            } else {
+                push_node(mut stack, k.to_i32())
+            }
+        }
+    }
+}
+
+/// A node that is being made from the leaves in `start..end`.
+@derive(Copy)
+priv struct RebuildItem { node: i32, pair: i32, children: i32, start: u64, split: u64, end: u64 }
+
+priv fn rebuild_item(mut t: DynamicTree, node: i32, start: u64, end: u64) -> RebuildItem {
+    let pair = bump_pair(mut t, node)
+    let split = start + partition_mid(mut t.leaf_indices[start..end], mut t.leaf_centers[start..end])
+    RebuildItem { node: node, pair: pair, children: 0, start: start, split: split, end: end }
+}
+
+/// Builds the new list from the gathered leaves, from the top down, and the boxes on the way back.
+priv fn build_tree(mut t: DynamicTree) {
+    t.node_end = 2
+    t.swap_nodes[1] = empty_node()
+    t.parents[0] = -1
+    t.parents[1] = -1
+    let count = t.leaf_nodes.len()
+    if count == 1 {
+        place_leaf(mut t, t.leaf_nodes[0], 0)
+        return
+    }
+    let stack: [RebuildItem; 64] = [RebuildItem { node: 0, pair: 0, children: 0, start: 0, split: 0, end: 0 }; 64]
+    build_node(mut t, mut stack, 0, count)
+}
+
+priv fn build_node(mut t: DynamicTree, mut stack: [RebuildItem; 64], root: i32, count: u64) {
+    let deep: Vec<RebuildItem> = []
+    let item = rebuild_item(mut t, root, 0, count)
+    let depth: u64 = 0
+    loop {
+        if item.children == 2 {
+            t.swap_nodes[item.node.to_u64()] = internal_node(t.swap_nodes, item.pair)
+            if depth == 0 { return }
+            depth = depth - 1
+            if depth < 64 {
+                item = stack[depth]
+            } else {
+                item = deep[depth - 64]
+                deep.truncate(depth - 64)
+            }
+            continue
+        }
+        let first = item.children == 0
+        let start = if first { item.start } else { item.split }
+        let end = if first { item.split } else { item.end }
+        let node = item.pair + item.children
+        item.children = item.children + 1
+        if end - start == 1 {
+            let leaf = t.leaf_nodes[t.leaf_indices[start].to_u64()]
+            place_leaf(mut t, leaf, node)
+            continue
+        }
+        if depth < 64 { stack[depth] = item } else { deep.push(item) }
+        depth = depth + 1
+        item = rebuild_item(mut t, node, start, end)
+    }
+}
+
+priv fn gather_leaf(mut t: DynamicTree, node: TreeNode, full: bool) {
+    t.leaf_indices.push(t.leaf_nodes.len().to_i32())
+    t.leaf_centers.push(node.aabb.center())
+    t.leaf_nodes.push(if full { node } else { TreeNode { flag_index: node.flag_index & ~MOVED_NODE, ..node } })
+}
+
+/// Makes new nodes for the parts that have moved, and clears the marks. What did not move is kept as it is. With `full` it makes all of
+/// them new, and leaves the marks. Returns how many leaves and kept parts it sorted, or 0 if there was nothing to do.
+pub fn DynamicTree.rebuild(mut t: DynamicTree, full: bool) -> i32 {
+    if t.count == 0 || (!full && !t.needs_rebuild()) { return 0 }
+    while t.swap_nodes.len() < t.nodes.len() { t.swap_nodes.push(empty_node()) }
+    t.leaf_nodes.clear()
+    t.leaf_indices.clear()
+    t.leaf_centers.clear()
+    let root = t.nodes[0]
+    if !root.is_leaf() && (full || root.is_moved()) {
+        let stack = new_tree_stack(root.index())
+        while stack.count > 0 {
+            let pair = pop_node(mut stack).to_u64()
+            for i in pair..pair + 2 {
+                let node = t.nodes[i]
+                if !node.is_leaf() && (full || node.is_moved()) {
+                    push_node(mut stack, node.index())
+                } else {
+                    gather_leaf(mut t, node, full)
+                }
+            }
+        }
+    } else {
+        gather_leaf(mut t, root, full)
+    }
+    build_tree(mut t)
+    std.mem.swap(mut t.nodes, mut t.swap_nodes)
+    t.free_pair = -1
+    t.ordered = true
+    t.leaf_nodes.len().to_i32()
+}
+
+/// Takes all marks away.
+pub fn DynamicTree.clear_moved(mut t: DynamicTree) {
+    if !t.nodes[0].is_moved() { return }
+    t.nodes[0].flag_index = t.nodes[0].flag_index & ~MOVED_NODE
+    if t.nodes[0].is_leaf() { return }
+    let stack = new_tree_stack(t.nodes[0].index())
+    while stack.count > 0 {
+        let pair = pop_node(mut stack).to_u64()
+        for i in pair..pair + 2 {
+            if t.nodes[i].is_moved() {
+                t.nodes[i].flag_index = t.nodes[i].flag_index & ~MOVED_NODE
+                if !t.nodes[i].is_leaf() { push_node(mut stack, t.nodes[i].index()) }
+            }
+        }
+    }
+}
+
+/// Adds every proxy that is marked as moved to a list, in the order of the tree.
+pub fn DynamicTree.gather_moved(t: DynamicTree, mut proxies: Vec<i32>) {
+    let root = t.nodes[0]
+    if !root.is_moved() { return }
+    if root.is_leaf() {
+        proxies.push(root.index())
+        return
+    }
+    let stack = new_tree_stack(root.index())
+    while stack.count > 0 {
+        let pair = pop_node(mut stack).to_u64()
+        for i in pair..pair + 2 {
+            let node = t.nodes[i]
+            if !node.is_moved() { continue }
+            if node.is_leaf() { proxies.push(node.index()) } else { push_node(mut stack, node.index()) }
+        }
+    }
+}
+
+/// Gives every node with something moved inside the box around its two. Boxes can come out smaller too.
+pub fn DynamicTree.refit(mut t: DynamicTree) {
+    if !t.has_moved() { return }
+    if !t.ordered {
+        refit_unordered(mut t)
+        return
+    }
+    // What is inside comes later in the list, so from the end every box is made after those in it.
+    let pair = t.node_end - 2
+    while pair >= 0 {
+        for i in pair.to_u64()..pair.to_u64() + 2 {
+            let flags = t.nodes[i].flag_index
+            if flags & (LEAF_NODE | MOVED_NODE) == MOVED_NODE {
+                let inside = (flags & NODE_INDEX_MASK).to_u64()
+                t.nodes[i].aabb = t.nodes[inside].aabb.union(t.nodes[inside + 1].aabb)
+            }
+        }
+        pair = pair - 2
+    }
+}
+
+priv fn refit_unordered(mut t: DynamicTree) {
+    if t.nodes[0].is_leaf() { return }
+    // A node is met twice: before what is inside, and after it as its complement.
+    let stack = new_tree_stack(0)
+    while stack.count > 0 {
+        let item = pop_node(mut stack)
+        if item < 0 {
+            let i = (~item).to_u64()
+            let inside = t.nodes[i].index().to_u64()
+            t.nodes[i].aabb = t.nodes[inside].aabb.union(t.nodes[inside + 1].aabb)
+            continue
+        }
+        let node = t.nodes[item.to_u64()]
+        if node.is_leaf() || !node.is_moved() { continue }
+        push_node(mut stack, ~item)
+        push_node(mut stack, node.index())
+        push_node(mut stack, node.index() + 1)
+    }
+}

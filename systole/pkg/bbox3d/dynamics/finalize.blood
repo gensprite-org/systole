@@ -1,0 +1,181 @@
+/// The end of a step: bodies get their new places, those that are still get sleepy, and events are written.
+namespace bbox3d
+
+/// Moves every awake body by what the solver gave, and tells the trees which boxes grew.
+pub fn finalize_bodies<H: StepHooks>(mut w: World, mut hooks: H, t: StepTimes) {
+    let awake = AWAKE_SET.to_u64()
+    w.split_island = NONE
+    w.step.split_island = NONE
+    w.step.split_sleep_time = 0.0
+    w.step.awake_islands.reset(w.sets[awake].islands.len())
+    w.step.bullets.clear()
+    let n = w.sets[awake].sims.len()
+    grow_to(mut w.body_events, n, BodyMoveEvent {})
+    w.body_events.truncate(n)
+    for i in 0..n { finalize_body(mut w, mut hooks, t, i) }
+}
+
+priv fn finalize_body<H: StepHooks>(mut w: World, mut hooks: H, t: StepTimes, i: u64) {
+    let awake = AWAKE_SET.to_u64()
+    let state = w.sets[awake].states[i]
+    let sim = w.sets[awake].sims[i]
+    let at = sim.body.to_u64()
+    let v = state.linear_velocity()
+    let old_q = sim.transform.q
+    let local_omega = old_q.inv_rotate(state.angular_velocity())
+    let local_turn = old_q.inv_rotate(state.delta_rotation().v)
+
+    let center = sim.center.offset(state.delta_position())
+    let q = state.delta_rotation().mul(old_q).normalize()
+    let transform = WorldTransform { p: center.offset(q.rotate(sim.local_center).neg()), q: q }
+
+    // The speed of the farthest point. For sleep, how far it was pushed out of others counts too, though less.
+    let max_velocity = v.length() + local_omega.abs().modified_cross(sim.max_extent).length()
+    let max_delta = state.delta_position().length() + 2.0 * local_turn.abs().modified_cross(sim.max_extent).length()
+    let sleep_velocity = max_f32(max_velocity, 0.5 * t.inv_dt * max_delta)
+
+    let rotation = Matrix3.from_quat(q)
+    let state_flags = state.flags()
+    w.sets[awake].states[i].set_deltas(Vec3.ZERO, Quat.IDENTITY, state_flags & ~BODY_TRANSIENT)
+    w.bodies[at].move_index = i.to_i32()
+    w.bodies[at].sleep_velocity = sleep_velocity
+    w.bodies[at].flags = (w.bodies[at].flags & ~BODY_TRANSIENT) | (state_flags & BODY_IS_SPEED_CAPPED)
+    w.body_events[i] = BodyMoveEvent { user_data: w.bodies[at].user_data, transform: transform, body: w.body_id(sim.body), fell_asleep: false }
+
+    let flags = sim.flags & ~(BODY_IS_FAST | BODY_TRANSIENT)
+    w.sets[awake].sims[i].center = center
+    w.sets[awake].sims[i].transform = transform
+    w.sets[awake].sims[i].force = Vec3.ZERO
+    w.sets[awake].sims[i].torque = Vec3.ZERO
+
+    let is_fast = false
+    let body = w.bodies[at]
+    if !w.enable_sleep || body.flags & BODY_ENABLE_SLEEP == 0 || sleep_velocity > body.sleep_threshold {
+        w.bodies[at].sleep_time = 0.0
+        let max_motion = max_f32(max_delta, max_velocity * t.dt)
+        is_fast = body.body_type == .Dynamic && w.enable_continuous && max_motion > body.safety_factor * sim.min_extent
+    } else {
+        w.bodies[at].sleep_time = body.sleep_time + t.dt
+    }
+
+    if is_fast {
+        w.sets[awake].sims[i].flags = flags | BODY_IS_FAST
+        if flags & BODY_IS_BULLET != 0 { w.step.bullets.push(i.to_i32()) } else { solve_continuous(mut w, mut hooks, i, t.dt) }
+        rotation = Matrix3.from_quat(w.sets[awake].sims[i].transform.q)
+    } else {
+        w.sets[awake].sims[i].flags = flags
+        w.sets[awake].sims[i].center0 = center
+        w.sets[awake].sims[i].rotation0 = q
+    }
+    w.sets[awake].sims[i].inv_inertia_world = rotation.mul(sim.inv_inertia_local).mul(rotation.transpose())
+
+    // One body that moves keeps its whole island awake.
+    let island = body.island.to_u64()
+    let sleep_time = w.bodies[at].sleep_time
+    if sleep_time < TIME_TO_SLEEP {
+        w.step.awake_islands.set(w.islands[island].local_index)
+    } else if w.islands[island].removed > 0 {
+        // It wants to sleep, but its island has to be split first. The sleepiest goes first, and then the greatest id.
+        if sleep_time > w.step.split_sleep_time || (sleep_time == w.step.split_sleep_time && body.island > w.step.split_island) {
+            w.step.split_island = body.island
+            w.step.split_sleep_time = sleep_time
+        }
+    }
+
+    if !is_fast {
+        let shape = body.head_shape
+        while shape != NONE {
+            let k = shape.to_u64()
+            w.shapes[k].aabb = w.shapes[k].geometry.fat_aabb(w.hulls.hulls, transform, SPECULATIVE_DISTANCE)
+            if grow_fat_aabb(mut w, shape) { w.broad_phase.mark_moved(w.shapes[k].proxy_key, w.fat_aabbs[k]) }
+            shape = w.shapes[k].next_shape
+        }
+    }
+}
+
+/// Writes an event for each contact that met fast, with its fastest point.
+pub fn report_hits(mut w: World) {
+    if !w.step.any_hits { return }
+    for word in 0..w.step.hits.word_len() {
+        let bits = w.step.hits.word(word)
+        while bits != 0 {
+            let contact = (64 * word + bits.trailing_zeros()).to_i32()
+            bits = bits.clear_lowest()
+            if hit_event(w, contact) is .Some(event) { w.hit_events.push(event) }
+        }
+    }
+}
+
+priv fn hit_event(w: World, id: i32) -> Option<ContactHitEvent> {
+    let contact = w.contacts[id.to_u64()]
+    let shape_a = w.shapes[contact.shape_a.to_u64()]
+    let shape_b = w.shapes[contact.shape_b.to_u64()]
+    let middle = w.sim_at(shape_a.body).center.lerp(w.sim_at(shape_b.body).center, 0.5)
+    let event = ContactHitEvent { approach_speed: w.hit_event_threshold }
+    let found = false
+    for m in w.manifolds.run(contact.manifold_start, contact.manifold_count) {
+        for j in 0..m.point_count.to_u64() {
+            let speed = -m.points[j].normal_velocity
+            // A point that only came near has no impulse.
+            if speed > event.approach_speed && m.points[j].total_normal_impulse > 0.0 {
+                event.approach_speed = speed
+                event.point = middle.offset(m.points[j].anchor_a.lerp(m.points[j].anchor_b, 0.5))
+                event.normal = m.normal
+                found = true
+            }
+        }
+    }
+    if !found { return .None }
+    event.shape_a = w.shape_id(contact.shape_a)
+    event.shape_b = w.shape_id(contact.shape_b)
+    event.contact = w.contact_id(id)
+    event.user_material_id_a = shape_a.material.user_material_id
+    event.user_material_id_b = shape_b.material.user_material_id
+    let body_a = w.bodies[shape_a.body.to_u64()]
+    let body_b = w.bodies[shape_b.body.to_u64()]
+    if body_a.set_index == AWAKE_SET {
+        let before = BodyState { velocity: w.step.velocities[body_a.local_index.to_u64()], delta: splat_x8(0.0) }
+        event.linear_velocity_a = before.linear_velocity()
+        event.angular_velocity_a = before.angular_velocity()
+    }
+    if body_b.set_index == AWAKE_SET {
+        let before = BodyState { velocity: w.step.velocities[body_b.local_index.to_u64()], delta: splat_x8(0.0) }
+        event.linear_velocity_b = before.linear_velocity()
+        event.angular_velocity_b = before.angular_velocity()
+    }
+    .Some(event)
+}
+
+/// Sweeps the fast bullets, now that all others are where they will be, and grows their boxes in the tree.
+pub fn finish_bullets<H: StepHooks>(mut w: World, mut hooks: H, dt: f32) {
+    let awake = AWAKE_SET.to_u64()
+    let kind = body_type_index(.Dynamic).to_u64()
+    for i in 0..w.step.bullets.len() { solve_continuous(mut w, mut hooks, w.step.bullets[i].to_u64(), dt) }
+    for i in 0..w.step.bullets.len() {
+        let index = w.step.bullets[i].to_u64()
+        let sim_flags = w.sets[awake].sims[index].flags
+        if sim_flags & BODY_ENLARGE_BULLET_BOUNDS == 0 { continue }
+        w.sets[awake].sims[index].flags = sim_flags & ~BODY_ENLARGE_BULLET_BOUNDS
+        let shape = w.bodies[w.sets[awake].sims[index].body.to_u64()].head_shape
+        while shape != NONE {
+            let k = shape.to_u64()
+            let proxy = proxy_index(w.shapes[k].proxy_key)
+            if !w.broad_phase.trees[kind].aabb(proxy).contains(w.fat_aabbs[k]) { w.broad_phase.trees[kind].enlarge_proxy(proxy, w.fat_aabbs[k]) }
+            shape = w.shapes[k].next_shape
+        }
+    }
+    w.step.bullets.clear()
+}
+
+/// Puts the islands to sleep where every body has been still for long enough.
+pub fn sleep_islands(mut w: World) {
+    if !w.enable_sleep { return }
+    w.split_island = w.step.split_island
+    let awake = AWAKE_SET.to_u64()
+    // From the last one back, since each that sleeps changes places with the last.
+    let i = count_of(w.sets[awake].islands) - 1
+    while i >= 0 {
+        if !w.step.awake_islands.get(i) { try_sleep_island(mut w, w.sets[awake].islands[i.to_u64()]) }
+        i -= 1
+    }
+}

@@ -1,0 +1,223 @@
+/// Moves bodies, contacts and islands between sets: waking up, falling asleep, and changing what a body is.
+namespace bbox3d
+
+/// The set and the place of a body in one value, to index with.
+@inline
+pub fn World.sim_at(w: World, body: i32) -> view BodySim from { w } {
+    let set = w.bodies[body.to_u64()].set_index.to_u64()
+    let i = w.bodies[body.to_u64()].local_index.to_u64()
+    w.sets[set].sims[i]
+}
+
+/// A free place for a set, empty.
+pub fn create_solver_set(mut w: World) -> i32 {
+    let id = w.set_ids.alloc()
+    if id == count_of(w.sets) { w.sets.push(SolverSet.new(id)) }
+    w.sets[id.to_u64()].set_index = id
+    id
+}
+
+/// Gives a set back. Its lists stay, empty, for the next one with its id.
+pub fn destroy_solver_set(mut w: World, set_index: i32) {
+    let at = set_index.to_u64()
+    w.sets[at].sims.clear()
+    w.sets[at].states.clear()
+    w.sets[at].contacts.clear()
+    w.sets[at].islands.clear()
+    w.sets[at].set_index = NONE
+    w.set_ids.release(set_index)
+}
+
+/// Tells the contacts of a body where its `BodySim` is now.
+pub fn refresh_contact_codes(mut w: World, body: i32) {
+    let code = w.bodies[body.to_u64()].sim_code()
+    let key = w.bodies[body.to_u64()].head_contact_key
+    while key != NONE {
+        let side = (key & 1).to_u64()
+        let at = (key >> 1).to_u64()
+        key = w.contacts[at].edges[side].next_key
+        if side == 0 { w.contacts[at].sim_code_a = code } else { w.contacts[at].sim_code_b = code }
+    }
+}
+
+/// Moves a contact that does not touch from one set to another.
+priv fn move_contact(mut w: World, contact: i32, from: i32, to: i32) {
+    let at = contact.to_u64()
+    let local_index = w.contacts[at].local_index
+    w.contacts[at].set_index = to
+    w.contacts[at].local_index = count_of(w.sets[to.to_u64()].contacts)
+    w.sets[to.to_u64()].contacts.push(contact)
+    take_contact(mut w, from, local_index)
+}
+
+/// Takes the contact at a place of a set out of it.
+pub fn take_contact(mut w: World, set_index: i32, local_index: i32) {
+    let set = set_index.to_u64()
+    if remove_swap(mut w.sets[set].contacts, local_index) != NONE {
+        let moved = w.sets[set].contacts[local_index.to_u64()]
+        w.contacts[moved.to_u64()].local_index = local_index
+    }
+}
+
+/// Wakes everything in a sleeping set. Its islands do not join any other yet.
+pub fn wake_solver_set(mut w: World, set_index: i32) {
+    let set = set_index.to_u64()
+    let awake = AWAKE_SET.to_u64()
+    for i in 0..w.sets[set].sims.len() {
+        let sim = w.sets[set].sims[i]
+        let body = sim.body.to_u64()
+        let local_index = count_of(w.sets[awake].sims)
+        w.bodies[body].set_index = AWAKE_SET
+        w.bodies[body].local_index = local_index
+        w.bodies[body].sleep_time = 0.0
+        w.sets[awake].sims.push(sim)
+        w.sets[awake].states.push(BodyState.identity(w.bodies[body].flags))
+
+        // Contacts that do not touch wait in the disabled set, or in the awake one if the other body is awake.
+        let key = w.bodies[body].head_contact_key
+        while key != NONE {
+            let side = (key & 1).to_u64()
+            let contact = key >> 1
+            let at = contact.to_u64()
+            key = w.contacts[at].edges[side].next_key
+            let was_in = w.contacts[at].set_index
+            if was_in == DISABLED_SET { move_contact(mut w, contact, DISABLED_SET, AWAKE_SET) }
+            if was_in == DISABLED_SET || was_in == AWAKE_SET {
+                if side == 0 { w.contacts[at].sim_code_a = local_index } else { w.contacts[at].sim_code_b = local_index }
+            }
+        }
+    }
+
+    for i in 0..w.sets[set].contacts.len() {
+        let contact = w.sets[set].contacts[i]
+        add_contact_to_graph(mut w, contact)
+        w.contacts[contact.to_u64()].set_index = AWAKE_SET
+    }
+
+    for i in 0..w.sets[set].islands.len() {
+        let island = w.sets[set].islands[i]
+        w.islands[island.to_u64()].set_index = AWAKE_SET
+        w.islands[island.to_u64()].local_index = count_of(w.sets[awake].islands)
+        w.sets[awake].islands.push(island)
+    }
+    destroy_solver_set(mut w, set_index)
+}
+
+/// Puts an awake island in a set of its own, to sleep. Not if it may be several islands by now.
+pub fn try_sleep_island(mut w: World, island: i32) {
+    let k = island.to_u64()
+    if w.islands[k].removed > 0 && w.islands[k].bodies.len() > 1 { return }
+
+    let sleep_set = create_solver_set(mut w)
+    let set = sleep_set.to_u64()
+    let awake = AWAKE_SET.to_u64()
+    let body_count = w.islands[k].bodies.len()
+    let contact_count = w.islands[k].contacts.len()
+    if w.sets[set].sims.cap() < body_count { w.sets[set].sims.reserve(body_count) }
+    if w.sets[set].contacts.cap() < contact_count { w.sets[set].contacts.reserve(contact_count) }
+
+    for i in 0..body_count {
+        let body = w.islands[k].bodies[i]
+        let at = body.to_u64()
+        // A body can be put to sleep before it ever moved, and its event can be of a step long ago.
+        let move_index = w.bodies[at].move_index
+        if move_index != NONE {
+            if move_index < count_of(w.body_events) {
+                let of = w.body_events[move_index.to_u64()].body
+                if of.index1 - 1 == body && of.generation == w.bodies[at].generation { w.body_events[move_index.to_u64()].fell_asleep = true }
+            }
+            w.bodies[at].move_index = NONE
+        }
+
+        let local_index = w.bodies[at].local_index
+        let sleep_index = count_of(w.sets[set].sims)
+        let sim = w.sets[awake].sims[local_index.to_u64()]
+        w.sets[set].sims.push(sim)
+        if remove_swap(mut w.sets[awake].sims, local_index) != NONE {
+            let moved = w.sets[awake].sims[local_index.to_u64()].body
+            w.bodies[moved.to_u64()].local_index = local_index
+            // Those of this island will be told below.
+            if w.bodies[moved.to_u64()].island != island { refresh_contact_codes(mut w, moved) }
+        }
+        let _ = remove_swap(mut w.sets[awake].states, local_index)
+        w.bodies[at].set_index = sleep_set
+        w.bodies[at].local_index = sleep_index
+
+        // Contacts that do not touch can be between two islands, so no sleeping set has them.
+        let key = w.bodies[at].head_contact_key
+        while key != NONE {
+            let side = (key & 1).to_u64()
+            let contact = key >> 1
+            let c = contact.to_u64()
+            key = w.contacts[c].edges[side].next_key
+            if w.contacts[c].color_index != NONE { continue }
+            if side == 0 { w.contacts[c].sim_code_a = NONE } else { w.contacts[c].sim_code_b = NONE }
+            // While the other body is awake it stays. If that one sleeps later it takes the contact along.
+            let other = w.contacts[c].edges[side ^ 1].body
+            if w.bodies[other.to_u64()].set_index == AWAKE_SET { continue }
+            move_contact(mut w, contact, AWAKE_SET, DISABLED_SET)
+        }
+    }
+
+    for i in 0..contact_count {
+        let contact = w.islands[k].contacts[i].contact
+        let c = contact.to_u64()
+        let sleep_index = count_of(w.sets[set].contacts)
+        w.sets[set].contacts.push(contact)
+        remove_contact_from_graph(mut w, w.contacts[c].edges[0].body, w.contacts[c].edges[1].body, w.contacts[c].color_index,
+            w.contacts[c].local_index, w.contacts[c].flags)
+        w.contacts[c].set_index = sleep_set
+        w.contacts[c].color_index = NONE
+        w.contacts[c].local_index = sleep_index
+        w.contacts[c].sim_code_a = sleep_code(w.contacts[c].sim_code_a)
+        w.contacts[c].sim_code_b = sleep_code(w.contacts[c].sim_code_b)
+    }
+
+    let index = w.islands[k].local_index
+    w.sets[set].islands.push(island)
+    if remove_swap(mut w.sets[awake].islands, index) != NONE {
+        let moved = w.sets[awake].islands[index.to_u64()]
+        w.islands[moved.to_u64()].local_index = index
+    }
+    w.islands[k].set_index = sleep_set
+    w.islands[k].local_index = 0
+    if w.split_island == island { w.split_island = NONE }
+}
+
+/// Moves a body without contacts to another set.
+pub fn transfer_body(mut w: World, target: i32, body: i32) {
+    let at = body.to_u64()
+    let source = w.bodies[at].set_index
+    if source == target { return }
+    let from = source.to_u64()
+    let to = target.to_u64()
+    let local_index = w.bodies[at].local_index
+    let sim = w.sets[from].sims[local_index.to_u64()]
+    sim.flags = sim.flags & ~(BODY_IS_FAST | BODY_TRANSIENT)
+    let target_index = count_of(w.sets[to].sims)
+    w.sets[to].sims.push(sim)
+    w.bodies[at].flags = w.bodies[at].flags & ~BODY_TRANSIENT
+    take_sim(mut w, source, local_index)
+    if target == AWAKE_SET { w.sets[to].states.push(BodyState.identity(w.bodies[at].flags)) }
+    w.bodies[at].set_index = target
+    w.bodies[at].local_index = target_index
+}
+
+/// Takes the sim at a place of a set out of it, with its state if it has one, and tells the body that takes its place.
+pub fn take_sim(mut w: World, set_index: i32, local_index: i32) {
+    let set = set_index.to_u64()
+    if remove_swap(mut w.sets[set].sims, local_index) != NONE {
+        let moved = w.sets[set].sims[local_index.to_u64()].body
+        w.bodies[moved.to_u64()].local_index = local_index
+        refresh_contact_codes(mut w, moved)
+    }
+    if set_index == AWAKE_SET { let _ = remove_swap(mut w.sets[set].states, local_index) }
+}
+
+/// Wakes a body that sleeps, and all that sleeps with it. Says whether it did.
+pub fn wake_body(mut w: World, body: i32) -> bool {
+    let set = w.bodies[body.to_u64()].set_index
+    if set < FIRST_SLEEPING_SET { return false }
+    wake_solver_set(mut w, set)
+    true
+}
