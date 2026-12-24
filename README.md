@@ -2,7 +2,7 @@
 
 A small 2D and 3D game engine in [Blood](https://blood-lang.org), built for coding agents. Scenes are JSON, game code is ordinary Blood, and everything can be run and checked with commands.
 
-> **Experimental, and only for Macs with Apple silicon.** Systole has only been tested on one Mac, with an M2 Pro. Linux, Windows and browsers don't work yet. Blood itself is pre-alpha, and scenes, commands and game code may change from one version of Systole to the next.
+> **Experimental, and made for Macs with Apple silicon.** On Macs it has only been tested on one, with an M2 Pro. It also works on Linux, tried on one PC (x86-64, Hyprland, Radeon). Windows and browsers don't work yet. Blood itself is pre-alpha, and scenes, commands and game code may change from one version of Systole to the next.
 
 [API.md](API.md) lists the functions that games need. [DESIGN.md](DESIGN.md) explains how it all works, what is built and what comes next.
 
@@ -14,6 +14,8 @@ A small 2D and 3D game engine in [Blood](https://blood-lang.org), built for codi
 | `systole/tests` | Tests that use the real command, and `frames.py`, which measures how fast a game is drawn |
 
 ## Getting started
+
+On a Mac, this installs Systole. On Linux, [build it from source](#work-on-the-engine) instead, because there is no installer for it yet.
 
 ```bash
 curl -fsSL https://github.com/gensprite-org/systole/raw/main/install.sh | sh
@@ -108,6 +110,8 @@ To build `systole` from this repository instead, install Blood 0.0.22 with [its 
 curl -fsSLO https://github.com/anomalyco/blood/raw/HEAD/tools/install/install.sh
 sh install.sh --version 0.0.22
 ```
+
+On Linux, Blood also needs Clang 16 or newer and lld, from your distribution's packages.
 
 `workspace.blood` names this version too, so inside this repository Blood uses it even if you install a newer one later. Then, from the top of the repository:
 
