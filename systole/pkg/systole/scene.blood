@@ -127,6 +127,15 @@ pub fn expand<G: Part>(text: str) -> Expanded {
                     let file = text_field(m, "file")
                     for i in 0..items.len() { if items[i] is .Str { value } { if file != "" && value != "" { pictures.push(Picture { at: "$at.model.hide.$i", file: file.clone(), part: value.clone() }) } } }
                 } }
+                // The names of materials and bones, and the pictures.
+                if field(whole, "model") is .Some(m) { for (list, name) in [("paint", "material"), ("turns", "bone")] { if field(m, list) is .Some(.List { items }) {
+                    let file = text_field(m, "file")
+                    for i in 0..items.len() {
+                        let (part, picture) = (text_field(items[i], name), text_field(items[i], "picture"))
+                        if file != "" && part != "" { pictures.push(Picture { at: "$at.model.$list.$i.$name", file: file.clone(), part }) }
+                        if picture != "" { pictures.push(Picture { at: "$at.model.$list.$i.picture", file: picture }) }
+                    }
+                } } }
                 for part in ["mesh.texture", "sprite.image", "model.file", "sound.file"] {
                     let names = part.split_once(".") ?? std.text.Pair { before: "", after: "" }
                     if field(whole, names.before) is .Some(v) {

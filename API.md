@@ -283,6 +283,35 @@ pub fn World.clip_seconds<G>(w: World<G>, i: u64) -> f64
 
 `w.entities[i].play("Walk")` goes over to a clip of the entity's model, and calling it in every tick is fine. `play_once` stays at the end of the clip, and starts over if it is called again.
 
+## Saving
+
+```blood
+pub fn Commands.remember(mut c: Commands, name: str, value: std.json.Value)
+pub fn Commands.recall(mut c: Commands, name: str)
+pub fn field(v: std.json.Value, name: str) -> Option<std.json.Value>
+```
+
+`cmd.remember("best", systole.to_value(points))` keeps a value under a name, even after the game has ended. `cmd.recall("best")` asks for it, and the next tick gets the answer as the act `recalled`, with its `name` and its `value`. The value is `null` if nothing was kept:
+
+```blood
+if input.act("recalled") is .Some(a) && systole.field(a, "value") is .Some(v) && v.as_i64() is .Some(best) {
+    systole.change(mut w.entities[at].game.score) { s => s.best = best }
+}
+```
+
+`input.act` answers only the last of several acts with the same ID. To recall more than one value, keep them together under one name, ask in different ticks, or go through `input.acts`, where each has an `id` and a `value`.
+
+Names have letters, digits, `-` and `_`, 64 at most. Any other name undoes the whole tick. Each session keeps its own values, in `.systole/saves/SESSION/` in the game's folder. Replaying a recording changes none of them.
+
+## The window
+
+```blood
+pub fn Commands.close_window(mut c: Commands)
+pub fn Commands.toggle_full_screen(mut c: Commands)
+```
+
+`cmd.close_window()` closes it and pauses the game, for a Quit button, for example. `cmd.toggle_full_screen()` fills the screen or goes back, only on macOS so far. Without a window, both only leave a message in the log.
+
 ## Messages
 
 ```blood

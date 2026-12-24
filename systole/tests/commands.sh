@@ -157,6 +157,14 @@ want 0 '' patch still-post '{"model":{"glow":true,"color":"#ff804080"}}'
 want 0 '' patch pillar '{"mesh":{"glow":true,"color":"#4080ff80","fogless":true}}'
 want 0 '' patch table '{"model":{"hide":["post"]}}'
 want 0 '"met":true' shot tests/models/checks/hidden.png --compare
+# Other pictures and turned bones, a light only for one tag, and one that leaves a tag out.
+want 0 '' restore mixed
+want 0 '' patch post '{"tags":["lit"],"model":{"paint":[{"material":"post","picture":"half tiles.png"}],"turns":[{"bone":"high","rot":{"z":-50}}]}}'
+want 0 '' patch table '{"tags":["dark"]}'
+want 0 '' patch spot '{"light":{"only_on":"lit"}}'
+want 0 '' patch sun '{"light":{"not_on":"dark"}}'
+want 0 '"met":true' shot tests/models/checks/chosen.png --compare
+want 0 '"not_on":"dark"' get sun.light
 want 2 'needs a `model`' patch pillar '{"animation":{"clip":"Bend"}}'
 want 2 'is not a color' patch air '{"sky":{"top":"bluish"}}'
 want 2 'simple' patch table '{"model":{"surface":"fancy"}}'
@@ -165,14 +173,23 @@ want 2 'look' patch camera '{"camera":{"look":"full"}}'
 want 2 'is not a color' patch air '{"fog":{"color":"foggy"}}'
 want 0 '' patch post '{"animation":{"clip":"Swim"}}'
 want 0 'has no clip' frame
-want 2 'the scene has 7 problems' check tests/models/scenes/broken.json
+want 2 'the scene has 10 problems' check tests/models/scenes/broken.json
 want 2 'it has Bend, Hop' check tests/models/scenes/broken.json
 want 2 'did you mean `high`' check tests/models/scenes/broken.json
+want 2 'painted.model.paint.0.material' check tests/models/scenes/broken.json
+want 2 'painted.model.paint.0.picture' check tests/models/scenes/broken.json
+want 2 'painted.model.turns.0.bone' check tests/models/scenes/broken.json
 want 2 'it is cut off' check tests/models/scenes/broken.json
 want 2 '`post.obj` isn'"'"'t a glTF file' check tests/models/scenes/broken.json
 want 0 '"warnings":[]' check tests/models/scenes/main.json
 # A lamp behind a wall, the sky, and what surfaces are like.
 want 0 '' load scenes/lamp.json
+want 0 '"met":true' shot tests/models/checks/lamp.png --compare
+# A lamp that throws shadows can shine on one tag alone.
+want 0 '' patch back '{"tags":["lit"]}'
+want 0 '' patch lamp '{"light":{"only_on":"lit"}}'
+want 0 '"met":true' shot tests/models/checks/lamp-chosen.png --compare
+want 0 '' patch lamp '{"light":{"only_on":""}}'
 want 0 '"met":true' shot tests/models/checks/lamp.png --compare
 want 0 '' patch wall '{"transform":{"pos":{"x":-3}}}'
 want 0 '"met":true' shot tests/models/checks/lamp-moved.png --compare
@@ -244,6 +261,31 @@ want 0 '"entities":7' start tests/trouble
 want 0 '"session":"second"' start tests/trouble --session second
 want 2 '"which_session"' status
 t() { code=$1; text=$2; shift 2; want "$code" "$text" "$@" --session trouble; }
+# What a game remembers is still there after its session has ended, and only for a session of the same name.
+rm -f tests/trouble/.systole/saves/trouble/best.json tests/trouble/.systole/saves/second/best.json
+t 0 '' input fetch
+t 0 '' step 2
+t 0 'null' get match.run.words
+t 0 '' patch match '{"run":{"level":7}}'
+t 0 '' input keep
+t 0 '' step
+t 0 '' input keep-wrong
+t 2 '"code":"bad_name"' step
+t 0 '' record "$T/kept.json"
+t 0 '' stop
+want 0 '"entities":7' start tests/trouble
+t 0 '' input fetch
+t 0 '' step 2
+t 0 ':7' get match.run.words
+t 0 '' record "$T/recalled.json"
+t 0 '' input keep
+t 0 '' step
+t 0 '"same":true' replay "$T/recalled.json"
+t 0 '' stop
+want 0 '"entities":7' start tests/trouble
+want 0 '' input fetch --session second
+want 0 '' step 2 --session second
+want 0 'null' get match.run.words --session second
 t 0 '"tick":0' input count --ticks 3
 t 0 '"tick":5' step 5
 t 0 '"presses":1,"held":3' get match.run

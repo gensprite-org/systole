@@ -29,6 +29,9 @@ pub enum Order {
     PlaySound { file: str, volume: f64, pitch: f64 }
     OpenFile { path: str }
     SaveFile { path: str, text: str }
+    Remember { name: str, text: str }
+    Recall { name: str }
+    Window { wish: str }
 }
 
 pub struct Commands { orders: Vec<Order> }
@@ -42,3 +45,13 @@ pub fn Commands.delete(mut c: Commands, id: str) { c.orders.push(.Delete { id: i
 pub fn Commands.load_scene(mut c: Commands, path: str) { c.orders.push(.LoadScene { path: path.clone() }) }
 /// Leaves a message that `systole log` shows.
 pub fn Commands.log(mut c: Commands, text: str) { c.orders.push(.Log { text: text.clone() }) }
+
+/// Keeps a value for the next time that the game is started, such as how far the player has come. `name` is made of letters,
+/// digits, `-` and `_`. Each session keeps its own, so that a test never touches what a player has reached.
+pub fn Commands.remember(mut c: Commands, name: str, value: std.json.Value) { c.orders.push(.Remember { name: name.clone(), text: std.json.encode(value) }) }
+/// Asks for such a value. The next tick gets it as the act `recalled`, with its `name` and its `value`, which is `null` if there is none.
+pub fn Commands.recall(mut c: Commands, name: str) { c.orders.push(.Recall { name: name.clone() }) }
+/// Closes the window that shows the game, if there is one. The game stands still from then on.
+pub fn Commands.close_window(mut c: Commands) { c.orders.push(.Window { wish: "close" }) }
+/// Lets the window fill the whole screen, or makes it a window again. Only possible on macOS so far.
+pub fn Commands.toggle_full_screen(mut c: Commands) { c.orders.push(.Window { wish: "full-screen" }) }

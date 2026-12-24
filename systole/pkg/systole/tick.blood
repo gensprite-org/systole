@@ -11,6 +11,12 @@ pub service Outside {
     fn open(path: str) -> str fails { Refusal };
     /// Checks a data file of that game and saves it.
     fn save(path: str, text: str) fails { Refusal };
+    /// Keeps something for the next time that the game is started, as JSON.
+    fn remember(name: str, text: str) fails { Refusal };
+    /// What was kept, or `null`.
+    fn recall(name: str) -> str fails { Refusal };
+    /// Asks the window to `close`, or to change to `full-screen` and back.
+    fn wish(what: str);
 }
 
 pub struct LogLine { tick: u64, text: str }
@@ -62,6 +68,17 @@ fn carry_out<G: std.Json + Part + std.Clone>(mut w: World<G>, mut log: Vec<LogLi
         .SaveFile { path, text } => {
             let result: Result<str, Refusal> = match try Outside.save(path, text) { .Ok(_) => .Ok(""), .Err(why) => .Err(why) }
             w.tell_file(path, "saved", result)
+        }
+        .Remember { name, text } => Outside.remember(name, text)?
+        .Recall { name } => {
+            let value: std.json.Value = std.json.decode<std.json.Value>(Outside.recall(name)?) ?? .Null
+            let u = w.ui.clone() ?? UiState {}
+            u.acts.push(Act { id: "recalled", value: with_field(with_field(empty_object(), "name", text_value(name)), "value", value) })
+            w.ui = .Some(u)
+        }
+        .Window { wish } => {
+            log.push(LogLine { tick: w.tick, text: if wish == "close" { "the game asked to close its window" } else { "the game asked to go to full screen or back" } })
+            Outside.wish(wish)
         }
         .LoadScene { path } => {
             let e = expand<G>(Outside.read(path)?)

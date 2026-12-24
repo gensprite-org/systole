@@ -64,6 +64,8 @@ struct Style {
     turn: f64 = 0.0
     lean: f64 = 0.0
     scale: f64 = 1.0
+    /// How much wider it is shown than it is.
+    wide: f64 = 1.0
     /// Whether the project has fonts. Dots need other sizes.
     real: bool = false
 }
@@ -262,6 +264,7 @@ fn Style.add(mut s: Style, word: str) -> bool {
             return true
         }
         "scale" => { let .Some(x) = number_in(value) else { return false }; s.scale = if value.starts_with("[") { x } else { x / 100.0 }; return !less && x >= 0.0 }
+        "scale-x" => { let .Some(x) = number_in(value) else { return false }; s.wide = if value.starts_with("[") { x } else { x / 100.0 }; if less { s.wide = 0.0 - s.wide }; return true }
         "leading" => {
             if less { return false }
             for (word, x) in [("none", 1.0f64), ("tight", 1.25), ("snug", 1.375), ("normal", 1.5), ("relaxed", 1.625), ("loose", 2.0)] { if value == word { s.leading_by = x; s.leading = 0.0; return true } }
@@ -334,10 +337,10 @@ fn style_of(kind: UiKind, classes: str, m: Moment) -> Style {
     s
 }
 
-const CLASS_NAMES: [str; 72] = [
+const CLASS_NAMES: [str; 73] = [
     "flex", "flex-row", "flex-col", "flex-1", "grow", "hidden", "absolute", "items-start", "items-center", "items-end", "items-stretch", "self-start", "self-center", "self-end",
     "justify-start", "justify-center", "justify-end", "justify-between", "overflow-auto", "overflow-hidden", "text-left", "text-center", "text-right", "text-xs", "text-sm", "text-base",
-    "text-lg", "text-xl", "text-2xl", "text-3xl", "text-4xl", "text-5xl", "font-normal", "font-semibold", "font-bold", "italic", "leading-tight", "leading-normal", "stroke-2", "rotate-45", "skew-x-6", "scale-100", "font-sans", "uppercase", "lowercase", "truncate", "border", "rounded-none", "rounded-sm", "rounded", "rounded-md",
+    "text-lg", "text-xl", "text-2xl", "text-3xl", "text-4xl", "text-5xl", "font-normal", "font-semibold", "font-bold", "italic", "leading-tight", "leading-normal", "stroke-2", "rotate-45", "skew-x-6", "scale-100", "scale-x-50", "font-sans", "uppercase", "lowercase", "truncate", "border", "rounded-none", "rounded-sm", "rounded", "rounded-md",
     "rounded-lg", "rounded-xl", "rounded-2xl", "rounded-full", "w-full", "h-full", "gap-4", "p-4", "px-4", "py-4", "m-4", "mt-4", "mb-4", "w-64", "h-64", "top-4", "left-4", "right-4", "bottom-4", "inset-0", "opacity-50",
 ]
 

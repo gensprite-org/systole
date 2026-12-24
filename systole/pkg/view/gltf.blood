@@ -583,6 +583,21 @@ fn ModelFile.nodes_at(m: ModelFile, clip: str, time: f64) -> Vec<Node> {
     out
 }
 
+/// One turn after another: first `b`, then `a`.
+fn both_turns(a: [f64; 4], b: [f64; 4]) -> [f64; 4] {
+    unit4([
+        a[3] * b[0] + a[0] * b[3] + a[1] * b[2] - a[2] * b[1], a[3] * b[1] - a[0] * b[2] + a[1] * b[3] + a[2] * b[0]
+        a[3] * b[2] + a[0] * b[1] - a[1] * b[0] + a[2] * b[3], a[3] * b[3] - a[0] * b[0] - a[1] * b[1] - a[2] * b[2]
+    ])
+}
+/// The same turn as in a transform: around y, then x, then z.
+fn turn_of(rot: systole.Vec3) -> [f64; 4] {
+    let half = rot.times(0.008726646259971648)
+    let y: [f64; 4] = [0.0, std.f64.sin(half.y), 0.0, std.f64.cos(half.y)]
+    let x: [f64; 4] = [std.f64.sin(half.x), 0.0, 0.0, std.f64.cos(half.x)]
+    both_turns(both_turns(y, x), [0.0, 0.0, std.f64.sin(half.z), std.f64.cos(half.z)])
+}
+
 /// Three rows for every joint, which take a corner from where it is in the file to where it is at this moment.
 pub fn ModelFile.pose(m: ModelFile, s: systole.ModelShown) -> Vec<f32> {
     let now = m.nodes_at(s.clip, s.time)
@@ -594,6 +609,7 @@ pub fn ModelFile.pose(m: ModelFile, s: systole.ModelShown) -> Vec<f32> {
             now[i].size = now[i].size.add(old[i].size.sub(now[i].size).times(s.mix))
         }
     }
+    for t in s.turns { for i in 0..now.len() { if m.names[i] == t.bone { now[i].turn = both_turns(now[i].turn, turn_of(t.rot)) } } }
     if s.hide.len() > 0 { for i in 0..now.len() { if s.hide.contains(m.names[i]) { now[i].fixed = .None; now[i].size = systole.Vec3 {} } } }
     let places = all_places(now, m.downward)
     let out: Vec<f32> = Vec.with_capacity(m.joints.len() * 12)
