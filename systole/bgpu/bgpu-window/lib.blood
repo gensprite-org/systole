@@ -234,5 +234,7 @@ pub fn Window.handle(w: Window) -> bgpu_core.WindowHandle {
 /// Added for Systole: how many pixels a display shows where an ordinary one shows 1. Only known on macOS so far.
 pub fn Window.scale(w: Window) -> f64 needs { System } { if w.kind is .AppKit { scale_appkit(w.instance, w.id) } else { 1.0 } }
 
-/// Added for Systole: fills the whole screen, or goes back to a window. Only possible on macOS so far.
-pub fn Window.toggle_full_screen(w: Window) needs { System } { if w.kind is .AppKit { full_screen_appkit(w.instance, w.id) } }
+/// Added for Systole: fills the whole screen, or goes back to a window. Only possible on macOS and Wayland so far.
+pub fn Window.toggle_full_screen(w: Window) needs { System } {
+    match w.kind { .AppKit => full_screen_appkit(w.instance, w.id), .Wayland => w.wayland.toggle_full_screen(), _ => () }
+}
