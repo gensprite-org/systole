@@ -154,6 +154,8 @@ fn check_ui<G: Part>(u: Ui, at: str, repeated: bool, mut out: Vec<Problem>, mut 
     for word in u.class.split(" ") {
         if word == "" || word.contains("{") || word.contains("}") { continue }
         if class_problem(word) is .Some((message, hint)) { out.push(problem("unknown_class", "$at.class", message, hint)) }
+        let s = Style {}
+        if s.add(variant_of(word, Moment {}).0) && s.font != "sans" { pictures.push(Picture { at: "$at.class", file: "", font: s.font.clone() }) }
     }
     // What a `{...}` in it stands for isn't known yet, and neither is what `item` will be.
     for (name, path) in [("value", u.value.clone()), ("options_from", u.options_from.clone()), ("length_from", u.length_from.clone()), ("marks", u.marks.clone()), ("each", u.each.clone())] {
@@ -163,7 +165,7 @@ fn check_ui<G: Part>(u: Ui, at: str, repeated: bool, mut out: Vec<Problem>, mut 
     if u.show != "" && !u.show.contains("{") && !(repeated && u.show.starts_with("item")) {
         if (try condition_of<G>(u.show)) is .Err(why) { out.push(problem(why.code, "$at.show", why.message, why.hint)) }
     }
-    for (name, text) in [("text", u.text.clone()), ("id", u.id.clone()), ("class", u.class.clone()), ("target", u.target.clone())] {
+    for (name, text) in [("text", u.text.clone()), ("id", u.id.clone()), ("class", u.class.clone()), ("target", u.target.clone()), ("reveal", u.reveal.clone())] {
         let rest = text.clone()
         while (try rest.split_once("{")).ok() is .Some(p) {
             let q = p.after.split_once("}") ?? std.text.Pair { before: "", after: "" }

@@ -32,14 +32,14 @@ fn World.box_of<G>(w: World<G>, i: u64) -> Option<(Place, Vec3)> {
     if w.entities[i].model is .Some(m) {
         if w.model_info(m.file) is .Some(info) { p.at = p.point(info.low.add(info.high).times(0.5)); return .Some((p, info.high.sub(info.low))) }
     }
-    if w.entities[i].size() is .Some(size) { .Some((p, size)) } else { .None }
+    if w.entities[i].size(w.fonts) is .Some(size) { .Some((p, size)) } else { .None }
 }
 
 /// How large an entity is, before its own scale, if it can be seen and isn't a model.
-fn Entity.size<G>(e: Entity<G>) -> Option<Vec3> {
+fn Entity.size<G>(e: Entity<G>, fonts: Vec<FontInfo>) -> Option<Vec3> {
     if e.mesh is .Some(m) { return .Some(if m.shape is .Plane { vec3(m.size.x, 0.0, m.size.z) } else { m.size }) }
     if e.sprite is .Some(s) { return .Some(vec3(s.width, s.height, 0.0)) }
-    if e.text is .Some(t) { return .Some(vec3(text_width(t.value, t.size), t.size, 0.0)) }
+    if e.text is .Some(t) { return .Some(size_of_words(fonts, t.value, t.size)) }
     if e.collider is .Some(c) { return .Some(c.size) }
     .None
 }

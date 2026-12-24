@@ -62,12 +62,12 @@ Browser builds put both halves in one WebAssembly file.
 
 ```text
 my-game/
-  project.json      title, window size, first scene, input actions
+  project.json      title, window size, first scene, input actions, fonts
   package.blood
   src/game.blood    your components and tick
   scenes/main.json
   data/             other JSON files, for the game's own editors
-  assets/           pictures
+  assets/           pictures, models, fonts and sounds
   checks/           recorded agent checks
   .systole/         the built game; made by the engine, safe to delete
 ```
@@ -368,6 +368,18 @@ A collider without a body never moves by itself. Things with a body fall, slide,
 
 Limits: a `body` can't have a parent, piles stay steady up to about 15 boxes, and nothing moves faster than 600 meters per second.
 
+**`sound`: something that can be heard**
+
+```json
+"sound": { "file": "music/room.ogg", "volume": 0.5, "loops": true }
+```
+
+`file` is a WAV or Ogg Vorbis file in `assets/`. `pitch` 2 is twice as fast and as high. `playing` and `time`, in seconds, can be read and changed like everything else. `low_pass` 500 leaves little of what vibrates more than 500 times a second, as if the sound came through a wall. A sound comes from both sides equally, wherever its entity is.
+
+Effects need no entity of their own: `cmd.play_sound("sfx/door.wav", 0.8)` plays a file once. A name that doesn't exist fails with a hint.
+
+The game only knows which sounds play and how far they are, so it stays repeatable, and `systole frame` lists them. The window mixes them and plays them. Set `SYSTOLE_SOUND` before `systole start` to `off` for silence, or to the name of a WAV file to write down what would be heard instead of playing it.
+
 **`ui`: an interface on the screen**, described in the next section.
 
 ### Interfaces
@@ -402,15 +414,27 @@ A `ui` is a tree of elements, like HTML, and Tailwind classes say where each one
 | `options`, `options_from` | What a `choice` or `list` offers |
 | `min`, `max`, `step` | Limits of a number |
 
-`{match.score.points}` in a text or class shows a value of the world.
+`{match.score.points}` in a text or class shows a value of the world. `reveal` on a text says how many of its letters can be seen, like `"reveal": "{talk.speech.letters}"`. The others keep their room, so nothing moves while a text appears.
 
 The classes are those of Tailwind 3 for flexbox, spacing, size, position, text, colors, borders, rounding, opacity and scrolling, with values in brackets such as `w-[120px]`, and with `hover:`, `active:` and `focus:`. The palette is Tailwind's. A class that Systole doesn't have, such as `grid`, `shadow-lg` or `md:flex`, is reported as a mistake with a hint, never silently ignored.
 
-Two things differ from a browser. Text is made of dots, so its height is always a multiple of 9 pixels: `text-xs` is 9, `text-sm` to `text-lg` are 18, and `text-xl` and `text-2xl` are 27. And the outermost elements are always placed on the screen by `left`, `top`, `right` and `bottom`, from the top left if nothing is said.
+Colors that can be seen through are mixed as in a browser, which looks darker than mixing light.
+
+**Fonts.** `project.json` names them, and `sans` is the one that everything uses at first:
+
+```json
+"fonts": { "sans": ["fonts/Rubik.ttf", "fonts/Extra.ttf"], "sans-italic": ["fonts/Rubik-Italic.ttf"], "display": ["fonts/Dela.ttf"] }
+```
+
+They are TrueType files in `assets/`, for any alphabet that is written from left to right in single letters. A letter that isn't in the first file is taken from the next. `font-display` chooses a font, `font-bold` a weight, if the file has several, and `italic` the font called `-italic`, or else leaning letters. Beyond Tailwind there are `stroke-4 stroke-red-600` for a line around letters, and `rotate-[-4deg]`, `skew-x-6` and `scale-110` turn any element with all that is in it, but clicks go by where it was before. Letters keep their distance from each other in every pair, because kerning isn't read.
+
+A project without fonts gets letters made of dots, only those of an American keyboard, whose height is always a multiple of 9 pixels: `text-xs` is 9, `text-sm` to `text-lg` are 18, and `text-xl` and `text-2xl` are 27.
+
+One thing differs from a browser: the outermost elements are always placed on the screen by `left`, `top`, `right` and `bottom`, from the top left if nothing is said.
 
 ### Later
 
-Tile maps, particles and sound. Better light and effects have their own plan in section 10. Tile maps and particles will each be one component that holds many items, because an entity per tile or particle would be wasteful.
+Tile maps and particles. Better light and effects have their own plan in section 10. Tile maps and particles will each be one component that holds many items, because an entity per tile or particle would be wasteful.
 
 ## 6. Game code
 
@@ -467,7 +491,7 @@ The world also offers `index_of(id)`, `only(component)`, `tagged(tag)`, `distanc
 
 1. Input for this tick is fixed. Controls write the values they stand for, and what was done to them is in `input.acts`.
 2. Your `tick` runs. Physics happens when you call `physics`, and it returns what touched.
-3. `cmd` requests are applied in the order they were made: `spawn`, `delete`, `load_scene`, `log`, `open`, `save`.
+3. `cmd` requests are applied in the order they were made: `spawn`, `delete`, `load_scene`, `play_sound`, `log`, `open`, `save`.
 4. The tick number goes up by one.
 
 If a tick fails, for example because it spawns a prefab that doesn't exist or a position stops being a number, the whole command is undone. Its log messages are kept, since they help to find the cause.
@@ -490,7 +514,7 @@ pub fn draw(w: systole.World<Parts>, mut d: systole.Draw) {
 pub fn main() -> u8 needs { std.sys.Stdio } { systole.run_drawn<Parts>(tick, draw) }
 ```
 
-`d` has `box`, `rounded`, `frame`, `picture`, `label`, `text` and `line` for the screen, and `shape`, `words` and `world_line` for the world.
+`d` has `box`, `rounded`, `frame`, `picture`, `label`, `text` and `line` for the screen, `write` and `width_of` for words in one of the project's fonts, and `shape`, `words` and `world_line` for the world.
 
 `draw` can't change the world, so looking at a game never affects it.
 
@@ -684,7 +708,9 @@ Light doesn't really bounce yet: `inside` is one number for the whole scene.
 | Windows | bgpu, Direct3D 12 or Vulkan | Not tried by us; Blood on Windows is experimental |
 | Browser | WebGPU | bgpu doesn't support it, so we write a small drawing layer for the browser |
 
-bgpu handles windows, keyboard and mouse. It has no text drawing, gamepads or sound. Text uses a small font of our own, made of dots, with the letters of an American keyboard. Large and small text is that font enlarged. Other alphabets need a real font later.
+bgpu handles windows, keyboard and mouse. It has no text drawing, gamepads or sound. Letters are drawn from TrueType files by our own `pkg/type`, once in each size that is needed. Sound files are read and mixed by our own `pkg/sound`, and go to the speakers through the sound queues of macOS. Other systems are silent so far.
+
+The interface is drawn after the world, in a step of its own, because its colors are mixed differently.
 
 ### Planned: better pictures
 
@@ -746,7 +772,7 @@ Systole has no editor of its own. It offers parts, and an agent puts them togeth
 An editor is an ordinary Systole program with its own `tick`, scenes and components. It is started with the game it works on:
 
 ```text
-systole start demos/level-editor --edit games/coins
+systole start demos/level-editor --edit demos/coins
 systole play
 ```
 
@@ -821,16 +847,18 @@ Animation and generated shapes used to be a step here. They were taken out on 24
 
 With Blood 0.0.22 on an M2 Pro:
 
-- The player of the coin game falls, lands, walks and reaches a score of 3 at tick 113, using commands only. Replaying it, and going back to a snapshot and playing on, both give the same fingerprint. The recording is `systole/games/coins/checks/three-coins.json`.
-- 70 tests of the libraries cover glTF files, clips, shadow maps, surfaces, what can be seen from where, scenes, transforms in 2D and 3D, data that exists once and is kept, messages about the old form, checking, saving, random numbers, the camera math, physics, pictures, Tailwind classes, layout, controls, undo and editing scenes.
+- The player of the coin game falls, lands, walks and reaches a score of 3 at tick 113, using commands only. Replaying it, and going back to a snapshot and playing on, both give the same fingerprint. The recording is `systole/demos/coins/checks/three-coins.json`.
+- 88 tests of the libraries cover fonts, also damaged ones, sound files, mixing, sounds in the world, glTF files, clips, shadow maps, surfaces, what can be seen from where, scenes, transforms in 2D and 3D, data that exists once and is kept, messages about the old form, checking, saving, random numbers, the camera math, physics, pictures, Tailwind classes, layout, controls, undo and editing scenes.
 - 38 physics scenes have to go exactly as recorded, to the last bit after every one of 600 to 900 ticks: 24 flat ones and 14 in 3D. They fall, tip, slide over tiles, roll, bounce, stand as a tower and a pyramid, pass triggers, hit thin walls with up to 3,000 meters per second, touch 70 to 80 others at once, and pile up in heaps of 150 mixed things. The flat ones gave the same numbers in the C code of Box2D before it was taken out.
-- `systole/tests/commands.sh` runs 463 commands through the real program, in parts that run at the same time: playing, comparing pictures with saved ones, misspellings, broken scenes, code that doesn't compile, crashes, endless loops, changing code while the game runs, an interface, models with their clips and shadows, each effect alone and all together, and the level editor.
+- `systole/tests/commands.sh` runs 482 commands through the real program, in parts that run at the same time: playing, comparing pictures with saved ones, misspellings, broken scenes, code that doesn't compile, crashes, endless loops, changing code while the game runs, an interface, models with their clips and shadows, each effect alone and all together, and the level editor.
 - In the level editor, a coin is moved once with the mouse and once with commands. Both save the same file, with one line changed. Undoing everything gives the first file again, letter for letter. Scenes with mistakes and files outside the game's folder are refused.
 - `systole/tests/busy.sh`, which `commands.sh` also runs, sends 40 commands at once, reloads twice at the same moment while more commands arrive, kills a caller in the middle of a request, starts one session twice at the same moment, and kills a session.
 - Two commands may build the same game at the same moment. The new program replaces the old one in a single step, so a game that starts just then always finds one.
 - `systole/tests/playing.py` makes 21 checks of playing in real time.
+- `systole/tests/hearing.py` opens a window for three seconds and listens to a recording of what it plays: a loop, a different tone on each side, and a short beep. Reading Ogg Vorbis was compared with ffmpeg on 12 pieces of music, and no number was off by more than 2 of 32,768. `hum.ogg` was made with `oggenc`: ffmpeg's own Vorbis encoder lets tones falter, and its fast decoder can differ from the format's description, which `-cpuflags 0` avoids.
+- The font of the tests is our own: `systole/tests/make-font.py` makes it.
 
-**A room from a real game.** Lido's room from Rock and Roar, a Godot game, was rebuilt in Systole: 208 things, 4 lights, two characters with skeletons, walking and two camera places. Its pictures and models are private, so it isn't part of this repository. The same views were drawn by both:
+**A room from a real game.** A room of a game made with Godot was rebuilt in Systole: 208 things, 4 lights, two characters with skeletons, walking and two camera places. It isn't part of this repository. The same views were drawn by both:
 
 | View | Average difference, out of 255 |
 |---|---|
@@ -918,7 +946,7 @@ Typical time for one tick with 1,000 bodies, in milliseconds. At 60 ticks per se
 
 Not tested: anything on Linux, Windows or the web, and other Macs than this one.
 
-To run the tests, with `blood` on the PATH and from the `systole/` folder: `tests/commands.sh`, then `blood test pkg/box pkg/bbox3d pkg/systole pkg/view` and `python3 tests/playing.py`. Together they take about a minute and a half, building included.
+To run the tests, with `blood` on the PATH and from the `systole/` folder: `tests/commands.sh`, then `blood test pkg/box pkg/bbox3d pkg/systole pkg/view pkg/type pkg/sound`, `python3 tests/playing.py` and `python3 tests/hearing.py`. Together they take about a minute and a half, building included.
 
 ## 15. Open questions
 

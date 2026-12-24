@@ -7,6 +7,12 @@ pub fn picture_file(folders: Vec<str>, name: str) -> Image needs { std.sys.Fs } 
     missing_picture()
 }
 
+/// The data of a font. It is empty if there is no such file.
+pub fn font_file(folders: Vec<str>, name: str) -> Vec<u8> needs { std.sys.Fs } {
+    for folder in folders { if (try std.sys.Fs.read(std.path.join(folder, name))).ok() is .Some(b) { return b } }
+    []
+}
+
 /// The same for a model.
 pub fn model_file(folders: Vec<str>, name: str) -> ModelFile needs { std.sys.Fs, std.tasks.Tasks } {
     for folder in folders { if (try load_model(std.path.join(folder, name))).ok() is .Some(m) { return m } }
@@ -29,9 +35,10 @@ fn draw_off_screen(s: systole.Scenery, assets: Vec<str>) -> Image needs { Painti
     let format = bgpu_types.TextureFormat.Rgba8UnormSrgb
     let p = Painter.new(d, format)
     for name in p.wanted(s) { p.add_picture(d, name, picture_file(assets, name)) }
+    for name in p.wanted_fonts(s) { p.add_font(name, font_file(assets, name)) }
     for name in p.wanted_models(s) { p.add_model(d, name, model_file(assets, name)) }
-    let target = d.create_texture(size: .{ width: width, height: height }, format: format, usage: bgpu_types.TextureUsages.RENDER_ATTACHMENT | bgpu_types.TextureUsages.COPY_SRC)
-    p.paint(d, s, d.create_view(target), width, height)
+    let target = d.create_texture(size: .{ width: width, height: height }, format: format, usage: bgpu_types.TextureUsages.RENDER_ATTACHMENT | bgpu_types.TextureUsages.COPY_SRC, view_formats: [format.remove_srgb_suffix()])
+    p.paint(d, s, d.create_view(target), d.create_view(target, format: .Some(format.remove_srgb_suffix())), width, height)
 
     read_back(d, target, width.to_u64(), height.to_u64())?
 }

@@ -1,0 +1,98 @@
+/// Reads sound files: WAV, and Ogg Vorbis.
+namespace systole_sound
+
+/// Why a sound can't be used, in words.
+pub struct Trouble { message: str }
+fn bad(what: str) -> Trouble { Trouble { message: what.clone() } }
+
+/// A whole sound: so many moments each second, each with one number for each of its one or two `channels`.
+pub struct Sound { pub rate: u32, pub channels: u64, pub samples: Vec<i16> }
+
+pub fn Sound.frames(s: Sound) -> u64 { s.samples.len() / s.channels }
+
+fn is_at(b: [u8], at: u64, word: str) -> bool {
+    if at + word.len() > b.len() { return false }
+    for i in 0..word.len() { if b[at + i] != std.text.byte(word, i) { return false } }
+    true
+}
+
+pub fn read_sound(b: [u8]) -> Sound fails { Trouble } {
+    if is_at(b, 0, "RIFF") { return read_wav(b)? }
+    if is_at(b, 0, "OggS") { return read_ogg(b)? }
+    fail bad("it is neither a WAV nor an Ogg Vorbis file")
+}
+
+/// How long a sound is, without reading all of it.
+pub fn seconds_of(b: [u8]) -> f64 fails { Trouble } {
+    if is_at(b, 0, "RIFF") { let w = wav_head(b)?; return w.frames.to_f64() / w.rate.to_f64() }
+    if is_at(b, 0, "OggS") { return ogg_seconds(b)? }
+    fail bad("it is neither a WAV nor an Ogg Vorbis file")
+}
+
+@derive(Copy) struct Wav { rate: u32, channels: u64, bits: u64, float: bool, at: u64, frames: u64 }
+
+fn wav_head(b: [u8]) -> Wav fails { Trouble } {
+    if !is_at(b, 8, "WAVE") { fail bad("it isn't a WAV file") }
+    let w = Wav { rate: 0, channels: 0, bits: 0, float: false, at: 0, frames: 0 }
+    let at: u64 = 12
+    while at + 8 <= b.len() {
+        let size = std.bytes.load_u32_le(b, at + 4).to_u64()
+        if is_at(b, at, "fmt ") && at + 24 <= b.len() {
+            let kind = std.bytes.load_u16_le(b, at + 8)
+            if kind == 0xfffe && at + 34 <= b.len() { kind = std.bytes.load_u16_le(b, at + 32) }
+            if kind != 1 && kind != 3 { fail bad("it is packed in a way that isn't supported; save it as PCM") }
+            w.float = kind == 3
+            w.channels = std.bytes.load_u16_le(b, at + 10).to_u64()
+            w.rate = std.bytes.load_u32_le(b, at + 12)
+            w.bits = std.bytes.load_u16_le(b, at + 22).to_u64()
+        }
+        if is_at(b, at, "data") {
+            if w.channels != 1 && w.channels != 2 { fail bad("it has ${w.channels} channels; only one or two are supported") }
+            if w.rate < 1000 { fail bad("it is damaged") }
+            if !(w.bits == 8 || w.bits == 16 || w.bits == 24 || w.bits == 32) || (w.float && w.bits != 32) { fail bad("it has ${w.bits} bits for each number, which isn't supported") }
+            w.at = at + 8
+            w.frames = std.num.min(size, b.len() - w.at) / (w.channels * w.bits / 8)
+            return w
+        }
+        at += 8 + size + size % 2
+    }
+    fail bad("it is cut off")
+}
+
+fn read_wav(b: [u8]) -> Sound fails { Trouble } {
+    let w = wav_head(b)?
+    let samples: Vec<i16> = Vec.with_capacity(w.frames * w.channels)
+    let step = w.bits / 8
+    for i in 0..w.frames * w.channels {
+        let at = w.at + i * step
+        samples.push(match step {
+            1 => ((b[at].to_i32() - 128) * 256).to_i16()
+            2 => signed(std.bytes.load_u16_le(b, at))
+            3 => signed(std.bytes.load_u16_le(b, at + 1))
+            _ => if w.float { level(std.f32.from_bits(std.bytes.load_u32_le(b, at))) } else { signed(std.bytes.load_u16_le(b, at + 2)) }
+        })
+    }
+    Sound { rate: w.rate, channels: w.channels, samples }
+}
+
+fn signed(x: u16) -> i16 { let v = x.to_i32(); (if v > 32767 { v - 65536 } else { v }).to_i16() }
+/// From -1 to 1, as a whole number.
+fn level(x: f32) -> i16 { std.f32.round(std.f32.clamp(x, -1.0, 1.0) * 32767.0).to_i16() }
+
+/// The sound as a WAV file.
+pub fn Sound.to_wav(s: Sound) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let size = (s.samples.len() * 2).to_u32()
+    for c in std.bytes.of_str("RIFF") { out.push(c) }
+    out.push_u32_le(size + 36)
+    for c in std.bytes.of_str("WAVEfmt ") { out.push(c) }
+    out.push_u32_le(16)
+    out.push_u32_le(1 | s.channels.to_u32() << 16)
+    out.push_u32_le(s.rate)
+    out.push_u32_le(s.rate * s.channels.to_u32() * 2)
+    out.push_u32_le(s.channels.to_u32() * 2 | 16u32 << 16)
+    for c in std.bytes.of_str("data") { out.push(c) }
+    out.push_u32_le(size)
+    for x in s.samples { let v = x.to_i32() & 0xffff; out.push((v & 255).to_u8()); out.push((v >> 8).to_u8()) }
+    out
+}

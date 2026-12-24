@@ -25,9 +25,11 @@ fn Draw.surface(mut d: Draw, b: ScreenBox, s: Style) {
     if s.border > 0.0 { d.rounded(b.x, b.y, b.width, b.height, s.radius, s.border, faded(s.border_color, s.opacity)) }
 }
 
-/// A line of text in the middle of a box's height. Letters are seven ninths of a line high.
-fn Draw.in_box(mut d: Draw, text: str, b: ScreenBox, pad: f64, size: f64, color: str) {
-    d.text(text, std.f64.round(b.x + pad), std.f64.round(b.y + (b.height - size * 7.0 / 9.0) * 0.5), size, color)
+/// A line of text in the middle of a box's height. Built-in letters are seven ninths of a line high.
+fn Draw.in_box(mut d: Draw, text: str, b: ScreenBox, pad: f64, s: Style, color: str) {
+    let t = s.lettering()
+    let high = if font_for(d.fonts, t) is .Some(_) { heights_in(d.fonts, t).0 } else { s.size * 7.0 / 9.0 }
+    d.write(text, std.f64.round(b.x + pad), std.f64.round(b.y + (b.height - high) * 0.5), t, color)
 }
 
 fn Draw.interface<G>(mut d: Draw, w: World<G>, flat: Vec<Laid>) {
@@ -43,13 +45,15 @@ fn Draw.interface<G>(mut d: Draw, w: World<G>, flat: Vec<Laid>) {
         let over = hovered == l.key || hovered.starts_with("${l.key}.")
         if over {
             let faint = l.style.opacity
-            l.style = style_of(l.ui.kind, l.ui.class, Moment { hover: true, active: state.grab == l.key || state.open == l.key, focus: state.focus == l.key })
+            l.style = style_of(l.ui.kind, l.ui.class, Moment { hover: true, active: state.grab == l.key || state.open == l.key, focus: state.focus == l.key, real: d.fonts.len() > 0 })
             l.style.opacity = faint
         }
         d.cut = .Some(l.cut)
+        d.bend = l.bend
         d.element(l, state, hovered == l.key, p)
     }
     d.cut = .None
+    d.bend = .None
     if state.open != "" { if position_of(flat, state.open) is .Some(o) { d.popup(flat[o], p) } }
 }
 
@@ -78,15 +82,24 @@ fn Draw.element(mut d: Draw, l: Laid, state: UiState, over: bool, p: Pointer) {
         .Text => {
             d.surface(b, s)
             if s.clip { d.cut = .Some(l.cut.both(b)) }
-            let y = b.y + s.border + s.pad.top
-            for t in l.lines {
+            let t = s.lettering()
+            let (high, step) = s.line_heights(d.fonts)
+            let top = b.y + s.border + s.pad.top + (if s.has_leading() { (step - high) * 0.5 } else { 0.0 })
+            // The lines around letters go first, so that none of them is on top of a letter.
+            for pass in if t.edge > 0.0 { 0..2u64 } else { 1..2u64 } {
+            let y = top
+            let seen = if number_in(l.ui.reveal) is .Some(n) { std.f64.max(n, 0.0).to_u64() } else { ~0u64 }
+            for words in l.lines {
                 let left = b.x + s.border + s.pad.left
-                let spare = b.width - s.around().0 - text_width(t, line)
+                let spare = b.width - s.around().0 - width_in(d.fonts, words, t)
                 let x = std.f64.round(match s.text_at { .Center => left + spare * 0.5, .End => left + spare, _ => left })
                 y = std.f64.round(y)
-                d.text(t, x, y, line, ink)
-                if s.bold { d.text(t, x + std.f64.round(line / 18.0), y, line, ink) }
-                y += line * 1.25
+                let count = letter_count(words)
+                d.lettered(if count <= seen { words } else { first_letters(words, seen) }, x, y, t, ink, pass == 0)
+                // The space or the line break at the end of a line is a letter too.
+                seen = if seen > count { seen - count - 1 } else { 0 }
+                y += step
+            }
             }
         }
         .Image => {
@@ -97,10 +110,9 @@ fn Draw.element(mut d: Draw, l: Laid, state: UiState, over: bool, p: Pointer) {
             // A button that puts a value somewhere shows whether it is there already.
             if l.path != "" && l.options.len() > 0 && shown(l.value) == l.options[0] { s.background = s.accent.clone() }
             d.surface(b, s)
-            let spare = b.width - text_width(l.ui.text, line)
+            let spare = b.width - l.words
             let pad = std.f64.round(match s.text_at { .Start | .Stretch => s.border + s.pad.left, .Center => spare * 0.5, .End => spare - s.border - s.pad.right })
-            d.in_box(l.ui.text, b, pad, line, ink)
-            if s.bold { d.in_box(l.ui.text, b, pad + 1.0, line, ink) }
+            d.in_box(l.ui.text, b, pad, s, ink)
         }
         .Checkbox => {
             let side = line + 2.0
@@ -110,10 +122,10 @@ fn Draw.element(mut d: Draw, l: Laid, state: UiState, over: bool, p: Pointer) {
             s.radius = 4.0
             d.surface(mark, s)
             if on { d.line(mark.x + side * 0.22, mark.y + side * 0.5, mark.x + side * 0.43, mark.y + side * 0.73, 2.5, "white"); d.line(mark.x + side * 0.43, mark.y + side * 0.73, mark.x + side * 0.8, mark.y + side * 0.26, 2.5, "white") }
-            d.in_box(l.ui.text, b, side + 8.0, line, ink)
+            d.in_box(l.ui.text, b, side + 8.0, s, ink)
         }
         _ => {
-            if l.ui.text != "" && !(l.ui.kind is .List | .Curve) { d.in_box(l.ui.text, b, 0.0, line, faded(s.color, s.opacity * 0.7)) }
+            if l.ui.text != "" && !(l.ui.kind is .List | .Curve) { d.in_box(l.ui.text, b, 0.0, s, faded(s.color, s.opacity * 0.7)) }
             match l.ui.kind { .Slider => d.slider(l, c, over || state.grab == l.key), .List => d.list(l, state, over, p), .Timeline | .Curve => d.over_time(l, c), _ => d.entry(l, c, state) }
         }
     }
@@ -133,7 +145,7 @@ fn Draw.slider(mut d: Draw, l: Laid, c: ScreenBox, lit: bool) {
     d.rounded(left, middle - 3.0, wide, 6.0, 3.0, 0.0, s.background)
     d.rounded(left, middle - 3.0, wide * part, 6.0, 3.0, 0.0, s.accent)
     d.rounded(std.f64.round(left + wide * part - 8.0), middle - 8.0, 16.0, 16.0, 8.0, 0.0, if lit { "white" } else { "#cbd5e1" })
-    d.in_box(shown(number_value(round(x, 100.0))), ScreenBox { x: c.x + c.width - 56.0, y: c.y, width: 56.0, height: c.height }, 0.0, s.size, s.color)
+    d.in_box(shown(number_value(round(x, 100.0))), ScreenBox { x: c.x + c.width - 56.0, y: c.y, width: 56.0, height: c.height }, 0.0, s, s.color)
 }
 
 /// The controls that hold a value in a box: `number`, `input`, `color` and `choice`.
@@ -147,10 +159,10 @@ fn Draw.entry(mut d: Draw, l: Laid, c: ScreenBox, state: UiState) {
     let cut = d.cut
     d.cut = .Some(l.cut.both(ScreenBox { x: c.x + 1.0, y: c.y, width: std.f64.max(c.width - side - 3.0, 0.0), height: c.height }))
     // The end of what is being typed stays in sight.
-    let late = if typing { std.f64.max(text_width(text, line) - (c.width - side - 20.0), 0.0) } else { 0.0 }
-    if typing && state.whole && text != "" { d.box(c.x + 6.0, c.y + 5.0, text_width(text, line) + 3.0, c.height - 10.0, s.accent) }
-    d.in_box(text, c, 8.0 - late, line, s.color)
-    if typing && !state.whole { d.box(c.x + 8.0 - late + text_width(text, line), c.y + 6.0, 2.0, c.height - 12.0, s.color) }
+    let late = if typing { std.f64.max(width_in(d.fonts, text, s.lettering()) - (c.width - side - 20.0), 0.0) } else { 0.0 }
+    if typing && state.whole && text != "" { d.box(c.x + 6.0, c.y + 5.0, width_in(d.fonts, text, s.lettering()) + 3.0, c.height - 10.0, s.accent) }
+    d.in_box(text, c, 8.0 - late, s, s.color)
+    if typing && !state.whole { d.box(c.x + 8.0 - late + width_in(d.fonts, text, s.lettering()), c.y + 6.0, 2.0, c.height - 12.0, s.color) }
     d.cut = cut
     let (right, middle) = (c.x + c.width, c.y + c.height * 0.5)
     match l.ui.kind {
@@ -177,7 +189,7 @@ fn Draw.list(mut d: Draw, l: Laid, state: UiState, over: bool, p: Pointer) {
         let r = ScreenBox { x: b.x + 2.0, y: b.y + 2.0 + i.to_f64() * row - scrolled, width: b.width - 4.0, height: row }
         if r.y > b.y + b.height || r.y + row < b.y { continue }
         if shown(l.value) == l.options[i] { d.rounded(r.x, r.y, r.width, r.height, 3.0, 0.0, s.accent) } else if over && r.holds(p.x, p.y) { d.rounded(r.x, r.y, r.width, r.height, 3.0, 0.0, LIT) }
-        d.in_box(l.options[i], r, 8.0, s.size, s.color)
+        d.in_box(l.options[i], r, 8.0, s, s.color)
     }
     if l.over > 0.0 { d.scroll_bar(b, l.over, scrolled) }
 }
@@ -225,7 +237,7 @@ fn Draw.popup(mut d: Draw, l: Laid, p: Pointer) {
         if r.y + r.height > o.box.y + o.box.height + 1.0 { break }
         if o.columns > 1 { d.fill(r.within(3.0), o.options[i]); if over == o.options[i] { d.frame(r.x + 1.0, r.y + 1.0, r.width - 2.0, r.height - 2.0, 1.0, "white") }; continue }
         if shown(l.value) == o.options[i] { d.fill(r, l.style.accent) } else if over == o.options[i] { d.fill(r, LIT) }
-        d.in_box(o.options[i], r, 6.0, l.style.size, INK)
+        d.in_box(o.options[i], r, 6.0, l.style, INK)
     }
 }
 

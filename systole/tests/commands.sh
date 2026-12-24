@@ -6,13 +6,13 @@ cd "$(dirname "$0")/.." || exit 1
 S="$PWD/bin/systole"; HOME_DIR="$PWD"
 if [ -z "$1" ]; then
   mkdir -p bin && blood build systole_cli.main -o bin/systole || exit 1
-  pids=""; for part in coins pictures models trouble files reload parts menu editor busy; do "$0" $part & pids="$pids $!"; done
+  pids=""; for part in coins pictures models trouble files reload parts menu words sounds editor busy; do "$0" $part & pids="$pids $!"; done
   wrong=0; for p in $pids; do wait $p || wrong=1; done
   exit $wrong
 fi
 # Each part keeps its sessions in a folder of its own.
 T=$(mktemp -d); export TMPDIR="$T"; unset XDG_RUNTIME_DIR; bad=0; n=0
-trap 'for s in coins trouble models looks menu mouse words; do "$S" stop --session $s >/dev/null 2>&1; done; rm -rf "$T"' EXIT
+trap 'for s in coins trouble models looks menu mouse words sounds; do "$S" stop --session $s >/dev/null 2>&1; done; rm -rf "$T"' EXIT
 # want EXIT TEXT ARGUMENTS...: the command must exit with EXIT and its reply must contain TEXT.
 want() {
   code=$1; text=$2; shift 2; n=$((n+1)); out=$("$S" "$@" 2>&1); got=$?
@@ -27,8 +27,8 @@ want() {
 coins() {
 # The coin game: score 3, twice, with the same fingerprint.
 want 3 '"no_session"' status --session coins
-want 0 '"entities":9' start games/coins
-want 2 '"already_running"' start games/coins
+want 0 '"entities":9' start demos/coins
+want 2 '"already_running"' start demos/coins
 want 0 '"tick":60' step 60
 want 0 '"met":true' expect 'player.walker.on_ground == true'
 want 0 '"tick":60' input right --ticks 120
@@ -45,7 +45,7 @@ want 0 '"tick":73' restore one-coin
 want 1 '"actual":1' expect 'match.score.points == 3'
 want 0 '"tick":113' until 'match.score.points >= 3' --max 200
 want 0 "$HASH" hash
-want 0 '"same":true' replay games/coins/checks/three-coins.json
+want 0 '"same":true' replay demos/coins/checks/three-coins.json
 sed 's/"action":"right","ticks":120/"action":"right","ticks":30/' "$T/run.json" > "$T/changed.json"
 want 1 '"command":3' replay "$T/changed.json"
 echo hello > "$T/notes.txt"
@@ -203,11 +203,11 @@ want 0 '' patch walker '{"sprite":{"frame":2}}'
 want 0 '' delete camera
 want 2 '"no_camera"' shot "$T/b.png"
 want 0 '' stop
-want 0 '"entities":9' start games/coins
-want 0 '"met":true' shot games/coins/checks/start.png --compare
+want 0 '"entities":9' start demos/coins
+want 0 '"met":true' shot demos/coins/checks/start.png --compare
 want 0 '' input right --ticks 120
 want 0 '"tick":113' step 113
-want 0 '"met":true' shot games/coins/checks/three-coins.png --compare
+want 0 '"met":true' shot demos/coins/checks/three-coins.png --compare
 want 0 '' stop
 }
 
@@ -297,8 +297,8 @@ want 3 '"no_session"' step
 files() {
 # Mistakes in files.
 # They are made in a copy, so that broken code can't get in the way of the other parts.
-mkdir -p "$T/w/pkg" "$T/w/games/coins" && cp -R pkg/systole pkg/box pkg/bbox3d "$T/w/pkg/" && cp -R games/coins/* "$T/w/games/coins/" && cd "$T/w" || exit 1
-echo 'Workspace { members: ["pkg/*", "games/*"] }' > workspace.blood; B=games/coins
+mkdir -p "$T/w/pkg" "$T/w/demos/coins" && cp -R pkg/systole pkg/box pkg/bbox3d "$T/w/pkg/" && cp -R demos/coins/* "$T/w/demos/coins/" && cd "$T/w" || exit 1
+echo 'Workspace { members: ["pkg/*", "demos/*"] }' > workspace.blood; B=demos/coins
 want 0 '"entities":9' check $B/scenes/main.json
 echo '{"version":1,"entities":[{"id":"a","mesh":{"shpe":"cube"}},{"id":"a","sprite":{"image":"no.png"}}]}' > $B/scenes/bad.json
 want 2 '3 problems' check $B/scenes/bad.json
@@ -328,8 +328,8 @@ want 2 '"no_project"' start pkg
 
 reload() {
 # Changing a game's code while it runs, in a copy.
-mkdir -p "$T/w/pkg" "$T/w/games/coins" && cp -R pkg/systole pkg/box pkg/bbox3d "$T/w/pkg/" && cp -R games/coins/* "$T/w/games/coins/" && cd "$T/w" || exit 1
-echo 'Workspace { members: ["pkg/*", "games/*"] }' > workspace.blood; B=games/coins; G=$B/src/game.blood
+mkdir -p "$T/w/pkg" "$T/w/demos/coins" && cp -R pkg/systole pkg/box pkg/bbox3d "$T/w/pkg/" && cp -R demos/coins/* "$T/w/demos/coins/" && cd "$T/w" || exit 1
+echo 'Workspace { members: ["pkg/*", "demos/*"] }' > workspace.blood; B=demos/coins; G=$B/src/game.blood
 want 0 '"entities":9' start $B
 want 0 '' step 60
 want 0 '' input right --ticks 500
@@ -370,8 +370,8 @@ want 0 '' stop
 
 parts() {
 # Changing what the world is made of, in a copy.
-mkdir -p "$T/w/pkg" "$T/w/games/coins" && cp -R pkg/systole pkg/box pkg/bbox3d "$T/w/pkg/" && cp -R games/coins/* "$T/w/games/coins/" && cd "$T/w" || exit 1
-echo 'Workspace { members: ["pkg/*", "games/*"] }' > workspace.blood; B=games/coins; G=$B/src/game.blood
+mkdir -p "$T/w/pkg" "$T/w/demos/coins" && cp -R pkg/systole pkg/box pkg/bbox3d "$T/w/pkg/" && cp -R demos/coins/* "$T/w/demos/coins/" && cd "$T/w" || exit 1
+echo 'Workspace { members: ["pkg/*", "demos/*"] }' > workspace.blood; B=demos/coins; G=$B/src/game.blood
 want 0 '"entities":9' start $B
 want 0 '' snapshot old-code
 want 0 '' step 60
@@ -452,9 +452,9 @@ editor() {
 # The level editor, on two copies of the coin game: a coin is moved once with the mouse and once with commands.
 mkdir -p "$T/w/pkg" "$T/a/pkg" "$T/b/pkg" "$T/w/demos/level-editor" && cp -R pkg/systole pkg/box pkg/bbox3d "$T/w/pkg/" && cp -R demos/level-editor/* "$T/w/demos/level-editor/" && cd "$T/w" || exit 1
 echo 'Workspace { members: ["pkg/*", "demos/*"] }' > workspace.blood
-for c in a b; do cp -R pkg/systole pkg/box pkg/bbox3d "$T/$c/pkg/"; mkdir -p "$T/$c/games/coins"; cp -R "$HOME_DIR"/games/coins/* "$T/$c/games/coins/"; echo 'Workspace { members: ["pkg/*", "games/*"] }' > "$T/$c/workspace.blood"; done
-FIRST="$HOME_DIR/games/coins/scenes/main.json"; A="$T/a/games/coins/scenes/main.json"; B="$T/b/games/coins/scenes/main.json"
-"$S" start demos/level-editor --session mouse --edit "$T/a/games/coins" > "$T/m" & "$S" start demos/level-editor --session words --edit "$T/b/games/coins" > "$T/n" & wait
+for c in a b; do cp -R pkg/systole pkg/box pkg/bbox3d "$T/$c/pkg/"; mkdir -p "$T/$c/demos/coins"; cp -R "$HOME_DIR"/demos/coins/* "$T/$c/demos/coins/"; echo 'Workspace { members: ["pkg/*", "demos/*"] }' > "$T/$c/workspace.blood"; done
+FIRST="$HOME_DIR/demos/coins/scenes/main.json"; A="$T/a/demos/coins/scenes/main.json"; B="$T/b/demos/coins/scenes/main.json"
+"$S" start demos/level-editor --session mouse --edit "$T/a/demos/coins" > "$T/m" & "$S" start demos/level-editor --session words --edit "$T/b/demos/coins" > "$T/n" & wait
 if ! grep -q '"ok":true' "$T/m" || ! grep -q '"ok":true' "$T/n"; then cat "$T/m" "$T/n" | cut -c1-900; exit 1; fi
 m() { code=$1; text=$2; shift 2; want "$code" "$text" "$@" --session mouse; }
 w() { code=$1; text=$2; shift 2; want "$code" "$text" "$@" --session words; }
@@ -515,7 +515,7 @@ for path in ../a.json project.json scenes/../../x.json scenes/main.txt /etc/host
 done
 
 # Other data can be opened and saved too, but a link can't lead out of the game's folder.
-mkdir -p "$T/b/games/coins/data"; echo '{"walk":[1,2]}' > "$T/b/games/coins/data/moves.json"; echo '{"secret":1}' > "$T/secret.json"; ln -s "$T/secret.json" "$T/b/games/coins/data/link.json"
+mkdir -p "$T/b/demos/coins/data"; echo '{"walk":[1,2]}' > "$T/b/demos/coins/data/moves.json"; echo '{"secret":1}' > "$T/secret.json"; ln -s "$T/secret.json" "$T/b/demos/coins/data/link.json"
 w 0 '' act file data/link.json; w 0 '' act open; w 0 '' step 2; w 0 "isn't inside the game's folder" get editor.work.note
 w 0 '' act file data/moves.json; w 0 '' act open; w 0 '' step 2; w 0 '"walk":[1,2]' get editor.work.doc.value
 w 0 '' act save; w 0 '' step 2; w 0 '"Saved"' get editor.work.note
@@ -527,14 +527,41 @@ w 0 '"same":true' replay "$T/editing.json"
 n=$((n+1)); if [ "$(cat "$B")" != changed ]; then bad=$((bad+1)); echo "WRONG: a replay wrote a file"; fi
 cp "$A" "$B"
 # New code for the game that is edited is noticed too.
-sed -i.bak 's/speed: f64/speed: f64, extra: f64 = 1.0/' "$T/b/games/coins/src/game.blood"
+sed -i.bak 's/speed: f64/speed: f64, extra: f64 = 1.0/' "$T/b/demos/coins/src/game.blood"
 w 0 '' reload
 w 0 '' step
 w 0 '' stop
 m 0 '' stop
-n=$((n+1)); left=$(ls demos/level-editor/.systole "$T/a/games/coins/.systole" "$T/b/games/coins/.systole" | grep '^edited\|^game'); if [ -n "$left" ]; then bad=$((bad+1)); echo "WRONG: programs were left behind: $left"; fi
+n=$((n+1)); left=$(ls demos/level-editor/.systole "$T/a/demos/coins/.systole" "$T/b/demos/coins/.systole" | grep '^edited\|^game'); if [ -n "$left" ]; then bad=$((bad+1)); echo "WRONG: programs were left behind: $left"; fi
 }
 
-case "$1" in coins|pictures|models|trouble|files|reload|parts|menu|editor) "$1";; busy) exec tests/busy.sh;; *) echo "parts: coins, pictures, models, trouble, files, reload, parts, menu, editor, busy"; exit 2;; esac
+words() {
+# A font of the project, in every way that letters can look.
+want 0 '"entities":4' start tests/words
+want 0 '"met":true' shot tests/words/words.png --compare
+want 0 '' patch talk '{"say":{"letters":0}}'
+want 1 '"met":false' shot tests/words/words.png --compare
+want 2 'did you mean `sans`' check tests/words/scenes/wrong.json
+want 2 '"no_sound"' check tests/words/scenes/wrong.json
+want 0 '' stop
+}
+
+sounds() {
+# What would be heard, without a window. `tests/hearing.py` listens to what a window plays.
+want 0 '"entities":2' start tests/sounds
+want 0 '' input beep
+want 0 '' step 2
+want 0 '"file":"beep.wav","volume":0.4,"pitch":2.0' frame
+want 0 '"file":"hum.ogg"' frame
+want 0 '' step 60
+want 0 '"entities":2' status
+want 0 '' patch music '{"sound":{"playing":false}}'
+want 0 '"items":[],"off_screen"' frame
+want 0 '' input wrong
+want 2 'did you mean `beep.wav`' step
+want 0 '' stop
+}
+
+case "$1" in coins|pictures|models|trouble|files|reload|parts|menu|words|sounds|editor) "$1";; busy) exec tests/busy.sh;; *) echo "parts: coins, pictures, models, trouble, files, reload, parts, menu, words, sounds, editor, busy"; exit 2;; esac
 echo "$1: $n commands, $bad wrong"
 [ $bad = 0 ]

@@ -1,0 +1,40 @@
+namespace systole
+
+fn music() -> World<TParts> fails { Refusal } {
+    let w = load<TParts>("{\"version\":1,\"entities\":[{\"id\":\"hum\",\"sound\":{\"file\":\"hum.ogg\",\"loops\":true}},{\"id\":\"bell\",\"sound\":{\"file\":\"beep.wav\"}},{\"id\":\"quiet\",\"sound\":{\"file\":\"beep.wav\",\"playing\":false}}]}")?
+    w.sounds = [SoundInfo { file: "hum.ogg", seconds: 0.5 }, SoundInfo { file: "beep.wav", seconds: 0.25 }]
+    w
+}
+
+fn beeps(mut w: World<TParts>, input: Input, mut cmd: Commands) { if w.tick == 0 { cmd.play_sound("beep.wav", 0.5, 2.0) } }
+fn wrong(mut w: World<TParts>, input: Input, mut cmd: Commands) { cmd.play_sound("beap.wav") }
+
+fn listen(mut w: World<TParts>, ticks: u64) -> Vec<str> fails { Refusal } {
+    let log: Vec<LogLine> = []
+    for _ in 0..ticks { provide { Outside.None } { advance(mut w, mut log, 1000, 800, beeps)? } }
+    [s.id.clone() for s in w.heard()]
+}
+
+test "sounds go on, start over, stop, and go away" {
+    let w = music()?
+    let first = listen(mut w, 1)?
+    assert first.len() == 3 && first[0] == "hum" && first[1] == "bell" && first[2].starts_with("sound-")
+    // At twice the speed the beep that was played once is over after an eighth of a second.
+    assert listen(mut w, 9)? == ["hum", "bell"]
+    assert listen(mut w, 10)? == ["hum"]
+    let bell = w.entities[w.index_of("bell") ?? 0].sound.clone()
+    assert bell is .Some(s) && !s.playing
+    // The entity of what was played once is gone too, and the loop is in its second round.
+    listen(mut w, 20)?
+    assert w.entities.len() == 3
+    assert w.heard()[0].time < 0.4
+}
+
+fn one_wrong(mut w: World<TParts>, mut log: Vec<LogLine>) fails { Refusal } { provide { Outside.None } { advance(mut w, mut log, 1000, 800, wrong)? } }
+
+test "a sound that isn't there" {
+    let w = music()?
+    let log: Vec<LogLine> = []
+    let why = match try one_wrong(mut w, mut log) { .Ok(_) => "", .Err(e) => "${e.code} ${e.hint}" }
+    assert why.contains("no_sound") && why.contains("beep.wav")
+}

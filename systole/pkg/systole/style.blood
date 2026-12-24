@@ -39,11 +39,19 @@ struct Style {
     hidden: bool = false
     scroll: bool = false
     clip: bool = false
-    /// The height of a line of letters.
+    /// The height of letters.
     size: f64 = 18.0
+    font: str = "sans"
+    weight: u64 = 400
+    italic: bool = false
+    /// How far a line is from the next: in pixels, or as a part of the size. 0 leaves it to the font.
+    leading: f64 = 0.0
+    leading_by: f64 = 0.0
+    /// The line around letters.
+    edge: f64 = 0.0
+    edge_color: str = "#000000"
     color: str = "#f1f5f9"
     text_at: Align = .Start
-    bold: bool = false
     case: Case = .AsIs
     one_line: bool = false
     background: str = ""
@@ -52,7 +60,17 @@ struct Style {
     accent: str = "#3b82f6"
     radius: f64 = 0.0
     opacity: f64 = 1.0
+    /// Degrees that it is turned and leaning by, and how much larger it is than its box.
+    turn: f64 = 0.0
+    lean: f64 = 0.0
+    scale: f64 = 1.0
+    /// Whether the project has fonts. Dots need other sizes.
+    real: bool = false
 }
+
+fn Style.lettering(s: Style) -> Lettering { Lettering { font: s.font.clone(), weight: s.weight, italic: s.italic, size: s.size, edge: s.edge, edge_color: faded(s.edge_color, s.opacity) } }
+
+const WEIGHTS: [str; 9] = ["thin", "extralight", "light", "normal", "medium", "semibold", "bold", "extrabold", "black"]
 
 const SHADES: [str; 11] = ["50", "100", "200", "300", "400", "500", "600", "700", "800", "900", "950"]
 const PALETTE: [(str, str); 22] = [
@@ -155,8 +173,9 @@ fn length_in(t: str) -> Option<Length> {
 
 fn pixels_in(t: str) -> Option<f64> { if length_in(t) is .Some(.Pixels(x)) { .Some(x) } else { .None } }
 
-/// Tailwind's text sizes. The letters are made of dots, so lines are 9 pixels high or a multiple of it.
-fn text_size(t: str) -> Option<f64> {
+/// Tailwind's text sizes. Letters made of dots are 9 pixels high or a multiple of it.
+fn text_size(t: str, real: bool) -> Option<f64> {
+    if real { for (name, x) in [("xs", 12.0f64), ("sm", 14.0), ("base", 16.0), ("lg", 18.0), ("xl", 20.0), ("2xl", 24.0), ("3xl", 30.0), ("4xl", 36.0), ("5xl", 48.0), ("6xl", 60.0), ("7xl", 72.0), ("8xl", 96.0), ("9xl", 128.0)] { if t == name { return .Some(x) } } }
     match t {
         "xs" => .Some(9.0), "sm" | "base" | "lg" => .Some(18.0), "xl" | "2xl" => .Some(27.0), "3xl" | "4xl" => .Some(36.0)
         "5xl" => .Some(45.0), "6xl" => .Some(63.0), "7xl" => .Some(72.0), "8xl" => .Some(99.0), "9xl" => .Some(126.0)
@@ -195,8 +214,7 @@ fn Style.add(mut s: Style, word: str) -> bool {
         "overflow-auto" | "overflow-y-auto" | "overflow-scroll" | "overflow-y-scroll" => { s.scroll = true; s.clip = true; return true }
         "overflow-hidden" => { s.clip = true; return true }
         "text-left" => { s.text_at = .Start; return true }, "text-center" => { s.text_at = .Center; return true }, "text-right" => { s.text_at = .End; return true }
-        "font-bold" | "font-semibold" | "font-extrabold" | "font-black" => { s.bold = true; return true }
-        "font-normal" | "font-medium" | "font-light" | "font-mono" => { s.bold = false; return true }
+        "italic" => { s.italic = true; return true }, "not-italic" => { s.italic = false; return true }
         "uppercase" => { s.case = .Upper; return true }, "lowercase" => { s.case = .Lower; return true }, "normal-case" => { s.case = .AsIs; return true }
         "truncate" | "whitespace-nowrap" => { s.one_line = true; s.clip = true; return true }
         "border" => { s.border = 1.0; return true }
@@ -215,14 +233,21 @@ fn Style.add(mut s: Style, word: str) -> bool {
     let name = std.text.from_utf8_lossy(bytes[0..cut])
     let value = std.text.from_utf8_lossy(bytes[cut + 1..bytes.len()])
 
-    for part in ["bg", "text", "border", "accent"] {
+    if name == "font" && !less {
+        for i in 0..9u64 { if WEIGHTS[i] == value { s.weight = (i + 1) * 100; return true } }
+        // A project can call its fonts what it likes. Whether there is one of that name is checked with the pictures.
+        s.font = value.clone()
+        return !value.starts_with("[")
+    }
+    for part in ["bg", "text", "border", "accent", "stroke"] {
         let .Some(c) = (try rest.strip_prefix("$part-")).ok() else { continue }
         if less { return false }
         if tailwind_color(c) is .Some(color) {
-            match part { "bg" => { s.background = color }, "text" => { s.color = color }, "border" => { s.border_color = color }, _ => { s.accent = color } }
+            match part { "bg" => { s.background = color }, "text" => { s.color = color }, "border" => { s.border_color = color }, "stroke" => { s.edge_color = color }, _ => { s.accent = color } }
             return true
         }
-        if part == "text" { if text_size(c) is .Some(x) { s.size = x; return true } }
+        if part == "text" { if text_size(c, s.real) is .Some(x) { s.size = x; return true } }
+        if part == "stroke" { if (if in_brackets(c) is .Some(_) { pixels_in(c) } else { number_in(c) }) is .Some(x) { if x >= 0.0 { s.edge = x; return true } } }
         if part == "border" { if number_in(c) is .Some(x) { if x >= 0.0 { s.border = x; return true } }; if in_brackets(c) is .Some(_) { if pixels_in(c) is .Some(x) { s.border = x; return true } } }
         return false
     }
@@ -230,6 +255,22 @@ fn Style.add(mut s: Style, word: str) -> bool {
         "opacity" => { let .Some(x) = number_in(value) else { return false }; s.opacity = std.f64.clamp(if value.starts_with("[") { x } else { x / 100.0 }, 0.0, 1.0); return !less }
         "rounded" => { let .Some(x) = pixels_in(value) else { return false }; if !value.starts_with("[") { return false }; s.radius = x; return !less }
         "grow" => { let .Some(x) = number_in(value) else { return false }; s.grow = x; return !less && x >= 0.0 }
+        "rotate" | "skew-x" => {
+            let .Some(x) = number_in(if in_brackets(value) is .Some(v) { v.strip_suffix("deg") ?? v } else { value }) else { return false }
+            let by = if less { 0.0 - x } else { x }
+            if name == "rotate" { s.turn = by } else { s.lean = by }
+            return true
+        }
+        "scale" => { let .Some(x) = number_in(value) else { return false }; s.scale = if value.starts_with("[") { x } else { x / 100.0 }; return !less && x >= 0.0 }
+        "leading" => {
+            if less { return false }
+            for (word, x) in [("none", 1.0f64), ("tight", 1.25), ("snug", 1.375), ("normal", 1.5), ("relaxed", 1.625), ("loose", 2.0)] { if value == word { s.leading_by = x; s.leading = 0.0; return true } }
+            // Without a unit, a number in brackets is a part of the size, as in CSS.
+            if value.starts_with("[") { if number_in(value) is .Some(x) { s.leading_by = x; s.leading = 0.0; return x > 0.0 } }
+            let .Some(x) = pixels_in(value) else { return false }
+            s.leading = x
+            return x > 0.0
+        }
         _ => {}
     }
     let .Some(length) = length_in(value) else { return false }
@@ -260,7 +301,7 @@ fn Style.add(mut s: Style, word: str) -> bool {
 }
 
 /// What is true of an element right now, for classes such as `hover:bg-slate-600`.
-@derive(Copy) struct Moment { hover: bool = false, active: bool = false, focus: bool = false }
+@derive(Copy) struct Moment { hover: bool = false, active: bool = false, focus: bool = false, real: bool = false }
 
 /// Splits `hover:bg-red-500`. The third part says whether there is such a condition.
 fn variant_of(word: str, m: Moment) -> (str, bool, bool) {
@@ -284,7 +325,7 @@ fn UiKind.classes(k: UiKind) -> str {
 }
 
 fn style_of(kind: UiKind, classes: str, m: Moment) -> Style {
-    let s = Style {}
+    let s = Style { real: m.real, size: if m.real { 16.0 } else { 18.0 } }
     for list in [kind.classes(), classes.clone()] { for word in list.split(" ") {
         if word == "" { continue }
         let (name, now, _) = variant_of(word, m)
@@ -293,10 +334,10 @@ fn style_of(kind: UiKind, classes: str, m: Moment) -> Style {
     s
 }
 
-const CLASS_NAMES: [str; 62] = [
+const CLASS_NAMES: [str; 72] = [
     "flex", "flex-row", "flex-col", "flex-1", "grow", "hidden", "absolute", "items-start", "items-center", "items-end", "items-stretch", "self-start", "self-center", "self-end",
     "justify-start", "justify-center", "justify-end", "justify-between", "overflow-auto", "overflow-hidden", "text-left", "text-center", "text-right", "text-xs", "text-sm", "text-base",
-    "text-lg", "text-xl", "text-2xl", "text-3xl", "text-4xl", "text-5xl", "font-bold", "uppercase", "lowercase", "truncate", "border", "rounded-none", "rounded-sm", "rounded", "rounded-md",
+    "text-lg", "text-xl", "text-2xl", "text-3xl", "text-4xl", "text-5xl", "font-normal", "font-semibold", "font-bold", "italic", "leading-tight", "leading-normal", "stroke-2", "rotate-45", "skew-x-6", "scale-100", "font-sans", "uppercase", "lowercase", "truncate", "border", "rounded-none", "rounded-sm", "rounded", "rounded-md",
     "rounded-lg", "rounded-xl", "rounded-2xl", "rounded-full", "w-full", "h-full", "gap-4", "p-4", "px-4", "py-4", "m-4", "mt-4", "mb-4", "w-64", "h-64", "top-4", "left-4", "right-4", "bottom-4", "inset-0", "opacity-50",
 ]
 
@@ -306,7 +347,7 @@ fn class_problem(word: str) -> Option<(str, str)> {
     if !known { return .Some(("Systole doesn't have the condition in `$word`", "there are `hover:`, `active:` and `focus:`")) }
     let s = Style {}
     if s.add(name) { return .None }
-    for part in ["bg", "text", "border", "accent"] {
+    for part in ["bg", "text", "border", "accent", "stroke"] {
         let .Some(c) = (try name.strip_prefix("$part-")).ok() else { continue }
         let color = if (try c.split_once("/")).ok() is .Some(p) { p.before.clone() } else { c.clone() }
         let split = color.rsplit_once("-") ?? std.text.Pair { before: color.clone(), after: "500" }

@@ -43,6 +43,10 @@ namespace systole
     /// To be drawn in this order.
     groups: Vec<Group>
     models: Vec<ModelData>
+    /// The fonts that are in it. A group with letters of one has a picture whose name starts with `*font|`.
+    fonts: Vec<FontFiles>
+    /// What can be heard.
+    sounds: Vec<SoundShown> = []
 }
 
 /// The picture that holds the letters.
@@ -89,10 +93,15 @@ pub struct Draw {
     cut: Option<ScreenBox>
     /// While a box with round corners is drawn: half its size, the radius, and how thick its edge is.
     round_box: Option<(f64, f64, f64, f64)>
+    /// What the element that is being drawn does to the shape of things.
+    bend: Option<Bend>
+    /// The fonts of the project, and which of them were used.
+    fonts: Vec<FontInfo>
+    used_fonts: Vec<u64>
 }
 
-pub fn Draw.on(move sight: Sight, width: u64, height: u64, known: Vec<str>) -> Draw {
-    Draw { width: width.to_f64(), height: height.to_f64(), sight, solid: [], clear: [], over: [], shown: [], models: [], known: known.clone(), cut: .None, round_box: .None }
+pub fn Draw.on(move sight: Sight, width: u64, height: u64, known: Vec<str>, fonts: Vec<FontInfo> = []) -> Draw {
+    Draw { width: width.to_f64(), height: height.to_f64(), sight, solid: [], clear: [], over: [], shown: [], models: [], known: known.clone(), cut: .None, round_box: .None, bend: .None, fonts: fonts.clone(), used_fonts: [] }
 }
 
 /// Adds one thing to the world part of the picture.
@@ -132,6 +141,12 @@ fn letter_part(c: u8) -> Part4 {
 
 /// Words that stand in the world, centered on `at`. A line of them is `size` meters high.
 pub fn Draw.words(mut d: Draw, text: str, at: Place, size: f64, color: str) {
+    if font_for(d.fonts, Lettering { size }) is .Some((n, _)) {
+        let t = Lettering { size: size / (d.fonts[n].up + d.fonts[n].down) }
+        let start = Place { at: at.point(vec3(width_in(d.fonts, text, t) * -0.5, d.fonts[n].down * t.size - size * 0.5, 0.0)), x: at.x.times(t.size), y: at.y.times(t.size), z: at.z }
+        d.line_of_letters(text, start, size, n, false, 400, 0.0, color_of(color), false)
+        return
+    }
     let letters = letters_of(text)
     let step = size * LETTER_WIDTH.to_f64() / LETTER_ROWS.to_f64()
     let left = 0.0 - text_width(text, size) * 0.5
@@ -147,6 +162,13 @@ pub fn Draw.words(mut d: Draw, text: str, at: Place, size: f64, color: str) {
 
 /// Adds a flat thing on top of the picture. `at` is its middle, in pixels, with y down.
 fn Draw.put_over(mut d: Draw, picture: str, at: Place, color: Rgba, part: Part4) {
+    if d.bend is .Some(b) {
+        let bent = Place { at: b.place(at.at), x: b.way(at.x), y: b.way(at.y), z: at.z }
+        d.bend = .None
+        d.put_over(picture, bent, color, part)
+        d.bend = .Some(b)
+        return
+    }
     let last = d.over.len()
     let look = Look.board(picture)
     if last == 0 || d.over[last - 1].look != look { d.over.push(Pile.of(look)); last += 1 }
@@ -190,8 +212,14 @@ pub fn Draw.label(mut d: Draw, text: str, x: f64, y: f64) {
     d.text(text, x, y, 27.0, "white")
 }
 
-/// Words with lines `size` pixels high. Letters are sharpest if that is a multiple of 9.
-pub fn Draw.text(mut d: Draw, text: str, x: f64, y: f64, size: f64, color: str) {
+/// Words in letters `size` pixels high, in the font called `sans` if the project has fonts. Without, letters are sharpest if
+/// `size` is a multiple of 9.
+pub fn Draw.text(mut d: Draw, text: str, x: f64, y: f64, size: f64, color: str) { d.write(text, x, y, Lettering { size }, color) }
+
+/// Words in the built-in letters. Bold ones are drawn twice.
+fn Draw.dots(mut d: Draw, text: str, x: f64, y: f64, t: Lettering, color: str) {
+    if t.weight >= 600 { let light = Lettering { size: t.size }; d.dots(text, x + std.f64.round(t.size / 18.0), y, light, color) }
+    let size = t.size
     let step = size * LETTER_WIDTH.to_f64() / LETTER_ROWS.to_f64()
     let c = color_of(color)
     let left = x
@@ -340,7 +368,7 @@ fn World.air<G>(w: World<G>) -> Vec<f32> {
 
 /// Describes what the camera sees, with what `draw` adds.
 pub fn World.scenery<G: std.Json + Part>(w: World<G>, width: u64, height: u64, known: Vec<str>, draw: (World<G>, mut Draw) -> ()) -> Scenery fails { Refusal } {
-    let d = Draw.on(w.sight(width, height)?, width, height, known)
+    let d = Draw.on(w.sight(width, height)?, width, height, known, w.fonts)
     d.world(w)
     draw(w, mut d)
     d.interface(w, w.interface(d.width, d.height))
@@ -350,7 +378,7 @@ pub fn World.scenery<G: std.Json + Part>(w: World<G>, width: u64, height: u64, k
     for p in d.over { groups.push(p.sealed(.Over)) }
     Scenery {
         width, height, background: [b.r, b.g, b.b, 1.0], eye: d.sight.rows(), lights: w.lights(), surroundings: w.air(), look: w.effects()
-        shown: d.shown, groups, models: d.models
+        shown: d.shown, groups, models: d.models, fonts: [FontFiles { name: d.fonts[i].name.clone(), files: d.fonts[i].files.clone() } for i in d.used_fonts], sounds: w.heard()
     }
 }
 
@@ -370,5 +398,5 @@ pub fn message_picture(text: str, width: u64, height: u64) -> Scenery {
         d.text(line, 40.0, y, 18.0, "white")
         y += 26.0
     }
-    Scenery { width, height, background: [0.014, 0.018, 0.026, 1.0], eye: d.sight.rows(), lights: [], surroundings: [], look: [], shown: [], groups: [p.sealed(.Over) for p in d.over], models: [] }
+    Scenery { width, height, background: [0.014, 0.018, 0.026, 1.0], eye: d.sight.rows(), lights: [], surroundings: [], look: [], shown: [], groups: [p.sealed(.Over) for p in d.over], models: [], fonts: [] }
 }

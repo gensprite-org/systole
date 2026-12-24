@@ -100,6 +100,11 @@ pub struct Sky { top: str = "#4f86bf", horizon: str = "#c9d8e4", ground: str = "
 /// scene.
 @derive(std.Json, Part) @std.Json(deny_unknown_fields)
 pub struct Fog { color: str = "#a9c1d6", near: f64 = 10.0, far: f64 = 50.0 }
+/// A sound from `assets/`: a WAV or an Ogg Vorbis file. It plays from `time`, in seconds, and stops at its end unless it
+/// `loops`. `pitch` 2 is twice as fast and as high. Of what vibrates faster than `low_pass` times a second little is left,
+/// as if it came through a wall; 0 leaves everything. With `once`, the whole entity goes when the sound is over.
+@derive(std.Json, Part) @std.Json(deny_unknown_fields)
+pub struct Sound { file: str, volume: f64 = 1.0, pitch: f64 = 1.0, loops: bool = false, playing: bool = true, time: f64 = 0.0, low_pass: f64 = 0.0, once: bool = false }
 /// Takes up space.
 @derive(Copy, std.Json, Part) @std.Json(deny_unknown_fields)
 pub struct Collider { shape: ColliderShape = .Box, size: Vec3 = ONE, trigger: bool = false }
@@ -133,6 +138,7 @@ pub struct Entity<G> {
     corners: Option<Corners> = .None
     tones: Option<Tones> = .None
     fog: Option<Fog> = .None
+    sound: Option<Sound> = .None
     collider: Option<Collider> = .None
     body: Option<Body> = .None
     game: G
@@ -153,6 +159,9 @@ pub struct Pointer { x: f64 = 0.0, y: f64 = 0.0, down: bool = false, pressed: bo
 pub struct Contact { a: str, b: str, points: Vec<u32>, push: Vec<f64>, rub: Vec3 = Vec3 {}, twist: f64 = 0.0 }
 
 /// What is known about a model file: the box that its shapes fill, its clips, and the names of what it can `hide`. `systole` reads it from the file.
+/// A sound file, and how many seconds it lasts.
+@derive(std.Json) pub struct SoundInfo { file: str, seconds: f64 }
+
 @derive(std.Json) pub struct ModelInfo { file: str, low: Vec3, high: Vec3, clips: Vec<ClipInfo>, parts: Vec<str> = [] }
 @derive(std.Json) pub struct ClipInfo { name: str, seconds: f64 }
 
@@ -175,6 +184,9 @@ pub struct World<G> {
     entities: Vec<Entity<G>>
     /// The model files in `assets/`. These aren't saved, because they are files already.
     models: Vec<ModelInfo> = []
+    /// The same for the fonts of the project, and for its sounds.
+    fonts: Vec<FontInfo> = []
+    sounds: Vec<SoundInfo> = []
 }
 
 pub fn Entity.has_tag<G>(e: Entity<G>, tag: str) -> bool { e.tags.contains(tag) }
@@ -244,6 +256,7 @@ pub fn Entity.has<G: Part>(e: Entity<G>, component: str) -> bool {
         "corners" => e.corners is .Some(_)
         "tones" => e.tones is .Some(_)
         "fog" => e.fog is .Some(_)
+        "sound" => e.sound is .Some(_)
         "collider" => e.collider is .Some(_)
         "body" => e.body is .Some(_)
         _ => e.game.has(component)

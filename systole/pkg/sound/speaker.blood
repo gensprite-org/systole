@@ -1,0 +1,76 @@
+/// The way to the speakers. So far there is only one for macOS, through its AudioToolbox framework.
+namespace systole_sound
+
+pub shareable extern service Speakers {
+    @target(os: "macos") priv fn dlopen(name: std.ffi.CStr, flags: i32) -> u64 = "dlopen"
+    @target(os: "macos") priv fn dlsym(library: i64, name: std.ffi.CStr) -> u64 = "dlsym"
+    priv fn malloc(size: u64) -> u64 = "malloc"
+    priv fn put_f32(to: u64, @ptr xs: [f32], bytes: u64) -> u64 = "memcpy"
+    priv fn put_u32(to: u64, @ptr xs: [u32], bytes: u64) -> u64 = "memcpy"
+    priv fn get_u32(@ptr mut xs: [u32], from_: u64, bytes: u64) -> u64 = "memcpy"
+    priv fn get_u64(@ptr mut xs: [u64], from_: u64, bytes: u64) -> u64 = "memcpy"
+    @indirect priv fn new_output(fp: u64, @ptr format: [u32], callback: u64, data: u64, loop_: u64, mode: u64, flags: u32, @ptr mut queue: [u64]) -> i32
+    @indirect priv fn new_buffer(fp: u64, queue: u64, size: u32, @ptr mut buffer: [u64]) -> i32
+    @indirect priv fn enqueue(fp: u64, queue: u64, buffer: u64, count: u32, packets: u64) -> i32
+    @indirect priv fn start(fp: u64, queue: u64, time: u64) -> i32
+    @indirect priv fn dispose(fp: u64, queue: u64, now: u8) -> i32
+}
+
+/// Frames in one buffer, and how many buffers wait for their turn. All of them together last 60 milliseconds.
+const PART: u64 = 480
+const BUFFERS: u64 = 6
+
+/// An open way to the speakers. `count` is an address where the system counts the buffers that it has played.
+pub struct Speaker { queue: u64, put: u64, stop: u64, buffers: Vec<u64>, data: Vec<u64>, count: u64, sent: u32 }
+
+/// Finds the speakers. There is no answer if there are none, or if this system isn't supported.
+pub fn Speaker.open() -> Option<Speaker> needs { Speakers } {
+    if !(std.os.target() is std.os.Os.MacOs) { return .None }
+    if Speakers.dlopen(c"/System/Library/Frameworks/AudioToolbox.framework/AudioToolbox", 2) == 0 { return .None }
+    let (make, buffer, put, begin, stop) = (Speakers.dlsym(-2, c"AudioQueueNewOutput"), Speakers.dlsym(-2, c"AudioQueueAllocateBuffer"), Speakers.dlsym(-2, c"AudioQueueEnqueueBuffer"), Speakers.dlsym(-2, c"AudioQueueStart"), Speakers.dlsym(-2, c"AudioQueueDispose"))
+    // The system calls a function with an address of ours whenever it has played a buffer, on a thread of its own. This one
+    // of the system's adds 1 to the number there, which is all that is needed.
+    let add = Speakers.dlsym(-2, c"OSAtomicIncrement32Barrier")
+    if make == 0 || buffer == 0 || put == 0 || begin == 0 || stop == 0 || add == 0 { return .None }
+    let count = Speakers.malloc(8)
+    if count == 0 { return .None }
+    let _ = Speakers.put_u32(count, [0u32, 0], 8)
+    // An `AudioStreamBasicDescription`: the rate as an `f64`, `lpcm`, packed floats, and two of them in 8 bytes.
+    let rate = std.f64.to_bits(RATE.to_f64())
+    let format: [u32; 10] = [(rate & 0xffffffff).to_u32(), (rate >> 32).to_u32(), 0x6c70636d, 9, 8, 1, 8, 2, 32, 0]
+    let queue: [u64; 1] = [0]
+    if Speakers.new_output(make, format, add, count, 0, 0, 0, mut queue) != 0 { return .None }
+    let s = Speaker { queue: queue[0], put, stop, buffers: [], data: [], count, sent: 0 }
+    for _ in 0..BUFFERS {
+        let made: [u64; 1] = [0]
+        if Speakers.new_buffer(buffer, s.queue, (PART * 8).to_u32(), mut made) != 0 { return .None }
+        s.buffers.push(made[0])
+        // An `AudioQueueBuffer` starts with its size, and the address of its data comes next.
+        let head: [u64; 2] = [0, 0]
+        let _ = Speakers.get_u64(mut head, made[0], 16)
+        s.data.push(head[1])
+    }
+    for _ in 0..BUFFERS { s.send(Vec.filled(PART * 2, 0.0f32)) }
+    if Speakers.start(begin, s.queue, 0) != 0 { s.close(); return .None }
+    .Some(s)
+}
+
+fn Speaker.send(mut s: Speaker, part: Vec<f32>) needs { Speakers } {
+    let i = s.sent.to_u64() % BUFFERS
+    let _ = Speakers.put_f32(s.data[i], part, PART * 8)
+    let _ = Speakers.put_u32(s.buffers[i] + 16, [(PART * 8).to_u32()], 4)
+    if Speakers.enqueue(s.put, s.queue, s.buffers[i], 0, 0) == 0 { s.sent = s.sent.wrapping_add(1) }
+}
+
+/// How many buffers have been played.
+pub fn Speaker.played(s: Speaker) -> u32 needs { Speakers } { let n: [u32; 1] = [0]; let _ = Speakers.get_u32(mut n, s.count, 4); n[0] }
+
+/// How many frames are needed now, so that it doesn't run dry.
+pub fn Speaker.room(s: Speaker) -> u64 needs { Speakers } { (BUFFERS - std.num.min(s.sent.wrapping_sub(s.played()).to_u64(), BUFFERS)) * PART }
+
+/// Sends what [[Mixer.next]] made. It has to be for as many frames as [[Speaker.room]] said.
+pub fn Speaker.say(mut s: Speaker, frames: Vec<f32>) needs { Speakers } {
+    for i in 0..frames.len() / (PART * 2) { s.send([frames[i * PART * 2 + k] for k in 0..PART * 2]) }
+}
+
+pub fn Speaker.close(s: Speaker) needs { Speakers } { let _ = Speakers.dispose(s.stop, s.queue, 1) }

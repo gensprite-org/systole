@@ -1,0 +1,48 @@
+/// Sounds that play. Only which ones and how far they are is kept here; the window plays them, and `systole frame` lists them.
+namespace systole
+
+/// How long a sound file lasts, unless there is no such file.
+pub fn World.sound_seconds<G>(w: World<G>, file: str) -> Option<f64> {
+    for s in w.sounds { if s.file == file { return .Some(s.seconds) } }
+    .None
+}
+
+/// Plays a file from `assets/` once, on top of everything else. It is an entity called `sound-1` or so until it is over.
+pub fn Commands.play_sound(mut c: Commands, file: str, volume: f64 = 1.0, pitch: f64 = 1.0) { c.orders.push(.PlaySound { file: file.clone(), volume, pitch }) }
+
+fn World.play_sound<G: std.Json + Part>(mut w: World<G>, file: str, volume: f64, pitch: f64) fails { Refusal } {
+    if w.sound_seconds(file) is .None { fail Refusal { code: "no_sound", at: file.clone(), message: "there is no sound `assets/$file`, or it can't be read", hint: hint_for(file, [s.file.clone() for s in w.sounds]) } }
+    let id = "sound-${w.next_id}"
+    while w.index_of(id) is .Some(_) { w.next_id += 1; id = "sound-${w.next_id}" }
+    w.next_id += 1
+    w.entities.push(entity_from<G>(with_field(with_field(empty_object(), "id", text_value(id)), "sound", to_value(Sound { file: file.clone(), volume, pitch, once: true })), id)?)
+}
+
+/// What is played once stays this much longer than it lasts, so that a window that is late doesn't miss it.
+const LINGERS: f64 = 0.25
+
+/// Moves every sound on by one tick, and takes away what was played once.
+fn World.hear<G>(mut w: World<G>) {
+    let tick = 1.0 / TICKS_PER_SECOND.to_f64()
+    let over: Vec<str> = []
+    for i in 0..w.entities.len() {
+        let .Some(s) = w.entities[i].sound.clone() else { continue }
+        if !s.playing { continue }
+        let long = w.sound_seconds(s.file) ?? 0.0
+        s.time += s.pitch * tick
+        if s.loops && long > 0.0 { s.time -= std.f64.floor(s.time / long) * long }
+        else if s.once { if s.time >= long + LINGERS { over.push(w.entities[i].id.clone()) } }
+        else if s.time >= long { s.time = long; s.playing = false }
+        w.entities[i].sound = .Some(s)
+    }
+    for id in over { let _gone = w.delete(id) }
+}
+
+/// A sound that is playing: whose it is, and how far into the file it is, in seconds.
+@derive(std.Json) pub struct SoundShown { id: str, file: str, volume: f64, pitch: f64, loops: bool, time: f64, low_pass: f64 }
+
+pub fn World.heard<G>(w: World<G>) -> Vec<SoundShown> {
+    let out: Vec<SoundShown> = []
+    for e in w.entities { if e.sound is .Some(s) { if s.playing && s.volume > 0.0 && !(s.once && s.time >= (w.sound_seconds(s.file) ?? 0.0)) { out.push(SoundShown { id: e.id.clone(), file: s.file.clone(), volume: s.volume, pitch: s.pitch, loops: s.loops, time: round(s.time, 1000.0), low_pass: s.low_pass }) } } }
+    out
+}

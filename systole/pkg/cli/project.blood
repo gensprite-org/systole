@@ -2,12 +2,15 @@
 namespace systole_cli
 
 @derive(std.Json, systole.Part) @std.Json(deny_unknown_fields)
-struct Settings { title: str = "", width: u64 = 1280, height: u64 = 720, scene: str = "scenes/main.json", actions: std.json.Value = .Null }
+struct Settings { title: str = "", width: u64 = 1280, height: u64 = 720, scene: str = "scenes/main.json", actions: std.json.Value = .Null, fonts: std.json.Value = .Null }
 
-pub struct Project { dir: str, title: str, width: u64, height: u64, scene: str, actions: Vec<Action>, edits: Option<Edited> = .None }
+pub struct Project { dir: str, title: str, width: u64, height: u64, scene: str, actions: Vec<Action>, fonts: Vec<FontFiles>, edits: Option<Edited> = .None }
 
 /// The game whose files an editor opens and saves, and its program, which knows what a scene of that game may contain.
 pub struct Edited { dir: str, program: str }
+
+/// A font that classes like `font-title` name, and its files in `assets/`. A letter comes from the first that has it.
+pub struct FontFiles { name: str, files: Vec<str> }
 
 /// Something the player can do, and the keys for it.
 pub struct Action { name: str, keys: Vec<str> }
@@ -78,10 +81,37 @@ pub fn Project.open(dir: str) -> Project needs { std.sys.Fs } fails { systole.Re
             known.push(Action { name: keys[i].clone(), keys: used })
         }
     } else { problems.push(systole.Problem { code: "wrong_type", at: "actions", message: "this must be an object, not ${systole.describe(actions)}", hint: "for example {\"jump\": [\"space\"]}" }) }
+    let fonts: Vec<FontFiles> = []
+    let named = systole.field(doc, "fonts") ?? systole.empty_object()
+    if named is .Object { keys, values } {
+        for i in 0..keys.len() {
+            systole.check_fields(.List { item: [.Text] }, values[i], "fonts.${keys[i]}", false, mut problems)
+            let files = std.json.decode<Vec<str>>(std.json.encode(values[i])) ?? []
+            for k in 0..files.len() { if (try opened_font(dir, files[k])) is .Err(why) { problems.push(systole.Problem { code: "bad_font", at: "fonts.${keys[i]}.$k", message: "can't use the font `assets/${files[k]}`: ${why.message}", hint: "fonts are TrueType files (.ttf) in `assets/`" }) } }
+            fonts.push(FontFiles { name: keys[i].clone(), files })
+        }
+        if keys.len() > 0 && systole.field(named, "sans") is .None { problems.push(systole.Problem { code: "missing_field", at: "fonts.sans", message: "there is no font called `sans`, which is the one that everything uses at first", hint: "for example {\"sans\": [\"fonts/Rubik.ttf\"]}" }) }
+    } else { problems.push(systole.Problem { code: "wrong_type", at: "fonts", message: "this must be an object, not ${systole.describe(named)}", hint: "for example {\"sans\": [\"fonts/Rubik.ttf\"]}" }) }
     if problems.len() > 0 { fail systole.Refusal.of_all("bad_project", "project.json", problems) }
     let s = match try std.json.decode<Settings>(text) { .Ok(s) => s, .Err(b) => fail refuse("bad_project", "project.json", b.format(), "") }
     if s.width == 0 || s.height == 0 { fail refuse("bad_project", "project.json", "`width` and `height` must be at least 1", "") }
-    Project { dir: dir.clone(), title: s.title.clone(), width: s.width, height: s.height, scene: s.scene.clone(), actions: known }
+    Project { dir: dir.clone(), title: s.title.clone(), width: s.width, height: s.height, scene: s.scene.clone(), actions: known, fonts }
+}
+
+fn opened_font(dir: str, file: str) -> systole_type.Font needs { std.sys.Fs } fails { systole_type.Trouble } {
+    let data: Vec<u8> = match try std.sys.Fs.read(std.path.join(std.path.join(dir, "assets"), file)) { .Ok(b) => b, .Err(e) => fail systole_type.Trouble { message: io_words(e) } }
+    systole_type.Font.open(move data)?
+}
+
+/// How wide the letters of the project's fonts are.
+pub fn Project.font_info(p: Project) -> Vec<systole.FontInfo> needs { std.sys.Fs } {
+    let out: Vec<systole.FontInfo> = []
+    for f in p.fonts {
+        let fonts: Vec<systole_type.Font> = []
+        for file in f.files { if (try opened_font(p.dir, file)) is .Ok(font) { fonts.push(move font) } }
+        if fonts.len() > 0 { out.push(systole_view.font_info(f.name, f.files, fonts)) }
+    }
+    out
 }
 
 /// The nearest folder above `path` that has a project.json.
@@ -106,21 +136,40 @@ pub fn Project.scene_text(p: Project, path: str) -> str needs { std.sys.Fs } fai
 
 fn is_model(file: str) -> bool { file.ends_with(".glb") || file.ends_with(".gltf") }
 
-/// What is in the model files of the game. Those that can't be read are left out; a scene that uses them gets told why.
-pub fn Project.models(p: Project) -> Vec<systole.ModelInfo> needs { std.sys.Fs } {
-    let out: Vec<systole.ModelInfo> = []
+fn is_sound(file: str) -> bool { file.ends_with(".wav") || file.ends_with(".ogg") }
+
+/// The names of all files in `assets/`, sorted.
+fn Project.assets(p: Project) -> Vec<str> needs { std.sys.Fs } {
+    let out: Vec<str> = []
     let folders: Vec<str> = [""]
     while (try folders.pop()).ok() is .Some(folder) {
         let entries: Vec<std.sys.DirEntry> = std.sys.Fs.list(std.path.join(std.path.join(p.dir, "assets"), folder)) ?? []
         for e in entries {
             let name = if folder == "" { e.name.clone() } else { "$folder/${e.name}" }
-            if e.kind is .Dir { folders.push(name); continue }
-            if !is_model(name) { continue }
-            if (try systole_view.read_model(std.path.join(std.path.join(p.dir, "assets"), name), false)).ok() is .Some(m) { out.push(m.info(name)) }
+            if e.kind is .Dir { folders.push(name) } else { out.push(name) }
         }
     }
-    out.sort_by { a, b => a.file.cmp(b.file) }
+    out.sort()
     out
+}
+
+/// What is in the model files of the game. Those that can't be read are left out; a scene that uses them gets told why.
+pub fn Project.models(p: Project) -> Vec<systole.ModelInfo> needs { std.sys.Fs } {
+    let out: Vec<systole.ModelInfo> = []
+    for name in p.assets() { if is_model(name) { if (try systole_view.read_model(std.path.join(std.path.join(p.dir, "assets"), name), false)).ok() is .Some(m) { out.push(m.info(name)) } } }
+    out
+}
+
+/// The same for sounds.
+pub fn Project.sounds(p: Project) -> Vec<systole.SoundInfo> needs { std.sys.Fs } {
+    let out: Vec<systole.SoundInfo> = []
+    for name in p.assets() { if is_sound(name) { if (try sound_length(std.path.join(std.path.join(p.dir, "assets"), name))).ok() is .Some(seconds) { out.push(systole.SoundInfo { file: name.clone(), seconds }) } } }
+    out
+}
+
+fn sound_length(path: str) -> f64 needs { std.sys.Fs } fails { systole_sound.Trouble } {
+    let data: Vec<u8> = match try std.sys.Fs.read(path) { .Ok(b) => b, .Err(e) => fail systole_sound.Trouble { message: io_words(e) } }
+    systole_sound.seconds_of(data)?
 }
 
 /// What is wrong with a model that a scene uses, or with the clip that is to be played.
@@ -147,6 +196,11 @@ pub fn Project.missing_pictures(p: Project, pictures: Vec<systole.Picture>) -> V
     let problems: Vec<systole.Problem> = []
     let seen: Vec<str> = []
     for picture in pictures {
+        if picture.font != "" {
+            let names = [f.name.clone() for f in p.fonts]
+            if !names.contains(picture.font) { problems.push(systole.Problem { code: "unknown_font", at: picture.at.clone(), message: "there is no font `${picture.font}`", hint: if names.len() == 0 { "name fonts in project.json, like \"fonts\": {\"sans\": [\"fonts/Rubik.ttf\"]}" } else { systole.hint_for(picture.font, names) } }) }
+            continue
+        }
         let path = (try p.file("assets/${picture.file}")).ok() ?? ""
         let is_there = path != "" && (std.sys.Fs.exists(path) ?? false)
         if picture.at.ends_with(".model.file") || picture.clip != "" || picture.part != "" {
@@ -156,6 +210,11 @@ pub fn Project.missing_pictures(p: Project, pictures: Vec<systole.Picture>) -> V
             seen.push(known)
             if is_there || !is_model(picture.file) { if model_problem(picture, path) is .Some(why) { problems.push(why.clone()) } }
             else if picture.clip == "" && picture.part == "" { problems.push(systole.Problem { code: "no_model", at: picture.at.clone(), message: "there is no model `assets/${picture.file}`", hint: "" }) }
+            continue
+        }
+        if picture.at.ends_with(".sound.file") {
+            if !is_there { problems.push(systole.Problem { code: "no_sound", at: picture.at.clone(), message: "there is no sound `assets/${picture.file}`", hint: systole.hint_for(picture.file, [f.clone() for f in p.assets() if is_sound(f)]) }) }
+            else if (try sound_length(path)) is .Err(why) { problems.push(systole.Problem { code: "bad_sound", at: picture.at.clone(), message: "can't use the sound `assets/${picture.file}`: ${why.message}", hint: "sounds are `.wav` or `.ogg` files" }) }
             continue
         }
         if !is_there {

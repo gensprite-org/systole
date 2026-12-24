@@ -1,0 +1,173 @@
+/// Letters of the project's fonts. Each is drawn once, exactly as large as it is seen, into a sheet that all of them share.
+namespace systole_view
+
+/// How many pixels the sheet has each way.
+const SHEET: u32 = 2048
+
+/// Where a letter is on the sheet, and where its first pixel is from the place it stands on.
+@derive(Copy) struct Spot { x: u32, y: u32, width: u32, height: u32, left: f64, top: f64 }
+
+struct Sheet { texture: bgpu.Texture, spots: Map<u64, Spot>, x: u32, y: u32, row: u32 }
+
+fn new_sheet(d: bgpu.Device) -> Sheet needs { Gpu } {
+    Sheet { texture: d.create_texture(size: .{ width: SHEET, height: SHEET }, format: .Rgba8UnormSrgb, usage: bgpu_types.TextureUsages.TEXTURE_BINDING | bgpu_types.TextureUsages.COPY_DST), spots: Map.new(), x: 0, y: 0, row: 0 }
+}
+
+/// Finds room for a letter and draws it there. Without room there is no answer.
+fn Sheet.add(mut s: Sheet, d: bgpu.Device, key: u64, stamp: systole_type.Stamp) -> Option<Spot> needs { Gpu } {
+    let (width, height) = (stamp.width.to_u32(), stamp.height.to_u32())
+    if s.x + width > SHEET { s.x = 0; s.y += s.row; s.row = 0 }
+    if width > SHEET || s.y + height > SHEET { return .None }
+    let spot = Spot { x: s.x, y: s.y, width, height, left: stamp.left.to_f64(), top: stamp.top.to_f64() }
+    if width > 0 && height > 0 {
+        let pixels: Vec<u8> = Vec.with_capacity(stamp.cover.len() * 4)
+        for c in stamp.cover { for x in [255u8, 255, 255, c] { pixels.push(x) } }
+        d.write_texture(.{ texture: s.texture, origin: .{ x: s.x, y: s.y, z: 0 } }, pixels, .{ bytes_per_row: .Some(width * 4) }, .{ width: width, height: height })
+    }
+    s.x += width
+    s.row = std.num.max(s.row, height)
+    s.spots.insert(key, spot)
+    .Some(spot)
+}
+
+fn Sheet.empty(mut s: Sheet) { s.spots = Map.new(); s.x = 0; s.y = 0; s.row = 0 }
+
+/// Font files that a description uses and that aren't here yet.
+pub fn Painter.wanted_fonts(p: Painter, s: systole.Scenery) -> Vec<str> {
+    let out: Vec<str> = []
+    for f in s.fonts { for file in f.files { if !out.contains(file) && !p.font_names.contains(file) { out.push(file.clone()) } } }
+    out
+}
+
+/// Adds a font under the name of its file. One that can't be read is remembered too, so that it isn't tried again.
+pub fn Painter.add_font(mut p: Painter, file: str, move data: Vec<u8>) {
+    p.font_names.push(file.clone())
+    p.fonts.push((try systole_type.Font.open(move data)).ok())
+}
+
+/// Which font of a group's name has a letter, and which of its glyphs that is.
+fn Painter.glyph_of(p: Painter, files: Vec<u64>, letter: u32) -> Option<(u64, u64)> {
+    let first: Option<u64> = .None
+    for i in files {
+        let .Some(f) = p.fonts[i] else { continue }
+        if first is .None { first = .Some(i) }
+        let g = f.glyph(letter)
+        if g != 0 { return .Some((i, g)) }
+    }
+    if first is .Some(i) { .Some((i, 0)) } else { .None }
+}
+
+/// Turns letters into parts of the sheet. `scale` is how many pixels of the target a pixel of the project takes. There is no
+/// answer if the sheet is full.
+fn Painter.letters(mut p: Painter, d: bgpu.Device, s: systole.Scenery, g: systole.Group, data: Vec<u8>, scale: f64, high: f64) -> Option<Vec<u8>> needs { Gpu } {
+    let out: Vec<u8> = Vec.with_capacity(data.len())
+    let words = g.look.picture.split("|")
+    let files: Vec<u64> = []
+    for f in s.fonts { if f.name == words[1] { for file in f.files { for i in 0..p.font_names.len() { if p.font_names[i] == file { files.push(i) } } } } }
+    let weight = std.num.parse_f64(words[2]) ?? 400.0
+    let slanted = words[3] == "i"
+    for n in 0..g.count {
+        let r = [std.f32.from_bits(std.bytes.load_u32_le(data, n * THING_SIZE + k * 4)).to_f64() for k in 0..20u64]
+        // The directions of a letter that is 1 high, and where it stands.
+        let (xx, xy, xz) = (r[0], r[4], r[8])
+        let (yx, yy, yz) = (r[1], r[5], r[9])
+        let (px, py, pz) = (r[3], r[7], r[11])
+        let (edge, letter) = (if g.layer is .Over { r[2] } else { 0.0 }, r[6].to_u32())
+        let straight = g.layer is .Over && xy == 0.0 && yx == 0.0
+        let seen = if g.layer is .Over { std.f64.sqrt(yx * yx + yy * yy) * scale } else { height_seen(s.eye, (px, py, pz), (yx, yy, yz)) * high }
+        // Straight letters of a usual size are drawn exactly as large as they are. Others share a few sizes.
+        let size = std.f64.clamp(seen, 6.0, 512.0)
+        if !straight || size > 96.0 { size = std.f64.min(std.f64.ceil(std.f64.exp2(std.f64.ceil(std.f64.log2(size) * 4.0) / 4.0)), 512.0) } else { size = std.f64.round(size * 4.0) / 4.0 }
+        let sub: f64 = 0.0
+        if straight {
+            // They stand on whole pixels, and small ones also on quarters of them from left to right.
+            let x = px * scale
+            let whole = if size < 48.0 { std.f64.floor(x * 4.0 + 0.5) / 4.0 } else { std.f64.round(x) }
+            sub = whole - std.f64.floor(whole)
+            px = std.f64.floor(whole) / scale
+            py = std.f64.round(py * scale) / scale
+        }
+        let .Some((font, glyph)) = p.glyph_of(files, letter) else { continue }
+        let border = std.f64.min(std.f64.round(edge * size * 4.0) / 4.0, 60.0)
+        let key = letter.to_u64() | (font & 255) << 21 | (weight / 100.0).to_u64() << 29 | (if slanted { 1u64 << 33 } else { 0 }) | (sub * 4.0).to_u64() << 34 | (size * 4.0).to_u64() << 36 | (border * 4.0).to_u64() << 48
+        let known = (try p.sheet.spots.get(key)).ok()
+        let spot = if known is .Some(k) { k } else {
+            let .Some(f) = p.fonts[font] else { continue }
+            let stamp = f.stamp(glyph, weight, size, border, if slanted { 0.2 } else { 0.0 }, sub)
+            let .Some(made) = p.sheet.add(d, key, stamp) else { return .None }
+            made
+        }
+        if spot.width == 0 { continue }
+        let (left, top) = (spot.left / size, spot.top / size)
+        let (wide, tall) = (spot.width.to_f64() / size, spot.height.to_f64() / size)
+        let side = SHEET.to_f64()
+        let (u0, v0, u1, v1) = (spot.x.to_f64() / side, spot.y.to_f64() / side, (spot.x + spot.width).to_f64() / side, (spot.y + spot.height).to_f64() / side)
+        // Its middle, from where it stands.
+        let (a, b) = (left + wide * 0.5, 0.0 - top - tall * 0.5)
+        if straight && r[18] > r[16] + 1.5 {
+            // Cut to what may be drawn on.
+            let (x0, x1) = (px + left * xx, px + (left + wide) * xx)
+            let (y0, y1) = (py - top * yy, py - (top + tall) * yy)
+            let (cx0, cx1, cy0, cy1) = (std.f64.max(x0, r[16]), std.f64.min(x1, r[18]), std.f64.max(y0, r[17]), std.f64.min(y1, r[19]))
+            if cx1 <= cx0 || cy1 <= cy0 { continue }
+            let (du, dv) = ((u1 - u0) / (x1 - x0), (v1 - v0) / (y1 - y0))
+            let part = (u0 + (cx0 - x0) * du, v0 + (cy0 - y0) * dv, u0 + (cx1 - x0) * du, v0 + (cy1 - y0) * dv)
+            row(mut out, r, [cx1 - cx0, 0.0, 0.0, (cx0 + cx1) * 0.5, 0.0, cy0 - cy1, 0.0, (cy0 + cy1) * 0.5, 0.0, 0.0, 0.0, 0.0], part)
+            continue
+        }
+        row(mut out, r, [
+            xx * wide, yx * tall, 0.0, px + xx * a + yx * b
+            xy * wide, yy * tall, 0.0, py + xy * a + yy * b
+            xz * wide, yz * tall, 0.0, pz + xz * a + yz * b
+        ], (u0, v0, u1, v1))
+    }
+    .Some(out)
+}
+
+fn row(mut out: Vec<u8>, old: Vec<f64>, place: [f64; 12], part: (f64, f64, f64, f64)) {
+    for x in place { out.push_u32_le(x.to_f32().to_bits()) }
+    for k in 12..16u64 { out.push_u32_le(old[k].to_f32().to_bits()) }
+    for x in [part.0, part.1, part.2, part.3] { out.push_u32_le(x.to_f32().to_bits()) }
+}
+
+/// How much of the picture's height something takes that reaches from `p` as far as `up`.
+fn height_seen(eye: Vec<f32>, p: (f64, f64, f64), up: (f64, f64, f64)) -> f64 {
+    let (ax, ay, aw) = seen_at(eye, p)
+    let (bx, by, bw) = seen_at(eye, (p.0 + up.0, p.1 + up.1, p.2 + up.2))
+    if aw <= 0.0 || bw <= 0.0 { return 0.0 }
+    let (dx, dy) = (ax / aw - bx / bw, ay / aw - by / bw)
+    std.f64.sqrt(dx * dx + dy * dy) * 0.5
+}
+
+fn seen_at(eye: Vec<f32>, p: (f64, f64, f64)) -> (f64, f64, f64) {
+    let r = [eye[i * 4].to_f64() * p.0 + eye[i * 4 + 1].to_f64() * p.1 + eye[i * 4 + 2].to_f64() * p.2 + eye[i * 4 + 3].to_f64() for i in 0..4u64]
+    (r[0], r[1], r[3])
+}
+
+/// What a game has to know of a font. A letter comes from the first of the files that has it.
+pub fn font_info(name: str, files: Vec<str>, fonts: Vec<systole_type.Font>) -> systole.FontInfo {
+    // Which font each letter comes from, and which glyph it is.
+    let from: Vec<(u32, u64, u64)> = []
+    let have: Vec<bool> = [false for _ in 0..65536u64]
+    for i in 0..fonts.len() { for c in fonts[i].letters(65536) { if !have[c.to_u64()] { have[c.to_u64()] = true; from.push((c, i, fonts[i].glyph(c))) } } }
+    from.sort_by { a, b => a.0.cmp(b.0) }
+    let weights: Vec<u64> = []
+    for k in 1..10u64 { for f in fonts { if f.has_weight(k * 100) && !weights.contains(k * 100) { weights.push(k * 100) } } }
+    if weights.len() == 0 { weights.push(400) }
+    let faces: Vec<systole.FaceInfo> = []
+    for w in weights {
+        let face = systole.FaceInfo { weight: w, first: [], last: [], wide: [], other: ten_thousandths(fonts[0].advance(0, w.to_f64())) }
+        for (c, i, g) in from {
+            let wide = if faces.len() > 0 && !fonts[i].has_weights() { std.f64.round(faces[0].width_of(c) * 10000.0).to_u32() } else { ten_thousandths(fonts[i].advance(g, w.to_f64())) }
+            let n = face.last.len()
+            if n > 0 { if face.last[n - 1] + 1 == c && face.wide[n - 1] == wide { face.last[n - 1] = c; continue } }
+            face.first.push(c)
+            face.last.push(c)
+            face.wide.push(wide)
+        }
+        faces.push(face)
+    }
+    systole.FontInfo { name: name.clone(), files: files.clone(), up: fonts[0].up, down: fonts[0].down, faces }
+}
+
+fn ten_thousandths(x: f64) -> u32 { std.f64.round(std.f64.max(x, 0.0) * 10000.0).to_u32() }

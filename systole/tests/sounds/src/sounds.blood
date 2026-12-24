@@ -1,0 +1,12 @@
+/// One key beeps, and another asks for a sound that isn't there.
+namespace sounds
+
+@derive(std.Json, systole.Part) @std.Json(deny_unknown_fields) pub struct Nothing { x: u64 = 0 }
+@derive(std.Json, systole.Part) @std.Json(deny_unknown_fields) pub struct Parts { @std.Json(omit_empty) nothing: Option<Nothing> = .None }
+
+pub fn tick(mut w: systole.World<Parts>, input: systole.Input, mut cmd: systole.Commands) {
+    if input.was_pressed("beep") { cmd.play_sound("beep.wav", 0.4, 2.0) }
+    if input.was_pressed("wrong") { cmd.play_sound("beap.wav") }
+}
+
+pub fn main() -> u8 needs { std.sys.Stdio } { systole.run<Parts>(tick) }

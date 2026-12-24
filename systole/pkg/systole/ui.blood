@@ -47,6 +47,9 @@ pub struct Ui {
     @std.Json(omit_empty) marks: str = ""
     /// A picture in `assets/`.
     @std.Json(omit_empty) image: str = ""
+    /// How many letters of the text can be seen, like `{talk.speech.letters}`. The others keep their room, so nothing moves
+    /// while a text appears.
+    @std.Json(omit_empty) reveal: str = ""
     /// The entity that a tool works on, or for `pick` the tag that things need. `mode` is what `handles` do: `move`, `turn` or
     /// `size`.
     @std.Json(omit_empty) target: str = ""
@@ -65,7 +68,7 @@ fn element_outline() -> Outline {
     o = outline_add(move o, "options", false, .List { item: [.Text] })
     o = outline_add(move o, "options_from", false, .Text)
     for name in ["min", "max", "step", "length"] { o = outline_add(move o, name, false, .Maybe { inner: [.Number] }) }
-    for name in ["length_from", "marks", "image", "target", "mode"] { o = outline_add(move o, name, false, .Text) }
+    for name in ["length_from", "marks", "image", "reveal", "target", "mode"] { o = outline_add(move o, name, false, .Text) }
     o
 }
 
@@ -160,6 +163,8 @@ struct Laid {
     style: Style
     /// The lines of its text, once it is known how wide they may be.
     lines: Vec<str>
+    /// How wide its text is on one line.
+    words: f64
     /// Where its value is, and what it is.
     path: str
     value: std.json.Value
@@ -170,6 +175,8 @@ struct Laid {
     /// What can be seen of it, and how far it can be scrolled.
     cut: ScreenBox
     over: f64
+    /// What its classes and those around it do to its shape.
+    bend: Option<Bend>
     /// How much space it wants.
     wants: (f64, f64)
 }
@@ -195,17 +202,18 @@ fn World.lay<G: std.Json + Part>(w: World<G>, mut r: Reader, u: Ui, key: str, c:
         if (try condition<G>(text)).ok() is .Some(q) { if (try w.judge(q)).ok() is .Some(v) { met = v.met } }
         if !met { return }
     }
-    let style = style_of(u.kind, r.fill(w, c, u.class), Moment { active: state.grab == key || state.open == key, focus: state.focus == key })
+    let style = style_of(u.kind, r.fill(w, c, u.class), Moment { active: state.grab == key || state.open == key, focus: state.focus == key, real: w.fonts.len() > 0 })
     if style.hidden { return }
-    let l = Laid { key: key.clone(), ui: u.clone(), style, lines: [], path: c.path(r.fill(w, c, u.value)), value: .Null, options: u.options.clone(), marks: [], items: [], box: NOWHERE, cut: NOWHERE, over: 0.0, wants: (0.0, 0.0) }
+    let l = Laid { key: key.clone(), ui: u.clone(), style, lines: [], words: 0.0, bend: .None, path: c.path(r.fill(w, c, u.value)), value: .Null, options: u.options.clone(), marks: [], items: [], box: NOWHERE, cut: NOWHERE, over: 0.0, wants: (0.0, 0.0) }
     l.ui.items = []
     l.ui.id = r.fill(w, c, u.id)
     l.ui.text = r.fill(w, c, u.text)
     l.ui.image = r.fill(w, c, u.image)
+    l.ui.reveal = r.fill(w, c, u.reveal)
     l.ui.target = r.fill(w, c, u.target)
     l.ui.mode = r.fill(w, c, u.mode)
     l.ui.class = r.fill(w, c, u.class)
-    match l.style.case { .Upper => { l.ui.text = std.text.ascii_upper_str(l.ui.text) }, .Lower => { l.ui.text = std.text.ascii_lower_str(l.ui.text) }, .AsIs => {} }
+    match l.style.case { .Upper => { l.ui.text = in_case(l.ui.text, true) }, .Lower => { l.ui.text = in_case(l.ui.text, false) }, .AsIs => {} }
     if l.path != "" { l.value = r.find(w, l.path) }
     if u.options_from != "" { if r.find(w, c.path(r.fill(w, c, u.options_from))) is .List { items } { l.options = []; for k in 0..items.len() { l.options.push(shown(items[k])) } } }
     if u.length_from != "" { l.ui.length = number_of(r.find(w, c.path(r.fill(w, c, u.length_from)))) }
@@ -262,15 +270,23 @@ fn limited(x: f64, low: Length, high: Length, whole: Option<f64>) -> f64 {
 /// The space that padding and borders take, across and down.
 fn Style.around(s: Style) -> (f64, f64) { (s.pad.left + s.pad.right + s.border * 2.0, s.pad.top + s.pad.bottom + s.border * 2.0) }
 
+fn Style.has_leading(s: Style) -> bool { s.leading > 0.0 || s.leading_by > 0.0 }
+
+/// How high a line of its letters is, and how far the next one is below it.
+fn Style.line_heights(s: Style, fonts: Vec<FontInfo>) -> (f64, f64) {
+    let (high, step) = heights_in(fonts, s.lettering())
+    (high, if s.leading > 0.0 { s.leading } else if s.leading_by > 0.0 { s.leading_by * s.size } else { step })
+}
+
 /// Breaks a text into lines that fit, at spaces.
-fn broken(text: str, size: f64, room: Option<f64>) -> Vec<str> {
+fn broken(fonts: Vec<FontInfo>, text: str, t: Lettering, room: Option<f64>) -> Vec<str> {
     let out: Vec<str> = []
     for paragraph in text.split("\n") {
         let .Some(most) = room else { out.push(paragraph.clone()); continue }
         let line = ""
         for word in paragraph.split(" ") {
             let longer = if line == "" { word.clone() } else { "$line $word" }
-            if line != "" && text_width(longer, size) > most + 0.5 { out.push(line); line = word.clone() } else { line = longer }
+            if line != "" && width_in(fonts, longer, t) > most + 0.5 { out.push(line); line = word.clone() } else { line = longer }
         }
         out.push(line)
     }
@@ -278,12 +294,15 @@ fn broken(text: str, size: f64, room: Option<f64>) -> Vec<str> {
 }
 
 /// Finds out how much space an element wants, from the inside out. `room` is how wide it may be, if that is known already.
-fn Laid.measure(mut l: Laid, room: Option<f64>) {
+fn Laid.measure(mut l: Laid, room: Option<f64>, fonts: Vec<FontInfo>) {
     let s = l.style.clone()
     let line = s.size
-    let words = text_width(l.ui.text, line)
+    let t = s.lettering()
+    let words = width_in(fonts, l.ui.text, t)
+    let (high, step) = s.line_heights(fonts)
+    l.words = words
     let (more_x, more_y) = s.around()
-    let row = line + more_y
+    let row = high + more_y
     let caption = if l.ui.text == "" { 0.0 } else { words + GAP }
     let given = s.width.of(room)
     let most = if given is .Some(_) { given } else { room }
@@ -295,7 +314,7 @@ fn Laid.measure(mut l: Laid, room: Option<f64>) {
             let across: f64 = 0.0
             let n: u64 = 0
             for i in 0..l.items.len() {
-                if s.row { l.items[i].measure(.None) } else { l.items[i].measure(inner) }
+                if s.row { l.items[i].measure(.None, fonts) } else { l.items[i].measure(inner, fonts) }
                 if l.items[i].ui.is_tool() || l.items[i].style.absolute { continue }
                 let (iw, ih) = l.items[i].wants
                 let m = l.items[i].style.margin
@@ -307,10 +326,10 @@ fn Laid.measure(mut l: Laid, room: Option<f64>) {
             if s.row { (along + more_x, across + more_y) } else { (across + more_x, along + more_y) }
         }
         .Text => {
-            l.lines = broken(l.ui.text, line, if s.one_line { .None } else { inner })
+            l.lines = broken(fonts, l.ui.text, t, if s.one_line { .None } else { inner })
             let wide: f64 = 0.0
-            for t in l.lines { wide = std.f64.max(wide, text_width(t, line)) }
-            (wide + more_x, l.lines.len().to_f64() * line * 1.25 - line * 0.25 + more_y)
+            for x in l.lines { wide = std.f64.max(wide, width_in(fonts, x, t)) }
+            (wide + more_x, (l.lines.len().to_f64() - 1.0) * step + (if s.has_leading() { step } else { high }) + more_y)
         }
         .Image => (64.0 + more_x, 64.0 + more_y)
         .Button => (words + more_x, row)
@@ -322,12 +341,12 @@ fn Laid.measure(mut l: Laid, room: Option<f64>) {
         .Curve => (300.0f64, 120.0f64)
         .Choice => {
             let widest = 60.0
-            for o in l.options { widest = std.f64.max(widest, text_width(o, line)) }
+            for o in l.options { widest = std.f64.max(widest, width_in(fonts, o, t)) }
             (with_caption(caption, widest + 40.0), row)
         }
         .List => {
             let widest = 100.0
-            for o in l.options { widest = std.f64.max(widest, text_width(o, line)) }
+            for o in l.options { widest = std.f64.max(widest, width_in(fonts, o, t)) }
             (widest + 32.0, std.num.max(std.num.min(l.options.len(), 10), 1).to_f64() * l.list_row() + 4.0)
         }
         .Pick | .Handles | .Outline | .Fly => (0.0f64, 0.0f64)
@@ -414,6 +433,9 @@ fn Laid.flatten(move l: Laid, cut: ScreenBox, mut out: Vec<Laid>) {
     let inner = if l.style.clip { cut.both(l.box.within(l.style.border)) } else { cut }
     if l.style.opacity < 1.0 { for i in 0..l.items.len() { l.items[i].style.opacity *= l.style.opacity } }
     l.cut = cut
+    let own = l.style.bend(l.box)
+    if own is .Some(b) { l.bend = .Some(if l.bend is .Some(outer) { outer.after(b) } else { b }) }
+    for i in 0..l.items.len() { l.items[i].bend = l.bend }
     let items = l.items.clone()
     l.items = []
     out.push(move l)
@@ -434,7 +456,7 @@ fn World.interface<G: std.Json + Part>(w: World<G>, width: f64, height: f64) -> 
         w.lay(mut r, u, w.entities[i].id, Inside { item: "", index: 0, deep: false }, state, mut out)
     }
     for i in 0..out.len() {
-        out[i].measure(.Some(width))
+        out[i].measure(.Some(width), w.fonts)
         out[i].place_free(ScreenBox { x: 0.0, y: 0.0, width, height }, state)
     }
     let flat: Vec<Laid> = []
