@@ -24,6 +24,32 @@ test "files that aren't usable sounds" {
     for bytes in [std.bytes.of_str("hello there"), std.bytes.of_str("OggS and then nothing that makes sense, for a while")] { assert (try read_sound(bytes)).ok() is .None }
 }
 
+/// How much of a tone there is in one channel, in the 50 milliseconds from `at` on.
+fn strength(s: Sound, channel: u64, at: u64, tone: f64) -> f64 {
+    let n = s.rate.to_u64() / 20
+    let (a, b): (f64, f64) = (0.0, 0.0)
+    for i in 0..n {
+        let turn = 6.283185307179586 * tone * i.to_f64() / s.rate.to_f64()
+        let x = s.samples[(at + i) * s.channels + channel].to_f64() / 32768.0
+        a += x * std.f64.cos(turn)
+        b += x * std.f64.sin(turn)
+    }
+    std.f64.sqrt(a * a + b * b) * 2.0 / n.to_f64()
+}
+
+// `tests/hearing.py` listens to this file, so its tones have to be as loud at any time as at any other.
+test "an Ogg Vorbis file has its tone on each side, equally loud from start to end" {
+    let file: Vec<u8> = provide { std.sys.Host } { std.sys.Fs.read("tests/sounds/assets/hum.ogg")? }
+    let s = read_sound(file)?
+    assert s.rate == 32000 && s.channels == 2 && s.frames() == 32000
+    assert (seconds_of(file)? - 1.0).abs() < 0.000001
+    for i in 0..20u64 {
+        let at = i * 1600
+        assert (strength(s, 0, at, 440.0) - 0.5).abs() < 0.02 && (strength(s, 1, at, 660.0) - 0.5).abs() < 0.02
+        assert strength(s, 0, at, 660.0) < 0.01 && strength(s, 1, at, 440.0) < 0.01
+    }
+}
+
 test "sounds are added up, and end by themselves" {
     let m = Mixer.new()
     m.hear([playing("a", "a.wav", 0.5, 0.0), playing("b", "b.wav", 1.0, 0.0)])
