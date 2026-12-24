@@ -1,0 +1,30 @@
+/// Fly through Intel's Sponza: 1 to 6 are Intel's own cameras, W A S D E Q moves, the arrows look around, O and P are day and night.
+namespace sponza
+
+@derive(std.Json, systole.Part) @std.Json(deny_unknown_fields) pub struct Parts {}
+
+/// Meters and degrees for each tick.
+const MOVE: f64 = 0.06
+const LOOK: f64 = 1.2
+
+fn way(input: systole.Input, more: str, less: str) -> f64 { (if input.is_held(more) { 1.0 } else { 0.0 }) - (if input.is_held(less) { 1.0 } else { 0.0 }) }
+
+pub fn tick(mut w: systole.World<Parts>, input: systole.Input, mut cmd: systole.Commands) {
+    if input.was_pressed("day") { cmd.load_scene("scenes/main.json") }
+    if input.was_pressed("night") { cmd.load_scene("scenes/night.json") }
+    for n in 1..7u64 { if input.was_pressed("view_$n") { for i in 0..w.entities.len() { if w.entities[i].camera is .Some(_) { w.entities[i].visible = w.entities[i].id == "view-$n" } } } }
+    for i in 0..w.entities.len() {
+        if !(w.entities[i].camera is .Some(_)) || !w.entities[i].visible { continue }
+        let rot = w.entities[i].rot()
+        rot.y += way(input, "look_left", "look_right") * LOOK
+        rot.x = std.f64.max(-89.0, std.f64.min(89.0, rot.x + way(input, "look_up", "look_down") * LOOK))
+        w.entities[i].set_rot(rot)
+        let here = systole.turned(rot)
+        let step = here.x.times(way(input, "right", "left")).add(here.z.times(way(input, "back", "forward")))
+        step.y += way(input, "up", "down")
+        w.entities[i].set_pos(w.entities[i].pos().add(step.times(MOVE)))
+        break
+    }
+}
+
+pub fn main() -> u8 needs { std.sys.Stdio } { systole.run<Parts>(tick) }
