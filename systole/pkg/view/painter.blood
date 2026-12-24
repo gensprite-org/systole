@@ -79,10 +79,13 @@ pub struct Painter {
     looker_layout: bgpu.BindGroupLayout
     look_layout: bgpu.BindGroupLayout
     smooth_layout: bgpu.BindGroupLayout
+    effect_layout: bgpu.BindGroupLayout
     pose_layout: bgpu.BindGroupLayout
     once: bgpu.Sampler
     repeated: bgpu.Sampler
     shadow_sampler: bgpu.Sampler
+    /// For effects, which look between the dots of small pictures.
+    soft: bgpu.Sampler
     white: bgpu.TextureView
     /// Neither bumps nor anything else that differs from dot to dot.
     even: bgpu.TextureView
@@ -128,6 +131,8 @@ pub struct Painter {
     nearby: (bgpu.TextureView, bgpu.TextureView)
     look_group: Option<bgpu.BindGroup>
     smooth_group: Option<bgpu.BindGroup>
+    /// Made when a camera has effects for the first time.
+    effects: Option<Effects>
 }
 
 fn blend(source: bgpu_types.BlendFactor, other: bgpu_types.BlendFactor) -> bgpu_types.BlendState {
@@ -153,6 +158,10 @@ fn Painter.pipeline(mut p: Painter, d: bgpu.Device, k: Kind) -> bgpu.RenderPipel
             label: name.clone(), layout: .Some(d.create_pipeline_layout(bind_group_layouts: [.Some(p.scene_layout)])), vertex: .{ module: p.module, entry_point: "whole_picture", buffers: [] }
             fragment: .Some(.{ module: p.module, entry_point: "sky_behind", targets: [.Some(.{ format: p.format })] })
             depth_stencil: .Some(.{ format: .Depth32Float, depth_write_enabled: .Some(false), depth_compare: .Some(.LessEqual) }), multisample: .{ count: SAMPLES }
+        ) } else if k.fragment.starts_with("bloom") { d.create_render_pipeline(
+            label: name.clone(), layout: .Some(d.create_pipeline_layout(bind_group_layouts: [.Some(p.effect_layout)])), vertex: .{ module: p.module, entry_point: "whole_picture", buffers: [] }
+            fragment: .Some(.{ module: p.module, entry_point: k.fragment.clone(), targets: [.Some(.{ format: if k.mix is .Add { p.format } else { .Rgba16Float }, blend: match k.mix { .Through => .Some(blend(.SrcAlpha, .OneMinusSrcAlpha)), .Add => .Some(blend(.SrcAlpha, .One)), _ => .None } })] })
+            multisample: .{ count: if k.mix is .Add { SAMPLES } else { 1 } }
         ) } else { d.create_render_pipeline(
             label: name.clone(), layout: .Some(d.create_pipeline_layout(bind_group_layouts: [.Some(if k.fragment == "look_around" { p.look_layout } else { p.smooth_layout })])), vertex: .{ module: p.module, entry_point: "whole_picture", buffers: [] }
             fragment: .Some(.{ module: p.module, entry_point: k.fragment.clone(), targets: [.Some(.{ format: .Rgba16Float })] })
@@ -211,6 +220,11 @@ pub fn Painter.new(d: bgpu.Device, format: bgpu_types.TextureFormat) -> Painter 
     let smooth_layout = d.create_bind_group_layout(entries: [.{ binding: 8, visibility: fragment, ty: exact }])
     let looker_layout = d.create_bind_group_layout(entries: [uniform(3, vertex, 64, true)])
     let picture: bgpu_types.BindingType = .Texture { sample_type: .Float { filterable: true }, view_dimension: .D2, multisampled: false }
+    let effect_layout = d.create_bind_group_layout(entries: [
+        .{ binding: 9, visibility: fragment, ty: picture }
+        .{ binding: 10, visibility: fragment, ty: .Sampler(.Filtering) }
+        uniform(11, fragment, STEP_SIZE, true)
+    ])
     let picture_layout = d.create_bind_group_layout(entries: [
         .{ binding: 0, visibility: fragment, ty: picture }
         .{ binding: 1, visibility: fragment, ty: .Sampler(.Filtering) }
@@ -235,9 +249,10 @@ pub fn Painter.new(d: bgpu.Device, format: bgpu_types.TextureFormat) -> Painter 
         bones_layout: d.create_pipeline_layout(bind_group_layouts: [.Some(scene_layout), .Some(picture_layout), .Some(pose_layout)])
         map_layout: d.create_pipeline_layout(bind_group_layouts: [.Some(looker_layout)])
         map_bones_layout: d.create_pipeline_layout(bind_group_layouts: [.Some(looker_layout), .Some(nothing), .Some(pose_layout)])
-        scene_layout, picture_layout, looker_layout, pose_layout, look_layout, smooth_layout
+        scene_layout, picture_layout, looker_layout, pose_layout, look_layout, smooth_layout, effect_layout
         once: d.create_sampler(mag_filter: .Linear, min_filter: .Linear, mipmap_filter: .Linear, anisotropy_clamp: SHARPNESS, address_mode_u: .ClampToEdge, address_mode_v: .ClampToEdge)
         repeated: d.create_sampler(mag_filter: .Linear, min_filter: .Linear, mipmap_filter: .Linear, anisotropy_clamp: SHARPNESS, address_mode_u: .Repeat, address_mode_v: .Repeat)
+        soft: d.create_sampler(mag_filter: .Linear, min_filter: .Linear, address_mode_u: .ClampToEdge, address_mode_v: .ClampToEdge)
         shadow_sampler, white
         even: texture_with(d, [Image { width: 1, height: 1, pixels: [128, 128, 255, 255] }], .Rgba8Unorm)
         no_glow: d.create_buffer_init(contents: bgpu.bytes_of([0.0f32, 0.0, 0.0, 0.0, 0.0, PLAIN_ROUGHNESS.to_f32(), 0.0, 0.0]), usage: bgpu_types.BufferUsages.UNIFORM)
@@ -247,7 +262,7 @@ pub fn Painter.new(d: bgpu.Device, format: bgpu_types.TextureFormat) -> Painter 
         shapes: Map.new(), pictures: Map.new(), painted: Map.new(), models: [], font_names: [], fonts: [], sheet: new_sheet(d)
         things: things_buffer(d, room), room
         poses, pose_group: pose_group(d, pose_layout, poses), pose_room: POSE_SIZE
-        size: (1, 1), has_around: false, samples, flat_samples, depth, nearby: (white, white), look_group: .None, smooth_group: .None
+        size: (1, 1), has_around: false, samples, flat_samples, depth, nearby: (white, white), look_group: .None, smooth_group: .None, effects: .None
     }
     for name in BUILT_IN { p.add_shape(d, name, bgpu.bytes_of(corners_of(name))) }
     p.add_picture(d, "", Image { width: 1, height: 1, pixels: [255, 255, 255, 255] })
@@ -670,9 +685,13 @@ pub fn Painter.paint(mut p: Painter, d: bgpu.Device, s: systole.Scenery, target:
     // An interface comes after it, if there is one.
     let first = s.groups.len()
     for i in 0..s.groups.len() { if s.groups[i].layer is .Over { first = i; break } }
+    let has_over = first < s.groups.len()
+    if s.effects.len() > 0 { p.ready_effects(d, width, height) }
+    let world: Option<bgpu.TextureView> = if s.effects.len() == 0 { .None } else if p.effects is .Some(x) { .Some(x.world.view) } else { .None }
+    let goes_on = has_over || world is .Some(_)
     let b = s.background
     let pass = encoder.begin_render_pass(
-        color_attachments: [.Some(.{ view: p.samples, resolve_target: if first < s.groups.len() { .None } else { .Some(target) }, ops: .{ load: .Clear(.{ r: b[0].to_f64(), g: b[1].to_f64(), b: b[2].to_f64(), a: 1.0 }), store: if first < s.groups.len() { .Store } else { .Discard } } })],
+        color_attachments: [.Some(.{ view: p.samples, resolve_target: if world is .Some(_) { world } else if has_over { .None } else { .Some(target) }, ops: .{ load: .Clear(.{ r: b[0].to_f64(), g: b[1].to_f64(), b: b[2].to_f64(), a: 1.0 }), store: if goes_on { .Store } else { .Discard } } })],
         depth_stencil_attachment: .Some(.{ view: p.depth, depth_ops: .Some(.{ load: if has_around { .Load } else { .Clear(1.0) }, store: .Discard }) }),
     )
     pass.set_viewport(left.to_f32(), top.to_f32(), wide.to_f32(), high.to_f32(), 0.0, 1.0)
@@ -701,7 +720,8 @@ pub fn Painter.paint(mut p: Painter, d: bgpu.Device, s: systole.Scenery, target:
     }
     if !shown { p.draw_models(mut pass, d, s, drawing, light) }
     pass.end(mut encoder)
-    if first < s.groups.len() {
+    if world is .Some(_) { p.draw_effects(d, mut encoder, s.effects, drawn, if has_over { .None } else { .Some(target) }) }
+    if has_over {
         let over = encoder.begin_render_pass(color_attachments: [.Some(.{ view: p.flat_samples, resolve_target: .Some(flat_target), ops: .{ load: .Load, store: .Discard } })])
         over.set_viewport(left.to_f32(), top.to_f32(), wide.to_f32(), high.to_f32(), 0.0, 1.0)
         over.set_scissor_rect(left.to_u32(), top.to_u32(), wide.to_u32(), high.to_u32())

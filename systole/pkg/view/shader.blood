@@ -61,6 +61,12 @@ struct Scene {
 // How deep each pixel is, and what is known about its surroundings before that is made smooth.
 @group(0) @binding(7) var deep: texture_depth_multisampled_2d;
 @group(0) @binding(8) var rough_nearby: texture_2d<f32>;
+// What a step of an effect looks at, and its numbers: where bloom starts, how far it reaches, how strong it is, and 1 in its first
+// step; then the width and height of what is drawn on.
+@group(0) @binding(9) var before: texture_2d<f32>;
+@group(0) @binding(10) var soft: sampler;
+struct Step { how: vec4<f32>, onto: vec4<f32> };
+@group(0) @binding(11) var<uniform> step_: Step;
 // What a light sees, while its shadow map is drawn.
 @group(0) @binding(3) var<uniform> looker: array<vec4<f32>, 4>;
 
@@ -433,6 +439,46 @@ fn smooth_around(@builtin(position) at: vec4<f32>) -> @location(0) vec4<f32> {
     sum /= count;
     return vec4<f32>(sum.x, here.y, sum.yz);
 }
+
+fn before_at(uv: vec2<f32>) -> vec3<f32> { return textureSampleLevel(before, soft, uv, 0.0).rgb; }
+
+// The part of a color that is bright enough to shine. It sets in softly, so that nothing flickers at the border.
+fn bright(c: vec3<f32>) -> vec3<f32> {
+    if (step_.how.w < 0.5) { return c; }
+    let peak = max(c.r, max(c.g, c.b));
+    let knee = step_.how.x * 0.5;
+    let start = clamp(peak - step_.how.x + knee, 0.0, 2.0 * knee);
+    let over = max(start * start / (4.0 * knee + 0.0001), peak - step_.how.x);
+    return c * over / max(peak, 0.0001);
+}
+
+// Makes a picture half as large. Each dot is a mean of 36 dots, those in the middle counting most, so that small lights don't jump.
+@fragment
+fn bloom_down(@builtin(position) at: vec4<f32>) -> @location(0) vec4<f32> {
+    let uv = at.xy / step_.onto.xy;
+    let d = 1.0 / vec2<f32>(textureDimensions(before));
+    var sum = vec3<f32>(0.0);
+    for (var y = -1; y <= 1; y += 1) { for (var x = -1; x <= 1; x += 1) {
+        sum += bright(before_at(uv + vec2<f32>(f32(x), f32(y)) * 2.0 * d)) * f32((2 - abs(x)) * (2 - abs(y))) * 0.03125;
+    } }
+    for (var y = -1; y <= 1; y += 2) { for (var x = -1; x <= 1; x += 2) { sum += bright(before_at(uv + vec2<f32>(f32(x), f32(y)) * d)) * 0.125; } }
+    return vec4<f32>(sum, 1.0);
+}
+
+// A smaller picture, made smooth and larger.
+fn spread(at: vec2<f32>) -> vec3<f32> {
+    let uv = at / step_.onto.xy;
+    let d = 1.0 / vec2<f32>(textureDimensions(before));
+    var sum = vec3<f32>(0.0);
+    for (var y = -1; y <= 1; y += 1) { for (var x = -1; x <= 1; x += 1) { sum += before_at(uv + vec2<f32>(f32(x), f32(y)) * d) * f32((2 - abs(x)) * (2 - abs(y))) * 0.0625; } }
+    return sum;
+}
+
+@fragment
+fn bloom_up(@builtin(position) at: vec4<f32>) -> @location(0) vec4<f32> { return vec4<f32>(spread(at.xy), step_.how.y); }
+
+@fragment
+fn bloom_add(@builtin(position) at: vec4<f32>) -> @location(0) vec4<f32> { return vec4<f32>(spread(at.xy) * step_.how.z, 1.0); }
 
 // What is seen of the sky in this direction.
 fn sky_color(way: vec3<f32>) -> vec3<f32> {

@@ -38,6 +38,7 @@ pub fn Vec3.is_finite(a: Vec3) -> bool { std.f64.is_finite(a.x) && std.f64.is_fi
 @derive(Copy, Eq, std.Json, Part) @std.Json(rename_all: "snake_case") pub enum Surface { Simple, Full }
 /// What happens to light that is brighter than a screen can show: it fades to white, as on film, or it is cut off.
 @derive(Copy, Eq, std.Json, Part) @std.Json(rename_all: "snake_case") pub enum Curve { Film, None }
+@derive(Copy, Eq, std.Json, Part) @std.Json(rename_all: "snake_case") pub enum EffectKind { Bloom }
 /// What something has to do with shadows: it throws them and gets them (`full`), does one of the two, or neither (`off`).
 @derive(Copy, Eq, std.Json, Part) @std.Json(rename_all: "snake_case") pub enum Shadows { Full, Cast, Receive, Off }
 
@@ -74,9 +75,10 @@ pub struct Animation { clip: str, time: f64 = 0.0, speed: f64 = 1.0, once: bool 
 /// A flat picture. It can turn to face the camera all by itself, and it can `glow`: add its light to what is behind it.
 @derive(std.Json, Part) @std.Json(deny_unknown_fields)
 pub struct Sprite { image: str, width: f64 = 1.0, height: f64 = 1.0, color: str = "white", columns: u32 = 1, rows: u32 = 1, frame: u32 = 0, flip_x: bool = false, faces_camera: bool = false, glow: bool = false, fogless: bool = false }
-/// Words in the world.
+/// Words in the world, `size` meters high from line to line. `font` is one of the fonts in `project.json`, and `weight` is 400 for
+/// normal and 700 for bold letters, if the font has several.
 @derive(std.Json, Part) @std.Json(deny_unknown_fields)
-pub struct Text { value: str, size: f64 = 0.5, color: str = "white" }
+pub struct Text { value: str, size: f64 = 0.5, color: str = "white", font: str = "sans", weight: u64 = 400 }
 /// What is seen, and how.
 @derive(std.Json, Part) @std.Json(deny_unknown_fields)
 pub struct Camera { kind: CameraKind = .Perspective, fov: f64 = 60.0, height: f64 = 10.0, near: f64 = 0.1, far: f64 = 1000.0, look_at: str = "", background: str = "#a9c1d6" }
@@ -104,6 +106,11 @@ pub struct Tones { exposure: f64 = 1.0, curve: Curve = .Film, white: f64 = 16.0 
 /// the light from everywhere, `strength` times as much as its colors. With `sun`, every sun can be seen in it.
 @derive(std.Json, Part) @std.Json(deny_unknown_fields)
 pub struct Sky { top: str = "#4f86bf", horizon: str = "#c9d8e4", ground: str = "#6b665e", strength: f64 = 1.0, sun: bool = true }
+/// Something that a camera does to its finished picture, before the interface is drawn on it. `bloom` lets bright things shine
+/// over what is around them, `strength` times as bright as they are. It takes what is brighter than `from` (0 to 1), and the
+/// more `reach` (0 to 1) it has, the farther it spreads. An entity with a `camera` has a list of `effects`, done in this order.
+@derive(Copy, Eq, std.Json, Part) @std.Json(deny_unknown_fields)
+pub struct Effect { kind: EffectKind, strength: f64 = 0.5, from: f64 = 0.8, reach: f64 = 0.6 }
 /// Fog: nothing nearer than `near` meters is in it, and nothing can be seen beyond `far`. One entity has it for the whole
 /// scene.
 @derive(std.Json, Part) @std.Json(deny_unknown_fields)
@@ -139,6 +146,7 @@ pub struct Entity<G> {
     sprite: Option<Sprite> = .None
     text: Option<Text> = .None
     camera: Option<Camera> = .None
+    effects: Option<Vec<Effect>> = .None
     ui: Option<Ui> = .None
     light: Option<Light> = .None
     surroundings: Option<Surroundings> = .None
@@ -257,6 +265,7 @@ pub fn Entity.has<G: Part>(e: Entity<G>, component: str) -> bool {
         "sprite" => e.sprite is .Some(_)
         "text" => e.text is .Some(_)
         "camera" => e.camera is .Some(_)
+        "effects" => e.effects is .Some(_)
         "ui" => e.ui is .Some(_)
         "light" => e.light is .Some(_)
         "surroundings" => e.surroundings is .Some(_)

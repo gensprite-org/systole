@@ -280,6 +280,8 @@ Game code uses `play("Walk")`, which goes over from the last clip within 0.2 sec
 | `value` | required | The text |
 | `size` | 0.5 | Letter height in meters |
 | `color` | `white` | |
+| `font` | `sans` | One of the fonts in `project.json` |
+| `weight` | 400 | 700 for bold letters, if the font has several weights |
 
 **`camera`**
 
@@ -293,6 +295,19 @@ Game code uses `play("Walk")`, which goes over from the last clip within 0.2 sec
 | `background` | `#a9c1d6` | The color behind everything, unless there is a `sky` |
 
 The first visible camera in the list is used.
+
+**`effects`: what a camera does to its picture.** A list next to the `camera`, done in this order after the world is drawn. Interfaces are drawn afterwards, so they stay as they are.
+
+```json
+{ "id": "camera", "transform": {}, "camera": {}, "effects": [{ "kind": "bloom", "strength": 0.6 }] }
+```
+
+| Field | Default | Meaning |
+|---|---|---|
+| `kind` | required | `bloom` lets bright things shine over what is around them |
+| `strength` | 0.5 | How bright that is |
+| `from` | 0.8 | Only what is brighter than this shines, 0 to 1 |
+| `reach` | 0.6 | How far it spreads, 0 to 1 |
 
 **`light`**
 
@@ -696,6 +711,7 @@ A light with shadows first draws what it sees into a map of 2,048 by 2,048 dots.
 | Shadows of a lamp | `shadows` in its `light` | A `point` has six small maps, one for each side. They are kept until something within its reach moves. |
 | Exposure and film-like tones | `tones` | Light brighter than the screen can show gets closer and closer to white and keeps its color for longer. Up to 0.8 of the brightest, colors stay as they are. |
 | A sky | `sky` | Drawn where nothing else is |
+| Glowing lamps and signs | `bloom` in the `effects` of the camera | What is bright is drawn into smaller and smaller pictures, up to 8 of them, and added again from all of them: strong nearby, faint far away |
 
 ```json
 { "id": "air",
@@ -707,7 +723,7 @@ A light with shadows first draws what it sees into a map of 2,048 by 2,048 dots.
 
 There is one shader for light. What a scene doesn't use is left out of it when it is made ready for the GPU, and steps that nothing needs aren't drawn, so an effect that is off costs no time in a picture. `corners` and `sky_shadows` share a step that first draws how deep everything is. A model's pictures of bumps and roughness are loaded even if its `surface` is `simple`, because the same model can be in a scene in both ways.
 
-`demos/courtyard` is a small scene with everything on, to start your own from. Its keys 1 to 6 turn each effect off and on.
+`demos/courtyard` is a small scene with everything on, to start your own from. Its keys 1 to 7 turn each effect off and on.
 
 Light doesn't really bounce yet: `inside` is one number for the whole scene.
 
@@ -731,7 +747,7 @@ Two rules hold for all of them:
 1. **Off until a scene adds it.** A new effect is one more component, or one more field of the thing it belongs to, and never changes scenes that don't have it. So it is always clear from a scene what it pays for. What looks good without any work is the example project that a new game starts from: `demos/courtyard` has everything on. Sprites, text and interfaces always keep the exact colors they were given.
 2. **Pictures stay repeatable.** Bounced light and some smoothing build up over several frames. `systole shot` starts them from nothing and draws a fixed number of frames until the picture has settled, so the same world always gives the same picture and `--compare` keeps working. None of it can change the world.
 
-**1. A good look. Partly built** on 25 December 2026: surfaces from glTF files, light from the sky, darker corners, shadows of lamps, exposure and film-like tones. Still missing are materials for a `mesh` with their names, a `coat`, automatic exposure, and bloom. The goal is the look of the sample scenes of Unreal and Unity's HDRP. With the effects of the example project, three cubes and a floor should already look like a photo of a model, not like a diagram:
+**1. A good look. Partly built** on 25 December 2026: surfaces from glTF files, light from the sky, darker corners, shadows of lamps, exposure, film-like tones and bloom. Still missing are materials for a `mesh` with their names, a `coat`, and automatic exposure. The goal is the look of the sample scenes of Unreal and Unity's HDRP. With the effects of the example project, three cubes and a floor should already look like a photo of a model, not like a diagram:
 
 - **Physically based materials (PBR).** A surface is described by what it is, and then looks right in any light: `color`, `metal`, `roughness`, `glow`, and a clear `coat`, as on car paint.
 - **Light from the sky.** It lights everything from all sides and shows in shiny things.
@@ -750,7 +766,7 @@ A material is a name or its own values. The names come from `materials`, one of 
 
 Much of what makes those sample scenes impressive is their detailed models and scanned surfaces. Part 1 gives good light and materials; detailed scenes also need part 4.
 
-**2. Effects.** The effects on the camera run after the scene is drawn, in the order of the list:
+**2. Effects. Begun** on 25 December 2026, with `bloom`. The effects on the camera run after the scene is drawn, in the order of the list:
 
 ```json
 { "id": "camera", "transform": {}, "camera": {}, "effects": [
@@ -759,7 +775,7 @@ Much of what makes those sample scenes impressive is their detailed models and s
 ] }
 ```
 
-- Built in: bloom, color grading, depth of field, vignette and grain. `corners` and `tones` stay components, because they are part of how light is calculated.
+- Built in: bloom, which exists, and color grading, depth of field, vignette and grain, which don't yet. Bloom works on the finished picture, so it doesn't know how much brighter than white something was. `corners` and `tones` stay components, because they are part of how light is calculated.
 - Your own effect is one WGSL file in `effects/`. It gets the picture, the depth, the time in ticks and its `values`. It is checked with the scene, and a mistake is reported with its line. `systole reload` reads it again.
 - Interfaces are drawn after the effects, so text stays sharp.
 
@@ -858,9 +874,9 @@ Animation and generated shapes used to be a step here. They were taken out on 24
 With Blood 0.0.22 on an M2 Pro:
 
 - The player of the coin game falls, lands, walks and reaches a score of 3 at tick 113, using commands only. Replaying it, and going back to a snapshot and playing on, both give the same fingerprint. The recording is `systole/demos/coins/checks/three-coins.json`.
-- 88 tests of the libraries cover fonts, also damaged ones, sound files, mixing, sounds in the world, glTF files, clips, shadow maps, surfaces, what can be seen from where, scenes, transforms in 2D and 3D, data that exists once and is kept, messages about the old form, checking, saving, random numbers, the camera math, physics, pictures, Tailwind classes, layout, controls, undo and editing scenes.
+- 90 tests of the libraries cover fonts, also damaged ones, sound files, mixing, sounds in the world, glTF files, clips, shadow maps, surfaces, what can be seen from where, scenes, transforms in 2D and 3D, data that exists once and is kept, messages about the old form, checking, saving, random numbers, the camera math, physics, pictures, Tailwind classes, layout, controls, undo and editing scenes.
 - 38 physics scenes have to go exactly as recorded, to the last bit after every one of 600 to 900 ticks: 24 flat ones and 14 in 3D. They fall, tip, slide over tiles, roll, bounce, stand as a tower and a pyramid, pass triggers, hit thin walls with up to 3,000 meters per second, touch 70 to 80 others at once, and pile up in heaps of 150 mixed things. The flat ones gave the same numbers in the C code of Box2D before it was taken out.
-- `systole/tests/commands.sh` runs 541 commands through the real program, in parts that run at the same time: playing in 3D and flat, comparing pictures with saved ones, misspellings, broken scenes, code that doesn't compile, crashes, endless loops, changing code while the game runs, an interface, models with their clips and shadows, each effect alone and all together, and the level editor.
+- `systole/tests/commands.sh` runs 564 commands through the real program, in parts that run at the same time: playing in 3D and flat, comparing pictures with saved ones, misspellings, broken scenes, code that doesn't compile, crashes, endless loops, changing code while the game runs, an interface, models with their clips and shadows, each effect alone and all together, and the level editor.
 - In the level editor, a coin is moved once with the mouse and once with commands. Both save the same file, with one line changed. Undoing everything gives the first file again, letter for letter. Scenes with mistakes and files outside the game's folder are refused.
 - `systole/tests/busy.sh`, which `commands.sh` also runs, sends 40 commands at once, reloads twice at the same moment while more commands arrive, kills a caller in the middle of a request, starts one session twice at the same moment, and kills a session.
 - Two commands may build the same game at the same moment. The new program replaces the old one in a single step, so a game that starts just then always finds one.
@@ -913,6 +929,8 @@ What each effect costs there, in milliseconds for a picture of 1920 by 1080. Cor
 | all of them | 9.3 | 14.8 |
 
 With all of them, 2560 by 1440 took 13.0 by day and 22.1 by night. Before the effects were separate, the simple look took between 3.8 and 4.2 by day, measured at the same time.
+
+`bloom` was measured with `demos/courtyard`, also at 1920 by 1080: 5.1 milliseconds without it, and 6.4 with it.
 
 These are for a camera and things that stand still. One picture with `systole shot`, with loading, takes 11 seconds and 7.2 GB of memory at its peak.
 

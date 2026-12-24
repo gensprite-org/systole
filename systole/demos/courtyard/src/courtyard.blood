@@ -1,4 +1,4 @@
-/// A courtyard in the evening. The arrows go around it, and 1 to 6 turn each effect off and on, to see what it does.
+/// A courtyard in the evening. The arrows go around it, and 1 to 7 turn each effect off and on, to see what it does.
 namespace courtyard
 
 @derive(std.Json, systole.Part) @std.Json(deny_unknown_fields) pub struct Parts {}
@@ -11,6 +11,7 @@ pub fn tick(mut w: systole.World<Parts>, input: systole.Input, mut cmd: systole.
     for i in 0..w.entities.len() {
         if input.was_pressed("sky_shadows") { systole.change(mut w.entities[i].surroundings) { s => s.sky_shadows = !s.sky_shadows } }
         if input.was_pressed("lamp_shadows") { systole.change(mut w.entities[i].light) { l => if l.kind is .Point { l.shadows = !l.shadows } } }
+        if input.was_pressed("bloom") && w.entities[i].camera is .Some(_) { w.entities[i].effects = if w.entities[i].effects is .Some(_) { .None } else { .Some([systole.Effect { kind: .Bloom, strength: 0.6, from: 0.6 }]) } }
         if input.was_pressed("surfaces") {
             systole.change(mut w.entities[i].model) { m => m.surface = other(m.surface) }
             systole.change(mut w.entities[i].mesh) { m => m.surface = other(m.surface) }

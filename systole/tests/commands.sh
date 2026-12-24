@@ -124,6 +124,14 @@ want 1 '"met":false' shot tests/models/checks/models.png --compare
 want 0 '' patch air '{"tones":null,"surroundings":{"sky_shadows":true,"inside":0}}'
 want 1 '"met":false' shot tests/models/checks/models.png --compare
 want 0 '' patch air '{"surroundings":{"sky_shadows":false}}'
+want 0 '' patch camera '{"effects":[{"kind":"bloom","from":0.4,"strength":1}]}'
+want 0 '"met":true' shot tests/models/checks/bloom.png --compare
+want 0 '' patch camera '{"effects":[{"kind":"bloom","from":0.4,"strength":1},{"kind":"bloom","from":0.4,"strength":1}]}'
+want 1 '"met":false' shot tests/models/checks/bloom.png --compare
+want 0 '' patch camera '{"effects":[{"kind":"bloom","strength":0}]}'
+want 0 '"met":true' shot tests/models/checks/models.png --compare
+want 0 '' patch camera '{"effects":null}'
+want 0 '"met":true' shot tests/models/checks/models.png --compare
 want 0 '' patch table '{"model":{"surface":"full"}}'
 want 1 '"met":false' shot tests/models/checks/models.png --compare
 want 0 '' patch table '{"model":{"surface":"simple"}}'
@@ -168,6 +176,8 @@ want 0 '"not_on":"dark"' get sun.light
 want 2 'needs a `model`' patch pillar '{"animation":{"clip":"Bend"}}'
 want 2 'is not a color' patch air '{"sky":{"top":"bluish"}}'
 want 2 'simple' patch table '{"model":{"surface":"fancy"}}'
+want 2 'did you mean `bloom`' patch camera '{"effects":[{"kind":"blom"}]}'
+want 2 'need a `camera`' patch air '{"effects":[{"kind":"bloom"}]}'
 want 2 'film' patch air '{"tones":{"curve":"fancy"}}'
 want 2 'look' patch camera '{"camera":{"look":"full"}}'
 want 2 'is not a color' patch air '{"fog":{"color":"foggy"}}'
@@ -200,7 +210,7 @@ want 0 '' stop
 # The example scene, and the keys that turn its effects off and on.
 want 0 '"warnings":[]' start demos/courtyard
 want 0 '"met":true' shot demos/courtyard/checks/evening.png --compare
-for x in corners sky_shadows lamp_shadows surfaces tones sky; do
+for x in corners sky_shadows lamp_shadows surfaces tones sky bloom; do
   want 0 '' input $x; want 0 '' step 2; want 1 '"met":false' shot demos/courtyard/checks/evening.png --compare
   want 0 '' input $x; want 0 '' step 2; want 0 '"met":true' shot demos/courtyard/checks/evening.png --compare
 done
@@ -609,6 +619,14 @@ want 0 '"entities":4' start tests/words
 want 0 '"met":true' shot tests/words/words.png --compare
 want 0 '' patch talk '{"say":{"letters":0}}'
 want 1 '"met":false' shot tests/words/words.png --compare
+# Words in the world shine, and those of the interface stay as they are.
+want 0 '' patch talk '{"say":{"letters":3}}'
+want 0 '' patch eye '{"effects":[{"kind":"bloom","from":0.3,"strength":1}]}'
+want 0 '"met":true' shot tests/words/glow.png --compare
+want 0 '' patch eye '{"effects":[]}'
+want 0 '' patch sign '{"text":{"weight":900}}'
+want 1 '"met":false' shot tests/words/words.png --compare
+want 2 '"at":"poster.text.font","message":"there is no font `sens`"' check tests/words/scenes/wrong.json
 want 2 'did you mean `sans`' check tests/words/scenes/wrong.json
 want 2 '"no_sound"' check tests/words/scenes/wrong.json
 want 0 '' stop

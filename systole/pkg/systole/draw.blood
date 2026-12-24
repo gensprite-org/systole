@@ -41,6 +41,8 @@ namespace systole
     /// everywhere that is left inside, and 1 if the sky throws shadows; how strong corners are and how far they reach; 1 if there
     /// is a sky, 2 if it shows suns, and its colors at the top, at the horizon and below it.
     look: Vec<f32>
+    /// What happens to the picture of the world before the interface is drawn on it.
+    @std.Json(omit_empty) effects: Vec<Effect> = []
     shown: Vec<ModelShown>
     /// To be drawn in this order.
     groups: Vec<Group>
@@ -119,9 +121,10 @@ fn Draw.put(mut d: Draw, look: Look, at: Place, color: Rgba, part: Part4, see_th
     d.solid.push(p)
 }
 
-/// One of the built-in shapes, somewhere in the world. `at` says where it is and how it is turned.
-pub fn Draw.shape(mut d: Draw, shape: MeshShape, at: Place, size: Vec3, color: str) {
-    d.put(Look { shape: wire_name(shape), picture: "", lit: true, shadows: .Full }, sized(at, size, shape is .Plane), color_of(color), WHOLE, false)
+/// One of the built-in shapes, somewhere in the world. `at` says where it is and how it is turned. Light doesn't fall on it if it
+/// is `unlit`, and it throws no shadow then.
+pub fn Draw.shape(mut d: Draw, shape: MeshShape, at: Place, size: Vec3, color: str, unlit: bool = false) {
+    d.put(Look { shape: wire_name(shape), picture: "", lit: !unlit, shadows: if unlit { .Off } else { .Full } }, sized(at, size, shape is .Plane), color_of(color), WHOLE, false)
 }
 
 fn sized(p: Place, size: Vec3, flat: bool) -> Place { Place { at: p.at, x: p.x.times(size.x), y: p.y.times(if flat { 1.0 } else { size.y }), z: p.z.times(size.z) } }
@@ -142,11 +145,11 @@ fn letter_part(c: u8) -> Part4 {
 }
 
 /// Words that stand in the world, centered on `at`. A line of them is `size` meters high.
-pub fn Draw.words(mut d: Draw, text: str, at: Place, size: f64, color: str) {
-    if font_for(d.fonts, Lettering { size }) is .Some((n, _)) {
-        let t = Lettering { size: size / (d.fonts[n].up + d.fonts[n].down) }
+pub fn Draw.words(mut d: Draw, text: str, at: Place, size: f64, color: str, font: str = "sans", weight: u64 = 400) {
+    if font_for(d.fonts, Lettering { size, font: font.clone(), weight }) is .Some((n, _)) {
+        let t = Lettering { size: size / (d.fonts[n].up + d.fonts[n].down), font: font.clone(), weight }
         let start = Place { at: at.point(vec3(width_in(d.fonts, text, t) * -0.5, d.fonts[n].down * t.size - size * 0.5, 0.0)), x: at.x.times(t.size), y: at.y.times(t.size), z: at.z }
-        d.line_of_letters(text, start, size, n, false, 400, 0.0, color_of(color), false)
+        d.line_of_letters(text, start, size, n, false, weight, 0.0, color_of(color), false)
         return
     }
     let letters = letters_of(text)
@@ -288,7 +291,7 @@ fn Draw.world<G>(mut d: Draw, w: World<G>) {
             look.fogless = s.fogless
             d.put(look, sized(if s.faces_camera { d.sight.facing(p) } else { p }, vec3(s.width, s.height, 1.0), false), color_of(s.color), sprite_part(s), true)
         }
-        if w.entities[i].text is .Some(t) { d.words(t.value, p, t.size, t.color) }
+        if w.entities[i].text is .Some(t) { d.words(t.value, p, t.size, t.color, t.font, t.weight) }
     }
 }
 
@@ -361,6 +364,9 @@ fn World.effects<G>(w: World<G>) -> Vec<f32> {
     out
 }
 
+/// What the camera with this ID does to its picture.
+fn World.camera_effects<G>(w: World<G>, camera: str) -> Vec<Effect> { if w.index_of(camera) is .Some(i) { w.entities[i].effects.clone() ?? [] } else { [] } }
+
 /// The light from everywhere and the fog, each from the first visible entity that has it.
 fn World.air<G>(w: World<G>) -> Vec<f32> {
     let out = [0.30f32, 0.31, 0.34, 0.16, 0.16, 0.19]
@@ -399,7 +405,7 @@ pub fn World.scenery<G: std.Json + Part>(w: World<G>, width: u64, height: u64, k
     for p in d.sorted_glass() { groups.push(p.sealed(.Clear)) }
     for p in d.over { groups.push(p.sealed(.Over)) }
     Scenery {
-        width, height, background: [b.r, b.g, b.b, 1.0], eye: d.sight.rows(), lights: w.lights(), surroundings: w.air(), look: w.effects()
+        width, height, background: [b.r, b.g, b.b, 1.0], eye: d.sight.rows(), lights: w.lights(), surroundings: w.air(), look: w.effects(), effects: w.camera_effects(d.sight.camera)
         shown: d.shown, groups, models: d.models, fonts: [FontFiles { name: d.fonts[i].name.clone(), files: d.fonts[i].files.clone() } for i in d.used_fonts], sounds: w.heard()
     }
 }

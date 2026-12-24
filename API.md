@@ -248,13 +248,13 @@ pub fn Draw.picture(mut d: Draw, file: str, x: f64, y: f64, width: f64, height: 
 In the world:
 
 ```blood
-pub fn Draw.shape(mut d: Draw, shape: MeshShape, at: Place, size: Vec3, color: str)
-pub fn Draw.words(mut d: Draw, text: str, at: Place, size: f64, color: str)
+pub fn Draw.shape(mut d: Draw, shape: MeshShape, at: Place, size: Vec3, color: str, unlit: bool = false)
+pub fn Draw.words(mut d: Draw, text: str, at: Place, size: f64, color: str, font: str = "sans", weight: u64 = 400)
 pub fn Draw.world_line(mut d: Draw, from_: Vec3, to: Vec3, thick: f64, color: str)
 pub fn Draw.on_screen(d: Draw, p: Vec3) -> Option<Vec3>
 ```
 
-`label` is white and `text` has a size and a color. `write` also takes a font: `Lettering { size: 24.0, weight: 700 }`, with `font`, `italic`, `edge` and `edge_color` too. `rounded` draws only the edge if its `border` is more than 0. `shape` takes `.Cube`, `.Sphere`, `.Plane` or `.Cylinder`.
+`label` is white and `text` has a size and a color. `write` also takes a font: `Lettering { size: 24.0, weight: 700 }`, with `font`, `italic`, `edge` and `edge_color` too. `rounded` draws only the edge if its `border` is more than 0. `shape` takes `.Cube`, `.Sphere`, `.Plane` or `.Cylinder`. Light doesn't fall on it if it is `unlit`. `words` can use any font and weight of the project, like the `text` component.
 
 `on_screen` tells where a place in the world is on the picture, for a health bar, for example:
 
