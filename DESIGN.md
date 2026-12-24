@@ -78,7 +78,7 @@ A game can be in a repository of its own. Its `package.blood` then names the eng
 deps: [Dep { name: "systole", source: .Git { url: "https://github.com/gensprite-org/systole.git", rev: "<commit>", path: "systole/pkg/systole" }, caps: [.Stdio] }]
 ```
 
-For that to work, `workspace.blood` is at the top of the engine's repository.
+For that to work, `workspace.blood` is at the top of the engine's repository. Blood also doesn't let code from another repository print anything. So what the engine has to say before it stops a tick is printed by code that `@derive(systole.Part)` makes in the game, for the struct in which all components are optional.
 
 ## 4. Scene format
 
