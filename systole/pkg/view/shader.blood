@@ -69,6 +69,13 @@ struct Bones {
     @location(10) share: vec4<f32>,
 };
 
+// Which way a surface faces after what it is on was turned and stretched into the directions x, y and z.
+// They follow the surface and not its points. Swapping left and right would turn them inside out, so that is undone.
+fn facing(x: vec3<f32>, y: vec3<f32>, z: vec3<f32>, n: vec3<f32>) -> vec3<f32> {
+    let out = cross(y, z) * n.x + cross(z, x) * n.y + cross(x, y) * n.z;
+    return select(out, -out, dot(cross(x, y), z) < 0.0);
+}
+
 // A corner of a model after its joints have moved it.
 fn bent(c: Corner, b: Bones) -> Corner {
     let j = b.which * 3u;
@@ -78,10 +85,7 @@ fn bent(c: Corner, b: Bones) -> Corner {
     let p = vec4<f32>(c.position, 1.0);
     var out = c;
     out.position = vec3<f32>(dot(x, p), dot(y, p), dot(z, p));
-    // The joints may squeeze and stretch, so directions follow the surface and not the points.
-    out.normal = cross(vec3<f32>(x.y, y.y, z.y), vec3<f32>(x.z, y.z, z.z)) * c.normal.x
-        + cross(vec3<f32>(x.z, y.z, z.z), vec3<f32>(x.x, y.x, z.x)) * c.normal.y
-        + cross(vec3<f32>(x.x, y.x, z.x), vec3<f32>(x.y, y.y, z.y)) * c.normal.z;
+    out.normal = facing(vec3<f32>(x.x, y.x, z.x), vec3<f32>(x.y, y.y, z.y), vec3<f32>(x.z, y.z, z.z), c.normal);
     return out;
 }
 
@@ -113,11 +117,7 @@ fn placed(c: Corner) -> Point {
     out.world = place(c);
     let p = vec4<f32>(out.world, 1.0);
     out.position = vec4<f32>(dot(scene.eye[0], p), dot(scene.eye[1], p), dot(scene.eye[2], p), dot(scene.eye[3], p));
-    // Keeps directions right when a thing is stretched.
-    let x = vec3<f32>(c.row_x.x, c.row_y.x, c.row_z.x);
-    let y = vec3<f32>(c.row_x.y, c.row_y.y, c.row_z.y);
-    let z = vec3<f32>(c.row_x.z, c.row_y.z, c.row_z.z);
-    out.normal = cross(y, z) * c.normal.x + cross(z, x) * c.normal.y + cross(x, y) * c.normal.z;
+    out.normal = facing(vec3<f32>(c.row_x.x, c.row_y.x, c.row_z.x), vec3<f32>(c.row_x.y, c.row_y.y, c.row_z.y), vec3<f32>(c.row_x.z, c.row_y.z, c.row_z.z), c.normal);
     out.uv = mix(c.part.xy, c.part.zw, c.uv);
     out.color = c.color * c.tint;
     out.round_box = vec4<f32>(0.0);
@@ -153,6 +153,8 @@ override HAS_FOG: bool = true;
 // Leaving out dots and mixing colors both keep the GPU from skipping what is hidden, so only things that need it do it.
 override HAS_HOLES: bool = false;
 override IS_SOLID: bool = false;
+// Whether the back of a surface is drawn too.
+override TWO_SIDED: bool = false;
 
 // How much of the fog is between the camera and a place.
 fn fog_at(world: vec3<f32>) -> f32 {
@@ -215,11 +217,12 @@ fn lit_by(p: Point, gets_shadows: bool) -> vec4<f32> {
     let color = seen_dot(p);
     let glow = stuff.glow.rgb * textureSample(glow_picture, picture_sampler, p.uv).rgb;
     var n = normalize(p.normal);
-    // Both sides of a surface can be seen, so it faces whoever looks at it.
+    // If both sides of a surface can be seen, it faces whoever looks at it. Others are left alone: along the edge of something
+    // round, directions point a little away from the camera, and turning them there would light single dots from behind.
     let forward = normalize(scene.eye[2].xyz);
     var to_eye = scene.camera.xyz - p.world;
     if (scene.camera.w > 0.5) { to_eye = -forward; }
-    if (dot(n, to_eye) < 0.0) { n = -n; }
+    if (TWO_SIDED && dot(n, to_eye) < 0.0) { n = -n; }
     var light = mix(scene.bottom.rgb, scene.top.rgb, n.y * 0.5 + 0.5);
     let count = u32(scene.size.z);
     for (var i = 0u; i < count; i += 1u) {
