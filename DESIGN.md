@@ -858,7 +858,7 @@ With Blood 0.0.22 on an M2 Pro:
 - `systole/tests/hearing.py` opens a window for three seconds and listens to a recording of what it plays: a loop, a different tone on each side, and a short beep. Reading Ogg Vorbis was compared with ffmpeg on 12 pieces of music, and no number was off by more than 2 of 32,768.
 - The font of the tests is our own: `systole/tests/make-font.py` makes it.
 
-**A room from a real game.** Lido's room from Rock and Roar, a Godot game, was rebuilt in Systole: 208 things, 4 lights, two characters with skeletons, walking and two camera places. Its pictures and models are private, so it isn't part of this repository. The same views were drawn by both:
+**A room from a real game.** A room of a game made with Godot was rebuilt in Systole: 208 things, 4 lights, two characters with skeletons, walking and two camera places. It isn't part of this repository. The same views were drawn by both:
 
 | View | Average difference, out of 255 |
 |---|---|
