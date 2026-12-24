@@ -34,6 +34,9 @@ pub fn Vec3.is_finite(a: Vec3) -> bool { std.f64.is_finite(a.x) && std.f64.is_fi
 @derive(Copy, Eq, std.Json, Part) @std.Json(rename_all: "snake_case") pub enum ColliderShape { Box, Sphere }
 @derive(Copy, Eq, std.Json, Part) @std.Json(rename_all: "snake_case") pub enum CameraKind { Perspective, Orthographic }
 @derive(Copy, Eq, std.Json, Part) @std.Json(rename_all: "snake_case") pub enum LightKind { Sun, Point, Spot }
+/// How a camera shows what light falls on. `full` has light from the sky that doesn't get everywhere, dark corners, shiny
+/// surfaces, and tones like those of a film. `plain` only has the colors and the lights, and is faster.
+@derive(Copy, Eq, std.Json, Part) @std.Json(rename_all: "snake_case") pub enum CameraLook { Full, Plain }
 /// What something has to do with shadows: it throws them and gets them (`full`), does one of the two, or neither (`off`).
 @derive(Copy, Eq, std.Json, Part) @std.Json(rename_all: "snake_case") pub enum Shadows { Full, Cast, Receive, Off }
 
@@ -64,17 +67,24 @@ pub struct Sprite { image: str, width: f64 = 1.0, height: f64 = 1.0, color: str 
 /// Words in the world.
 @derive(std.Json, Part) @std.Json(deny_unknown_fields)
 pub struct Text { value: str, size: f64 = 0.5, color: str = "white" }
+/// What is seen, and how. `exposure` makes everything that light falls on brighter or darker, as on a real camera. Sprites, text
+/// and interfaces always keep their colors.
 @derive(std.Json, Part) @std.Json(deny_unknown_fields)
-pub struct Camera { kind: CameraKind = .Perspective, fov: f64 = 60.0, height: f64 = 10.0, near: f64 = 0.1, far: f64 = 1000.0, look_at: str = "", background: str = "#a9c1d6" }
+pub struct Camera { kind: CameraKind = .Perspective, fov: f64 = 60.0, height: f64 = 10.0, near: f64 = 0.1, far: f64 = 1000.0, look_at: str = "", background: str = "#a9c1d6", look: CameraLook = .Full, exposure: f64 = 1.0 }
 /// A light. A sun shines everywhere along its -z axis, a point shines to all sides, and a spot shines along its -z axis in a
 /// cone that is `angle` degrees wide, of which the part `edge` (0 to 1) is soft. Point and spot reach `range` meters. With
-/// `falloff` 0 they fade evenly on the way; 1 to 2 weakens them with the distance, as real lamps do. A sun or a spot can
+/// `falloff` 0 they fade evenly on the way; 1 to 2 weakens them with the distance, as real lamps do. Each kind can
 /// throw `shadows`.
 @derive(std.Json, Part) @std.Json(deny_unknown_fields)
 pub struct Light { kind: LightKind = .Sun, color: str = "white", strength: f64 = 1.0, range: f64 = 10.0, falloff: f64 = 0.0, angle: f64 = 60.0, edge: f64 = 0.2, shadows: bool = false }
-/// The light that comes from everywhere, one color from `top` and one from `bottom`. One entity has it for the whole scene.
+/// The light that comes from everywhere, one color from `top` and one from `bottom`. Under a roof there is less of it, and where
+/// nothing of the sky can be seen, the part `inside` (0 to 1) is left. One entity has it for the whole scene.
 @derive(std.Json, Part) @std.Json(deny_unknown_fields)
-pub struct Surroundings { top: str = "#95979e", bottom: str = "#6f6f79", strength: f64 = 1.0 }
+pub struct Surroundings { top: str = "#95979e", bottom: str = "#6f6f79", strength: f64 = 1.0, inside: f64 = 0.3 }
+/// A sky behind everything, instead of the camera's `background`. It shows in shiny things. Without `surroundings` it also gives
+/// the light from everywhere, `strength` times as much as its colors. With `sun`, every sun can be seen in it.
+@derive(std.Json, Part) @std.Json(deny_unknown_fields)
+pub struct Sky { top: str = "#4f86bf", horizon: str = "#c9d8e4", ground: str = "#6b665e", strength: f64 = 1.0, sun: bool = true }
 /// Fog: nothing nearer than `near` meters is in it, and nothing can be seen beyond `far`. One entity has it for the whole
 /// scene.
 @derive(std.Json, Part) @std.Json(deny_unknown_fields)
@@ -108,6 +118,7 @@ pub struct Entity<G> {
     ui: Option<Ui> = .None
     light: Option<Light> = .None
     surroundings: Option<Surroundings> = .None
+    sky: Option<Sky> = .None
     fog: Option<Fog> = .None
     collider: Option<Collider> = .None
     body: Option<Body> = .None
@@ -216,6 +227,7 @@ pub fn Entity.has<G: Part>(e: Entity<G>, component: str) -> bool {
         "ui" => e.ui is .Some(_)
         "light" => e.light is .Some(_)
         "surroundings" => e.surroundings is .Some(_)
+        "sky" => e.sky is .Some(_)
         "fog" => e.fog is .Some(_)
         "collider" => e.collider is .Some(_)
         "body" => e.body is .Some(_)

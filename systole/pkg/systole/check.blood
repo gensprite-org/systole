@@ -128,7 +128,7 @@ pub fn bad_id(id: str) -> Option<str> {
 
 /// Checks the colors in one entity or prefab.
 fn check_colors(entity: std.json.Value, at: str, mut out: Vec<Problem>) {
-    for (part, name) in [("mesh", "color"), ("model", "color"), ("sprite", "color"), ("text", "color"), ("light", "color"), ("camera", "background"), ("surroundings", "top"), ("surroundings", "bottom"), ("fog", "color")] {
+    for (part, name) in [("mesh", "color"), ("model", "color"), ("sprite", "color"), ("text", "color"), ("light", "color"), ("camera", "background"), ("surroundings", "top"), ("surroundings", "bottom"), ("sky", "top"), ("sky", "horizon"), ("sky", "ground"), ("fog", "color")] {
         if field(entity, part) is .Some(v) {
             if field(v, name) is .Some(.Str { value }) {
                 if !is_color(value) {
@@ -146,11 +146,6 @@ fn has_part(whole: std.json.Value, name: str) -> bool { if field(whole, name) is
 /// Components of one entity that don't work the way they are put together. `whole` has everything from its prefab.
 fn check_together(whole: std.json.Value, at: str, mut out: Vec<Problem>) {
     if has_part(whole, "animation") && !has_part(whole, "model") { out.push(problem("conflict", "$at.animation", "an `animation` needs a `model` whose clip it plays", "add \"model\": { \"file\": \"hero.glb\" }")) }
-    if field(whole, "light") is .Some(l) {
-        if text_field(l, "kind") == "point" && field(l, "shadows") is .Some(.Bool { value: true }) {
-            out.push(problem("wrong_value", "$at.light.shadows", "a point light can't throw shadows, only a sun and a spot can", "use \"kind\": \"spot\" with a wide `angle`"))
-        }
-    }
 }
 
 /// Checks what an element says beyond the types of its fields: classes, conditions, paths, and what its kind needs.

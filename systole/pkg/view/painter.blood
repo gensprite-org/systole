@@ -3,19 +3,31 @@ namespace systole_view
 
 pub bundle Gpu = { bgpu.Gpu, std.Log }
 /// What drawing needs: the GPU, and the settings that bgpu looks at.
-pub bundle Painting = { Gpu, std.sys.Env, std.sys.Clock, std.sys.Fs }
+pub bundle Painting = { Gpu, std.sys.Env, std.sys.Clock, std.sys.Fs, std.tasks.Tasks }
 
 const CORNER_SIZE: u64 = 48
 const THING_SIZE: u64 = 80
 /// The numbers of four joints, and their shares.
 const BONES_SIZE: u64 = 20
-/// Four rows, the camera, the size, the surroundings, four rows for each light, and four for each shadow map.
-const SCENE_SIZE: u64 = 64 + 32 + 64 + 32 * 64 + 4 * 64
+/// Four rows, the camera, the size, the surroundings, four rows for each light, and four for each shadow map; then the look, the
+/// sky, what the camera sees, the frame, and four rows for each way into the sky.
+const SCENE_SIZE: u64 = 64 + 32 + 64 + 32 * 64 + 4 * 64 + 9 * 16 + 24 * 64
 const SAMPLES: u32 = 4
 /// How many times a picture is looked up where it is seen from the side, so that floors stay sharp far away.
 const SHARPNESS: u16 = 8
 /// How many dots a shadow map has each way.
 const MAP_SIZE: u32 = 2048
+/// The same for the maps of the sky and of the six sides of a lamp.
+const SKY_SIDE: u32 = 512
+const LAMP_SIDE: u32 = 512
+/// Where in the buffer of lookers those of the sky, the lamps and the camera begin. Before them come suns and spots.
+const SKY_LOOKERS: u64 = MAX_SHADOWS
+const LAMP_LOOKERS: u64 = SKY_LOOKERS + SKY_WAYS
+const EYE_LOOKER: u64 = LAMP_LOOKERS + MAX_LAMPS * 6
+/// When things move, so many triangles are drawn for the maps of the sky in one picture. The other maps have to wait.
+const SKY_WORK: u64 = 1000000
+/// Parts of models with more triangles than this are cut into pieces, so that those out of sight can be left out.
+const WHOLE_PART: u64 = 10000
 /// What one model takes in the buffer of joints: three rows for each.
 const POSE_SIZE: u64 = MAX_JOINTS * 48
 
@@ -29,19 +41,23 @@ struct Shape { corners: bgpu.Buffer, count: u64, clear: bool }
 @derive(Copy) struct Dressed { once: bgpu.BindGroup, repeated: bgpu.BindGroup, clear: bool }
 
 /// Part of a model on the GPU.
-@derive(Copy) struct Piece { corners: bgpu.Buffer, bones: Option<bgpu.Buffer>, order: bgpu.Buffer, count: u64, stuff: bgpu.BindGroup, material: u64, lit: bool, clear: bool, holes: bool, two_sided: bool }
+@derive(Copy) struct Piece { corners: bgpu.Buffer, bones: Option<bgpu.Buffer>, order: bgpu.Buffer, count: u64, stuff: bgpu.BindGroup, runs: (u64, u64), material: u64, lit: bool, clear: bool, holes: bool, two_sided: bool }
 /// A model on the GPU. `file` still knows how it moves.
-struct Built { name: str, pieces: Vec<Piece>, file: ModelFile }
+struct Built { name: str, pieces: Vec<Piece>, runs: Vec<Run>, triangles: u64, file: ModelFile }
+/// Triangles of a piece that are near each other, and the box around them.
+@derive(Copy) struct Run { first: u64, count: u64, low: systole.Vec3, high: systole.Vec3 }
 
-/// Everything that the shadow maps and the lights need. It is made anew when the number of maps changes.
-struct Lit { maps: u32, texture: bgpu.Texture, views: Vec<bgpu.TextureView>, group: bgpu.BindGroup }
+/// Shadow maps of one size. Without any there is a tiny one, because the shader names one.
+struct Deep { count: u32, texture: bgpu.Texture, views: Vec<bgpu.TextureView>, all: bgpu.TextureView }
+/// What things are drawn for: the picture, a shadow map, the smaller one of a lamp, or the depth of the picture before it.
+@derive(Copy, Eq) enum For { Picture, Map, Lamp, Ahead }
 
 /// How something is drawn: the two functions of the shader, what happens to the color behind it, and which side is left out.
 /// `Solid` hides everything behind it, and `Hide` too, but its edges and its clear dots are mixed with what is already there.
 @derive(Copy, Eq) enum Mix { Solid, Hide, Through, Add, Over }
 @derive(Copy, Eq) enum Hidden { Nothing, Back, Front }
-struct Kind { vertex: str, fragment: str, mix: Mix, hidden: Hidden = .Nothing, holes: bool = false, fogless: bool = false }
-fn Kind.name(k: Kind) -> str { "${k.vertex} ${k.fragment} ${match k.mix { .Solid => "solid", .Hide => "hide", .Through => "through", .Add => "add", .Over => "over" }}${match k.hidden { .Nothing => "", .Back => " no back", .Front => " no front" }}${if k.holes { " holes" } else { "" }}${if k.fogless { " fogless" } else { "" }}" }
+struct Kind { vertex: str, fragment: str, mix: Mix, hidden: Hidden = .Nothing, holes: bool = false, fogless: bool = false, for_: For = .Picture }
+fn Kind.name(k: Kind) -> str { "${k.vertex} ${k.fragment} ${match k.mix { .Solid => "solid", .Hide => "hide", .Through => "through", .Add => "add", .Over => "over" }}${match k.hidden { .Nothing => "", .Back => " no back", .Front => " no front" }}${if k.holes { " holes" } else { "" }}${if k.fogless { " fogless" } else { "" }}${match k.for_ { .Picture => "", .Map => " map", .Lamp => " lamp", .Ahead => " ahead" }}" }
 
 pub struct Painter {
     format: bgpu_types.TextureFormat
@@ -55,17 +71,32 @@ pub struct Painter {
     scene_layout: bgpu.BindGroupLayout
     picture_layout: bgpu.BindGroupLayout
     looker_layout: bgpu.BindGroupLayout
+    look_layout: bgpu.BindGroupLayout
+    smooth_layout: bgpu.BindGroupLayout
     pose_layout: bgpu.BindGroupLayout
     once: bgpu.Sampler
     repeated: bgpu.Sampler
     shadow_sampler: bgpu.Sampler
     white: bgpu.TextureView
-    /// The material of whatever has none: it doesn't glow.
+    /// Neither bumps nor anything else that differs from dot to dot.
+    even: bgpu.TextureView
+    /// The material of whatever has none: it doesn't glow and isn't shiny.
     no_glow: bgpu.Buffer
     scene: bgpu.Buffer
-    lit: Lit
-    lookers: Vec<bgpu.Buffer>
-    looker_groups: Vec<bgpu.BindGroup>
+    maps: Deep
+    skies: Deep
+    lamps: Deep
+    /// The scene with all of these maps. It is made anew when one of them is.
+    group: bgpu.BindGroup
+    lookers: bgpu.Buffer
+    looker_group: bgpu.BindGroup
+    /// What threw shadows when the maps of each lamp were drawn. As long as that stays the same, so do they.
+    lamp_keys: Vec<Vec<u8>>
+    /// The same for the sky, which of its maps still show something older, and four rows for each.
+    sky_key: Vec<u8>
+    sky_old: Vec<bool>
+    sky_ways: Vec<f32>
+    sky_rows: Vec<f32>
     shapes: Map<str, Shape>
     pictures: Map<str, Dressed>
     models: Vec<Built>
@@ -75,8 +106,14 @@ pub struct Painter {
     pose_group: bgpu.BindGroup
     pose_room: u64
     size: (u32, u32)
+    /// Whether there is what the full look needs.
+    is_full: bool
     samples: bgpu.TextureView
     depth: bgpu.TextureView
+    /// What is known about the surroundings of each pixel, before and after it is made smooth.
+    nearby: (bgpu.TextureView, bgpu.TextureView)
+    look_group: Option<bgpu.BindGroup>
+    smooth_group: Option<bgpu.BindGroup>
 }
 
 fn blend(source: bgpu_types.BlendFactor, other: bgpu_types.BlendFactor) -> bgpu_types.BlendState {
@@ -94,21 +131,35 @@ fn Painter.pipeline(mut p: Painter, d: bgpu.Device, k: Kind) -> bgpu.RenderPipel
     let thing = bgpu.vertex_attributes([(4, .Float32x4), (5, .Float32x4), (6, .Float32x4), (7, .Float32x4), (8, .Float32x4)])
     let bones = bgpu.vertex_attributes([(9, .Uint8x4), (10, .Float32x4)])
     let has_bones = k.vertex.ends_with("bones")
-    let made = if k.fragment == "" {
+    let is_ahead = k.for_ is .Ahead
+    let side: bgpu_types.PrimitiveState = .{ cull_mode: match k.hidden { .Nothing => .None, .Back => .Some(.Back), .Front => .Some(.Front) } }
+    let made = if k.vertex == "whole_picture" {
+        // One triangle that covers all of it.
+        if k.fragment == "sky_behind" { d.create_render_pipeline(
+            label: name.clone(), layout: .Some(d.create_pipeline_layout(bind_group_layouts: [.Some(p.scene_layout)])), vertex: .{ module: p.module, entry_point: "whole_picture", buffers: [] }
+            fragment: .Some(.{ module: p.module, entry_point: "sky_behind", targets: [.Some(.{ format: p.format })] })
+            depth_stencil: .Some(.{ format: .Depth32Float, depth_write_enabled: .Some(false), depth_compare: .Some(.LessEqual) }), multisample: .{ count: SAMPLES }
+        ) } else { d.create_render_pipeline(
+            label: name.clone(), layout: .Some(d.create_pipeline_layout(bind_group_layouts: [.Some(if k.fragment == "look_around" { p.look_layout } else { p.smooth_layout })])), vertex: .{ module: p.module, entry_point: "whole_picture", buffers: [] }
+            fragment: .Some(.{ module: p.module, entry_point: k.fragment.clone(), targets: [.Some(.{ format: .Rgba16Float })] })
+        ) }
+    } else if k.fragment == "" {
         d.create_render_pipeline(
             label: name.clone(), layout: .Some(if has_bones { p.map_bones_layout } else { p.map_layout }),
             vertex: .{ module: p.module, entry_point: k.vertex.clone(), buffers: if has_bones { [.Some(.{ array_stride: CORNER_SIZE, attributes: corner }), .Some(.{ array_stride: THING_SIZE, step_mode: .Instance, attributes: thing }), .Some(.{ array_stride: BONES_SIZE, attributes: bones })] } else { [.Some(.{ array_stride: CORNER_SIZE, attributes: corner }), .Some(.{ array_stride: THING_SIZE, step_mode: .Instance, attributes: thing })] } },
-            depth_stencil: .Some(.{ format: .Depth32Float, depth_write_enabled: .Some(true), depth_compare: .Some(.LessEqual), bias: bgpu_types.DepthBiasState { constant: 2, slope_scale: 2.0 } }),
+            primitive: side
+            depth_stencil: .Some(.{ format: if k.for_ is .Lamp { .Depth16Unorm } else { .Depth32Float }, depth_write_enabled: .Some(true), depth_compare: .Some(.LessEqual), bias: if is_ahead { bgpu_types.DepthBiasState {} } else { bgpu_types.DepthBiasState { constant: 2, slope_scale: 2.0 } } }),
+            multisample: .{ count: if is_ahead { SAMPLES } else { 1 } }
         )
     } else {
         // What is already there counts for as much as the new color lets through. The result is always solid.
-        let mixed: Option<bgpu_types.BlendState> = match k.mix { .Solid => .None, .Add => .Some(blend(.SrcAlpha, .One)), _ => .Some(blend(.SrcAlpha, .OneMinusSrcAlpha)) }
-        let switches: Vec<bnaga.PipelineConstant> = if k.fragment == "flat_thing" { [] } else { [bnaga.PipelineConstant { key: "HAS_HOLES", value: if k.holes { 1.0 } else { 0.0 } }, bnaga.PipelineConstant { key: "IS_SOLID", value: if k.mix is .Solid { 1.0 } else { 0.0 } }, bnaga.PipelineConstant { key: "HAS_FOG", value: if k.fogless { 0.0 } else { 1.0 } }] }
+        let mixed: Option<bgpu_types.BlendState> = match k.mix { .Solid => .None, .Add => .Some(blend(.SrcAlpha, .One)), .Through if k.fragment.starts_with("full") => .Some(blend(.One, .OneMinusSrcAlpha)), _ => .Some(blend(.SrcAlpha, .OneMinusSrcAlpha)) }
+        let switches: Vec<bnaga.PipelineConstant> = if k.fragment == "flat_thing" { [] } else { [bnaga.PipelineConstant { key: "HAS_HOLES", value: if k.holes { 1.0 } else { 0.0 } }, bnaga.PipelineConstant { key: "IS_SOLID", value: if k.mix is .Solid { 1.0 } else { 0.0 } }, bnaga.PipelineConstant { key: "HAS_FOG", value: if k.fogless { 0.0 } else { 1.0 } }, bnaga.PipelineConstant { key: "TWO_SIDED", value: if k.hidden is .Nothing { 1.0 } else { 0.0 } }, bnaga.PipelineConstant { key: "GOES_THROUGH", value: if k.mix is .Through { 1.0 } else { 0.0 } }] }
         d.create_render_pipeline(
             label: name.clone(), layout: .Some(if has_bones { p.bones_layout } else { p.layout }),
             vertex: .{ module: p.module, entry_point: k.vertex.clone(), buffers: if has_bones { [.Some(.{ array_stride: CORNER_SIZE, attributes: corner }), .Some(.{ array_stride: THING_SIZE, step_mode: .Instance, attributes: thing }), .Some(.{ array_stride: BONES_SIZE, attributes: bones })] } else { [.Some(.{ array_stride: CORNER_SIZE, attributes: corner }), .Some(.{ array_stride: THING_SIZE, step_mode: .Instance, attributes: thing })] } },
             fragment: .Some(.{ module: p.module, entry_point: k.fragment.clone(), constants: switches, targets: [.Some(.{ format: p.format, blend: mixed })] }),
-            primitive: .{ cull_mode: match k.hidden { .Nothing => .None, .Back => .Some(.Back), .Front => .Some(.Front) } },
+            primitive: side,
             depth_stencil: .Some(.{ format: .Depth32Float, depth_write_enabled: .Some(k.mix is .Solid | .Hide), depth_compare: .Some(if k.mix is .Over { .Always } else { .LessEqual }) }),
             multisample: .{ count: SAMPLES },
         )
@@ -123,27 +174,41 @@ fn uniform(binding: u32, stages: u64, size: u64, moves: bool) -> bgpu_types.Bind
 pub fn Painter.new(d: bgpu.Device, format: bgpu_types.TextureFormat) -> Painter needs { Gpu } {
     let (vertex, fragment) = (bgpu_types.ShaderStages.VERTEX, bgpu_types.ShaderStages.FRAGMENT)
     let module = d.create_shader_module(source: .Wgsl(SHADER))
+    let layers: bgpu_types.BindingType = .Texture { sample_type: .Depth, view_dimension: .D2Array, multisampled: false }
+    let exact: bgpu_types.BindingType = .Texture { sample_type: .Float { filterable: false }, view_dimension: .D2, multisampled: false }
     let scene_layout = d.create_bind_group_layout(entries: [
         uniform(0, vertex | fragment, SCENE_SIZE, false)
-        .{ binding: 1, visibility: fragment, ty: .Texture { sample_type: .Depth, view_dimension: .D2Array, multisampled: false } }
+        .{ binding: 1, visibility: fragment, ty: layers }
         .{ binding: 2, visibility: fragment, ty: .Sampler(.Comparison) }
+        .{ binding: 4, visibility: fragment, ty: layers }
+        .{ binding: 5, visibility: fragment, ty: layers }
+        .{ binding: 6, visibility: fragment, ty: exact }
     ])
-    let looker_layout = d.create_bind_group_layout(entries: [uniform(3, vertex, 64, false)])
+    let look_layout = d.create_bind_group_layout(entries: [
+        uniform(0, fragment, SCENE_SIZE, false)
+        .{ binding: 2, visibility: fragment, ty: .Sampler(.Comparison) }
+        .{ binding: 4, visibility: fragment, ty: layers }
+        .{ binding: 7, visibility: fragment, ty: .Texture { sample_type: .Depth, view_dimension: .D2, multisampled: true } }
+    ])
+    let smooth_layout = d.create_bind_group_layout(entries: [.{ binding: 8, visibility: fragment, ty: exact }])
+    let looker_layout = d.create_bind_group_layout(entries: [uniform(3, vertex, 64, true)])
     let picture: bgpu_types.BindingType = .Texture { sample_type: .Float { filterable: true }, view_dimension: .D2, multisampled: false }
     let picture_layout = d.create_bind_group_layout(entries: [
         .{ binding: 0, visibility: fragment, ty: picture }
         .{ binding: 1, visibility: fragment, ty: .Sampler(.Filtering) }
         .{ binding: 2, visibility: fragment, ty: picture }
-        uniform(3, fragment, 16, false)
+        uniform(3, fragment, 32, false)
+        .{ binding: 4, visibility: fragment, ty: picture }
     ])
     let pose_layout = d.create_bind_group_layout(entries: [uniform(0, vertex, POSE_SIZE, true)])
     let nothing = d.create_bind_group_layout(entries: [])
     let changes = bgpu_types.BufferUsages.UNIFORM | bgpu_types.BufferUsages.COPY_DST
     let scene = d.create_buffer(size: SCENE_SIZE, usage: changes)
     let room: u64 = 256 * THING_SIZE
-    let (samples, depth) = canvases(d, format, 1, 1)
+    let (samples, depth) = canvases(d, format, 1, 1, false)
     let shadow_sampler = d.create_sampler(mag_filter: .Linear, min_filter: .Linear, compare: .Some(.LessEqual))
-    let lookers = [d.create_buffer(size: 64, usage: changes) for _ in 0..MAX_SHADOWS]
+    let lookers = d.create_buffer(size: (EYE_LOOKER + 1) * 256, usage: changes)
+    let (maps, skies, lamps) = (deep(d, 0, MAP_SIZE, .Depth32Float), deep(d, 0, SKY_SIDE, .Depth32Float), deep(d, 0, LAMP_SIDE, .Depth16Unorm))
     let poses = d.create_buffer(size: POSE_SIZE, usage: changes)
     let white = texture_of(d, Image { width: 1, height: 1, pixels: [255, 255, 255, 255] })
     let p = Painter {
@@ -152,17 +217,19 @@ pub fn Painter.new(d: bgpu.Device, format: bgpu_types.TextureFormat) -> Painter 
         bones_layout: d.create_pipeline_layout(bind_group_layouts: [.Some(scene_layout), .Some(picture_layout), .Some(pose_layout)])
         map_layout: d.create_pipeline_layout(bind_group_layouts: [.Some(looker_layout)])
         map_bones_layout: d.create_pipeline_layout(bind_group_layouts: [.Some(looker_layout), .Some(nothing), .Some(pose_layout)])
-        scene_layout, picture_layout, looker_layout, pose_layout
+        scene_layout, picture_layout, looker_layout, pose_layout, look_layout, smooth_layout
         once: d.create_sampler(mag_filter: .Linear, min_filter: .Linear, mipmap_filter: .Linear, anisotropy_clamp: SHARPNESS, address_mode_u: .ClampToEdge, address_mode_v: .ClampToEdge)
         repeated: d.create_sampler(mag_filter: .Linear, min_filter: .Linear, mipmap_filter: .Linear, anisotropy_clamp: SHARPNESS, address_mode_u: .Repeat, address_mode_v: .Repeat)
         shadow_sampler, white
-        no_glow: d.create_buffer_init(contents: bgpu.bytes_of([0.0f32, 0.0, 0.0, 0.0]), usage: bgpu_types.BufferUsages.UNIFORM)
-        scene, lit: shadow_maps(d, scene_layout, scene, shadow_sampler, 0)
-        lookers: [b for b in lookers], looker_groups: [d.create_bind_group(layout: looker_layout, entries: [.{ binding: 3, resource: b.as_entire_binding() }]) for b in lookers]
+        even: texture_with(d, [Image { width: 1, height: 1, pixels: [128, 128, 255, 255] }], .Rgba8Unorm)
+        no_glow: d.create_buffer_init(contents: bgpu.bytes_of([0.0f32, 0.0, 0.0, 0.0, 0.0, PLAIN_ROUGHNESS.to_f32(), 0.0, 0.0]), usage: bgpu_types.BufferUsages.UNIFORM)
+        group: scene_group(d, scene_layout, scene, shadow_sampler, maps, skies, lamps, white), scene, maps, skies, lamps
+        looker_group: d.create_bind_group(layout: looker_layout, entries: [.{ binding: 3, resource: .Buffer(.{ buffer: lookers, size: .Some(64) }) }]), lookers
+        lamp_keys: [], sky_key: [], sky_old: [], sky_ways: [], sky_rows: []
         shapes: Map.new(), pictures: Map.new(), models: []
         things: things_buffer(d, room), room
         poses, pose_group: pose_group(d, pose_layout, poses), pose_room: POSE_SIZE
-        size: (1, 1), samples, depth
+        size: (1, 1), is_full: false, samples, depth, nearby: (white, white), look_group: .None, smooth_group: .None
     }
     for name in BUILT_IN { p.add_shape(d, name, bgpu.bytes_of(corners_of(name))) }
     p.add_picture(d, "", Image { width: 1, height: 1, pixels: [255, 255, 255, 255] })
@@ -172,23 +239,30 @@ pub fn Painter.new(d: bgpu.Device, format: bgpu_types.TextureFormat) -> Painter 
 
 fn pose_group(d: bgpu.Device, layout: bgpu.BindGroupLayout, poses: bgpu.Buffer) -> bgpu.BindGroup needs { Gpu } { d.create_bind_group(layout: layout, entries: [.{ binding: 0, resource: .Buffer(.{ buffer: poses, size: .Some(POSE_SIZE) }) }]) }
 
-/// Room for so many shadow maps. Without any there is a tiny one, because the shader names one.
-fn shadow_maps(d: bgpu.Device, layout: bgpu.BindGroupLayout, scene: bgpu.Buffer, sampler: bgpu.Sampler, maps: u32) -> Lit needs { Gpu } {
-    let side = if maps == 0 { 1 } else { MAP_SIZE }
-    let texture = d.create_texture(size: .{ width: side, height: side, depth_or_array_layers: std.num.max(maps, 1) }, format: .Depth32Float, usage: bgpu_types.TextureUsages.RENDER_ATTACHMENT | bgpu_types.TextureUsages.TEXTURE_BINDING)
-    let views = [d.create_view(texture, dimension: .Some(.D2), base_array_layer: i, array_layer_count: .Some(1)) for i in 0..maps]
+/// Room for so many shadow maps.
+fn deep(d: bgpu.Device, count: u32, side: u32, format: bgpu_types.TextureFormat) -> Deep needs { Gpu } {
+    let wide = if count == 0 { 1 } else { side }
+    let texture = d.create_texture(size: .{ width: wide, height: wide, depth_or_array_layers: std.num.max(count, 1) }, format: format, usage: bgpu_types.TextureUsages.RENDER_ATTACHMENT | bgpu_types.TextureUsages.TEXTURE_BINDING)
+    let views = [d.create_view(texture, dimension: .Some(.D2), base_array_layer: i, array_layer_count: .Some(1)) for i in 0..count]
     let all = d.create_view(texture, dimension: .Some(.D2Array))
-    let group = d.create_bind_group(layout: layout, entries: [.{ binding: 0, resource: scene.as_entire_binding() }, .{ binding: 1, resource: .TextureView(all) }, .{ binding: 2, resource: .Sampler(sampler) }])
-    Lit { maps, texture, views, group }
+    Deep { count, texture, views, all }
+}
+
+fn scene_group(d: bgpu.Device, layout: bgpu.BindGroupLayout, scene: bgpu.Buffer, sampler: bgpu.Sampler, maps: Deep, skies: Deep, lamps: Deep, nearby: bgpu.TextureView) -> bgpu.BindGroup needs { Gpu } {
+    d.create_bind_group(layout: layout, entries: [
+        .{ binding: 0, resource: scene.as_entire_binding() }, .{ binding: 1, resource: .TextureView(maps.all) }, .{ binding: 2, resource: .Sampler(sampler) }
+        .{ binding: 4, resource: .TextureView(skies.all) }, .{ binding: 5, resource: .TextureView(lamps.all) }, .{ binding: 6, resource: .TextureView(nearby) }
+    ])
 }
 
 fn things_buffer(d: bgpu.Device, room: u64) -> bgpu.Buffer needs { Gpu } { d.create_buffer(size: room, usage: bgpu_types.BufferUsages.VERTEX | bgpu_types.BufferUsages.COPY_DST) }
 
 /// Where each pixel is drawn with several samples, which makes edges smooth, and how far away each is.
-fn canvases(d: bgpu.Device, format: bgpu_types.TextureFormat, width: u32, height: u32) -> (bgpu.TextureView, bgpu.TextureView) needs { Gpu } {
+/// With `is_read` the depth is looked at later.
+fn canvases(d: bgpu.Device, format: bgpu_types.TextureFormat, width: u32, height: u32, is_read: bool) -> (bgpu.TextureView, bgpu.TextureView) needs { Gpu } {
     let usage = bgpu_types.TextureUsages.RENDER_ATTACHMENT | bgpu_types.TextureUsages.TRANSIENT_ATTACHMENT
     let samples = d.create_texture(size: .{ width: width, height: height }, format: format, usage: usage, sample_count: SAMPLES)
-    let depth = d.create_texture(size: .{ width: width, height: height }, format: .Depth32Float, usage: usage, sample_count: SAMPLES)
+    let depth = d.create_texture(size: .{ width: width, height: height }, format: .Depth32Float, usage: if is_read { bgpu_types.TextureUsages.RENDER_ATTACHMENT | bgpu_types.TextureUsages.TEXTURE_BINDING } else { usage }, sample_count: SAMPLES)
     let out = (d.create_view(samples), d.create_view(depth))
     d.drop(samples)
     d.drop(depth)
@@ -207,25 +281,27 @@ fn Painter.add_shape(mut p: Painter, d: bgpu.Device, name: str, corners: [u8]) n
 /// Puts a picture on the GPU, with smaller copies of it for when it is far away.
 fn texture_of(d: bgpu.Device, move image: Image) -> bgpu.TextureView needs { Gpu } {
     image.spread_edges()
-    let levels: u32 = 1
-    let longest = std.num.max(image.width, image.height)
-    while longest > 1 { longest /= 2; levels += 1 }
+    let copies: Vec<Image> = [image]
+    while std.num.max(copies[copies.len() - 1].width, copies[copies.len() - 1].height) > 1 { let next = copies[copies.len() - 1].half(); copies.push(next) }
+    texture_with(d, copies, .Rgba8UnormSrgb)
+}
+fn texture_with(d: bgpu.Device, copies: Vec<Image>, format: bgpu_types.TextureFormat) -> bgpu.TextureView needs { Gpu } {
     let texture = d.create_texture(
-        size: .{ width: image.width.to_u32(), height: image.height.to_u32() }, format: .Rgba8UnormSrgb, mip_level_count: levels,
+        size: .{ width: copies[0].width.to_u32(), height: copies[0].height.to_u32() }, format: format, mip_level_count: copies.len().to_u32(),
         usage: bgpu_types.TextureUsages.TEXTURE_BINDING | bgpu_types.TextureUsages.COPY_DST,
     )
-    for level in 0..levels {
-        d.write_texture(.{ texture: texture, mip_level: level }, image.pixels, .{ bytes_per_row: .Some((image.width * 4).to_u32()) }, .{ width: image.width.to_u32(), height: image.height.to_u32() })
-        if level + 1 < levels { image = image.half() }
+    for level in 0..copies.len() {
+        let (width, height) = (copies[level].width.to_u32(), copies[level].height.to_u32())
+        d.write_texture(.{ texture: texture, mip_level: level.to_u32() }, copies[level].pixels, .{ bytes_per_row: .Some(width * 4) }, .{ width: width, height: height })
     }
     d.create_view(texture)
 }
 
 /// Binds a picture together with what else the shader wants to know about a surface.
-fn Painter.stuff(p: Painter, d: bgpu.Device, picture: bgpu.TextureView, glow: bgpu.TextureView, repeats: bool, more: bgpu.Buffer) -> bgpu.BindGroup needs { Gpu } {
+fn Painter.stuff(p: Painter, d: bgpu.Device, picture: bgpu.TextureView, glow: bgpu.TextureView, relief: bgpu.TextureView, repeats: bool, more: bgpu.Buffer) -> bgpu.BindGroup needs { Gpu } {
     d.create_bind_group(layout: p.picture_layout, entries: [
         .{ binding: 0, resource: .TextureView(picture) }, .{ binding: 1, resource: .Sampler(if repeats { p.repeated } else { p.once }) }
-        .{ binding: 2, resource: .TextureView(glow) }, .{ binding: 3, resource: more.as_entire_binding() }
+        .{ binding: 2, resource: .TextureView(glow) }, .{ binding: 3, resource: more.as_entire_binding() }, .{ binding: 4, resource: .TextureView(relief) }
     ])
 }
 
@@ -234,32 +310,88 @@ pub fn Painter.add_picture(mut p: Painter, d: bgpu.Device, name: str, move image
     let clear = false
     for i in 0..image.pixels.len() / 4 { if image.pixels[i * 4 + 3] < 255 { clear = true; break } }
     let view_ = texture_of(d, move image)
-    p.pictures.insert(name.clone(), Dressed { once: p.stuff(d, view_, p.white, false, p.no_glow), repeated: p.stuff(d, view_, p.white, true, p.no_glow), clear })
+    p.pictures.insert(name.clone(), Dressed { once: p.stuff(d, view_, p.white, p.even, false, p.no_glow), repeated: p.stuff(d, view_, p.white, p.even, true, p.no_glow), clear })
 }
 
 /// Adds a model under the name of its file.
 pub fn Painter.add_model(mut p: Painter, d: bgpu.Device, name: str, move m: ModelFile) needs { Gpu } {
-    let pictures = [texture_of(d, i.clone()) for i in m.images]
+    // Those without pixels aren't used for colors.
+    let pictures = [if i.pixels.len() == 0 { p.white } else { texture_of(d, i.clone()) } for i in m.images]
     m.images = []
+    let reliefs = [texture_with(d, i, .Rgba8Unorm) for i in m.reliefs]
+    m.reliefs = []
     let stuffs: Vec<bgpu.BindGroup> = []
     for x in m.materials {
-        let (picture, glow, repeats) = (p.white, p.white, true)
+        let (picture, glow, relief, repeats) = (p.white, p.white, p.even, x.relief_repeats)
+        if x.relief is .Some(n) { relief = reliefs[n] }
         if x.glow_picture is .Some(n) { glow = pictures[m.pictures[n].image]; repeats = m.pictures[n].repeats }
         if x.picture is .Some(n) { picture = pictures[m.pictures[n].image]; repeats = m.pictures[n].repeats }
-        let more = d.create_buffer_init(contents: bgpu.bytes_of([x.glow[0], x.glow[1], x.glow[2], x.cut]), usage: bgpu_types.BufferUsages.UNIFORM)
-        stuffs.push(p.stuff(d, picture, glow, repeats, more))
+        let more = d.create_buffer_init(contents: bgpu.bytes_of([x.glow[0], x.glow[1], x.glow[2], x.cut, x.surface[0], x.surface[1], x.surface[2], x.surface[3]]), usage: bgpu_types.BufferUsages.UNIFORM)
+        stuffs.push(p.stuff(d, picture, glow, relief, repeats, more))
     }
     let corners = bgpu_types.BufferUsages.VERTEX
     let pieces: Vec<Piece> = []
+    let runs: Vec<Run> = []
+    let triangles: u64 = 0
     for x in m.parts {
+        let first = runs.len()
+        let sorted: Vec<u8> = if m.joints.len() == 0 && x.count > WHOLE_PART * 3 { in_runs(x, m.low, m.high, mut runs) } else { [] }
+        triangles += x.count / 3
         let own = m.materials[x.material].clone()
         pieces.push(Piece {
             corners: d.create_buffer_init(contents: x.corners, usage: corners), bones: if x.bones.len() > 0 { .Some(d.create_buffer_init(contents: x.bones, usage: corners)) } else { .None }
-            order: d.create_buffer_init(contents: x.order, usage: bgpu_types.BufferUsages.INDEX), count: x.count, stuff: stuffs[x.material], material: x.material, lit: own.lit, clear: own.clear, holes: own.cut > 0.0, two_sided: own.two_sided
+            order: d.create_buffer_init(contents: if sorted.len() > 0 { sorted } else { x.order }, usage: bgpu_types.BufferUsages.INDEX), count: x.count, stuff: stuffs[x.material], runs: (first, runs.len()), material: x.material, lit: own.lit, clear: own.clear, holes: own.cut > 0.0, two_sided: own.two_sided
         })
     }
     m.parts = []
-    p.models.push(Built { name: name.clone(), pieces, file: m })
+    p.models.push(Built { name: name.clone(), pieces, runs, triangles, file: m })
+}
+
+/// How many boxes a model is cut into along its longest side.
+const RUNS_ACROSS: f64 = 12.0
+
+/// The triangles of a part, sorted by which of many boxes they are in, with a run for each box.
+fn in_runs(x: ModelPart, low: systole.Vec3, high: systole.Vec3, mut runs: Vec<Run>) -> Vec<u8> {
+    let size = high.sub(low)
+    let step = std.f64.max(std.f64.max(size.x, std.f64.max(size.y, size.z)) / RUNS_ACROSS, 0.000001)
+    let (nx, ny) = ((size.x / step).to_u64() + 1, (size.y / step).to_u64() + 1)
+    let nz = (size.z / step).to_u64() + 1
+    let number = x.count / 3
+    let boxes: Vec<u32> = Vec.with_capacity(number)
+    let counts: Vec<u64> = [0 for _ in 0..nx * ny * nz]
+    let none = Run { first: 0, count: 0, low: systole.vec3(1000000000.0, 1000000000.0, 1000000000.0), high: systole.vec3(-1000000000.0, -1000000000.0, -1000000000.0) }
+    let made: Vec<Run> = [none for _ in 0..nx * ny * nz]
+    for t in 0..number {
+        let (a, b) = (none.low, none.high)
+        for k in 0..3u64 {
+            let at = std.bytes.load_u32_le(x.order, (t * 3 + k) * 4).to_u64() * CORNER_SIZE
+            let v = systole.vec3(number_at(x.corners, at), number_at(x.corners, at + 4), number_at(x.corners, at + 8))
+            a = systole.vec3(std.f64.min(a.x, v.x), std.f64.min(a.y, v.y), std.f64.min(a.z, v.z))
+            b = systole.vec3(std.f64.max(b.x, v.x), std.f64.max(b.y, v.y), std.f64.max(b.z, v.z))
+        }
+        let m = a.add(b).times(0.5).sub(low).times(1.0 / step)
+        let n = std.num.min(std.f64.max(m.x, 0.0).to_u64(), nx - 1) + nx * (std.num.min(std.f64.max(m.y, 0.0).to_u64(), ny - 1) + ny * std.num.min(std.f64.max(m.z, 0.0).to_u64(), nz - 1))
+        boxes.push(n.to_u32())
+        counts[n] += 1
+        let old = made[n]
+        made[n] = Run {
+            first: 0, count: old.count + 3
+            low: systole.vec3(std.f64.min(old.low.x, a.x), std.f64.min(old.low.y, a.y), std.f64.min(old.low.z, a.z))
+            high: systole.vec3(std.f64.max(old.high.x, b.x), std.f64.max(old.high.y, b.y), std.f64.max(old.high.z, b.z))
+        }
+    }
+    let next: Vec<u64> = []
+    let sum: u64 = 0
+    for n in 0..made.len() {
+        next.push(sum)
+        if made[n].count > 0 { let own = made[n]; own.first = sum * 3; runs.push(own) }
+        sum += counts[n]
+    }
+    let places: Vec<u64> = [0 for _ in 0..number]
+    for t in 0..number { let n = boxes[t].to_u64(); places[next[n]] = t; next[n] += 1 }
+    let out: Vec<u8> = Vec.with_capacity(x.count * 4)
+    for t in places { for k in 0..3u64 { out.push_u32_le(std.bytes.load_u32_le(x.order, (t * 3 + k) * 4)) } }
+    out
 }
 
 /// The pictures that a description uses and that aren't here yet.
@@ -289,23 +421,30 @@ pub fn Painter.forget(mut p: Painter, d: bgpu.Device) needs { Gpu } {
     for k in made { if (try p.shapes.get_str(k)).ok() is .Some(old) { d.drop(old.corners) }; let _gone = p.shapes.remove(k) }
     for m in p.models { for x in m.pieces { d.drop(x.corners); d.drop(x.order); if x.bones is .Some(b) { d.drop(b) } } }
     p.models = []
+    // Files may have changed without their names.
+    p.lamp_keys = []
+    p.sky_key = []
 }
+
+/// Whether maps of the sky still show where things were before, so that another picture of the same would be better.
+pub fn Painter.is_settling(p: Painter) -> bool { p.is_full && p.sky_old.contains(true) }
 
 /// The shapes made by the game that are here, so that they needn't be sent again.
 pub fn Painter.known(p: Painter) -> Vec<str> { [k.clone() for k in p.shapes.keys() if !is_built_in(k)] }
 
 fn unpacked(data: str) -> Vec<u8> { std.enc.base64_decode_vec(std.bytes.of_str(data), .Standard) ?? [] }
 
+fn has_lit(s: systole.Scenery) -> bool {
+    for m in s.shown { if m.lit && !m.glows { return true } }
+    for g in s.groups { if g.look.lit { return true } }
+    false
+}
+
 /// Draws the picture on `target`, which has this size in pixels.
 pub fn Painter.paint(mut p: Painter, d: bgpu.Device, s: systole.Scenery, target: bgpu.TextureView, width: u32, height: u32) needs { Gpu } {
-    if p.size.0 != width || p.size.1 != height {
-        d.drop(p.samples)
-        d.drop(p.depth)
-        let (samples, depth) = canvases(d, p.format, width, height)
-        p.samples = samples
-        p.depth = depth
-        p.size = (width, height)
-    }
+    // Where light falls on nothing, as in flat games, there is nothing to look at more closely.
+    let is_full = s.look.len() == 13 && s.surroundings.len() == 12 && s.look[0] > 0.5 && has_lit(s)
+    if p.size.0 != width || p.size.1 != height || p.is_full != is_full { p.resize(d, width, height, is_full) }
     for m in s.models { p.add_shape(d, m.key, unpacked(m.data)) }
 
 
@@ -357,18 +496,25 @@ pub fn Painter.paint(mut p: Painter, d: bgpu.Device, s: systole.Scenery, target:
         d.write_buffer(p.poses, 0, poses.view_of())
     }
 
-    // The lights, and what those with shadows see.
+    // What throws shadows. The lights, and what those with shadows see.
+    let casters = p.casters(s, data.view_of(), starts, stands)
+    let lookers: Vec<u8> = Vec.with_capacity((EYE_LOOKER + 1) * 256)
+    for _ in 0..(EYE_LOOKER + 1) * 256 { lookers.push(0) }
     let count = std.num.min(s.lights.len() / LIGHT_NUMBERS, MAX_LIGHTS)
     let globals: Vec<f32> = [x for x in s.eye]
     for x in [s.width.to_f32(), s.height.to_f32(), count.to_f32(), 0.0f32] { globals.push(x) }
     for row in 0..4u64 { for x in 0..4u64 { let at: [u64; 4] = match row { 0 => [0, 1, 2, 99], 1 => [3, 4, 5, 99], 2 => [6, 7, 8, 9], _ => [10, 11, 99, 99] }; globals.push(if at[x] < s.surroundings.len() { s.surroundings[at[x]] } else { 0.0 }) } }
     let maps: Vec<Vec<f32>> = []
+    let lamps: Vec<Vec<f32>> = []
     for i in 0..count {
         let own = [s.lights[i * LIGHT_NUMBERS + k] for k in 0..LIGHT_NUMBERS]
         let wants = own[14] > 0.5
         own[14] = 0.0
-        if wants && maps.len() < MAX_SHADOWS {
-            let (rows, dot_size) = if own[3] < 0.5 { p.sun_map(s, own, data.view_of(), starts, stands) } else { spot_map(own) }
+        if wants && own[3] > 0.5 && own[3] < 1.5 {
+            if is_full && lamps.len() < MAX_LAMPS { lamps.push(own.clone()); own[14] = lamps.len().to_f32(); own[15] = (LAMP_HALF * 2.0 / LAMP_SIDE.to_f64()).to_f32() }
+        } else if wants && maps.len() < MAX_SHADOWS {
+            let (rows, dot_size) = if own[3] < 0.5 { sun_map(s, own, casters) } else { spot_map(own, 0.0) }
+            put_looker(mut lookers, maps.len(), rows)
             maps.push(rows)
             own[14] = maps.len().to_f32()
             own[15] = dot_size
@@ -377,56 +523,121 @@ pub fn Painter.paint(mut p: Painter, d: bgpu.Device, s: systole.Scenery, target:
     }
     for _ in count..MAX_LIGHTS { for _ in 0..LIGHT_NUMBERS { globals.push(0.0) } }
     for m in maps { for x in m { globals.push(x) } }
-    if p.lit.maps != maps.len().to_u32() {
-        d.drop(p.lit.texture)
-        p.lit = shadow_maps(d, p.scene_layout, p.scene, p.shadow_sampler, maps.len().to_u32())
+    for _ in maps.len()..MAX_SHADOWS { for _ in 0..16u64 { globals.push(0.0) } }
+
+    let has_sky = is_full && casters.len() > 0
+    let changed = false
+    if p.maps.count != maps.len().to_u32() { d.drop(p.maps.texture); p.maps = deep(d, maps.len().to_u32(), MAP_SIZE, .Depth32Float); changed = true }
+    if p.lamps.count != (lamps.len() * 6).to_u32() { d.drop(p.lamps.texture); p.lamps = deep(d, (lamps.len() * 6).to_u32(), LAMP_SIDE, .Depth16Unorm); p.lamp_keys = []; changed = true }
+    if has_sky && p.skies.count == 0 { d.drop(p.skies.texture); p.skies = deep(d, SKY_WAYS.to_u32(), SKY_SIDE, .Depth32Float); p.sky_key = []; changed = true }
+    if changed { p.join(d) }
+
+    // The maps of a lamp are kept until something within its reach moves.
+    let stale: Vec<u64> = []
+    for i in 0..lamps.len() {
+        let key: Vec<u8> = []
+        let at = systole.vec3(lamps[i][0].to_f64(), lamps[i][1].to_f64(), lamps[i][2].to_f64())
+        for k in [0u64, 1, 2, 7] { key.push_u32_le(lamps[i][k].to_bits()) }
+        for c in casters { if c.ball.at.sub(at).length() < c.ball.radius + lamps[i][7].to_f64() { c.describe(mut key, s, data.view_of(), poses.view_of()) } }
+        if i == p.lamp_keys.len() { p.lamp_keys.push([]) }
+        if p.lamp_keys[i] == key { continue }
+        p.lamp_keys[i] = key
+        stale.push(i)
+        for side in 0..6u64 {
+            let own = lamps[i].clone()
+            for k in 0..3u64 { own[8 + k] = if side / 2 == k { if side % 2 == 0 { 1.0 } else { -1.0 } } else { 0.0 } }
+            put_looker(mut lookers, LAMP_LOOKERS + i * 6 + side, spot_map(own, LAMP_HALF).0)
+        }
     }
+
+    // If there is too much to draw all maps of the sky anew, a few at a time have to do. The first time all are drawn.
+    let today: Vec<u64> = []
+    if has_sky {
+        let key: Vec<u8> = []
+        for c in casters { c.describe(mut key, s, data.view_of(), poses.view_of()) }
+        let ball = sky_ball(s, casters)
+        for x in [ball.at.x, ball.at.y, ball.at.z, ball.radius] { key.push_u32_le(x.to_f32().to_bits()) }
+        let is_new = p.sky_key.len() == 0
+        if key != p.sky_key { p.sky_key = key; p.sky_old = [true for _ in 0..SKY_WAYS] }
+        if is_new { p.sky_ways = [0.0 for _ in 0..SKY_WAYS * 4]; p.sky_rows = [0.0 for _ in 0..SKY_WAYS * 12] }
+        let work: u64 = 1
+        for x in stands { if throws(x.shadows) && !x.clear { work += p.models[x.built].triangles * x.many } }
+        for i in 0..s.groups.len() { if (try p.shapes.get_str(s.groups[i].look.shape)).ok() is .Some(shape) { work += shape.count / 3 * s.groups[i].count } }
+        let most = if is_new { SKY_WAYS } else { std.num.max(SKY_WORK / work, 1) }
+        // Those that are far from each other come one after the other.
+        for n in 0..SKY_WAYS {
+            let i = n * 7 % SKY_WAYS
+            if today.len() >= most || !p.sky_old[i] { continue }
+            today.push(i)
+            p.sky_old[i] = false
+            let (way, rows, dot_size) = sky_map(i, ball, casters)
+            put_looker(mut lookers, SKY_LOOKERS + i, rows)
+            for k in 0..12u64 { p.sky_rows[i * 12 + k] = rows[k] }
+            for (k, x) in [(0u64, way.x), (1, way.y), (2, way.z), (3, dot_size)] { p.sky_ways[i * 4 + k] = x.to_f32() }
+        }
+    }
+    let (left, top, wide, high) = fit(s.width.to_f64(), s.height.to_f64(), width.to_f64(), height.to_f64())
+    if is_full {
+        for x in [s.look[1], s.look[2], if has_sky { SKY_WAYS.to_f32() } else { 0.0 }, s.look[3]] { globals.push(x) }
+        // Next to its color at the top, how many times brighter the sky shines than it looks.
+        let shines = (s.surroundings[0] + s.surroundings[1] + s.surroundings[2]) / std.f32.max((s.look[4] + s.look[5] + s.look[6] + s.look[7] + s.look[8] + s.look[9]) * 0.5, 0.001)
+        for k in 0..3u64 { for x in [s.look[4 + k * 3], s.look[5 + k * 3], s.look[6 + k * 3], if k == 0 { shines } else { 0.0 }] { globals.push(x) } }
+        for x in sight_rows(s.eye) { globals.push(x) }
+        for x in [left, top, wide, high] { globals.push(x.to_f32()) }
+        if has_sky { for x in p.sky_ways { globals.push(x) }; for x in p.sky_rows { globals.push(x) } }
+        put_looker(mut lookers, EYE_LOOKER, [s.eye[i] for i in 0..16u64])
+    }
+    while globals.len() < SCENE_SIZE / 4 { globals.push(0.0) }
     d.write_buffer(p.scene, 0, bgpu.bytes_of(globals))
-    for i in 0..maps.len() { d.write_buffer(p.lookers[i], 0, bgpu.bytes_of(maps[i])) }
+    d.write_buffer(p.lookers, 0, lookers)
 
     let encoder = d.create_command_encoder()
-    for i in 0..maps.len() {
-        let pass = encoder.begin_render_pass(color_attachments: [], depth_stencil_attachment: .Some(.{ view: p.lit.views[i], depth_ops: .Some(.{ load: .Clear(1.0) }) }))
-        pass.set_bind_group(0, p.looker_groups[i])
-        pass.set_pipeline(p.pipeline(d, Kind { vertex: "thrown", fragment: "", mix: .Hide }))
-        for k in 0..s.groups.len() {
-            if !(s.groups[k].layer is .Solid) || !throws(s.groups[k].look.shadows) { continue }
-            let number = (starts[k + 1] - starts[k]) / THING_SIZE
-            let .Some(shape) = (try p.shapes.get_str(s.groups[k].look.shape)).ok() else { continue }
-            if number == 0 { continue }
-            pass.set_vertex_buffer(0, shape.corners)
-            pass.set_vertex_buffer(1, p.things, starts[k], .Some(number * THING_SIZE))
-            pass.draw(0..shape.count, 0..number)
-        }
-        for x in stands { if throws(x.shadows) && !x.clear {
-            for piece in p.models[x.built].pieces.clone() {
-                if piece.clear || p.is_hidden(s, x, piece) { continue }
-                pass.set_pipeline(p.pipeline(d, Kind { vertex: if piece.bones is .Some(_) { "thrown_bones" } else { "thrown" }, fragment: "", mix: .Hide }))
-                p.draw_piece(mut pass, piece, x)
-            }
-        } }
+    let drawing = Drawing { data: data.view_of().to_vec(), starts, stands }
+    for i in 0..maps.len() { p.draw_map(d, mut encoder, s, drawing, p.maps.views[i], i, .Map, maps[i]) }
+    for i in today { p.draw_map(d, mut encoder, s, drawing, p.skies.views[i], SKY_LOOKERS + i, .Map, [p.sky_rows[i * 12 + k] for k in 0..12u64]) }
+    for i in stale { for side in 0..6u64 {
+        let own = lamps[i].clone()
+        for k in 0..3u64 { own[8 + k] = if side / 2 == k { if side % 2 == 0 { 1.0 } else { -1.0 } } else { 0.0 } }
+        p.draw_map(d, mut encoder, s, drawing, p.lamps.views[i * 6 + side], LAMP_LOOKERS + i * 6 + side, .Lamp, spot_map(own, LAMP_HALF).0)
+    } }
+    let seen = [s.eye[i] for i in 0..16u64]
+    if is_full {
+        // First only how deep everything is. That tells what is around each pixel, and spares drawing what is hidden.
+        let pass = encoder.begin_render_pass(color_attachments: [], depth_stencil_attachment: .Some(.{ view: p.depth, depth_ops: .Some(.{ load: .Clear(1.0) }) }))
+        pass.set_viewport(left.to_f32(), top.to_f32(), wide.to_f32(), high.to_f32(), 0.0, 1.0)
+        pass.set_scissor_rect(left.to_u32(), top.to_u32(), wide.to_u32(), high.to_u32())
+        pass.set_bind_group(0, p.looker_group, [(EYE_LOOKER * 256).to_u32()])
+        p.draw_deep(d, mut pass, s, drawing, .Ahead, seen)
         pass.end(mut encoder)
+        for (name, target_, group) in [("look_around", p.nearby.0, p.look_group), ("smooth_around", p.nearby.1, p.smooth_group)] {
+            let .Some(g) = group else { continue }
+            let pass = encoder.begin_render_pass(color_attachments: [.Some(.{ view: target_, ops: .{ load: .Clear(.{ r: 1.0, g: 1000000.0, b: 1.0, a: 1.0 }) } })])
+            pass.set_pipeline(p.pipeline(d, Kind { vertex: "whole_picture", fragment: name.clone(), mix: .Solid }))
+            pass.set_scissor_rect(left.to_u32(), top.to_u32(), wide.to_u32(), high.to_u32())
+            pass.set_bind_group(0, g)
+            pass.draw(0..3)
+            pass.end(mut encoder)
+        }
     }
 
     // The world fills the target with its own shape kept: a window can have another one.
     let b = s.background
     let pass = encoder.begin_render_pass(
         color_attachments: [.Some(.{ view: p.samples, resolve_target: .Some(target), ops: .{ load: .Clear(.{ r: b[0].to_f64(), g: b[1].to_f64(), b: b[2].to_f64(), a: 1.0 }), store: .Discard } })],
-        depth_stencil_attachment: .Some(.{ view: p.depth, depth_ops: .Some(.{ load: .Clear(1.0), store: .Discard }) }),
+        depth_stencil_attachment: .Some(.{ view: p.depth, depth_ops: .Some(.{ load: if is_full { .Load } else { .Clear(1.0) }, store: .Discard }) }),
     )
-    let (x, y, w, h) = fit(s.width.to_f64(), s.height.to_f64(), width.to_f64(), height.to_f64())
-    pass.set_viewport(x.to_f32(), y.to_f32(), w.to_f32(), h.to_f32(), 0.0, 1.0)
-    pass.set_scissor_rect(x.to_u32(), y.to_u32(), w.to_u32(), h.to_u32())
-    pass.set_bind_group(0, p.lit.group)
+    pass.set_viewport(left.to_f32(), top.to_f32(), wide.to_f32(), high.to_f32(), 0.0, 1.0)
+    pass.set_scissor_rect(left.to_u32(), top.to_u32(), wide.to_u32(), high.to_u32())
+    pass.set_bind_group(0, p.group)
     let shown = false
     for i in 0..s.groups.len() {
         let g = s.groups[i].look.clone()
-        if !shown && !(s.groups[i].layer is .Solid) { shown = true; p.draw_models(mut pass, d, s, stands) }
-        let number = (starts[i + 1] - starts[i]) / THING_SIZE
+        if !shown && !(s.groups[i].layer is .Solid) { shown = true; p.draw_models(mut pass, d, s, drawing, is_full) }
+        let number = (drawing.starts[i + 1] - drawing.starts[i]) / THING_SIZE
         let .Some(shape) = (try p.shapes.get_str(g.shape)).ok() else { continue }
         let .Some(picture) = (try p.pictures.get_str(g.picture)).ok() else { continue }
         if number == 0 { continue }
-        let light = if !g.lit { "plain" } else if gets(g.shadows) { "lit" } else { "lit_open" }
+        let light = light_of(g.lit, gets(g.shadows), is_full)
         pass.set_pipeline(p.pipeline(d, match s.groups[i].layer {
             .Over => Kind { vertex: "on_screen", fragment: "flat_thing", mix: .Over }
             .Clear => Kind { vertex: "in_world", fragment: if g.glows { "glowing" } else { light }, mix: if g.glows { .Add } else { .Through }, fogless: g.fogless }
@@ -434,10 +645,10 @@ pub fn Painter.paint(mut p: Painter, d: bgpu.Device, s: systole.Scenery, target:
         }))
         pass.set_bind_group(1, if g.repeats { picture.repeated } else { picture.once })
         pass.set_vertex_buffer(0, shape.corners)
-        pass.set_vertex_buffer(1, p.things, starts[i], .Some(number * THING_SIZE))
+        pass.set_vertex_buffer(1, p.things, drawing.starts[i], .Some(number * THING_SIZE))
         pass.draw(0..shape.count, 0..number)
     }
-    if !shown { p.draw_models(mut pass, d, s, stands) }
+    if !shown { p.draw_models(mut pass, d, s, drawing, is_full) }
     pass.end(mut encoder)
     let _ = d.submit([encoder.finish()])
 }
@@ -454,25 +665,109 @@ fn gets(s: systole.Shadows) -> bool { s is .Full | .Receive }
 /// Whether left and right are swapped, which makes the front of a triangle look like its back.
 fn is_mirrored(m: Vec<f64>) -> bool { m[0] * (m[5] * m[10] - m[6] * m[9]) - m[1] * (m[4] * m[10] - m[6] * m[8]) + m[2] * (m[4] * m[9] - m[5] * m[8]) < 0.0 }
 
-fn Painter.draw_piece(p: Painter, mut pass: bgpu.RenderPass, piece: Piece, x: Stands) {
+fn light_of(lit: bool, gets_shadows: bool, is_full: bool) -> str {
+    if !lit { "plain" } else if is_full { if gets_shadows { "full" } else { "full_open" } } else if gets_shadows { "lit" } else { "lit_open" }
+}
+
+/// What there is to draw: a row for each thing, where those of each group start, and the models.
+struct Drawing { data: Vec<u8>, starts: Vec<u64>, stands: Vec<Stands> }
+
+/// Makes what depends on the size of the target.
+fn Painter.resize(mut p: Painter, d: bgpu.Device, width: u32, height: u32, is_full: bool) needs { Gpu } {
+    d.drop(p.samples)
+    d.drop(p.depth)
+    let (samples, depth) = canvases(d, p.format, width, height, is_full)
+    p.samples = samples
+    p.depth = depth
+    p.size = (width, height)
+    if p.is_full { d.drop(p.nearby.0); d.drop(p.nearby.1) }
+    p.is_full = is_full
+    p.nearby = if is_full { (nearby_texture(d, width, height), nearby_texture(d, width, height)) } else { (p.white, p.white) }
+    p.join(d)
+}
+fn nearby_texture(d: bgpu.Device, width: u32, height: u32) -> bgpu.TextureView needs { Gpu } { d.create_view(d.create_texture(size: .{ width: width, height: height }, format: .Rgba16Float, usage: bgpu_types.TextureUsages.RENDER_ATTACHMENT | bgpu_types.TextureUsages.TEXTURE_BINDING)) }
+
+/// Binds the scene together with the maps and textures that there are now.
+fn Painter.join(mut p: Painter, d: bgpu.Device) needs { Gpu } {
+    p.group = scene_group(d, p.scene_layout, p.scene, p.shadow_sampler, p.maps, p.skies, p.lamps, p.nearby.1)
+    p.look_group = if !p.is_full { .None } else { .Some(d.create_bind_group(layout: p.look_layout, entries: [.{ binding: 0, resource: p.scene.as_entire_binding() }, .{ binding: 2, resource: .Sampler(p.shadow_sampler) }, .{ binding: 4, resource: .TextureView(p.skies.all) }, .{ binding: 7, resource: .TextureView(p.depth) }])) }
+    p.smooth_group = if !p.is_full { .None } else { .Some(d.create_bind_group(layout: p.smooth_layout, entries: [.{ binding: 8, resource: .TextureView(p.nearby.0) }])) }
+}
+
+fn put_looker(mut out: Vec<u8>, slot: u64, rows: Vec<f32>) {
+    for i in 0..16u64 {
+        let bits = rows[i].to_bits()
+        for b in 0..4u64 { out[slot * 256 + i * 4 + b] = ((bits >> (b * 8).to_u32()) & 255).to_u8() }
+    }
+}
+
+/// Draws what a light sees.
+fn Painter.draw_map(mut p: Painter, d: bgpu.Device, mut encoder: bgpu.CommandEncoder, s: systole.Scenery, drawing: Drawing, map: bgpu.TextureView, slot: u64, for_: For, rows: Vec<f32>) needs { Gpu } {
+    let pass = encoder.begin_render_pass(color_attachments: [], depth_stencil_attachment: .Some(.{ view: map, depth_ops: .Some(.{ load: .Clear(1.0) }) }))
+    pass.set_bind_group(0, p.looker_group, [(slot * 256).to_u32()])
+    p.draw_deep(d, mut pass, s, drawing, for_, rows)
+    pass.end(mut encoder)
+}
+
+/// Draws only how deep things are: those that throw shadows, or before the picture all those that hide what is behind them.
+fn Painter.draw_deep(mut p: Painter, d: bgpu.Device, mut pass: bgpu.RenderPass, s: systole.Scenery, drawing: Drawing, for_: For, rows: Vec<f32>) needs { Gpu } {
+    let is_ahead = for_ is .Ahead
+    pass.set_pipeline(p.pipeline(d, Kind { vertex: "thrown", fragment: "", mix: .Hide, for_ }))
+    for k in 0..s.groups.len() {
+        let g = s.groups[k].look.clone()
+        if !(s.groups[k].layer is .Solid) || (!is_ahead && !throws(g.shadows)) { continue }
+        let number = (drawing.starts[k + 1] - drawing.starts[k]) / THING_SIZE
+        let .Some(shape) = (try p.shapes.get_str(g.shape)).ok() else { continue }
+        if number == 0 { continue }
+        if is_ahead { let .Some(picture) = (try p.pictures.get_str(g.picture)).ok() else { continue }; if picture.clear || shape.clear { continue } }
+        pass.set_vertex_buffer(0, shape.corners)
+        pass.set_vertex_buffer(1, p.things, drawing.starts[k], .Some(number * THING_SIZE))
+        pass.draw(0..shape.count, 0..number)
+    }
+    for x in drawing.stands { if !x.clear && (is_ahead || throws(x.shadows)) {
+        for piece in p.models[x.built].pieces.clone() {
+            if piece.clear || (is_ahead && piece.holes) || p.is_hidden(s, x, piece) { continue }
+            pass.set_pipeline(p.pipeline(d, Kind { vertex: if piece.bones is .Some(_) { "thrown_bones" } else { "thrown" }, fragment: "", mix: .Hide, hidden: if is_ahead { hidden_side(piece, x) } else { .Nothing }, for_ }))
+            p.draw_piece(mut pass, piece, x, drawing.data, rows)
+        }
+    } }
+}
+
+fn hidden_side(piece: Piece, x: Stands) -> Hidden { if piece.two_sided { .Nothing } else if x.mirrored { .Front } else { .Back } }
+
+/// Draws a piece, or of a large one only what can be seen from where `rows` look.
+fn Painter.draw_piece(p: Painter, mut pass: bgpu.RenderPass, piece: Piece, x: Stands, data: Vec<u8>, rows: Vec<f32>) {
     pass.set_vertex_buffer(0, piece.corners)
     pass.set_vertex_buffer(1, p.things, x.thing, .Some(x.many * THING_SIZE))
     if piece.bones is .Some(b) { pass.set_vertex_buffer(2, b); pass.set_bind_group(2, p.pose_group, [x.pose.to_u32()]) }
     pass.set_index_buffer(piece.order, .Uint32)
-    pass.draw_indexed(0..piece.count, 0, 0..x.many)
+    if piece.runs.0 == piece.runs.1 || x.many > 1 { pass.draw_indexed(0..piece.count, 0, 0..x.many); return }
+    // Those next to each other are drawn together.
+    let (first, last) = (0u64, 0u64)
+    for i in piece.runs.0..piece.runs.1 {
+        let run = p.models[x.built].runs[i]
+        if !is_in_sight(rows, ball_at(data, x.thing, run.low, run.high)) { continue }
+        if run.first != last { if last > first { pass.draw_indexed(first..last, 0, 0..1) }; first = run.first }
+        last = run.first + run.count
+    }
+    if last > first { pass.draw_indexed(first..last, 0, 0..1) }
 }
 
-/// All models: first what is solid, then what can be seen through.
-fn Painter.draw_models(mut p: Painter, mut pass: bgpu.RenderPass, d: bgpu.Device, s: systole.Scenery, stands: Vec<Stands>) needs { Gpu } {
-    for clear in [false, true] { for x in stands { for piece in p.models[x.built].pieces.clone() {
-        if (piece.clear || x.clear) != clear || p.is_hidden(s, x, piece) { continue }
-        pass.set_pipeline(p.pipeline(d, Kind {
-            vertex: if piece.bones is .Some(_) { "with_bones" } else { "in_world" }, fragment: if x.glows { "glowing" } else if !piece.lit || !x.lit { "plain" } else if gets(x.shadows) { "lit" } else { "lit_open" }
-            mix: if x.glows { .Add } else if clear { .Through } else { .Solid }, holes: piece.holes, fogless: x.fogless, hidden: if piece.two_sided { .Nothing } else if x.mirrored { .Front } else { .Back }
-        }))
-        pass.set_bind_group(1, piece.stuff)
-        p.draw_piece(mut pass, piece, x)
-    } } }
+/// All models: first what is solid, then what is far behind it, then what can be seen through.
+fn Painter.draw_models(mut p: Painter, mut pass: bgpu.RenderPass, d: bgpu.Device, s: systole.Scenery, drawing: Drawing, is_full: bool) needs { Gpu } {
+    let rows = [s.eye[i] for i in 0..16u64]
+    for clear in [false, true] {
+        for x in drawing.stands { for piece in p.models[x.built].pieces.clone() {
+            if (piece.clear || x.clear) != clear || p.is_hidden(s, x, piece) { continue }
+            pass.set_pipeline(p.pipeline(d, Kind {
+                vertex: if piece.bones is .Some(_) { "with_bones" } else { "in_world" }, fragment: if x.glows { "glowing" } else { light_of(piece.lit && x.lit, gets(x.shadows), is_full) }
+                mix: if x.glows { .Add } else if clear { .Through } else { .Solid }, holes: piece.holes, fogless: x.fogless, hidden: hidden_side(piece, x)
+            }))
+            pass.set_bind_group(1, piece.stuff)
+            p.draw_piece(mut pass, piece, x, drawing.data, rows)
+        } }
+        if !clear && is_full && s.look[3] > 0.5 { pass.set_pipeline(p.pipeline(d, Kind { vertex: "whole_picture", fragment: "sky_behind", mix: .Solid })); pass.draw(0..3) }
+    }
 }
 
 /// The largest box with the shape of `width` by `height` in the middle of another one: left, top, width and height.
