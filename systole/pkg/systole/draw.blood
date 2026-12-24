@@ -3,7 +3,15 @@ namespace systole
 
 /// Things that are drawn in one go because only their places and colors differ. `data` holds 20 numbers for each: three rows
 /// of its place, its color, and which part of the picture it shows. They are 32 bit, in base64.
-@derive(std.Json) pub struct Group { layer: Layer, shape: str, picture: str, lit: bool, count: u64, data: str }
+@derive(std.Json) pub struct Group { layer: Layer, look: Look, count: u64, data: str }
+
+/// What has to be the same for things to be drawn in one go: the shape, the picture on it and whether that is repeated,
+/// whether light falls on it, whether it adds its color to what is behind it, and what it has to do with shadows.
+@derive(Eq, std.Json) pub struct Look { shape: str, picture: str, repeats: bool = false, lit: bool = false, glows: bool = false, shadows: Shadows = .Off }
+
+/// A model from a file, as it is to be shown: three rows of its place, its color, and what it is doing. Of what it did
+/// `before`, the part `mix` is left.
+@derive(std.Json) pub struct ModelShown { file: str, place: Vec<f64>, color: Vec<f32>, lit: bool, shadows: Shadows, clip: str, time: f64, before: str, before_time: f64, mix: f64 }
 
 /// Solid things are in front of each other as they are in the world. Clear ones let through what is behind them, so they come
 /// from far to near. Those over the picture hide everything before them.
@@ -20,8 +28,13 @@ namespace systole
     background: Vec<f32>
     /// Four rows that turn a place in the world into one on the screen, and where the camera is.
     eye: Vec<f32>
-    /// Eight numbers each: the direction to a sun or the place of a point, 0 or 1 for which of them it is, the color, and the reach.
+    /// Sixteen numbers each: the direction to a sun or the place of a light, and 0 for a sun, 1 for a point, 2 for a spot;
+    /// the color, and the reach; the way a spot shines, and the cosine of half its angle; its falloff, its edge, and 1 if it
+    /// throws shadows.
     lights: Vec<f32>
+    /// The light from above and from below, and the fog's color with 1 if there is any, then where it starts and ends.
+    surroundings: Vec<f32>
+    shown: Vec<ModelShown>
     /// To be drawn in this order.
     groups: Vec<Group>
     models: Vec<ModelData>
@@ -32,10 +45,12 @@ pub const LETTER_PICTURE: str = "*letters"
 /// A line of letters on that picture has one more row than the letters, so that they can't touch.
 pub const LETTER_STEP: u64 = 10
 
-struct Pile { shape: str, picture: str, lit: bool, count: u64, data: Vec<u8> }
+struct Pile { look: Look, count: u64, data: Vec<u8> }
 
-fn Pile.is_for(p: Pile, shape: str, picture: str, lit: bool) -> bool { p.lit == lit && p.shape == shape && p.picture == picture }
-fn Pile.sealed(p: Pile, layer: Layer) -> Group { Group { layer, shape: p.shape.clone(), picture: p.picture.clone(), lit: p.lit, count: p.count, data: packed(p.data) } }
+fn Pile.of(look: Look) -> Pile { Pile { look: look.clone(), count: 0, data: [] } }
+fn Pile.sealed(p: Pile, layer: Layer) -> Group { Group { layer, look: p.look.clone(), count: p.count, data: packed(p.data) } }
+/// A flat picture that light doesn't fall on.
+fn Look.board(picture: str) -> Look { Look { shape: "quad", picture: picture.clone() } }
 fn packed(data: Vec<u8>) -> str { std.enc.base64_str(data, .Standard) }
 
 fn push_f(mut out: Vec<u8>, x: f64) { out.push_u32_le(x.to_f32().to_bits()) }
@@ -51,7 +66,7 @@ fn Pile.add(mut p: Pile, at: Place, c: Rgba, part: Part4) {
     p.count += 1
 }
 
-struct Glass { distance: f64, shape: str, picture: str, lit: bool, at: Place, color: Rgba, part: Part4 }
+struct Glass { distance: f64, look: Look, at: Place, color: Rgba, part: Part4 }
 
 /// What `draw` functions draw on. Places on the screen are in pixels of the project's width and height, from the top left.
 pub struct Draw {
@@ -61,6 +76,7 @@ pub struct Draw {
     solid: Vec<Pile>
     clear: Vec<Glass>
     over: Vec<Pile>
+    shown: Vec<ModelShown>
     models: Vec<ModelData>
     /// The models that the viewer already has.
     known: Vec<str>
@@ -71,32 +87,32 @@ pub struct Draw {
 }
 
 pub fn Draw.on(move sight: Sight, width: u64, height: u64, known: Vec<str>) -> Draw {
-    Draw { width: width.to_f64(), height: height.to_f64(), sight, solid: [], clear: [], over: [], models: [], known: known.clone(), cut: .None, round_box: .None }
+    Draw { width: width.to_f64(), height: height.to_f64(), sight, solid: [], clear: [], over: [], shown: [], models: [], known: known.clone(), cut: .None, round_box: .None }
 }
 
 /// Adds one thing to the world part of the picture.
-fn Draw.put(mut d: Draw, shape: str, picture: str, lit: bool, at: Place, color: Rgba, part: Part4, see_through: bool) {
+fn Draw.put(mut d: Draw, look: Look, at: Place, color: Rgba, part: Part4, see_through: bool) {
     if see_through || color.a < 1.0 {
         let away = at.at.sub(d.sight.eye.at)
-        d.clear.push(Glass { distance: if d.sight.flat { away.dot(d.sight.eye.forward) } else { away.length() }, shape: shape.clone(), picture: picture.clone(), lit, at, color, part })
+        d.clear.push(Glass { distance: if d.sight.flat { away.dot(d.sight.eye.forward) } else { away.length() }, look: look.clone(), at, color, part })
         return
     }
-    for i in 0..d.solid.len() { if d.solid[i].is_for(shape, picture, lit) { d.solid[i].add(at, color, part); return } }
-    let p = Pile { shape: shape.clone(), picture: picture.clone(), lit, count: 0, data: [] }
+    for i in 0..d.solid.len() { if d.solid[i].look == look { d.solid[i].add(at, color, part); return } }
+    let p = Pile.of(look)
     p.add(at, color, part)
     d.solid.push(p)
 }
 
 /// One of the built-in shapes, somewhere in the world. `at` says where it is and how it is turned.
 pub fn Draw.shape(mut d: Draw, shape: MeshShape, at: Place, size: Vec3, color: str) {
-    d.put(wire_name(shape), "", true, sized(at, size, shape is .Plane), color_of(color), WHOLE, false)
+    d.put(Look { shape: wire_name(shape), picture: "", lit: true, shadows: .Full }, sized(at, size, shape is .Plane), color_of(color), WHOLE, false)
 }
 
 fn sized(p: Place, size: Vec3, flat: bool) -> Place { Place { at: p.at, x: p.x.times(size.x), y: p.y.times(if flat { 1.0 } else { size.y }), z: p.z.times(size.z) } }
 
 /// A picture that stands in the world.
 fn Draw.board(mut d: Draw, picture: str, at: Place, width: f64, height: f64, color: Rgba, part: Part4) {
-    d.put("quad", picture, false, sized(at, vec3(width, height, 1.0), false), color, part, true)
+    d.put(Look.board(picture), sized(at, vec3(width, height, 1.0), false), color, part, true)
 }
 
 /// How much of a letter's width is drawn: its 5 dots and half of the gap. The next letter on the sheet starts after the gap.
@@ -127,7 +143,8 @@ pub fn Draw.words(mut d: Draw, text: str, at: Place, size: f64, color: str) {
 /// Adds a flat thing on top of the picture. `at` is its middle, in pixels, with y down.
 fn Draw.put_over(mut d: Draw, picture: str, at: Place, color: Rgba, part: Part4) {
     let last = d.over.len()
-    if last == 0 || !d.over[last - 1].is_for("quad", picture, false) { d.over.push(Pile { shape: "quad", picture: picture.clone(), lit: false, count: 0, data: [] }); last += 1 }
+    let look = Look.board(picture)
+    if last == 0 || d.over[last - 1].look != look { d.over.push(Pile.of(look)); last += 1 }
     d.over[last - 1].add(at, color, part)
 }
 
@@ -205,7 +222,7 @@ fn Draw.sorted_glass(mut d: Draw) -> Vec<Pile> {
     let out: Vec<Pile> = []
     for g in d.clear {
         let last = out.len()
-        if last == 0 || !out[last - 1].is_for(g.shape, g.picture, g.lit) { out.push(Pile { shape: g.shape.clone(), picture: g.picture.clone(), lit: g.lit, count: 0, data: [] }); last += 1 }
+        if last == 0 || out[last - 1].look != g.look { out.push(Pile.of(g.look)); last += 1 }
         out[last - 1].add(g.at, g.color, g.part)
     }
     out
@@ -214,11 +231,25 @@ fn Draw.sorted_glass(mut d: Draw) -> Vec<Pile> {
 /// Every entity that can be seen.
 fn Draw.world<G>(mut d: Draw, w: World<G>) {
     for i in 0..w.entities.len() {
-        let has_any = w.entities[i].mesh is .Some(_) || w.entities[i].sprite is .Some(_) || w.entities[i].text is .Some(_)
+        let has_any = w.entities[i].mesh is .Some(_) || w.entities[i].model is .Some(_) || w.entities[i].sprite is .Some(_) || w.entities[i].text is .Some(_)
         if !has_any || !w.is_shown(i) { continue }
         let p = w.place(i)
-        if w.entities[i].mesh is .Some(m) { d.put(wire_name(m.shape), m.texture, !m.unlit, sized(p, m.size, m.shape is .Plane), color_of(m.color), WHOLE, false) }
-        if w.entities[i].sprite is .Some(s) { d.board(s.image, p, s.width, s.height, color_of(s.color), sprite_part(s)) }
+        if w.entities[i].mesh is .Some(m) {
+            let look = Look { shape: wire_name(m.shape), picture: m.texture.clone(), repeats: m.tiles != Vec2 { x: 1.0, y: 1.0 }, lit: !m.unlit, shadows: m.shadows }
+            d.put(look, sized(p, m.size, m.shape is .Plane), color_of(m.color), Part4 { left: 0.0, top: 0.0, right: m.tiles.x, bottom: m.tiles.y }, false)
+        }
+        if w.entities[i].model is .Some(m) {
+            let c = color_of(m.color)
+            let a = w.entities[i].animation.clone() ?? Animation { clip: "" }
+            let mix = if a.fade > 0.0 { std.f64.clamp(a.fading / a.fade, 0.0, 1.0) } else { 0.0 }
+            let place: Vec<f64> = [p.x.x, p.y.x, p.z.x, p.at.x, p.x.y, p.y.y, p.z.y, p.at.y, p.x.z, p.y.z, p.z.z, p.at.z]
+            d.shown.push(ModelShown { file: m.file.clone(), place, color: [c.r, c.g, c.b, c.a], lit: !m.unlit, shadows: m.shadows, clip: a.clip.clone(), time: a.time, before: a.before.clone(), before_time: a.before_time, mix })
+        }
+        if w.entities[i].sprite is .Some(s) {
+            let look = Look.board(s.image)
+            look.glows = s.glow
+            d.put(look, sized(if s.faces_camera { d.sight.facing(p) } else { p }, vec3(s.width, s.height, 1.0), false), color_of(s.color), sprite_part(s), true)
+        }
         if w.entities[i].text is .Some(t) { d.words(t.value, p, t.size, t.color) }
     }
 }
@@ -241,10 +272,24 @@ fn World.lights<G>(w: World<G>) -> Vec<f32> {
         let p = w.place(i)
         let c = color_of(l.color)
         let from = if l.kind is .Sun { p.z.unit() } else { p.at }
-        for v in [from.x, from.y, from.z, if l.kind is .Sun { 0.0 } else { 1.0 }, c.r.to_f64() * l.strength, c.g.to_f64() * l.strength, c.b.to_f64() * l.strength, l.range] { out.push(v.to_f32()) }
+        let along = p.z.unit().times(-1.0)
+        let kind = match l.kind { .Sun => 0.0, .Point => 1.0, .Spot => 2.0 }
+        for v in [from.x, from.y, from.z, kind, c.r.to_f64() * l.strength, c.g.to_f64() * l.strength, c.b.to_f64() * l.strength, l.range] { out.push(v.to_f32()) }
+        for v in [along.x, along.y, along.z, std.f64.cos(std.f64.clamp(l.angle, 1.0, 179.0) * 0.5 * 0.017453292519943295), l.falloff, std.f64.clamp(l.edge, 0.001, 1.0), if l.shadows && !(l.kind is .Point) { 1.0 } else { 0.0 }, 0.0] { out.push(v.to_f32()) }
     }
-    if out.len() == 0 { for v in [0.35f32, 0.8, 0.5, 0.0, 1.0, 1.0, 1.0, 0.0] { out.push(v) } }
+    if out.len() == 0 { for v in [0.35f32, 0.8, 0.5, 0.0, 1.0, 1.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0] { out.push(v) } }
     out
+}
+
+/// The light from everywhere and the fog, from the first visible entity that has them.
+fn World.air<G>(w: World<G>) -> Vec<f32> {
+    for i in 0..w.entities.len() {
+        let .Some(s) = w.entities[i].surroundings else { continue }
+        if !w.is_shown(i) { continue }
+        let (top, bottom, fog, by) = (color_of(s.top), color_of(s.bottom), color_of(if s.fog == "" { "black" } else { s.fog }), s.strength.to_f32())
+        return [top.r * by, top.g * by, top.b * by, bottom.r * by, bottom.g * by, bottom.b * by, fog.r, fog.g, fog.b, if s.fog == "" { 0.0 } else { 1.0 }, s.fog_from.to_f32(), s.fog_to.to_f32()]
+    }
+    [0.30, 0.31, 0.34, 0.16, 0.16, 0.19, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
 }
 
 /// Describes what the camera sees, with what `draw` adds.
@@ -258,8 +303,8 @@ pub fn World.scenery<G: std.Json + Part>(w: World<G>, width: u64, height: u64, k
     for p in d.sorted_glass() { groups.push(p.sealed(.Clear)) }
     for p in d.over { groups.push(p.sealed(.Over)) }
     Scenery {
-        width, height, background: [b.r, b.g, b.b, 1.0], eye: d.sight.rows(), lights: w.lights()
-        groups, models: d.models
+        width, height, background: [b.r, b.g, b.b, 1.0], eye: d.sight.rows(), lights: w.lights(), surroundings: w.air()
+        shown: d.shown, groups, models: d.models
     }
 }
 
@@ -279,5 +324,5 @@ pub fn message_picture(text: str, width: u64, height: u64) -> Scenery {
         d.text(line, 40.0, y, 18.0, "white")
         y += 26.0
     }
-    Scenery { width, height, background: [0.014, 0.018, 0.026, 1.0], eye: d.sight.rows(), lights: [], groups: [p.sealed(.Over) for p in d.over], models: [] }
+    Scenery { width, height, background: [0.014, 0.018, 0.026, 1.0], eye: d.sight.rows(), lights: [], surroundings: [], shown: [], groups: [p.sealed(.Over) for p in d.over], models: [] }
 }

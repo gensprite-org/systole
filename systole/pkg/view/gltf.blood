@@ -1,0 +1,519 @@
+/// 3D models: glTF 2.0, as a `.glb` file or as a `.gltf` file with the files that belong to it.
+namespace systole_view
+
+/// How one part of a model looks. `picture` and `glow_picture` are places in the model's `pictures`.
+pub struct Material { picture: Option<u64>, glow_picture: Option<u64>, glow: [f32; 3], lit: bool, clear: bool, cut: f32, two_sided: bool }
+/// A picture, and whether it is repeated outside of its edges.
+pub struct ModelPicture { image: u64, repeats: bool }
+/// Triangles with the same material. `corners` is like that of other shapes. If the model can move, `bones` has 20 bytes for
+/// each corner: the numbers of four joints, and how much each of them counts.
+pub struct ModelPart { corners: Vec<u8>, bones: Vec<u8>, order: Vec<u8>, count: u64, material: u64 }
+
+/// A piece of the model's tree: where it is, seen from the piece above it. `fixed` is for files that give a matrix instead.
+@derive(Copy) struct Node { up: Option<u64>, spot: systole.Vec3, turn: [f64; 4], size: systole.Vec3, fixed: Option<systole.Place> }
+/// What moves corners: a node, and how to get from the model at rest into its coordinates.
+@derive(Copy) struct Joint { node: u64, into: systole.Place }
+@derive(Copy, Eq) enum Way { Step, Even, Curve }
+@derive(Copy, Eq) enum What { Move, Turn, Size }
+/// How one node moves over time.
+struct Track { node: u64, what: What, way: Way, times: Vec<f32>, values: Vec<f32> }
+pub struct Clip { name: str, seconds: f64, tracks: Vec<Track> }
+
+pub struct ModelFile {
+    parts: Vec<ModelPart>
+    materials: Vec<Material>
+    pictures: Vec<ModelPicture>
+    images: Vec<Image>
+    clips: Vec<Clip>
+    nodes: Vec<Node>
+    /// The nodes in an order where those above come first.
+    downward: Vec<u64>
+    /// Empty if nothing in the model can move.
+    joints: Vec<Joint>
+    /// The box around it as it is at rest.
+    low: systole.Vec3
+    high: systole.Vec3
+}
+
+/// As many joints as fit into what every GPU can take at once.
+pub const MAX_JOINTS: u64 = 256
+
+@derive(std.Json) @std.Json(rename_all: "camelCase") struct GFile {
+    asset: GAsset, scene: u64 = 0, scenes: Vec<GScene> = [], nodes: Vec<GNode> = [], meshes: Vec<GMesh> = [], materials: Vec<GMaterial> = []
+    textures: Vec<GTexture> = [], images: Vec<GImage> = [], samplers: Vec<GSampler> = [], skins: Vec<GSkin> = [], animations: Vec<GAnimation> = []
+    accessors: Vec<GAccessor> = [], buffer_views: Vec<GView> = [], buffers: Vec<GBuffer> = [], extensions_required: Vec<str> = []
+}
+@derive(std.Json) struct GAsset { version: str }
+@derive(std.Json) struct GScene { nodes: Vec<u64> = [] }
+@derive(std.Json) struct GNode { mesh: Option<u64> = .None, skin: Option<u64> = .None, children: Vec<u64> = [], matrix: Vec<f64> = [], translation: Vec<f64> = [], rotation: Vec<f64> = [], scale: Vec<f64> = [] }
+@derive(std.Json) struct GMesh { primitives: Vec<GPrimitive> }
+@derive(std.Json) struct GPrimitive { attributes: GCorner, indices: Option<u64> = .None, material: Option<u64> = .None, mode: u64 = 4 }
+@derive(std.Json) struct GCorner {
+    @std.Json(rename: "POSITION") position: Option<u64> = .None, @std.Json(rename: "NORMAL") normal: Option<u64> = .None
+    @std.Json(rename: "TEXCOORD_0") uv: Option<u64> = .None, @std.Json(rename: "TEXCOORD_1") uv_1: Option<u64> = .None, @std.Json(rename: "COLOR_0") color: Option<u64> = .None
+    @std.Json(rename: "JOINTS_0") joints: Option<u64> = .None, @std.Json(rename: "WEIGHTS_0") weights: Option<u64> = .None
+}
+@derive(std.Json) @std.Json(rename_all: "camelCase") struct GMaterial {
+    pbr_metallic_roughness: Option<GSurface> = .None, emissive_factor: Vec<f64> = [], emissive_texture: Option<GUse> = .None
+    alpha_mode: str = "OPAQUE", alpha_cutoff: f64 = 0.5, double_sided: bool = false, extensions: Option<GMaterialMore> = .None
+}
+@derive(std.Json) struct GMaterialMore { @std.Json(rename: "KHR_materials_unlit") unlit: Option<std.json.Value> = .None, @std.Json(rename: "KHR_materials_emissive_strength") glow: Option<GGlow> = .None }
+@derive(std.Json) @std.Json(rename_all: "camelCase") struct GGlow { emissive_strength: f64 = 1.0 }
+@derive(std.Json) @std.Json(rename_all: "camelCase") struct GSurface { base_color_factor: Vec<f64> = [], base_color_texture: Option<GUse> = .None }
+@derive(std.Json) @std.Json(rename_all: "camelCase") struct GUse { index: u64, tex_coord: u64 = 0, extensions: Option<GUseMore> = .None }
+@derive(std.Json) struct GUseMore { @std.Json(rename: "KHR_texture_transform") transform: Option<GShift> = .None }
+@derive(std.Json) struct GShift { offset: Vec<f64> = [], rotation: f64 = 0.0, scale: Vec<f64> = [] }
+@derive(std.Json) struct GTexture { sampler: Option<u64> = .None, source: Option<u64> = .None }
+@derive(std.Json) @std.Json(rename_all: "camelCase") struct GImage { uri: str = "", buffer_view: Option<u64> = .None }
+@derive(std.Json) @std.Json(rename_all: "camelCase") struct GSampler { wrap_s: u64 = 10497 }
+@derive(std.Json) @std.Json(rename_all: "camelCase") struct GSkin { joints: Vec<u64>, inverse_bind_matrices: Option<u64> = .None }
+@derive(std.Json) struct GAnimation { name: str = "", channels: Vec<GChannel>, samplers: Vec<GTrack> }
+@derive(std.Json) struct GChannel { sampler: u64, target: GTarget }
+@derive(std.Json) struct GTarget { node: Option<u64> = .None, path: str }
+@derive(std.Json) struct GTrack { input: u64, output: u64, interpolation: str = "LINEAR" }
+@derive(std.Json) @std.Json(rename_all: "camelCase") struct GAccessor {
+    buffer_view: Option<u64> = .None, byte_offset: u64 = 0, component_type: u64, normalized: bool = false, count: u64
+    @std.Json(rename: "type") kind: str, sparse: Option<std.json.Value> = .None
+}
+@derive(std.Json) @std.Json(rename_all: "camelCase") struct GView { buffer: u64, byte_offset: u64 = 0, byte_length: u64, byte_stride: u64 = 0 }
+@derive(std.Json) struct GBuffer { uri: str = "" }
+
+/// Extensions that a file may insist on.
+const EXTENSIONS: [str; 4] = ["KHR_texture_transform", "KHR_materials_unlit", "KHR_materials_emissive_strength", "KHR_mesh_quantization"]
+
+struct Reading { file: GFile, buffers: Vec<Vec<u8>> }
+
+fn missing(what: str, n: u64) -> Trouble { bad("it is damaged: there is no $what $n") }
+
+/// The numbers of an accessor, one after the other, and how many belong together.
+fn Reading.numbers(r: Reading, index: u64) -> (Vec<f32>, u64) fails { Trouble } {
+    if index >= r.file.accessors.len() { fail missing("accessor", index) }
+    let a = r.file.accessors[index].clone()
+    if a.sparse is .Some(_) { fail bad("it uses sparse accessors, which aren't supported; export it without them") }
+    let wide: u64 = match a.kind { "SCALAR" => 1, "VEC2" => 2, "VEC3" => 3, "VEC4" => 4, "MAT4" => 16, _ => fail bad("it has numbers of the kind ${a.kind}, which isn't supported") }
+    let (bytes, most): (u64, f32) = match a.component_type { 5120 => (1, 127.0), 5121 => (1, 255.0), 5122 => (2, 32767.0), 5123 => (2, 65535.0), 5125 => (4, 1.0), 5126 => (4, 1.0), n => fail bad("it is damaged: there is no component type $n") }
+    let out: Vec<f32> = Vec.with_capacity(std.num.min(a.count, 10000000) * wide)
+    let .Some(v) = a.buffer_view else { for _ in 0..a.count * wide { out.push(0.0) }; return (out, wide) }
+    if v >= r.file.buffer_views.len() { fail missing("buffer view", v) }
+    let view_ = r.file.buffer_views[v].clone()
+    if view_.buffer >= r.buffers.len() { fail missing("buffer", view_.buffer) }
+    let data = r.buffers[view_.buffer].view_of()
+    let step = if view_.byte_stride > 0 { view_.byte_stride } else { wide * bytes }
+    let start = view_.byte_offset + a.byte_offset
+    if a.count > 0 && start + step * (a.count - 1) + wide * bytes > data.len() { fail bad("it is cut off") }
+    let by = if a.normalized { 1.0 / most } else { 1.0 }
+    for i in 0..a.count { for k in 0..wide {
+        let at = start + i * step + k * bytes
+        out.push(match a.component_type {
+            5126 => std.f32.from_bits(std.bytes.load_u32_le(data, at))
+            5125 => std.bytes.load_u32_le(data, at).to_f32()
+            5123 => std.bytes.load_u16_le(data, at).to_f32() * by
+            5121 => data[at].to_f32() * by
+            5122 => { let n = std.bytes.load_u16_le(data, at).to_i32(); std.f32.max((if n > 32767 { n - 65536 } else { n }).to_f32() * by, if a.normalized { -1.0 } else { -40000.0 }) }
+            _ => { let n = data[at].to_i32(); std.f32.max((if n > 127 { n - 256 } else { n }).to_f32() * by, if a.normalized { -1.0 } else { -200.0 }) }
+        })
+    } }
+    (out, wide)
+}
+
+/// The same for whole numbers, which can be larger than an `f32` can hold exactly.
+fn Reading.order(r: Reading, index: u64) -> Vec<u32> fails { Trouble } {
+    if index >= r.file.accessors.len() { fail missing("accessor", index) }
+    let a = r.file.accessors[index].clone()
+    if a.component_type != 5125 || a.buffer_view is .None || a.sparse is .Some(_) { return [x.to_u32() for x in r.numbers(index)?.0] }
+    let v = a.buffer_view ?? 0
+    if v >= r.file.buffer_views.len() { fail missing("buffer view", v) }
+    let view_ = r.file.buffer_views[v].clone()
+    if view_.buffer >= r.buffers.len() { fail missing("buffer", view_.buffer) }
+    let data = r.buffers[view_.buffer].view_of()
+    let start = view_.byte_offset + a.byte_offset
+    if start + a.count * 4 > data.len() { fail bad("it is cut off") }
+    [std.bytes.load_u32_le(data, start + i * 4) for i in 0..a.count]
+}
+
+fn is_inside(uri: str) -> bool { !std.path.is_abs(uri) && !uri.split("/").contains("..") && !uri.contains(":") }
+
+/// What a `uri` stands for: data written into it, or a file next to the model.
+fn from_uri(uri: str, folder: str) -> Vec<u8> needs { std.sys.Fs } fails { Trouble } {
+    if uri.starts_with("data:") {
+        let after = (try uri.split_once(";base64,")).ok() ?? fail bad("it has data that isn't base64")
+        return std.enc.base64_decode_vec(std.bytes.of_str(after.after), .Standard) ?? fail bad("it has damaged base64 data")
+    }
+    let name = std.text.from_utf8_lossy(std.enc.percent_decode_bytes(std.bytes.of_str(uri)) ?? [])
+    if !is_inside(name) { fail bad("it uses `$name`, which isn't next to it") }
+    std.sys.Fs.read(std.path.join(folder, name)) ?? fail bad("it needs the file `$name` next to it, which isn't there")
+}
+
+fn le(b: [u8], at: u64) -> u64 { std.bytes.load_u32_le(b, at).to_u64() }
+
+/// Takes the file apart into its description and its data.
+fn open_model(path: str) -> Reading needs { std.sys.Fs } fails { Trouble } {
+    let bytes: Vec<u8> = std.sys.Fs.read(path) ?? fail bad("there is no such file")
+    let folder = std.path.parent(path) ?? "."
+    let text: Vec<u8> = []
+    let inner: Vec<u8> = []
+    if bytes.len() >= 20 && le(bytes, 0) == 0x46546c67 {
+        if le(bytes, 4) != 2 { fail bad("it is version ${le(bytes, 4)} of glTF, and only version 2 can be read") }
+        let at: u64 = 12
+        while at + 8 <= bytes.len() {
+            let (long, kind) = (le(bytes, at), le(bytes, at + 4))
+            if at + 8 + long > bytes.len() { fail bad("it is cut off") }
+            if kind == 0x4e4f534a { for i in at + 8..at + 8 + long { text.push(bytes[i]) } }
+            if kind == 0x004e4942 && inner.len() == 0 { inner = Vec.with_capacity(long); for i in at + 8..at + 8 + long { inner.push(bytes[i]) } }
+            at += 8 + long
+        }
+    } else { text = bytes }
+    let file = match try std.json.decode<GFile>(std.text.from_utf8_lossy(text)) { .Ok(f) => f, .Err(b) => fail bad("it isn't a glTF file: expected ${b.expected}${if b.path() is .Some(p) { " at $p" } else { "" }}") }
+    if !file.asset.version.starts_with("2") { fail bad("it is version ${file.asset.version} of glTF, and only version 2 can be read") }
+    for x in file.extensions_required {
+        let known = false
+        for e in EXTENSIONS { if e == x { known = true } }
+        if !known { fail bad("it needs the glTF extension `$x`, which isn't supported; export it without it${if x.contains("draco") || x.contains("meshopt") { ", that is without compression" } else { "" }}") }
+    }
+    let buffers: Vec<Vec<u8>> = []
+    for i in 0..file.buffers.len() { buffers.push(if file.buffers[i].uri == "" { if i == 0 { inner.clone() } else { [] } } else { from_uri(file.buffers[i].uri, folder)? }) }
+    Reading { file, buffers }
+}
+
+fn vec3_of(v: Vec<f64>, other: f64) -> systole.Vec3 { if v.len() == 3 { systole.vec3(v[0], v[1], v[2]) } else { systole.vec3(other, other, other) } }
+
+fn node_of(n: GNode) -> Node {
+    let m = n.matrix.clone()
+    let fixed: Option<systole.Place> = if m.len() == 16 { .Some(systole.Place { x: systole.vec3(m[0], m[1], m[2]), y: systole.vec3(m[4], m[5], m[6]), z: systole.vec3(m[8], m[9], m[10]), at: systole.vec3(m[12], m[13], m[14]) }) } else { .None }
+    Node { up: .None, spot: vec3_of(n.translation, 0.0), turn: if n.rotation.len() == 4 { [n.rotation[0], n.rotation[1], n.rotation[2], n.rotation[3]] } else { [0.0, 0.0, 0.0, 1.0] }, size: vec3_of(n.scale, 1.0), fixed }
+}
+
+/// Where a node is, seen from the one above it.
+fn Node.place(n: Node) -> systole.Place {
+    if n.fixed is .Some(p) { return p }
+    let (x, y, z, w) = (n.turn[0], n.turn[1], n.turn[2], n.turn[3])
+    systole.Place {
+        x: systole.vec3(1.0 - 2.0 * (y * y + z * z), 2.0 * (x * y + z * w), 2.0 * (x * z - y * w)).times(n.size.x)
+        y: systole.vec3(2.0 * (x * y - z * w), 1.0 - 2.0 * (x * x + z * z), 2.0 * (y * z + x * w)).times(n.size.y)
+        z: systole.vec3(2.0 * (x * z + y * w), 2.0 * (y * z - x * w), 1.0 - 2.0 * (x * x + y * y)).times(n.size.z)
+        at: n.spot
+    }
+}
+
+/// Where every node is in the model.
+fn all_places(nodes: Vec<Node>, downward: Vec<u64>) -> Vec<systole.Place> {
+    let out = [n.place() for n in nodes]
+    for i in downward { if nodes[i].up is .Some(up) { out[i] = out[up].around(out[i]) } }
+    out
+}
+
+/// The directions that a surface faces, for a place that may be stretched.
+fn facing(p: systole.Place, n: systole.Vec3) -> systole.Vec3 {
+    let d = p.y.cross(p.z).times(n.x).add(p.z.cross(p.x).times(n.y)).add(p.x.cross(p.y).times(n.z))
+    if p.x.cross(p.y).dot(p.z) < 0.0 { d.times(-1.0).unit() } else { d.unit() }
+}
+
+/// Which way a texture is moved on its surface: two rows.
+fn shift_of(u: GUse) -> [f64; 6] {
+    let .Some(more) = u.extensions else { return [1.0, 0.0, 0.0, 0.0, 1.0, 0.0] }
+    let .Some(t) = more.transform else { return [1.0, 0.0, 0.0, 0.0, 1.0, 0.0] }
+    let (sx, sy): (f64, f64) = if t.scale.len() == 2 { (t.scale[0], t.scale[1]) } else { (1.0, 1.0) }
+    let (ox, oy): (f64, f64) = if t.offset.len() == 2 { (t.offset[0], t.offset[1]) } else { (0.0, 0.0) }
+    let (s, c) = std.f64.sin_cos(t.rotation)
+    [c * sx, s * sy, ox, 0.0 - s * sx, c * sy, oy]
+}
+
+fn spot_of(spots: Vec<f32>, n: u32) -> systole.Vec3 { let j = n.to_u64() * 3; systole.vec3(spots[j].to_f64(), spots[j + 1].to_f64(), spots[j + 2].to_f64()) }
+
+fn push_number(mut out: Vec<u8>, x: f32) { out.push_u32_le(x.to_bits()) }
+
+/// Reads a model with everything that belongs to it, except for its pictures if they aren't needed.
+pub fn read_model(path: str, with_pictures: bool = true) -> ModelFile needs { std.sys.Fs } fails { Trouble } {
+    let r = open_model(path)?
+    let f = r.file.clone()
+    let nodes = [node_of(n) for n in f.nodes]
+    for i in 0..f.nodes.len() { for c in f.nodes[i].children { if c >= nodes.len() { fail missing("node", c) }; nodes[c].up = .Some(i) } }
+    // Only what is in the scene is shown.
+    let downward: Vec<u64> = []
+    if f.scene < f.scenes.len() { for n in f.scenes[f.scene].nodes { downward.push(n) } } else { for i in 0..nodes.len() { if nodes[i].up is .None { downward.push(i) } } }
+    let next: u64 = 0
+    while next < downward.len() {
+        if downward[next] >= nodes.len() { fail missing("node", downward[next]) }
+        for c in f.nodes[downward[next]].children { downward.push(c) }
+        if downward.len() > nodes.len() { fail bad("it is damaged: a node is inside of itself") }
+        next += 1
+    }
+    let places = all_places(nodes, downward)
+
+    let clips: Vec<Clip> = []
+    for n in 0..f.animations.len() {
+        let a = f.animations[n].clone()
+        let clip = Clip { name: if a.name == "" { "clip-${n + 1}" } else { a.name.clone() }, seconds: 0.0, tracks: [] }
+        for c in a.channels {
+            let .Some(node) = c.target.node else { continue }
+            let what: What = match c.target.path { "translation" => .Move, "rotation" => .Turn, "scale" => .Size, _ => continue }
+            if c.sampler >= a.samplers.len() || node >= nodes.len() { fail bad("it is damaged: the clip `${clip.name}` moves something that isn't there") }
+            let s = a.samplers[c.sampler].clone()
+            let way: Way = match s.interpolation { "STEP" => .Step, "CUBICSPLINE" => .Curve, _ => .Even }
+            let (times, values) = (r.numbers(s.input)?.0, r.numbers(s.output)?.0)
+            let each: u64 = (if what is .Turn { 4 } else { 3 }) * (if way is .Curve { 3 } else { 1 })
+            if times.len() == 0 || values.len() < times.len() * each { fail bad("it is damaged: the clip `${clip.name}` has too few numbers") }
+            clip.seconds = std.f64.max(clip.seconds, times[times.len() - 1].to_f64())
+            clip.tracks.push(Track { node, what, way, times, values })
+        }
+        clips.push(clip)
+    }
+
+    let pictures: Vec<ModelPicture> = []
+    for t in f.textures {
+        let repeats = if t.sampler is .Some(s) { if s < f.samplers.len() { f.samplers[s].wrap_s != 33071 } else { true } } else { true }
+        pictures.push(ModelPicture { image: t.source ?? 0, repeats })
+        if (t.source ?? 0) >= f.images.len() { fail missing("picture", t.source ?? 0) }
+    }
+    let materials: Vec<Material> = []
+    let colors: Vec<[f64; 4]> = []
+    let shifts: Vec<[f64; 6]> = []
+    let layers: Vec<u64> = []
+    let plain = GMaterial {}
+    for i in 0..f.materials.len() + 1 {
+        // The last one is for shapes that have none.
+        let m = if i < f.materials.len() { f.materials[i].clone() } else { plain.clone() }
+        let s = m.pbr_metallic_roughness.clone() ?? GSurface {}
+        let used: Option<GUse> = if s.base_color_texture is .Some(u) { .Some(u.clone()) } else { m.emissive_texture.clone() }
+        let more = m.extensions.clone() ?? GMaterialMore {}
+        let by = if more.glow is .Some(g) { g.emissive_strength } else { 1.0 }
+        let g = m.emissive_factor.clone()
+        let picture: Option<u64> = if s.base_color_texture is .Some(u) { .Some(u.index) } else { .None }
+        let glow_picture: Option<u64> = if m.emissive_texture is .Some(u) { .Some(u.index) } else { .None }
+        for p in [picture, glow_picture] { if p is .Some(n) { if n >= pictures.len() { fail missing("texture", n) } } }
+        materials.push(Material {
+            picture, glow_picture, glow: if g.len() == 3 { [(g[0] * by).to_f32(), (g[1] * by).to_f32(), (g[2] * by).to_f32()] } else { [0.0, 0.0, 0.0] }
+            lit: more.unlit is .None, clear: m.alpha_mode == "BLEND", cut: if m.alpha_mode == "MASK" { m.alpha_cutoff.to_f32() } else { 0.0 }, two_sided: m.double_sided
+        })
+        let c = s.base_color_factor.clone()
+        colors.push(if c.len() == 4 { [c[0], c[1], c[2], c[3]] } else { [1.0, 1.0, 1.0, 1.0] })
+        shifts.push(if used is .Some(u) { shift_of(u) } else { [1.0, 0.0, 0.0, 0.0, 1.0, 0.0] })
+        layers.push(if used is .Some(u) { u.tex_coord } else { 0 })
+    }
+
+    // If anything can move, every corner follows joints. Otherwise all of it is put where it belongs right here.
+    let moves = clips.len() > 0 || f.skins.len() > 0
+    let joints: Vec<Joint> = []
+    let first_joint: Vec<u64> = []
+    for s in f.skins {
+        first_joint.push(joints.len())
+        let m: Vec<f32> = if s.inverse_bind_matrices is .Some(a) { r.numbers(a)?.0 } else { [] }
+        for i in 0..s.joints.len() {
+            if s.joints[i] >= nodes.len() { fail missing("node", s.joints[i]) }
+            let k = i * 16
+            let into = if m.len() >= k + 16 { systole.Place {
+                x: systole.vec3(m[k].to_f64(), m[k + 1].to_f64(), m[k + 2].to_f64()), y: systole.vec3(m[k + 4].to_f64(), m[k + 5].to_f64(), m[k + 6].to_f64())
+                z: systole.vec3(m[k + 8].to_f64(), m[k + 9].to_f64(), m[k + 10].to_f64()), at: systole.vec3(m[k + 12].to_f64(), m[k + 13].to_f64(), m[k + 14].to_f64())
+            } } else { systole.turned(systole.Vec3 {}) }
+            joints.push(Joint { node: s.joints[i], into })
+        }
+    }
+
+    let parts: Vec<ModelPart> = [ModelPart { corners: [], bones: [], order: [], count: 0, material: i } for i in 0..materials.len()]
+    let low = systole.vec3(1000000000.0, 1000000000.0, 1000000000.0)
+    let high = low.times(-1.0)
+    for i in downward {
+        let .Some(mesh) = f.nodes[i].mesh else { continue }
+        if mesh >= f.meshes.len() { fail missing("mesh", mesh) }
+        let skin = f.nodes[i].skin
+        if skin is .Some(s) { if s >= f.skins.len() { fail missing("skin", s) } }
+        let own: u64 = joints.len()
+        if moves && skin is .None { joints.push(Joint { node: i, into: systole.turned(systole.Vec3 {}) }) }
+        let at = if moves { systole.turned(systole.Vec3 {}) } else { places[i] }
+        let mirrored = at.x.cross(at.y).dot(at.z) < 0.0
+        for p in f.meshes[mesh].primitives {
+            if p.mode < 4 { fail bad("it has points or lines, and only triangles can be drawn; give them a thickness") }
+            let .Some(position) = p.attributes.position else { continue }
+            let material = if p.material is .Some(m) { m } else { f.materials.len() }
+            if material >= materials.len() { fail missing("material", material) }
+            let spots = r.numbers(position)?.0
+            let count = spots.len() / 3
+            let normals: Vec<f32> = if p.attributes.normal is .Some(a) { r.numbers(a)?.0 } else { [] }
+            let uv_at = if layers[material] == 1 { p.attributes.uv_1 } else { p.attributes.uv }
+            let uvs: Vec<f32> = if uv_at is .Some(a) { r.numbers(a)?.0 } else { [] }
+            let (tints, tint_wide): (Vec<f32>, u64) = if p.attributes.color is .Some(a) { r.numbers(a)? } else { ([], 4) }
+            let which: Vec<f32> = if p.attributes.joints is .Some(a) { r.numbers(a)?.0 } else { [] }
+            let much: Vec<f32> = if p.attributes.weights is .Some(a) { r.numbers(a)?.0 } else { [] }
+            let given = if p.indices is .Some(a) { r.order(a)? } else { [n.to_u32() for n in 0..count] }
+            for n in given { if n.to_u64() >= count { fail bad("it is damaged: a triangle has a corner that isn't there") } }
+            // Strips and fans become single triangles.
+            let order: Vec<u32> = []
+            if p.mode == 4 { for n in 0..given.len() / 3 * 3 { order.push(given[n]) } }
+            else { for n in 2..std.num.max(given.len(), 2) {
+                for x in if p.mode == 6 { [given[0], given[n - 1], given[n]] } else if n % 2 == 0 { [given[n - 2], given[n - 1], given[n]] } else { [given[n - 1], given[n - 2], given[n]] } { order.push(x) }
+            } }
+            // Without directions every triangle is flat, so its corners can't be shared with others.
+            let is_flat = normals.len() < count * 3
+            let from_: Vec<u32> = if is_flat { order } else { [n.to_u32() for n in 0..count] }
+            let start = (parts[material].corners.len() / CORNER_SIZE).to_u32()
+            let (c, s) = (colors[material], shifts[material])
+            for n in 0..from_.len() {
+                let k = from_[n].to_u64()
+                let v = systole.vec3(spots[k * 3].to_f64(), spots[k * 3 + 1].to_f64(), spots[k * 3 + 2].to_f64())
+                let d = systole.Vec3 {}
+                if is_flat {
+                    let t = n / 3 * 3
+                    let (a, b, e) = (spot_of(spots, from_[t]), spot_of(spots, from_[t + 1]), spot_of(spots, from_[t + 2]))
+                    d = b.sub(a).cross(e.sub(a)).unit()
+                } else { d = systole.vec3(normals[k * 3].to_f64(), normals[k * 3 + 1].to_f64(), normals[k * 3 + 2].to_f64()) }
+                let (u, w): (f64, f64) = if uvs.len() >= k * 2 + 2 { (uvs[k * 2].to_f64(), uvs[k * 2 + 1].to_f64()) } else { (0.0, 0.0) }
+                let here = at.point(v)
+                let way = facing(at, d)
+                for x in [here.x, here.y, here.z, way.x, way.y, way.z, s[0] * u + s[1] * w + s[2], s[3] * u + s[4] * w + s[5]] { push_number(mut parts[material].corners, x.to_f32()) }
+                for x in 0..4u64 { push_number(mut parts[material].corners, c[x].to_f32() * (if x < tint_wide && tints.len() > k * tint_wide + x { tints[k * tint_wide + x] } else { 1.0 })) }
+
+                let seen = here
+                if moves {
+                    let (ids, shares): ([u64; 4], [f32; 4]) = if skin is .Some(sk) && which.len() >= k * 4 + 4 && much.len() >= k * 4 + 4 {
+                        let b = first_joint[sk]
+                        ([b + which[k * 4].to_u64(), b + which[k * 4 + 1].to_u64(), b + which[k * 4 + 2].to_u64(), b + which[k * 4 + 3].to_u64()], [much[k * 4], much[k * 4 + 1], much[k * 4 + 2], much[k * 4 + 3]])
+                    } else { ([if skin is .Some(sk) { first_joint[sk] } else { own }, 0, 0, 0], [1.0, 0.0, 0.0, 0.0]) }
+                    let sum = shares[0] + shares[1] + shares[2] + shares[3]
+                    seen = systole.Vec3 {}
+                    for x in 0..4u64 {
+                        if ids[x] >= joints.len() { fail bad("it is damaged: a corner follows a joint that isn't there") }
+                        if sum > 0.0 && shares[x] > 0.0 { let j = joints[ids[x]]; seen = seen.add(places[j.node].point(j.into.point(here)).times((shares[x] / sum).to_f64())) }
+                    }
+                    if joints.len() > MAX_JOINTS { fail bad("it has more than $MAX_JOINTS bones and moving pieces; split it into several models") }
+                    for x in ids { parts[material].bones.push((x % 256).to_u8()) }
+                    for x in shares { push_number(mut parts[material].bones, if sum > 0.0 { x / sum } else { 0.0 }) }
+                }
+                low = systole.vec3(std.f64.min(low.x, seen.x), std.f64.min(low.y, seen.y), std.f64.min(low.z, seen.z))
+                high = systole.vec3(std.f64.max(high.x, seen.x), std.f64.max(high.y, seen.y), std.f64.max(high.z, seen.z))
+            }
+            let turns = if is_flat { [n.to_u32() for n in 0..from_.len()] } else { order }
+            for t in 0..turns.len() / 3 {
+                // A mirrored shape would show its inside.
+                for x in if mirrored { [0u64, 2, 1] } else { [0u64, 1, 2] } { parts[material].order.push_u32_le(start + turns[t * 3 + x]) }
+            }
+            parts[material].count += turns.len() / 3 * 3
+        }
+    }
+    parts.retain { p => p.count > 0 }
+    if parts.len() == 0 { fail bad("there are no triangles in it") }
+
+    let images: Vec<Image> = []
+    if with_pictures {
+        for i in 0..f.images.len() {
+            let g = f.images[i].clone()
+            let data: Vec<u8> = []
+            if g.buffer_view is .Some(v) {
+                if v >= f.buffer_views.len() || f.buffer_views[v].buffer >= r.buffers.len() { fail missing("buffer view", v) }
+                let w = f.buffer_views[v].clone()
+                if w.byte_offset + w.byte_length > r.buffers[w.buffer].len() { fail bad("it is cut off") }
+                for b in r.buffers[w.buffer].view_of()[w.byte_offset..w.byte_offset + w.byte_length] { data.push(b) }
+            } else { data = from_uri(g.uri, std.path.parent(path) ?? ".")? }
+            if data.len() > 2 && data[0] == 0xff && data[1] == 0xd8 { fail bad("one of its pictures is a JPEG, and only PNG can be read; export it with PNG pictures") }
+            images.push(match try read_png(data) { .Ok(m) => m.clone(), .Err(why) => fail bad("one of its pictures can't be used: ${why.message}") })
+        }
+    }
+    ModelFile { parts, materials, pictures, images, clips, nodes, downward, joints, low, high }
+}
+
+/// What the engine has to know about a model.
+pub fn ModelFile.info(m: ModelFile, file: str) -> systole.ModelInfo { systole.ModelInfo { file: file.clone(), low: m.low, high: m.high, clips: [systole.ClipInfo { name: c.name.clone(), seconds: c.seconds } for c in m.clips] } }
+
+/// The value of a track at a time: three numbers, or four for a turn.
+fn Track.at(t: Track, time: f64) -> [f64; 4] {
+    let wide: u64 = if t.what is .Turn { 4 } else { 3 }
+    let each = if t.way is .Curve { wide * 3 } else { wide }
+    let past: u64 = 0
+    // The last key that has been reached.
+    let (from, to) = (0u64, t.times.len())
+    while to - from > 1 { let middle = (from + to) / 2; if t.times[middle].to_f64() <= time { from = middle } else { to = middle } }
+    past = from
+    let out: [f64; 4] = [0.0, 0.0, 0.0, 0.0]
+    let middle = if t.way is .Curve { wide } else { 0 }
+    let a = past * each + middle
+    for i in 0..wide { out[i] = t.values[a + i].to_f64() }
+    let start = t.times[past].to_f64()
+    if past + 1 >= t.times.len() || time <= start || t.way is .Step { return out }
+    let long = t.times[past + 1].to_f64() - start
+    if long <= 0.0 { return out }
+    let x = (time - start) / long
+    let b = a + each
+    let next: [f64; 4] = [0.0, 0.0, 0.0, 0.0]
+    for i in 0..wide { next[i] = t.values[b + i].to_f64() }
+    if t.way is .Curve {
+        let (x2, x3) = (x * x, x * x * x)
+        for i in 0..wide {
+            let (leave, arrive) = (t.values[a + wide + i].to_f64() * long, t.values[b - wide + i].to_f64() * long)
+            out[i] = out[i] * (2.0 * x3 - 3.0 * x2 + 1.0) + leave * (x3 - 2.0 * x2 + x) + next[i] * (3.0 * x2 - 2.0 * x3) + arrive * (x3 - x2)
+        }
+        return if t.what is .Turn { unit4(out) } else { out }
+    }
+    if t.what is .Turn { return between_turns(out, next, x) }
+    for i in 0..wide { out[i] = out[i] + (next[i] - out[i]) * x }
+    out
+}
+
+fn unit4(q: [f64; 4]) -> [f64; 4] {
+    let n = std.f64.sqrt(q[0] * q[0] + q[1] * q[1] + q[2] * q[2] + q[3] * q[3])
+    if n > 0.0 { [q[0] / n, q[1] / n, q[2] / n, q[3] / n] } else { [0.0, 0.0, 0.0, 1.0] }
+}
+
+/// The turn that is `x` of the way from one to another, the short way round.
+fn between_turns(a: [f64; 4], b: [f64; 4], x: f64) -> [f64; 4] {
+    let same = a[0] * b[0] + a[1] * b[1] + a[2] * b[2] + a[3] * b[3]
+    let sign = if same < 0.0 { -1.0 } else { 1.0 }
+    let c = std.f64.min(same * sign, 1.0)
+    let (from, to): (f64, f64) = if c > 0.9995 { (1.0 - x, x * sign) } else {
+        let angle = std.f64.acos(c)
+        let s = std.f64.sin(angle)
+        (std.f64.sin((1.0 - x) * angle) / s, std.f64.sin(x * angle) / s * sign)
+    }
+    unit4([a[0] * from + b[0] * to, a[1] * from + b[1] * to, a[2] * from + b[2] * to, a[3] * from + b[3] * to])
+}
+
+/// The nodes as they are at some time of a clip. A clip that has ended starts over.
+fn ModelFile.nodes_at(m: ModelFile, clip: str, time: f64) -> Vec<Node> {
+    let out = m.nodes.clone()
+    for c in m.clips {
+        if c.name != clip { continue }
+        let t = if c.seconds > 0.0 && (time > c.seconds || time < 0.0) { time - std.f64.floor(time / c.seconds) * c.seconds } else { time }
+        for track in c.tracks {
+            let v = track.at(t)
+            match track.what {
+                .Move => out[track.node].spot = systole.vec3(v[0], v[1], v[2])
+                .Turn => out[track.node].turn = v
+                .Size => out[track.node].size = systole.vec3(v[0], v[1], v[2])
+            }
+        }
+        break
+    }
+    out
+}
+
+/// Three rows for every joint, which take a corner from where it is in the file to where it is at this moment.
+pub fn ModelFile.pose(m: ModelFile, s: systole.ModelShown) -> Vec<f32> {
+    let now = m.nodes_at(s.clip, s.time)
+    if s.mix > 0.0 && s.before != "" {
+        let old = m.nodes_at(s.before, s.before_time)
+        for i in 0..now.len() {
+            now[i].spot = now[i].spot.add(old[i].spot.sub(now[i].spot).times(s.mix))
+            now[i].turn = between_turns(now[i].turn, old[i].turn, s.mix)
+            now[i].size = now[i].size.add(old[i].size.sub(now[i].size).times(s.mix))
+        }
+    }
+    let places = all_places(now, m.downward)
+    let out: Vec<f32> = Vec.with_capacity(m.joints.len() * 12)
+    for j in m.joints {
+        let p = places[j.node].around(j.into)
+        for v in [p.x.x, p.y.x, p.z.x, p.at.x, p.x.y, p.y.y, p.z.y, p.at.y, p.x.z, p.y.z, p.z.z, p.at.z] { out.push(v.to_f32()) }
+    }
+    out
+}
+
+/// What stands in for a model that can't be read: a loud cube.
+pub fn missing_model() -> ModelFile {
+    let corners = bgpu.bytes_of(corners_of("cube"))
+    let count = corners.len() / CORNER_SIZE
+    let order: Vec<u8> = []
+    for i in 0..count { order.push_u32_le(i.to_u32()) }
+    ModelFile {
+        parts: [ModelPart { corners: [b for b in corners], bones: [], order, count, material: 0 }]
+        materials: [Material { picture: .Some(0), glow_picture: .None, glow: [0.0, 0.0, 0.0], lit: false, clear: false, cut: 0.0, two_sided: true }]
+        pictures: [ModelPicture { image: 0, repeats: false }], images: [missing_picture()], clips: [], nodes: [], downward: [], joints: []
+        low: systole.vec3(-0.5, -0.5, -0.5), high: systole.vec3(0.5, 0.5, 0.5)
+    }
+}

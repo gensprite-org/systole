@@ -1,0 +1,13 @@
+/// Models that move, the lights that fall on them, and the shadows that they throw.
+namespace models
+
+@derive(std.Json, systole.Part) @std.Json(deny_unknown_fields) pub struct Parts {}
+
+pub fn tick(mut w: systole.World<Parts>, input: systole.Input, mut cmd: systole.Commands) {
+    let .Some(i) = w.index_of("post") else { return }
+    if input.was_pressed("bend") { w.entities[i].play("Bend") }
+    if input.was_pressed("hop") { w.entities[i].play_once("Hop", 0.0) }
+    if w.clip_ended(i) { cmd.log("the clip has ended"); w.entities[i].play("Bend") }
+}
+
+pub fn main() -> u8 needs { std.sys.Stdio } { systole.run<Parts>(tick) }

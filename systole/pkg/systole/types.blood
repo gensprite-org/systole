@@ -33,7 +33,9 @@ pub fn Vec3.is_finite(a: Vec3) -> bool { std.f64.is_finite(a.x) && std.f64.is_fi
 @derive(Copy, Eq, std.Json, Part) @std.Json(rename_all: "snake_case") pub enum MeshShape { Cube, Sphere, Plane, Cylinder }
 @derive(Copy, Eq, std.Json, Part) @std.Json(rename_all: "snake_case") pub enum ColliderShape { Box, Sphere }
 @derive(Copy, Eq, std.Json, Part) @std.Json(rename_all: "snake_case") pub enum CameraKind { Perspective, Orthographic }
-@derive(Copy, Eq, std.Json, Part) @std.Json(rename_all: "snake_case") pub enum LightKind { Sun, Point }
+@derive(Copy, Eq, std.Json, Part) @std.Json(rename_all: "snake_case") pub enum LightKind { Sun, Point, Spot }
+/// What something has to do with shadows: it throws them and gets them (`full`), does one of the two, or neither (`off`).
+@derive(Copy, Eq, std.Json, Part) @std.Json(rename_all: "snake_case") pub enum Shadows { Full, Cast, Receive, Off }
 
 /// Where something is in 3D: its position, its turning in degrees and its size, all relative to its parent.
 @derive(Copy, Eq, std.Json, Part) @std.Json(deny_unknown_fields)
@@ -42,19 +44,36 @@ pub struct Transform { pos: Vec3 = Vec3 {}, rot: Vec3 = Vec3 {}, scale: Vec3 = O
 @derive(Copy, Eq, std.Json, Part) @std.Json(deny_unknown_fields)
 pub struct Transform2d { pos: Vec2 = Vec2 {}, rot: f64 = 0.0, scale: Vec2 = Vec2 { x: 1.0, y: 1.0 }, layer: f64 = 0.0 }
 
-/// A 3D shape.
+/// A 3D shape. `tiles` is how many times its texture is repeated across it.
 @derive(std.Json, Part) @std.Json(deny_unknown_fields)
-pub struct Mesh { shape: MeshShape, size: Vec3 = ONE, color: str = "white", texture: str = "", unlit: bool = false }
-/// A flat picture.
+pub struct Mesh { shape: MeshShape, size: Vec3 = ONE, color: str = "white", texture: str = "", tiles: Vec2 = Vec2 { x: 1.0, y: 1.0 }, unlit: bool = false, shadows: Shadows = .Full }
+/// A 3D model from a `.glb` or `.gltf` file in `assets/`, with its own materials. `color` is multiplied with
+/// theirs, and light doesn't fall on it if it is `unlit`.
 @derive(std.Json, Part) @std.Json(deny_unknown_fields)
-pub struct Sprite { image: str, width: f64 = 1.0, height: f64 = 1.0, color: str = "white", columns: u32 = 1, rows: u32 = 1, frame: u32 = 0, flip_x: bool = false }
+pub struct Model { file: str, color: str = "white", unlit: bool = false, shadows: Shadows = .Full }
+/// Which of its model's clips something plays, and how many seconds into it it is. It starts over at the end, or stays there
+/// if it plays only `once`. For `fading` more seconds of `fade`, what it did `before` is still mixed in; [[Entity.play]]
+/// takes care of that.
+@derive(Eq, std.Json, Part) @std.Json(deny_unknown_fields)
+pub struct Animation { clip: str, time: f64 = 0.0, speed: f64 = 1.0, once: bool = false, before: str = "", before_time: f64 = 0.0, before_once: bool = false, fade: f64 = 0.0, fading: f64 = 0.0 }
+/// A flat picture. It can turn to face the camera all by itself, and it can `glow`: add its light to what is behind it.
+@derive(std.Json, Part) @std.Json(deny_unknown_fields)
+pub struct Sprite { image: str, width: f64 = 1.0, height: f64 = 1.0, color: str = "white", columns: u32 = 1, rows: u32 = 1, frame: u32 = 0, flip_x: bool = false, faces_camera: bool = false, glow: bool = false }
 /// Words in the world.
 @derive(std.Json, Part) @std.Json(deny_unknown_fields)
 pub struct Text { value: str, size: f64 = 0.5, color: str = "white" }
 @derive(std.Json, Part) @std.Json(deny_unknown_fields)
 pub struct Camera { kind: CameraKind = .Perspective, fov: f64 = 60.0, height: f64 = 10.0, near: f64 = 0.1, far: f64 = 1000.0, look_at: str = "", background: str = "#a9c1d6" }
+/// A light. A sun shines everywhere along its -z axis, a point shines to all sides, and a spot shines along its -z axis in a
+/// cone that is `angle` degrees wide, of which the part `edge` (0 to 1) is soft. Point and spot reach `range` meters. With
+/// `falloff` 0 they fade evenly on the way; 1 to 2 weakens them with the distance, as real lamps do. A sun or a spot can
+/// throw `shadows`.
 @derive(std.Json, Part) @std.Json(deny_unknown_fields)
-pub struct Light { kind: LightKind = .Sun, color: str = "white", strength: f64 = 1.0, range: f64 = 10.0 }
+pub struct Light { kind: LightKind = .Sun, color: str = "white", strength: f64 = 1.0, range: f64 = 10.0, falloff: f64 = 0.0, angle: f64 = 60.0, edge: f64 = 0.2, shadows: bool = false }
+/// The light that comes from everywhere, one color from `top` and one from `bottom`, and the fog: nothing nearer than
+/// `fog_from` meters is in it, and nothing can be seen beyond `fog_to`. One entity has it for the whole scene.
+@derive(std.Json, Part) @std.Json(deny_unknown_fields)
+pub struct Surroundings { top: str = "#95979e", bottom: str = "#6f6f79", strength: f64 = 1.0, fog: str = "", fog_from: f64 = 10.0, fog_to: f64 = 50.0 }
 /// Takes up space.
 @derive(Copy, std.Json, Part) @std.Json(deny_unknown_fields)
 pub struct Collider { shape: ColliderShape = .Box, size: Vec3 = ONE, trigger: bool = false }
@@ -76,11 +95,14 @@ pub struct Entity<G> {
     transform: Option<Transform> = .None
     transform_2d: Option<Transform2d> = .None
     mesh: Option<Mesh> = .None
+    model: Option<Model> = .None
+    animation: Option<Animation> = .None
     sprite: Option<Sprite> = .None
     text: Option<Text> = .None
     camera: Option<Camera> = .None
     ui: Option<Ui> = .None
     light: Option<Light> = .None
+    surroundings: Option<Surroundings> = .None
     collider: Option<Collider> = .None
     body: Option<Body> = .None
     game: G
@@ -100,6 +122,10 @@ pub struct Pointer { x: f64 = 0.0, y: f64 = 0.0, down: bool = false, pressed: bo
 @derive(std.Json, Part) @std.Json(deny_unknown_fields)
 pub struct Contact { a: str, b: str, points: Vec<u32>, push: Vec<f64>, rub: Vec3 = Vec3 {}, twist: f64 = 0.0 }
 
+/// What is known about a model file: the box that its shapes fill, and its clips. `systole` reads it from the file.
+@derive(std.Json) pub struct ModelInfo { file: str, low: Vec3, high: Vec3, clips: Vec<ClipInfo> }
+@derive(std.Json) pub struct ClipInfo { name: str, seconds: f64 }
+
 /// Everything that can affect the future of the game, so saving it saves the run.
 pub struct World<G> {
     version: u32
@@ -117,6 +143,8 @@ pub struct World<G> {
     contacts: Vec<Contact> = []
     prefabs: std.json.Value
     entities: Vec<Entity<G>>
+    /// The model files in `assets/`. These aren't saved, because they are files already.
+    models: Vec<ModelInfo> = []
 }
 
 pub fn Entity.has_tag<G>(e: Entity<G>, tag: str) -> bool { e.tags.contains(tag) }
@@ -174,11 +202,14 @@ pub fn Entity.has<G: Part>(e: Entity<G>, component: str) -> bool {
         "transform" => e.transform is .Some(_)
         "transform_2d" => e.transform_2d is .Some(_)
         "mesh" => e.mesh is .Some(_)
+        "model" => e.model is .Some(_)
+        "animation" => e.animation is .Some(_)
         "sprite" => e.sprite is .Some(_)
         "text" => e.text is .Some(_)
         "camera" => e.camera is .Some(_)
         "ui" => e.ui is .Some(_)
         "light" => e.light is .Some(_)
+        "surroundings" => e.surroundings is .Some(_)
         "collider" => e.collider is .Some(_)
         "body" => e.body is .Some(_)
         _ => e.game.has(component)

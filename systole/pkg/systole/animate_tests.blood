@@ -1,0 +1,51 @@
+namespace systole
+
+fn posed(clip: str) -> World<TParts> fails { Refusal } {
+    let w = load<TParts>(scene("{\"id\":\"hero\",\"model\":{\"file\":\"hero.glb\"},\"animation\":{\"clip\":\"$clip\"}}"))?
+    w.models = [ModelInfo { file: "hero.glb", low: vec3(-1.0, 0.0, -1.0), high: vec3(1.0, 2.0, 1.0), clips: [ClipInfo { name: "walk", seconds: 0.5 }, ClipInfo { name: "jump", seconds: 0.25 }] }]
+    w
+}
+fn go_on(mut w: World<TParts>, ticks: u64) { for i in 0..ticks { w.animate() } }
+fn playing(w: World<TParts>) -> Animation { w.entities[0].animation.clone() ?? Animation { clip: "" } }
+
+test "a clip starts over at its end, and one that plays once stays there" {
+    let w = posed("walk")?
+    go_on(mut w, 45)
+    assert std.f64.abs(playing(w).time - 0.25) < 0.000001
+    w.entities[0].play_once("jump", 0.0)
+    go_on(mut w, 14)
+    assert !w.clip_ended(0)
+    go_on(mut w, 5)
+    assert w.clip_ended(0) && playing(w).time == 0.25
+}
+
+test "going over to another clip mixes the two for a while" {
+    let w = posed("walk")?
+    go_on(mut w, 6)
+    w.entities[0].play("jump", 0.1)
+    assert playing(w).before == "walk" && playing(w).fading == 0.1 && playing(w).time == 0.0
+    go_on(mut w, 3)
+    // Asking again for what is already playing changes nothing.
+    w.entities[0].play("jump")
+    assert std.f64.abs(playing(w).fading - 0.05) < 0.000001 && playing(w).before == "walk"
+    go_on(mut w, 3)
+    assert playing(w).before == "" && playing(w).fading == 0.0 && playing(w).clip == "jump"
+}
+
+test "after a clip that plays once, its last moment is what is mixed in" {
+    let w = posed("walk")?
+    w.entities[0].play_once("jump", 0.0)
+    go_on(mut w, 30)
+    w.entities[0].play("walk", 0.2)
+    go_on(mut w, 6)
+    assert playing(w).before == "jump" && playing(w).before_time == 0.25
+    go_on(mut w, 6)
+    assert playing(w) == Animation { clip: "walk", time: playing(w).time }
+}
+
+test "a model's box follows its place" {
+    let w = posed("walk")?
+    w.entities[0].transform = .Some(Transform { pos: vec3(5.0, 0.0, 0.0), scale: vec3(2.0, 2.0, 2.0) })
+    let .Some((at, half)) = w.box_of(0) else { assert false; return }
+    assert at.at.sub(vec3(5.0, 2.0, 0.0)).length() < 0.000001 && half.length() > 0.0
+}

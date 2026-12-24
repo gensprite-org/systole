@@ -1,8 +1,9 @@
 /// Turning a scene file into a world: prefabs are copied out, gaps are filled, and everything is checked.
 namespace systole
 
-/// A picture file that a scene uses. The engine library can't see files, so whoever asked for the check looks.
-@derive(std.Json) pub struct Picture { at: str, file: str }
+/// A picture or model file that a scene uses, and the clip that is to be in it. The engine library can't see files, so whoever
+/// asked for the check looks.
+@derive(std.Json) pub struct Picture { at: str, file: str, @std.Json(omit_empty) clip: str = "" }
 
 pub struct Expanded { world: std.json.Value, problems: Vec<Problem>, warnings: Vec<Problem>, pictures: Vec<Picture> }
 
@@ -117,7 +118,12 @@ pub fn expand<G: Part>(text: str) -> Expanded {
                 settled(template, at, mut known)
                 whole = if known.len() > 0 { settled(whole, at, mut known) } else { settled(whole, at, mut problems) }
                 if id != "" { check_missing(entity, whole, at, mut problems) }
-                for part in ["mesh.texture", "sprite.image"] {
+                check_together(whole, at, mut problems)
+                if field(whole, "animation") is .Some(a) { if field(whole, "model") is .Some(m) {
+                    let (file, clip) = (text_field(m, "file"), text_field(a, "clip"))
+                    if file != "" && clip != "" { pictures.push(Picture { at: "$at.animation.clip", file, clip }) }
+                } }
+                for part in ["mesh.texture", "sprite.image", "model.file"] {
                     let names = part.split_once(".") ?? std.text.Pair { before: "", after: "" }
                     if field(whole, names.before) is .Some(v) {
                         let file = text_field(v, names.after)

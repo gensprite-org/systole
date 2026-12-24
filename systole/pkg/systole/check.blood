@@ -128,16 +128,27 @@ pub fn bad_id(id: str) -> Option<str> {
 
 /// Checks the colors in one entity or prefab.
 fn check_colors(entity: std.json.Value, at: str, mut out: Vec<Problem>) {
-    for part in ["mesh", "sprite", "text", "light", "camera"] {
-        let name = if part == "camera" { "background" } else { "color" }
+    for (part, name) in [("mesh", "color"), ("model", "color"), ("sprite", "color"), ("text", "color"), ("light", "color"), ("camera", "background"), ("surroundings", "top"), ("surroundings", "bottom"), ("surroundings", "fog")] {
         if field(entity, part) is .Some(v) {
             if field(v, name) is .Some(.Str { value }) {
-                if !is_color(value) {
+                if !is_color(value) && !(value == "" && name == "fog") {
                     let names = color_names()
                     let hint = if nearest(value, names) is .Some(n) { "did you mean `$n`?" } else { "use a basic name such as `red`, or `#rrggbb`, or `#rrggbbaa`" }
                     out.push(problem("wrong_value", "$at.$part.$name", "`$value` is not a color", hint))
                 }
             }
+        }
+    }
+}
+
+fn has_part(whole: std.json.Value, name: str) -> bool { if field(whole, name) is .Some(v) { !(v is .Null) } else { false } }
+
+/// Components of one entity that don't work the way they are put together. `whole` has everything from its prefab.
+fn check_together(whole: std.json.Value, at: str, mut out: Vec<Problem>) {
+    if has_part(whole, "animation") && !has_part(whole, "model") { out.push(problem("conflict", "$at.animation", "an `animation` needs a `model` whose clip it plays", "add \"model\": { \"file\": \"hero.glb\" }")) }
+    if field(whole, "light") is .Some(l) {
+        if text_field(l, "kind") == "point" && field(l, "shadows") is .Some(.Bool { value: true }) {
+            out.push(problem("wrong_value", "$at.light.shadows", "a point light can't throw shadows, only a sun and a spot can", "use \"kind\": \"spot\" with a wide `angle`"))
         }
     }
 }

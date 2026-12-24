@@ -49,10 +49,10 @@ pub fn World.show_scene<G: std.Json + Part>(mut w: World<G>, scene: std.json.Val
         let v = empty_object()
         let mistakes: Vec<Problem> = []
         let whole = settled(p.whole, p.id, mut mistakes)
-        for part in ["parent", "visible", "transform", "transform_2d", "mesh", "sprite", "text", "light", "collider"] { if field(whole, part) is .Some(x) { v = with_field(v, part, x.clone()) } }
+        for part in ["parent", "visible", "transform", "transform_2d", "mesh", "model", "animation", "sprite", "text", "light", "surroundings", "collider"] { if field(whole, part) is .Some(x) { v = with_field(v, part, x.clone()) } }
         let tags: Vec<std.json.Value> = [text_value(SHOWN)]
         v = with_field(with_field(v, "id", text_value(p.id)), "tags", .List { items: tags.items })
-        if has_place(v) && field(v, "mesh") is .None && field(v, "sprite") is .None && field(v, "text") is .None {
+        if has_place(v) && field(v, "mesh") is .None && field(v, "model") is .None && field(v, "sprite") is .None && field(v, "text") is .None {
             let side = number_value(0.4)
             let size = with_field(with_field(with_field(empty_object(), "x", side.clone()), "y", side.clone()), "z", side)
             v = with_field(v, "mesh", with_field(with_field(with_field(empty_object(), "shape", text_value("cube")), "size", size), "color", text_value(marker)))

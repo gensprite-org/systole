@@ -13,11 +13,14 @@ struct Core {
     @std.Json(omit_empty) transform: Option<Transform> = .None
     @std.Json(omit_empty) transform_2d: Option<Transform2d> = .None
     @std.Json(omit_empty) mesh: Option<Mesh> = .None
+    @std.Json(omit_empty) model: Option<Model> = .None
+    @std.Json(omit_empty) animation: Option<Animation> = .None
     @std.Json(omit_empty) sprite: Option<Sprite> = .None
     @std.Json(omit_empty) text: Option<Text> = .None
     @std.Json(omit_empty) camera: Option<Camera> = .None
     @std.Json(omit_empty) ui: Option<Ui> = .None
     @std.Json(omit_empty) light: Option<Light> = .None
+    @std.Json(omit_empty) surroundings: Option<Surroundings> = .None
     @std.Json(omit_empty) collider: Option<Collider> = .None
     @std.Json(omit_empty) body: Option<Body> = .None
 }
@@ -49,8 +52,8 @@ fn joined(a: str, b: str) -> str {
 pub fn Entity.text_of<G: std.Json>(e: Entity<G>) -> str {
     let core = Core {
         id: e.id.clone(), parent: e.parent.clone(), tags: e.tags.clone(), visible: e.visible, keep: if e.keep { .Some(true) } else { .None }
-        transform: e.transform, transform_2d: e.transform_2d, mesh: e.mesh.clone(), sprite: e.sprite.clone(), text: e.text.clone()
-        camera: e.camera.clone(), ui: e.ui.clone(), light: e.light.clone(), collider: e.collider, body: e.body
+        transform: e.transform, transform_2d: e.transform_2d, mesh: e.mesh.clone(), model: e.model.clone(), animation: e.animation.clone(), sprite: e.sprite.clone(), text: e.text.clone()
+        camera: e.camera.clone(), ui: e.ui.clone(), light: e.light.clone(), surroundings: e.surroundings.clone(), collider: e.collider, body: e.body
     }
     joined(std.json.encode(core), std.json.encode(e.game))
 }
@@ -70,8 +73,8 @@ fn entity_of<G: std.Json>(v: std.json.Value) -> Entity<G> fails { std.json.Bad }
     let g = std.json.decode<G>(std.json.encode(game))?
     Entity {
         id: c.id.clone(), parent: c.parent.clone(), tags: c.tags.clone(), visible: c.visible, keep: c.keep ?? false
-        transform: c.transform, transform_2d: c.transform_2d, mesh: c.mesh.clone(), sprite: c.sprite.clone(), text: c.text.clone()
-        camera: c.camera.clone(), ui: c.ui.clone(), light: c.light.clone(), collider: c.collider, body: c.body, game: g
+        transform: c.transform, transform_2d: c.transform_2d, mesh: c.mesh.clone(), model: c.model.clone(), animation: c.animation.clone(), sprite: c.sprite.clone(), text: c.text.clone()
+        camera: c.camera.clone(), ui: c.ui.clone(), light: c.light.clone(), surroundings: c.surroundings.clone(), collider: c.collider, body: c.body, game: g
     }
 }
 
@@ -142,7 +145,7 @@ fn without_moved(shape: Outline, own: std.json.Value, at: str, mut out: Vec<Prob
 }
 
 /// Components that have to be somewhere. An entity with one of them gets a `transform` if it has neither kind.
-const PLACED: [str; 7] = ["mesh", "sprite", "text", "camera", "light", "collider", "body"]
+const PLACED: [str; 8] = ["mesh", "model", "sprite", "text", "camera", "light", "collider", "body"]
 
 fn is_flat_value(v: std.json.Value) -> bool { if field(v, "transform_2d") is .Some(t) { !(t is .Null) } else { false } }
 fn has_place(v: std.json.Value) -> bool { if is_flat_value(v) { return true }; if field(v, "transform") is .Some(t) { !(t is .Null) } else { false } }

@@ -45,6 +45,7 @@ pub fn advance<G: std.Json + Part + std.Clone + std.Storable>(mut w: World<G>, m
             fail told
         }
     }
+    w.animate()
     w.tick += 1
     w.settle()
     check_places(w)?
@@ -68,6 +69,7 @@ fn carry_out<G: std.Json + Part + std.Clone>(mut w: World<G>, mut log: Vec<LogLi
             next.pointer = w.pointer
             next.ui = w.ui.clone()
             next.tick = w.tick
+            next.models = w.models.clone()
             w = next
         }
     }
@@ -169,6 +171,7 @@ pub fn entity_from<G: std.Json + Part>(own: std.json.Value, at: str) -> Entity<G
     check_fields(shape, whole, at, false, mut problems)
     check_missing(shape, whole, at, mut problems)
     check_colors(whole, at, mut problems)
+    check_together(whole, at, mut problems)
     if problems.len() > 0 { fail Refusal.of_all("bad_entity", "`$at`", problems) }
     match try entity_of<G>(whole) {
         .Ok(e) => e

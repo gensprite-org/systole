@@ -1,0 +1,90 @@
+namespace systole_view
+
+/// A `.glb` file from its two parts.
+fn glb(json: str, numbers: Vec<f32>) -> Vec<u8> {
+    let text = json.clone()
+    while text.len() % 4 != 0 { text = "$text " }
+    let out: Vec<u8> = []
+    for n in [0x46546c67u32, 2, (28 + text.len() + numbers.len() * 4).to_u32(), text.len().to_u32(), 0x4e4f534a] { out.push_u32_le(n) }
+    for b in std.bytes.of_str(text) { out.push(b) }
+    out.push_u32_le((numbers.len() * 4).to_u32())
+    out.push_u32_le(0x004e4942)
+    for n in numbers { out.push_u32_le(n.to_bits()) }
+    out
+}
+
+fn read_bytes(name: str, data: Vec<u8>) -> ModelFile fails { Trouble } {
+    provide { std.sys.MemFs() } {
+        let _ = try std.sys.Fs.write(name, data)
+        read_model(name)?
+    }
+}
+fn why(name: str, data: Vec<u8>) -> str { match try read_bytes(name, data) { .Ok(_) => "", .Err(e) => e.message.clone() } }
+
+/// The rest of a file with the four corners of a square, 48 bytes long, drawn in this way.
+fn square(mode: u64, more: str) -> Vec<u8> {
+    glb("{\"asset\":{\"version\":\"2.0\"},\"buffers\":[{\"byteLength\":48}],\"bufferViews\":[{\"buffer\":0,\"byteLength\":48}],\"accessors\":[{\"bufferView\":0,\"componentType\":5126,\"count\":4,\"type\":\"VEC3\"}],\"meshes\":[{\"primitives\":[{\"attributes\":{\"POSITION\":0},\"mode\":$mode}]}],\"nodes\":[{\"mesh\":0,\"translation\":[1,2,3],\"scale\":[2,2,2]}],\"scenes\":[{\"nodes\":[0]}],\"scene\":0$more}", [0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 1.0, 1.0, 0.0])
+}
+
+fn float_in(data: Vec<u8>, at: u64) -> f64 { std.f32.from_bits(std.bytes.load_u32_le(data, at * 4)).to_f64() }
+
+test "a strip becomes triangles that face the right way" {
+    let m = read_bytes("a.glb", square(5, ""))?
+    assert m.parts.len() == 1 && m.parts[0].count == 6 && m.joints.len() == 0
+    assert m.low == systole.vec3(1.0, 2.0, 3.0) && m.high == systole.vec3(3.0, 4.0, 3.0)
+    // Without directions in the file, each triangle gets the one that it faces.
+    for i in 0..m.parts[0].corners.len() / CORNER_SIZE { assert float_in(m.parts[0].corners, i * 12 + 5) == 1.0 }
+}
+
+test "a file that can't be used says why" {
+    assert why("a.glb", square(3, "")).contains("points or lines")
+    assert why("a.glb", square(5, ",\"extensionsRequired\":[\"KHR_draco_mesh_compression\"]")).contains("without compression")
+    let short = square(5, "")
+    short.truncate(short.len() - 8)
+    assert why("a.glb", short).contains("cut off")
+    assert why("a.gltf", [ b for b in std.bytes.of_str("{\"asset\":{\"version\":\"1.0\"}}") ]).contains("version 1.0")
+    assert why("a.gltf", [ b for b in std.bytes.of_str("hello") ]).contains("isn't a glTF file")
+    assert why("a.gltf", [ b for b in std.bytes.of_str("{\"asset\":{\"version\":\"2.0\"},\"buffers\":[{\"uri\":\"../b.bin\",\"byteLength\":4}]}") ]).contains("isn't next to it")
+    assert why("a.gltf", [ b for b in std.bytes.of_str("{\"asset\":{\"version\":\"2.0\"},\"buffers\":[{\"uri\":\"b.bin\",\"byteLength\":4}]}") ]).contains("isn't there")
+    assert why("a.gltf", [ b for b in std.bytes.of_str("{\"asset\":{\"version\":\"2.0\"}}") ]).contains("no triangles")
+}
+
+/// The square on a node that a clip turns by 90 degrees to the left within one second.
+fn swing() -> Vec<u8> {
+    let half: f32 = 0.70710678
+    glb("{\"asset\":{\"version\":\"2.0\"},\"buffers\":[{\"byteLength\":88}],\"bufferViews\":[{\"buffer\":0,\"byteLength\":48},{\"buffer\":0,\"byteOffset\":48,\"byteLength\":8},{\"buffer\":0,\"byteOffset\":56,\"byteLength\":32}],\"accessors\":[{\"bufferView\":0,\"componentType\":5126,\"count\":4,\"type\":\"VEC3\"},{\"bufferView\":1,\"componentType\":5126,\"count\":2,\"type\":\"SCALAR\"},{\"bufferView\":2,\"componentType\":5126,\"count\":2,\"type\":\"VEC4\"}],\"meshes\":[{\"primitives\":[{\"attributes\":{\"POSITION\":0},\"mode\":5}]}],\"nodes\":[{\"mesh\":0}],\"scenes\":[{\"nodes\":[0]}],\"scene\":0,\"animations\":[{\"name\":\"Swing\",\"channels\":[{\"sampler\":0,\"target\":{\"node\":0,\"path\":\"rotation\"}}],\"samplers\":[{\"input\":1,\"output\":2}]}]}",
+        [0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 1.0, 1.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, half, half])
+}
+
+fn shown(clip: str, time: f64, before: str, mix: f64) -> systole.ModelShown {
+    systole.ModelShown { file: "a.glb", place: [1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0], color: [1.0, 1.0, 1.0, 1.0], lit: true, shadows: .Full, clip: clip.clone(), time, before: before.clone(), before_time: 0.0, mix }
+}
+/// Where the corner at x = 1 is, in degrees.
+fn angle(m: ModelFile, s: systole.ModelShown) -> f64 { let p = m.pose(s); std.f64.atan2(p[4].to_f64(), p[0].to_f64()) * 57.29577951308232 }
+
+test "a clip turns a node, and two clips can be mixed" {
+    let m = read_bytes("a.glb", swing())?
+    assert m.clips.len() == 1 && m.info("a.glb").clips[0].seconds == 1.0 && m.joints.len() == 1
+    assert std.f64.abs(angle(m, shown("Swing", 0.0, "", 1.0))) < 0.01
+    assert std.f64.abs(angle(m, shown("Swing", 0.5, "", 1.0)) - 45.0) < 0.01
+    assert std.f64.abs(angle(m, shown("Swing", 1.0, "", 1.0)) - 90.0) < 0.01
+    assert std.f64.abs(angle(m, shown("Swing", 1.0, "Swing", 0.5)) - 45.0) < 0.01
+    // Without a clip it stands as it was made.
+    assert std.f64.abs(angle(m, shown("", 0.0, "", 1.0))) < 0.01
+}
+
+/// Where a shadow map sees a point: across, up, and how deep, from 0 to 1.
+fn seen_by(rows: Vec<f32>, p: systole.Vec3) -> systole.Vec3 {
+    let r = [rows[i * 4].to_f64() * p.x + rows[i * 4 + 1].to_f64() * p.y + rows[i * 4 + 2].to_f64() * p.z + rows[i * 4 + 3].to_f64() for i in 0..4u64]
+    systole.vec3(r[0] / r[3], r[1] / r[3], r[2] / r[3])
+}
+
+test "a spot's shadow map sees its cone and nothing else" {
+    // Five meters up, looking straight down, 90 degrees wide.
+    let (rows, _) = spot_map([0.0, 5.0, 0.0, 2.0, 1.0, 1.0, 1.0, 10.0, 0.0, -1.0, 0.0, 0.70710678, 1.0, 0.2, 1.0, 0.0])
+    let middle = seen_by(rows, systole.Vec3 {})
+    assert std.f64.abs(middle.x) < 0.0001 && std.f64.abs(middle.y) < 0.0001 && middle.z > 0.0 && middle.z < 1.0
+    let edge = seen_by(rows, systole.vec3(5.0, 0.0, 0.0))
+    assert std.f64.abs(systole.vec3(edge.x, edge.y, 0.0).length() - 1.0) < 0.0001
+    assert seen_by(rows, systole.vec3(0.0, 3.0, 0.0)).z < middle.z
+}

@@ -7,6 +7,12 @@ pub fn picture_file(folders: Vec<str>, name: str) -> Image needs { std.sys.Fs } 
     missing_picture()
 }
 
+/// The same for a model.
+pub fn model_file(folders: Vec<str>, name: str) -> ModelFile needs { std.sys.Fs } {
+    for folder in folders { if (try read_model(std.path.join(folder, name))).ok() is .Some(m) { return m } }
+    missing_model()
+}
+
 /// Draws the picture that `s` describes. `assets` are the folders with the game's pictures.
 pub fn draw_image(s: systole.Scenery, assets: Vec<str>) -> Image needs { Painting } fails { Trouble } {
     try { draw_off_screen(s, assets)? } catch { bgpu.Error { message, .. } => fail Trouble { message: message.clone() } }
@@ -23,6 +29,7 @@ fn draw_off_screen(s: systole.Scenery, assets: Vec<str>) -> Image needs { Painti
     let format = bgpu_types.TextureFormat.Rgba8UnormSrgb
     let p = Painter.new(d, format)
     for name in p.wanted(s) { p.add_picture(d, name, picture_file(assets, name)) }
+    for name in p.wanted_models(s) { p.add_model(d, name, model_file(assets, name)) }
     let target = d.create_texture(size: .{ width: width, height: height }, format: format, usage: bgpu_types.TextureUsages.RENDER_ATTACHMENT | bgpu_types.TextureUsages.COPY_SRC)
     p.paint(d, s, d.create_view(target), width, height)
 

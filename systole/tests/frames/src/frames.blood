@@ -1,0 +1,55 @@
+/// Draws the same picture again and again, and waits for the GPU each time.
+namespace frames
+
+const TIMES: u64 = 400
+
+fn ms(ns: u64) -> str { let us = ns / 1000; let rest = "${us % 1000}"; while rest.len() < 3 { rest = "0$rest" }; "${us / 1000}.$rest ms" }
+
+fn measure(text: str, assets: str, width: u32, height: u32) needs { systole_view.Painting, std.sys.Stdio } fails { bgpu.Error, bgpu_core.WaitIdleError, std.json.Bad } {
+    let begin = std.perf.now_ns()
+    let s = std.json.decode<systole.Scenery>(text)?
+    say("reading the description: ${ms(std.perf.now_ns() - begin)}")
+    let instance = bgpu.Instance.from_env()
+    defer instance.close()
+    let adapter = instance.request_adapter()?
+    defer adapter.close()
+    let d = adapter.request_device(required_limits: bgpu_types.Limits.downlevel_defaults().using_resolution(adapter.limits()))?
+    defer d.close()
+    let format = bgpu_types.TextureFormat.Rgba8UnormSrgb
+    let p = systole_view.Painter.new(d, format)
+    begin = std.perf.now_ns()
+    for name in p.wanted(s) { p.add_picture(d, name, systole_view.picture_file([assets.clone()], name)) }
+    for name in p.wanted_models(s) { p.add_model(d, name, systole_view.model_file([assets.clone()], name)) }
+    say("loading pictures and models: ${ms(std.perf.now_ns() - begin)}")
+    let target = d.create_texture(size: .{ width: width, height: height }, format: format, usage: bgpu_types.TextureUsages.RENDER_ATTACHMENT)
+    let view = d.create_view(target)
+    let (all, cpu): (Vec<u64>, Vec<u64>) = ([], [])
+    for i in 0..TIMES + 20 {
+        begin = std.perf.now_ns()
+        p.paint(d, s, view, width, height)
+        let sent = std.perf.now_ns() - begin
+        let _ = d.poll()?
+        // The first ones still make what the later ones use.
+        if i >= 20 { all.push(std.perf.now_ns() - begin); cpu.push(sent) }
+    }
+    all.sort()
+    cpu.sort()
+    say("drawing at $width x $height: usually ${ms(all[TIMES / 2])}, slowest hundredth ${ms(all[TIMES * 99 / 100])}; of that ${ms(cpu[TIMES / 2])} before the GPU starts")
+    // As a window does it: the next picture is prepared while the GPU still draws the last one.
+    begin = std.perf.now_ns()
+    for i in 0..TIMES { p.paint(d, s, view, width, height); if i % 4 == 3 { let _ = d.poll()? } }
+    say("one after the other without waiting: ${ms((std.perf.now_ns() - begin) / TIMES)} each")
+}
+
+fn say(line: str) needs { std.sys.Stdio } { std.sys.Stdio.eprintln(line) }
+
+pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Clock } {
+    provide { std.Unsafe } { provide { bgpu.Gpu, std.Log.Null } { start() } }
+}
+
+fn start() -> u8 needs { systole_view.Painting, std.sys.Stdio } {
+    let args = std.os.args()
+    let text = std.text.from_utf8_lossy(std.sys.Fs.read(args[args.len() - 4]) ?? [])
+    let (width, height) = (std.num.parse_u32(args[args.len() - 2]) ?? 1280, std.num.parse_u32(args[args.len() - 1]) ?? 720)
+    try { measure(text, args[args.len() - 3], width, height)?; 0 } catch { _ => { say("can't draw"); 1 } }
+}

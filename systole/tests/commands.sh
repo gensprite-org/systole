@@ -6,13 +6,13 @@ cd "$(dirname "$0")/.." || exit 1
 S="$PWD/bin/systole"; HOME_DIR="$PWD"
 if [ -z "$1" ]; then
   mkdir -p bin && blood build systole_cli.main -o bin/systole || exit 1
-  pids=""; for part in coins pictures trouble files reload parts menu editor busy; do "$0" $part & pids="$pids $!"; done
+  pids=""; for part in coins pictures models trouble files reload parts menu editor busy; do "$0" $part & pids="$pids $!"; done
   wrong=0; for p in $pids; do wait $p || wrong=1; done
   exit $wrong
 fi
 # Each part keeps its sessions in a folder of its own.
 T=$(mktemp -d); export TMPDIR="$T"; unset XDG_RUNTIME_DIR; bad=0; n=0
-trap 'for s in coins trouble looks menu mouse words; do "$S" stop --session $s >/dev/null 2>&1; done; rm -rf "$T"' EXIT
+trap 'for s in coins trouble models looks menu mouse words; do "$S" stop --session $s >/dev/null 2>&1; done; rm -rf "$T"' EXIT
 # want EXIT TEXT ARGUMENTS...: the command must exit with EXIT and its reply must contain TEXT.
 want() {
   code=$1; text=$2; shift 2; n=$((n+1)); out=$("$S" "$@" 2>&1); got=$?
@@ -110,6 +110,40 @@ want 2 '"bad_path"' load ../../README.md
 want 0 '9' get match.score.points
 want 0 '"entities":9' load scenes/main.json
 want 0 '"commands":0' status
+}
+
+models() {
+# Models from files, their clips, lights with shadows, and fog.
+want 0 '"entities":12' start tests/models
+want 0 '"met":true' shot tests/models/checks/models.png --compare
+want 0 '"draws":"model post.glb"' frame
+want 0 '"faces_camera"' schema
+want 0 '' step 15
+want 0 '"clip":"Bend","time":0.4999' get post.animation
+want 0 '' input hop
+want 0 '"tick":51' step 36
+want 0 '"clip":"Hop","time":0.6' get post.animation
+want 0 '"met":true' shot tests/models/checks/hop.png --compare
+want 0 '' step 25
+want 0 'the clip has ended' log
+want 0 '"before":"Hop"' get post.animation
+want 0 '' step 6
+want 0 '"met":true' shot tests/models/checks/mixed.png --compare
+want 0 '' snapshot mixed
+want 0 '' step 50
+want 0 '"tick":82' restore mixed
+want 0 '"met":true' shot tests/models/checks/mixed.png --compare
+want 2 'needs a `model`' patch pillar '{"animation":{"clip":"Bend"}}'
+want 2 "a point light can't throw shadows" patch sun '{"light":{"kind":"point"}}'
+want 2 'is not a color' patch air '{"surroundings":{"fog":"foggy"}}'
+want 0 '' patch post '{"animation":{"clip":"Swim"}}'
+want 0 'has no clip' frame
+want 2 'the scene has 6 problems' check tests/models/scenes/broken.json
+want 2 'it has Bend, Hop' check tests/models/scenes/broken.json
+want 2 'it is cut off' check tests/models/scenes/broken.json
+want 2 '`post.obj` isn'"'"'t a glTF file' check tests/models/scenes/broken.json
+want 0 '"warnings":[]' check tests/models/scenes/main.json
+want 0 '' stop
 }
 
 pictures() {
@@ -457,6 +491,6 @@ m 0 '' stop
 n=$((n+1)); left=$(ls demos/level-editor/.systole "$T/a/games/coins/.systole" "$T/b/games/coins/.systole" | grep '^edited\|^game'); if [ -n "$left" ]; then bad=$((bad+1)); echo "WRONG: programs were left behind: $left"; fi
 }
 
-case "$1" in coins|pictures|trouble|files|reload|parts|menu|editor) "$1";; busy) exec tests/busy.sh;; *) echo "parts: coins, pictures, trouble, files, reload, parts, menu, editor, busy"; exit 2;; esac
+case "$1" in coins|pictures|models|trouble|files|reload|parts|menu|editor) "$1";; busy) exec tests/busy.sh;; *) echo "parts: coins, pictures, models, trouble, files, reload, parts, menu, editor, busy"; exit 2;; esac
 echo "$1: $n commands, $bad wrong"
 [ $bad = 0 ]

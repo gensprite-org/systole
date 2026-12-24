@@ -26,7 +26,16 @@ fn Ray.into_box(r: Ray, p: Place, size: Vec3) -> Option<f64> {
     if enter <= leave { .Some(enter) } else { .None }
 }
 
-/// How large an entity is, before its own scale, if it can be seen.
+/// The box that an entity fills, if it can be seen: where its middle is and how it is turned, and its size.
+fn World.box_of<G>(w: World<G>, i: u64) -> Option<(Place, Vec3)> {
+    let p = w.place(i)
+    if w.entities[i].model is .Some(m) {
+        if w.model_info(m.file) is .Some(info) { p.at = p.point(info.low.add(info.high).times(0.5)); return .Some((p, info.high.sub(info.low))) }
+    }
+    if w.entities[i].size() is .Some(size) { .Some((p, size)) } else { .None }
+}
+
+/// How large an entity is, before its own scale, if it can be seen and isn't a model.
 fn Entity.size<G>(e: Entity<G>) -> Option<Vec3> {
     if e.mesh is .Some(m) { return .Some(if m.shape is .Plane { vec3(m.size.x, 0.0, m.size.z) } else { m.size }) }
     if e.sprite is .Some(s) { return .Some(vec3(s.width, s.height, 0.0)) }
@@ -42,9 +51,9 @@ pub fn World.pick<G>(w: World<G>, sight: Sight, x: f64, y: f64, tag: str) -> Opt
     let nearest = 1000000000000.0
     for i in 0..w.entities.len() {
         if tag != "" && !w.entities[i].tags.contains(tag) { continue }
-        let .Some(size) = w.entities[i].size() else { continue }
         if !w.entities[i].is_somewhere() || !w.is_shown(i) { continue }
-        if r.into_box(w.place(i), size) is .Some(d) { if d < nearest { nearest = d; best = .Some(i) } }
+        let .Some((at, size)) = w.box_of(i) else { continue }
+        if r.into_box(at, size) is .Some(d) { if d < nearest { nearest = d; best = .Some(i) } }
     }
     best
 }

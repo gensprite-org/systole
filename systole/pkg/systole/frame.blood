@@ -11,6 +11,8 @@ namespace systole
     /// How far from the camera, in meters.
     distance: f64
     box: ScreenBox
+    /// What is wrong with it, for example that its model has no such clip.
+    @std.Json(omit_empty) problem: str = ""
 }
 
 @derive(std.Json) pub struct Frame {
@@ -93,6 +95,9 @@ fn Sight.from_eye(s: Sight, p: Vec3) -> Vec3 {
     vec3(d.dot(s.eye.right), d.dot(s.eye.up), d.dot(s.eye.forward))
 }
 
+/// The same place and size, but turned to the camera.
+fn Sight.facing(s: Sight, p: Place) -> Place { Place { at: p.at, x: s.eye.right.times(p.x.length()), y: s.eye.up.times(p.y.length()), z: s.eye.forward.times(0.0 - p.z.length()) } }
+
 /// The pixel for a place given from the camera. It must not be behind it.
 fn Sight.pixel(s: Sight, v: Vec3) -> Vec3 {
     let depth = if s.flat { 1.0 } else { v.z }
@@ -145,13 +150,25 @@ pub fn World.frame<G: std.Json + Part>(w: World<G>, width: u64, height: u64, lim
     let off: Vec<str> = []
     for i in 0..w.entities.len() {
         let things: Vec<(str, str, Vec3)> = []
+        let wrong = ""
+        if w.entities[i].model is .Some(m) {
+            let size = if w.box_of(i) is .Some((_, s)) { s } else { Vec3 {} }
+            things.push(("model ${m.file}", m.color.clone(), size))
+            if w.model_info(m.file) is .Some(info) {
+                let clips = [c.name.clone() for c in info.clips]
+                if w.entities[i].animation is .Some(a) { if !clips.contains(a.clip) { wrong = "the model has no clip `${a.clip}`, only ${if clips.len() == 0 { "a still shape" } else { std.text.join(clips, ", ") }}" } }
+            } else { wrong = "there is no model `assets/${m.file}`, or it can't be read" }
+        }
         if w.entities[i].mesh is .Some(m) { things.push(("mesh ${wire_name(m.shape)}", m.color.clone(), if m.shape is .Plane { vec3(m.size.x, 0.0, m.size.z) } else { m.size })) }
         if w.entities[i].sprite is .Some(s) { things.push(("sprite ${s.image}", s.color.clone(), vec3(s.width, s.height, 0.0))) }
         if w.entities[i].text is .Some(t) { things.push(("text ${t.value}", t.color.clone(), vec3(text_width(t.value, t.size), t.size, 0.0))) }
         if things.len() == 0 || !w.is_shown(i) { continue }
         let p = w.place(i)
         for thing in things {
-            let points = visible_points(p, thing.2.times(0.5), sight)
+            let middle = p
+            if thing.0.starts_with("model ") { if w.box_of(i) is .Some((at, _)) { middle = at } }
+            if thing.0.starts_with("sprite ") { if w.entities[i].sprite is .Some(s) { if s.faces_camera { middle = sight.facing(p) } } }
+            let points = visible_points(middle, thing.2.times(0.5), sight)
             let low = vec3(1000000000.0, 1000000000.0, 1000000000.0)
             let top = low.times(-1.0)
             for v in points {
@@ -166,6 +183,7 @@ pub fn World.frame<G: std.Json + Part>(w: World<G>, width: u64, height: u64, lim
                 id: w.entities[i].id.clone(), draws: thing.0.clone(), color: thing.1.clone()
                 distance: round(p.at.sub(sight.eye.at).length(), 100.0)
                 box: ScreenBox { x: round(left, 1.0), y: round(upper, 1.0), width: round(std.f64.min(top.x, wide) - left, 1.0), height: round(std.f64.min(top.y, high) - upper, 1.0) }
+                problem: if thing.0.starts_with("model ") { wrong.clone() } else { "" }
             })
         }
     }

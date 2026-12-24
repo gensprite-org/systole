@@ -192,7 +192,7 @@ An entity has one of these, or neither:
 - Positions, turns and sizes are relative to the parent. What is left out is 0, and 1 for `scale`.
 - Godot also has nodes without a transform, with a 2D one and with a 3D one. Bevy has one optional transform for both, and uses its z for the drawing order in 2D. Two kinds are clearer in a scene file, and a mistake such as tilting a 2D sprite around x can be reported.
 - Both kinds live in the same world, so a 2D label can hang in a 3D scene.
-- Something that has to be somewhere, which is a `mesh`, `sprite`, `text`, `camera`, `light`, `collider` or `body`, gets a `transform` with the defaults if it has neither. That also holds for what a tick adds.
+- Something that has to be somewhere, which is a `mesh`, `model`, `sprite`, `text`, `camera`, `light`, `collider` or `body`, gets a `transform` with the defaults if it has neither. That also holds for what a tick adds.
 - A `parent` without a transform moves nothing; its children stay where they are. It can still hide and delete them.
 - `physics` moves things with a `transform`, and `physics_2d` those with a `transform_2d`. They don't feel each other.
 
@@ -218,7 +218,31 @@ A score or a setting is a component on an ordinary entity:
 | `size` | 1, 1, 1 | Full width, height and depth |
 | `color` | `white` | A basic color name, `#rrggbb` or `#rrggbbaa` |
 | `texture` | none | A PNG in `assets/` |
+| `tiles` | 1, 1 | How many times the texture is repeated across it |
 | `unlit` | false | Ignores lights |
+| `shadows` | `full` | `cast` only throws them, `receive` only gets them, `off` does neither |
+
+**`model`: a 3D model from a file**
+
+| Field | Default | Meaning |
+|---|---|---|
+| `file` | required | A `.glb` or `.gltf` file in `assets/` |
+| `color` | `white` | Multiplied with the model's own colors |
+| `unlit`, `shadows` | false, `full` | As for a `mesh` |
+
+glTF is the only format, because Blender and most other programs can write it. Read are shapes, their colors and PNG pictures, glow, clear and cut-out parts, skeletons, and clips that move, turn or size things. A file with something that can't be drawn, such as compressed shapes, JPEG pictures or bare lines, is refused when the scene is checked, with the reason.
+
+**`animation`: what a model is doing**
+
+| Field | Default | Meaning |
+|---|---|---|
+| `clip` | required | The name of one of the model's clips. A wrong name is answered with those that exist. |
+| `time` | 0 | Seconds into the clip |
+| `speed` | 1 | |
+| `once` | false | Stays at the end instead of starting over |
+| `before`, `before_time`, `before_once`, `fade`, `fading` | none | What it did before, while that is still mixed in |
+
+Game code uses `play("Walk")`, which goes over from the last clip within 0.2 seconds, `play_once("Jump")` and `w.clip_ended(i)`. All of it is data, so a snapshot in the middle of a step goes on exactly there.
 
 **`sprite`: a flat picture**
 
@@ -230,6 +254,8 @@ A score or a setting is a component on an ordinary entity:
 | `columns`, `rows` | 1, 1 | How a sprite sheet is divided |
 | `frame` | 0 | Which cell to show, counted along the rows from the top left |
 | `flip_x` | false | Mirrors it |
+| `faces_camera` | false | Always turns to the camera |
+| `glow` | false | Adds its light to what is behind it, for lamps and sparks |
 
 **`text`: words in the world**
 
@@ -256,10 +282,23 @@ The first visible camera in the list is used.
 
 | Field | Default | Meaning |
 |---|---|---|
-| `kind` | `sun` | `sun` shines along the entity's -z direction; `point` shines all around |
+| `kind` | `sun` | `sun` shines along the entity's -z direction; `point` shines all around; `spot` shines in a cone along -z |
 | `color` | `white` | |
 | `strength` | 1 | |
-| `range` | 10 | Reach in meters, for `point` |
+| `range` | 10 | Reach in meters, for `point` and `spot` |
+| `falloff` | 0 | 0 fades evenly up to `range`; 1 to 2 gets weaker with the distance, as real lamps do |
+| `angle` | 60 | How wide the cone of a `spot` is, in degrees |
+| `edge` | 0.2 | How much of the cone is its soft edge, 0 to 1 |
+| `shadows` | false | Throws shadows, for `sun` and `spot`. At most 4 lights at once. |
+
+**`surroundings`: light from everywhere, and fog.** One entity has it for the whole scene.
+
+| Field | Default | Meaning |
+|---|---|---|
+| `top`, `bottom` | `#95979e`, `#6f6f79` | The light that falls on what faces up, and on what faces down |
+| `strength` | 1 | |
+| `fog` | none | The fog's color |
+| `fog_from`, `fog_to` | 10, 50 | Where it starts, and where nothing can be seen any more, in meters |
 
 **`collider`: takes up space**
 
@@ -327,7 +366,7 @@ Two things differ from a browser. Text is made of dots, so its height is always 
 
 ### Later
 
-Tile maps, particles and sound. Shadows, imported models and effects have their own plan in section 10. Tile maps and particles will each be one component that holds many items, because an entity per tile or particle would be wasteful.
+Tile maps, particles and sound. Better light and effects have their own plan in section 10. Tile maps and particles will each be one component that holds many items, because an entity per tile or particle would be wasteful.
 
 ## 6. Game code
 
@@ -397,7 +436,7 @@ Spawning and deleting wait until step 3 so that the list doesn't change while yo
 
 ### Drawing
 
-Anything with a `mesh`, `sprite`, `text` or `ui` is drawn automatically. An optional second function adds extras, such as a score or debug lines:
+Anything with a `mesh`, `model`, `sprite`, `text` or `ui` is drawn automatically. An optional second function adds extras, such as a score or debug lines:
 
 ```blood
 pub fn draw(w: systole.World<Parts>, mut d: systole.Draw) {
@@ -565,7 +604,9 @@ The one exception is a world that already holds something that can't be saved, s
 
 ## 10. Rendering
 
-The viewer supports the components in section 5 and nothing more: simple lighting, textures, transparency sorted by distance, sprites and text. Shaders are written once in WGSL, and bgpu translates them for each system. Objects with the same shape and picture are drawn together, so "20 coins" is one draw.
+The viewer supports the components in section 5 and nothing more: simple lighting with shadows and fog, models with skeletons, textures, transparency sorted by distance, sprites and text. Shaders are written once in WGSL, and bgpu translates them for each system. Objects with the same shape and picture are drawn together, so "20 coins" is one draw. The same holds for copies of a model without a skeleton.
+
+A light with shadows first draws what it sees into a map of 2,048 by 2,048 dots. A spot sees its cone. A sun sees what the camera sees, up to 60 meters away. Edges are softened a little. The game itself only knows the time of each clip; the viewer works out where the bones are.
 
 | System | Route | State today |
 |---|---|---|
@@ -578,7 +619,7 @@ bgpu handles windows, keyboard and mouse. It has no text drawing, gamepads or so
 
 ### Planned: better pictures
 
-Planned on 24 December 2026, not built yet. These are smaller versions of our own of what Unreal calls Lumen and Nanite, with virtual shadows and a stack of effects. They are built in this order, because each one needs those before it.
+Planned on 24 December 2026. Only part 4 is built. These are smaller versions of our own of what Unreal calls Lumen and Nanite, with virtual shadows and a stack of effects. They are built in this order, because each one needs those before it.
 
 Two rules hold for all of them:
 
@@ -617,9 +658,9 @@ Much of what makes those sample scenes impressive is their detailed models and s
 - Your own effect is one WGSL file in `effects/`. It gets the picture, the depth, the time in ticks and its `values`. It is checked with the scene, and a mistake is reported with its line. `systole reload` reads it again.
 - Interfaces are drawn after the effects, so text stays sharp.
 
-**3. Virtual shadows.** One very large shadow map per light, in small pages, for point lights too. Only pages that can be seen are drawn, and they are kept until something in them moves.
+**3. Virtual shadows.** These replace today's maps: one very large shadow map per light, in small pages, for point lights too. Only pages that can be seen are drawn, and they are kept until something in them moves.
 
-**4. Models.** glTF files in `assets/` with their materials and pictures. Until then there are only four shapes, so meshlets would have nothing to work on.
+**4. Models. Built** before the rest, on 24 December 2026, for the room of a real game: glTF files with skeletons, and ordinary shadows. Still missing are metal, roughness and bumps, which come with part 1.
 
 **5. Meshlets.** A model is split into clusters of about 100 triangles when it is imported, with coarser versions of groups of clusters. For each frame the GPU skips clusters that can't be seen and picks a level of detail for the rest, without visible seams. Left out: a drawing method of our own for tiny triangles, and loading models piece by piece from disk.
 
@@ -685,7 +726,7 @@ Each step ends with something an agent can check.
 7. **The default look**, as section 10 describes, like the other steps up to 12. *Done when* a sample scene with wood, metal, plaster and glass-like coats, which sets nothing but materials, holds up next to a sample scene of Unreal or HDRP in the user's eyes, runs at 60 frames per second on an M2 Pro, and 2D pictures are the same as before.
 8. **Effects.** *Done when* a scene turns on fog and an effect of its own, a mistake in the effect is reported with its line, and pictures still match saved ones.
 9. **Virtual shadows.** *Done when* they match saved pictures, and a scene where nothing moves draws no shadow pages again.
-10. **Models.** *Done when* a glTF file from another program looks right next to its reference picture.
+10. **Models, clips, spots, shadows and fog. Built** ahead of its turn. *Done when* a glTF file from another program looks right next to its reference picture: section 14 compares a room with the same one in Godot.
 11. **Meshlets.** *Done when* a scene with many millions of triangles runs at 60 frames per second on an M2 Pro, and looks the same as without them.
 12. **Bounced light.** *Done when* a white wall next to a red one turns reddish, follows a light that moves, and `shot` gives the same picture twice.
 13. **Linux and Windows.**
@@ -712,13 +753,32 @@ Animation and generated shapes used to be a step here. They were taken out on 24
 With Blood 0.0.22 on an M2 Pro:
 
 - The player of the coin game falls, lands, walks and reaches a score of 3 at tick 113, using commands only. Replaying it, and going back to a snapshot and playing on, both give the same fingerprint. The recording is `systole/games/coins/checks/three-coins.json`.
-- 53 tests of the libraries cover scenes, transforms in 2D and 3D, data that exists once and is kept, messages about the old form, checking, saving, random numbers, the camera math, physics, pictures, Tailwind classes, layout, controls, undo and editing scenes.
+- 61 tests of the libraries cover glTF files, clips, shadow maps, scenes, transforms in 2D and 3D, data that exists once and is kept, messages about the old form, checking, saving, random numbers, the camera math, physics, pictures, Tailwind classes, layout, controls, undo and editing scenes.
 - 38 physics scenes have to go exactly as recorded, to the last bit after every one of 600 to 900 ticks: 24 flat ones and 14 in 3D. They fall, tip, slide over tiles, roll, bounce, stand as a tower and a pyramid, pass triggers, hit thin walls with up to 3,000 meters per second, touch 70 to 80 others at once, and pile up in heaps of 150 mixed things. The flat ones gave the same numbers in the C code of Box2D before it was taken out.
-- `systole/tests/commands.sh` runs 357 commands through the real program, in parts that run at the same time: playing, comparing pictures with saved ones, misspellings, broken scenes, code that doesn't compile, crashes, endless loops, changing code while the game runs, an interface, and the level editor.
+- `systole/tests/commands.sh` runs 387 commands through the real program, in parts that run at the same time: playing, comparing pictures with saved ones, misspellings, broken scenes, code that doesn't compile, crashes, endless loops, changing code while the game runs, an interface, models with their clips and shadows, and the level editor.
 - In the level editor, a coin is moved once with the mouse and once with commands. Both save the same file, with one line changed. Undoing everything gives the first file again, letter for letter. Scenes with mistakes and files outside the game's folder are refused.
 - `systole/tests/busy.sh`, which `commands.sh` also runs, sends 40 commands at once, reloads twice at the same moment while more commands arrive, kills a caller in the middle of a request, starts one session twice at the same moment, and kills a session.
 - Two commands may build the same game at the same moment. The new program replaces the old one in a single step, so a game that starts just then always finds one.
 - `systole/tests/playing.py` makes 21 checks of playing in real time.
+
+**A room from a real game.** Lido's room from Rock and Roar, a Godot game, was rebuilt in Systole: 208 things, 4 lights, two characters with skeletons, walking and two camera places. Its pictures and models are private, so it isn't part of this repository. The same views were drawn by both:
+
+| View | Average difference, out of 255 |
+|---|---|
+| Without the spotlight | 2.6 |
+| The whole room, from two places | 10 |
+| A close-up of a character | 12 |
+
+The spotlight is where they differ. Godot's simplest renderer, which the game uses, adds a light with shadows on top of the finished picture. Systole adds light to light, as in nature. So the spot had to be 3 times as strong here, and characters darker by the same measure, which was fitted by comparing pictures. On the same Mac at 2560 by 1440, each picture is smoothed at its edges 4 times:
+
+| What | Time |
+|---|---|
+| Godot, everything for one picture | 2.6 milliseconds |
+| Systole, drawing | 1.6 |
+| Systole, describing the picture and reading that description | 1.0 |
+| Systole, one tick, asked for from outside | 1.0, 60 times a second |
+
+`systole/tests/frames.py FOLDER` measures this for any game.
 
 Speed, with 5,000 coins that all turn:
 

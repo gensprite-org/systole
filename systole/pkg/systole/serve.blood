@@ -6,6 +6,8 @@ namespace systole
 pub enum Request {
     /// Sets up the project. Comes first.
     Open { actions: Vec<str>, width: u64, height: u64 }
+    /// Tells what is in the project's model files. Comes before a scene is loaded.
+    Models { models: Vec<ModelInfo> }
     Check { scene: str }
     /// With `drop`, fields that this code doesn't have are left out instead of being mistakes.
     Load { scene: str, drop: bool = false }
@@ -73,9 +75,10 @@ pub struct Running<G> {
     actions: Vec<str>
     width: u64
     height: u64
+    models: Vec<ModelInfo>
 }
 
-pub fn Running.new<G>() -> Running<G> { Running { world: .None, log: [], dropped: 0, actions: [], width: 1280, height: 720 } }
+pub fn Running.new<G>() -> Running<G> { Running { world: .None, log: [], dropped: 0, actions: [], width: 1280, height: 720, models: [] } }
 
 fn nothing_loaded() -> Refusal { Refusal { code: "no_scene", message: "no scene is loaded", hint: "use `systole load SCENE`" } }
 
@@ -92,6 +95,7 @@ pub fn Running.answer<G: std.Json + Part + std.Clone + std.Storable>(mut r: Runn
             r.height = height
             return "{}"
         }
+        .Models { models } => { r.models = models.clone(); return "{}" }
         .Schema => { return std.json.encode(schema<G>()) }
         .Check { scene } => {
             let e = expand<G>(scene)
@@ -102,6 +106,7 @@ pub fn Running.answer<G: std.Json + Part + std.Clone + std.Storable>(mut r: Runn
             let d = if drop { without_unknown<G>(scene) } else { Dropped { text: scene.clone(), dropped: [] } }
             let e = expand<G>(d.text)
             let w = build<G>(e)?
+            w.models = r.models.clone()
             let n = w.entities.len()
             r.world = .Some(w)
             return std.json.encode(CheckData { entities: n, warnings: e.warnings.clone(), pictures: e.pictures.clone(), dropped: d.dropped.clone() })

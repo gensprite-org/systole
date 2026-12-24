@@ -1,0 +1,53 @@
+/// Playing the clips of models. Only the time is kept here; whoever draws works out where the bones are.
+namespace systole
+
+/// What is known about a model file, unless there is no such file.
+pub fn World.model_info<G>(w: World<G>, file: str) -> Option<ModelInfo> {
+    for m in w.models { if m.file == file { return .Some(m.clone()) } }
+    .None
+}
+
+/// How many seconds the clip of this entity lasts, or 0 if it has none.
+pub fn World.clip_seconds<G>(w: World<G>, i: u64) -> f64 {
+    let .Some(m) = w.entities[i].model else { return 0.0 }
+    let .Some(a) = w.entities[i].animation else { return 0.0 }
+    for known in w.models { if known.file == m.file { for c in known.clips { if c.name == a.clip { return c.seconds } } } }
+    0.0
+}
+
+/// Whether a clip that is played once has come to its end.
+pub fn World.clip_ended<G>(w: World<G>, i: u64) -> bool {
+    if w.entities[i].animation is .Some(a) { a.once && a.time >= w.clip_seconds(i) } else { false }
+}
+
+/// Goes over to another clip of the model within `fade` seconds. Nothing happens if it is playing already.
+pub fn Entity.play<G>(mut e: Entity<G>, clip: str, fade: f64 = 0.2) { e.start_clip(clip, fade, false) }
+
+/// The same, but the clip stays at its end. If it is playing already, it starts over.
+pub fn Entity.play_once<G>(mut e: Entity<G>, clip: str, fade: f64 = 0.2) { e.start_clip(clip, fade, true) }
+
+fn Entity.start_clip<G>(mut e: Entity<G>, clip: str, fade: f64, once: bool) {
+    let old = e.animation.clone() ?? Animation { clip: "" }
+    if old.clip == clip && !once && !old.once { return }
+    let mixed = if old.clip == "" { 0.0 } else { fade }
+    e.animation = .Some(Animation { clip: clip.clone(), speed: old.speed, once, before: if mixed > 0.0 { old.clip.clone() } else { "" }, before_time: if mixed > 0.0 { old.time } else { 0.0 }, before_once: mixed > 0.0 && old.once, fade: mixed, fading: mixed })
+}
+
+/// Moves every clip on by one tick.
+fn World.animate<G>(mut w: World<G>) {
+    let tick = 1.0 / TICKS_PER_SECOND.to_f64()
+    for i in 0..w.entities.len() {
+        let .Some(a) = w.entities[i].animation.clone() else { continue }
+        let long = w.clip_seconds(i)
+        a.time += a.speed * tick
+        // A long time would lose its last digits, so it starts over with the clip.
+        if long > 0.0 { a.time = if a.once { std.f64.clamp(a.time, 0.0, long) } else { a.time - std.f64.floor(a.time / long) * long } }
+        if a.fading > 0.0 {
+            a.fading -= tick
+            // What was played once has nothing after its end, so it waits there.
+            if !a.before_once { a.before_time += a.speed * tick }
+            if a.fading <= 0.000000001 { a.fading = 0.0; a.fade = 0.0; a.before = ""; a.before_time = 0.0; a.before_once = false }
+        }
+        w.entities[i].animation = .Some(a)
+    }
+}
