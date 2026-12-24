@@ -27,8 +27,8 @@ pub enum Ask {
 @derive(std.Json) pub struct Beat { seen: u64, known: Vec<str>, pressed: Vec<str>, released: Vec<str>, point: Option<Moved>, typed: Vec<str>, gone: bool = false }
 /// The mouse, in pixels of the project.
 @derive(Copy, std.Json) pub struct Moved { x: f64, y: f64, press: bool, release: bool, right: bool, scroll: f64 }
-/// `picture` is null if the window has it already. `code` changes when shapes and pictures have to be loaded again.
-@derive(std.Json) struct BeatData { playing: bool, code: u64, stamp: u64, @std.Json(raw) picture: str }
+/// `picture` is null if the window has it already. `wish` is what the game wants of the window, see `Commands`. `code` changes when shapes and pictures have to be loaded again.
+@derive(std.Json) struct BeatData { playing: bool, code: u64, stamp: u64, @std.Json(raw) picture: str, wish: str }
 
 /// One command that was carried out, and the fingerprint of the world after it. While a game plays, there is one only about
 /// every second.
@@ -128,6 +128,12 @@ fn Host.end_game(mut h: Host) needs { std.sys.Fs, std.sys.Process } {
     if (try h.game.pop_linear()) is .Ok(g) { Game.end(move g) }
 }
 
+/// Makes a program that has started the one that this session runs. What the game remembers is kept for this session alone.
+fn Host.take_in(mut h: Host, move g: Game) {
+    g.saves = std.path.join(h.project.dir, ".systole/saves/${h.name}")
+    h.game.push(move g)
+}
+
 /// Each start has its own file for what the game prints, because two games run side by side during a reload.
 fn Host.errors_file(mut h: Host) -> str { h.starts += 1; "${h.errors}-${h.starts}" }
 
@@ -140,7 +146,7 @@ fn Host.recover(mut h: Host) -> bool needs { std.sys.Fs, std.sys.Process, std.sy
         .Err(_) => false
         .Ok(g) => {
             let loaded = try g.data(.Load { scene: h.now.clone() }, h.project)
-            if loaded.is_ok() { h.game.push(move g); h.crashed = .None; true } else { Game.end(move g); false }
+            if loaded.is_ok() { h.take_in(move g); h.crashed = .None; true } else { Game.end(move g); false }
         }
     }
 }
@@ -149,7 +155,7 @@ fn Host.recover(mut h: Host) -> bool needs { std.sys.Fs, std.sys.Process, std.sy
 fn Host.revive(mut h: Host) needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env } fails { systole.Refusal } {
     if h.game.len() > 0 { return }
     let g = Game.start(h.program, h.project, h.errors_file(), h.patience)?
-    h.game.push(move g)
+    h.take_in(move g)
     h.crashed = .None
 }
 
@@ -277,7 +283,8 @@ fn Host.beat(mut h: Host, b: Beat) -> str needs { std.sys.Fs, std.sys.Process, s
         }
     }
     let picture = if b.seen == h.live.stamp || b.gone { "null" } else { h.data(.Picture { known: b.known.clone() })? }
-    std.json.encode(BeatData { playing: h.live.playing, code: h.code, stamp: h.live.stamp, picture })
+    let wish = if h.game.len() > 0 { h.game[0].take_wish() } else { "" }
+    std.json.encode(BeatData { playing: h.live.playing, code: h.code, stamp: h.live.stamp, picture, wish })
 }
 
 /// Takes over the game's new messages, so that a crash or a reload can't lose them.
@@ -336,7 +343,7 @@ fn Host.switch_to(mut h: Host, program: str, drop: bool, edited: str) -> str nee
         .Err(why) => { Game.end(move g); fail misfit(why) }
         .Ok(text) => {
             h.end_game()
-            h.game.push(move g)
+            h.take_in(move g)
             h.crashed = .None
             let _old = try std.sys.Fs.remove(h.program)
             if edited != "" { let _old_too = try std.sys.Fs.remove(old.program) }

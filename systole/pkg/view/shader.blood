@@ -200,6 +200,18 @@ override HAS_HOLES: bool = false;
 override IS_SOLID: bool = false;
 // Whether the back of a surface is drawn too.
 override TWO_SIDED: bool = false;
+// A bit for each tag that a light asks for and this thing has.
+override TAGS: u32 = 0u;
+// The kind of a light, and the tags that it shines on and leaves out, are one number. Kinds are 0 for a sun, 1 for a point and
+// 2 for a spot.
+fn kind_of(number: f32) -> u32 { return u32(number) & 3u; }
+fn leaves_out(number: f32) -> bool {
+    let asks = u32(number);
+    let only_on = (asks >> 2u) & 15u;
+    let not_on = asks >> 6u;
+    if (only_on > 0u && ((TAGS >> (only_on - 1u)) & 1u) == 0u) { return true; }
+    return not_on > 0u && ((TAGS >> (not_on - 1u)) & 1u) == 1u;
+}
 
 // How much of the fog is between the camera and a place.
 fn fog_at(world: vec3<f32>) -> f32 {
@@ -483,7 +495,7 @@ fn sky_behind(@builtin(position) at: vec4<f32>) -> @location(0) vec4<f32> {
     var color = sky_color(way);
     if (scene.look.w > 1.5) { for (var i = 0u; i < u32(scene.size.z); i += 1u) {
         let from_ = scene.lights[i * 4u];
-        if (from_.w > 0.5) { continue; }
+        if (kind_of(from_.w) != 0u) { continue; }
         let near = dot(way, from_.xyz);
         let shine = scene.lights[i * 4u + 1u].rgb;
         let tint = shine / max(max(shine.r, max(shine.g, shine.b)), 0.0001);
@@ -600,10 +612,12 @@ fn lit(p: Point) -> @location(0) vec4<f32> {
         let color = scene.lights[i * 4u + 1u];
         let cone = scene.lights[i * 4u + 2u];
         let more = scene.lights[i * 4u + 3u];
+        if (leaves_out(from_.w)) { continue; }
+        let kind = kind_of(from_.w);
         var strength = 0.75;
         var way = from_.xyz;
         var distance = 1.0;
-        if (from_.w > 0.5) {
+        if (kind != 0u) {
             let to_light = from_.xyz - p.world;
             distance = max(length(to_light), 0.0001);
             way = to_light / distance;
@@ -614,7 +628,7 @@ fn lit(p: Point) -> @location(0) vec4<f32> {
                 let end = 1.0 - part * part * part * part;
                 strength = end * end * pow(distance, -more.x);
             }
-            if (from_.w > 1.5) {
+            if (kind == 2u) {
                 let middle = dot(-way, cone.xyz);
                 if (middle <= cone.w) { continue; }
                 strength *= 1.0 - pow(max((1.0 - middle) / (1.0 - cone.w), 0.0001), 1.0 / more.y);
@@ -625,7 +639,7 @@ fn lit(p: Point) -> @location(0) vec4<f32> {
         // Bumps can't catch light that comes from behind the surface.
         if (HAS_SURFACE) { strength *= smoothstep(-0.05, 0.1, dot(flat_n, way)); }
         if (GETS_SHADOWS && more.z > 0.5 && strength > 0.0) {
-            if (from_.w > 0.5 && from_.w < 1.5) { strength *= lamp_through(u32(more.z) - 1u, from_.xyz, color.w, p.world, flat_n, more.w, distance); }
+            if (kind == 1u) { strength *= lamp_through(u32(more.z) - 1u, from_.xyz, color.w, p.world, flat_n, more.w, distance); }
             else { strength *= let_through(u32(more.z) - 1u, p.world, flat_n, more.w, distance); }
         }
         if (strength <= 0.0) { continue; }

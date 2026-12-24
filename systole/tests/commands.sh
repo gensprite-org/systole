@@ -6,13 +6,13 @@ cd "$(dirname "$0")/.." || exit 1
 S="$PWD/bin/systole"; HOME_DIR="$PWD"
 if [ -z "$1" ]; then
   mkdir -p bin && blood build systole_cli.main -o bin/systole || exit 1
-  pids=""; for part in coins pictures models trouble files reload parts menu words sounds editor busy; do "$0" $part & pids="$pids $!"; done
+  pids=""; for part in coins meteors pictures models trouble files reload parts menu words sounds editor busy; do "$0" $part & pids="$pids $!"; done
   wrong=0; for p in $pids; do wait $p || wrong=1; done
   exit $wrong
 fi
 # Each part keeps its sessions in a folder of its own.
 T=$(mktemp -d); export TMPDIR="$T"; unset XDG_RUNTIME_DIR; bad=0; n=0
-trap 'for s in coins trouble models looks menu mouse words sounds; do "$S" stop --session $s >/dev/null 2>&1; done; rm -rf "$T"' EXIT
+trap 'for s in coins meteors trouble models looks menu mouse words sounds; do "$S" stop --session $s >/dev/null 2>&1; done; rm -rf "$T"' EXIT
 # want EXIT TEXT ARGUMENTS...: the command must exit with EXIT and its reply must contain TEXT.
 want() {
   code=$1; text=$2; shift 2; n=$((n+1)); out=$("$S" "$@" 2>&1); got=$?
@@ -165,6 +165,14 @@ want 0 '' patch still-post '{"model":{"glow":true,"color":"#ff804080"}}'
 want 0 '' patch pillar '{"mesh":{"glow":true,"color":"#4080ff80","fogless":true}}'
 want 0 '' patch table '{"model":{"hide":["post"]}}'
 want 0 '"met":true' shot tests/models/checks/hidden.png --compare
+# Other pictures and turned bones, a light only for one tag, and one that leaves a tag out.
+want 0 '' restore mixed
+want 0 '' patch post '{"tags":["lit"],"model":{"paint":[{"material":"post","picture":"half tiles.png"}],"turns":[{"bone":"high","rot":{"z":-50}}]}}'
+want 0 '' patch table '{"tags":["dark"]}'
+want 0 '' patch spot '{"light":{"only_on":"lit"}}'
+want 0 '' patch sun '{"light":{"not_on":"dark"}}'
+want 0 '"met":true' shot tests/models/checks/chosen.png --compare
+want 0 '"not_on":"dark"' get sun.light
 want 2 'needs a `model`' patch pillar '{"animation":{"clip":"Bend"}}'
 want 2 'is not a color' patch air '{"sky":{"top":"bluish"}}'
 want 2 'simple' patch table '{"model":{"surface":"fancy"}}'
@@ -175,14 +183,23 @@ want 2 'look' patch camera '{"camera":{"look":"full"}}'
 want 2 'is not a color' patch air '{"fog":{"color":"foggy"}}'
 want 0 '' patch post '{"animation":{"clip":"Swim"}}'
 want 0 'has no clip' frame
-want 2 'the scene has 7 problems' check tests/models/scenes/broken.json
+want 2 'the scene has 10 problems' check tests/models/scenes/broken.json
 want 2 'it has Bend, Hop' check tests/models/scenes/broken.json
 want 2 'did you mean `high`' check tests/models/scenes/broken.json
+want 2 'painted.model.paint.0.material' check tests/models/scenes/broken.json
+want 2 'painted.model.paint.0.picture' check tests/models/scenes/broken.json
+want 2 'painted.model.turns.0.bone' check tests/models/scenes/broken.json
 want 2 'it is cut off' check tests/models/scenes/broken.json
 want 2 '`post.obj` isn'"'"'t a glTF file' check tests/models/scenes/broken.json
 want 0 '"warnings":[]' check tests/models/scenes/main.json
 # A lamp behind a wall, the sky, and what surfaces are like.
 want 0 '' load scenes/lamp.json
+want 0 '"met":true' shot tests/models/checks/lamp.png --compare
+# A lamp that throws shadows can shine on one tag alone.
+want 0 '' patch back '{"tags":["lit"]}'
+want 0 '' patch lamp '{"light":{"only_on":"lit"}}'
+want 0 '"met":true' shot tests/models/checks/lamp-chosen.png --compare
+want 0 '' patch lamp '{"light":{"only_on":""}}'
 want 0 '"met":true' shot tests/models/checks/lamp.png --compare
 want 0 '' patch wall '{"transform":{"pos":{"x":-3}}}'
 want 0 '"met":true' shot tests/models/checks/lamp-moved.png --compare
@@ -221,6 +238,32 @@ want 0 '"met":true' shot demos/coins/checks/three-coins.png --compare
 want 0 '' stop
 }
 
+meteors() {
+# The flat game: aim with the mouse, hit a meteor, which breaks into three, and lose without doing anything.
+want 0 '"warnings":[]' start demos/meteors
+want 0 '"tick":150' step 150
+want 0 '' point 940,519 --press
+want 0 '"met":true' until 'match.round.points == 1' --max 60
+want 0 '"count":4' list --has meteor
+want 0 '' point 940,519 --release
+want 0 '"tick":' step 10
+want 1 'there is no entity `meteor-1`' expect 'exists meteor-1'
+want 0 '"points":2' get match.round
+want 0 '"met":true' shot demos/meteors/checks/first-meteor.png --compare
+want 0 '"same":true' replay demos/meteors/checks/first-meteor.json
+want 0 '"met":true' until 'match.round.lives == 0' --max 5000
+want 0 '"id":"again"' frame
+want 0 '' act again
+want 0 '' step
+want 0 '"met":true' expect 'match.round.lives == 3'
+want 0 '"messages":[]' log
+want 0 '' stop
+# The example of its help works in the coin game.
+want 0 '"warnings":[]' start demos/coins
+want 0 '"transform.pos":{"x":4.0' list --tag coin --where 'transform.pos.x > 3' --fields transform.pos,spin
+want 0 '' stop
+}
+
 trouble() {
 # A second game, which causes trouble inside its own code.
 export SYSTOLE_PATIENCE=2
@@ -228,6 +271,31 @@ want 0 '"entities":7' start tests/trouble
 want 0 '"session":"second"' start tests/trouble --session second
 want 2 '"which_session"' status
 t() { code=$1; text=$2; shift 2; want "$code" "$text" "$@" --session trouble; }
+# What a game remembers is still there after its session has ended, and only for a session of the same name.
+rm -f tests/trouble/.systole/saves/trouble/best.json tests/trouble/.systole/saves/second/best.json
+t 0 '' input fetch
+t 0 '' step 2
+t 0 'null' get match.run.words
+t 0 '' patch match '{"run":{"level":7}}'
+t 0 '' input keep
+t 0 '' step
+t 0 '' input keep-wrong
+t 2 '"code":"bad_name"' step
+t 0 '' record "$T/kept.json"
+t 0 '' stop
+want 0 '"entities":7' start tests/trouble
+t 0 '' input fetch
+t 0 '' step 2
+t 0 ':7' get match.run.words
+t 0 '' record "$T/recalled.json"
+t 0 '' input keep
+t 0 '' step
+t 0 '"same":true' replay "$T/recalled.json"
+t 0 '' stop
+want 0 '"entities":7' start tests/trouble
+want 0 '' input fetch --session second
+want 0 '' step 2 --session second
+want 0 'null' get match.run.words --session second
 t 0 '"tick":0' input count --ticks 3
 t 0 '"tick":5' step 5
 t 0 '"presses":1,"held":3' get match.run
@@ -580,6 +648,6 @@ want 2 'did you mean `beep.wav`' step
 want 0 '' stop
 }
 
-case "$1" in coins|pictures|models|trouble|files|reload|parts|menu|words|sounds|editor) "$1";; busy) exec tests/busy.sh;; *) echo "parts: coins, pictures, models, trouble, files, reload, parts, menu, words, sounds, editor, busy"; exit 2;; esac
+case "$1" in coins|meteors|pictures|models|trouble|files|reload|parts|menu|words|sounds|editor) "$1";; busy) exec tests/busy.sh;; *) echo "parts: coins, meteors, pictures, models, trouble, files, reload, parts, menu, words, sounds, editor, busy"; exit 2;; esac
 echo "$1: $n commands, $bad wrong"
 [ $bad = 0 ]

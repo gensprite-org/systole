@@ -29,6 +29,12 @@ pub fn tick(mut w: systole.World<Parts>, input: systole.Input, mut cmd: systole.
     if input.is_held("next-level") { run.level += 1; cmd.load_scene("scenes/two.json") }
     if input.is_held("no-level") { cmd.load_scene("scenes/three.json") }
     if input.is_held("outside") { cmd.load_scene("../../../DESIGN.md") }
+    if input.was_pressed("keep") { cmd.remember("best", std.json.Value.Number { value: std.json.Number { text: "${run.level}" } }) }
+    if input.was_pressed("keep-wrong") { cmd.remember("../best", .Null) }
+    if input.was_pressed("fetch") { cmd.recall("best") }
+    if input.act("recalled") is .Some(a) { run.words = std.json.encode(a) }
+    if input.was_pressed("wide") { cmd.toggle_full_screen() }
+    if input.was_pressed("quit") { cmd.close_window() }
     if input.is_held("orphan") { w.entities.retain { e => e.id != "arm" } }
     if input.is_held("two") { w.entities[1].game.run = .Some(Run {}) }
     if input.is_held("none") { w.entities[at].game.run = .None; return }

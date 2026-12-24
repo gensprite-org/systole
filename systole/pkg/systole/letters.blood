@@ -160,10 +160,10 @@ fn Draw.line_of_letters(mut d: Draw, text: str, start: Place, step: f64, font: u
 
 /// What the classes of an element do to it and to everything in it, around its middle.
 fn Style.bend(s: Style, b: ScreenBox) -> Option<Bend> {
-    if s.turn == 0.0 && s.lean == 0.0 && s.scale == 1.0 { return .None }
+    if s.turn == 0.0 && s.lean == 0.0 && s.scale == 1.0 && s.wide == 1.0 { return .None }
     let (sin, cos) = (std.f64.sin(s.turn * 0.017453292519943295), std.f64.cos(s.turn * 0.017453292519943295))
     let lean = std.f64.tan(std.f64.clamp(s.lean, -80.0, 80.0) * 0.017453292519943295)
-    let x = (cos * s.scale, sin * s.scale)
+    let x = (cos * s.scale * s.wide, sin * s.scale * s.wide)
     let y = ((lean * cos - sin) * s.scale, (lean * sin + cos) * s.scale)
     let (mx, my) = (b.x + b.width * 0.5, b.y + b.height * 0.5)
     .Some(Bend { x, y, by: (mx - x.0 * mx - y.0 * my, my - x.1 * mx - y.1 * my) })

@@ -242,6 +242,8 @@ A score or a setting is a component on an ordinary entity:
 | `unlit`, `glow`, `fogless`, `shadows` | false, false, false, `full` | As for a `mesh` |
 | `surface` | `simple` | `simple` only uses the colors of its materials. `full` also uses their bumps, roughness, metal and glass. |
 | `hide` | none | Names of bones and materials that aren't shown. What hangs on a hidden bone is hidden too, such as a guitar. A wrong name is answered with those that exist. |
+| `paint` | none | Other pictures for its materials, such as another face: `[{ "material": "Face", "picture": "faces/angry.png" }]` |
+| `turns` | none | Bones that are turned on top of what the clip does, such as a head that looks up: `[{ "bone": "Head", "rot": { "x": 20 } }]`, in degrees around the bone's own axes |
 
 glTF is the only format, because Blender and most other programs can write it. Read are shapes, their colors and PNG pictures, bumps, roughness, metal, glass, glow, clear and cut-out parts, skeletons, and clips that move, turn or size things. A file with something that can't be drawn, such as compressed shapes, JPEG pictures or bare lines, is refused when the scene is checked, with the reason.
 
@@ -319,6 +321,8 @@ The first visible camera in the list is used.
 | `angle` | 60 | How wide the cone of a `spot` is, in degrees |
 | `edge` | 0.2 | How much of the cone is its soft edge, 0 to 1 |
 | `shadows` | false | Throws shadows. At most 4 of the kinds `sun` and `spot` at once, and 24 of the kind `point`. |
+| `only_on` | none | A tag. The light shines only on entities that have it, like a lamp that only the actors on a stage need. |
+| `not_on` | none | A tag. The light leaves out entities that have it. A scene can use 15 tags for this and for `only_on`. |
 
 **`surroundings`: light from everywhere.** One entity has it for the whole scene.
 
@@ -441,7 +445,7 @@ Colors that can be seen through are mixed as in a browser, which looks darker th
 "fonts": { "sans": ["fonts/Rubik.ttf", "fonts/Extra.ttf"], "sans-italic": ["fonts/Rubik-Italic.ttf"], "display": ["fonts/Dela.ttf"] }
 ```
 
-They are TrueType files in `assets/`, for any alphabet that is written from left to right in single letters. A letter that isn't in the first file is taken from the next. `font-display` chooses a font, `font-bold` a weight, if the file has several, and `italic` the font called `-italic`, or else leaning letters. Beyond Tailwind there are `stroke-4 stroke-red-600` for a line around letters, and `rotate-[-4deg]`, `skew-x-6` and `scale-110` turn any element with all that is in it, but clicks go by where it was before. Letters keep their distance from each other in every pair, because kerning isn't read.
+They are TrueType files in `assets/`, for any alphabet that is written from left to right in single letters. A letter that isn't in the first file is taken from the next. `font-display` chooses a font, `font-bold` a weight, if the file has several, and `italic` the font called `-italic`, or else leaning letters. Beyond Tailwind there are `stroke-4 stroke-red-600` for a line around letters, and `rotate-[-4deg]`, `skew-x-6`, `scale-110` and `scale-x-50` turn any element with all that is in it, but clicks go by where it was before. Letters keep their distance from each other in every pair, because kerning isn't read.
 
 A project without fonts gets letters made of dots, only those of an American keyboard, whose height is always a multiple of 9 pixels: `text-xs` is 9, `text-sm` to `text-lg` are 18, and `text-xl` and `text-2xl` are 27.
 
@@ -452,6 +456,8 @@ One thing differs from a browser: the outermost elements are always placed on th
 Tile maps and particles. Better light and effects have their own plan in section 10. Tile maps and particles will each be one component that holds many items, because an entity per tile or particle would be wasteful.
 
 ## 6. Game code
+
+This section explains the ideas. [API.md](API.md) lists the functions with their arguments.
 
 Your components and one function:
 
@@ -506,16 +512,20 @@ The world also offers `index_of(id)`, `only(component)`, `tagged(tag)`, `distanc
 
 1. Input for this tick is fixed. Controls write the values they stand for, and what was done to them is in `input.acts`.
 2. Your `tick` runs. Physics happens when you call `physics`, and it returns what touched.
-3. `cmd` requests are applied in the order they were made: `spawn`, `delete`, `load_scene`, `play_sound`, `log`, `open`, `save`.
+3. `cmd` requests are applied in the order they were made: `spawn`, `delete`, `load_scene`, `play_sound`, `log`, `open`, `save`, `remember`, `recall`, `close_window`, `toggle_full_screen`.
 4. The tick number goes up by one.
 
 If a tick fails, for example because it spawns a prefab that doesn't exist or a position stops being a number, the whole command is undone. Its log messages are kept, since they help to find the cause.
 
 `cmd.load_scene` keeps the tick number and held actions, and every entity with `"keep": true`, so a score survives a change of level. If the new scene has an entity with the same ID, that one is used. Something kept can't have a parent that is gone.
 
+**What a game remembers.** `cmd.remember("place", value)` keeps any JSON value under a name, even after the session has ended, and `cmd.recall("place")` asks for it. The answer comes in the next tick as the act `recalled`, whose value is `{ "name": "place", "value": … }`, with `null` if nothing was kept. The files are in `.systole/saves/SESSION/`, so sessions of the same game don't disturb each other. A recording keeps the answers that the game got, so replaying it gives the same result and changes no files.
+
+**The window.** `cmd.close_window()` closes it, which pauses the game like closing it by hand, and `cmd.toggle_full_screen()` fills the screen or goes back. Without a window, both only leave a message in the log. `f11` can be used as a key for it.
+
 `hit.is_between(a, b)` accepts IDs or tags, and `hit.other` is the entity that matched `b`.
 
-Spawning and deleting wait until step 3 so that the list doesn't change while your loop is going through it.
+`cmd.spawn` and `cmd.delete` wait until step 3 so that the list doesn't change while your loop is going through it. `w.spawn` adds something at once, at the end of the list, and answers its ID. It is for things that need more than a place, such as the speed of a shot.
 
 ### Drawing
 
@@ -542,7 +552,7 @@ pub fn main() -> u8 needs { std.sys.Stdio } { systole.run_drawn<Parts>(tick, dra
   "actions": { "left": ["left", "a"], "right": ["right", "d"], "jump": ["space"] } }
 ```
 
-`input` offers `is_held` and `was_pressed` for actions, `pointer` for the mouse, `typed` for letters, and `did(id)` and `act(id)` for controls. A click on the interface doesn't also count as a click in the world. Each `systole input` counts as a new press. People press keys and agents send actions, and the game can't tell the difference.
+`input` offers `is_held` and `was_pressed` for actions, `pointer` for the mouse, `typed` for letters, and `did(id)` and `act(id)` for controls. `w.sight(width, height)` turns a pixel into a place in the world, see [API.md](API.md#from-the-mouse-to-the-world). A click on the interface doesn't also count as a click in the world. Each `systole input` counts as a new press. People press keys and agents send actions, and the game can't tell the difference.
 
 ## 7. Same input, same result
 
@@ -605,7 +615,7 @@ Use `--session NAME` when more than one game is running. `systole help COMMAND` 
 |---|---|
 | `systole get PATH` | One entity, component or value: `player`, `player.transform.pos.x`, `match.score` |
 | `systole list [filters]` | Entities matching all filters: `--has mesh`, `--tag coin`, `--near player 5`, `--where "health.hp < 5"`. Each comes with its position, tags and component names; `--fields health.hp,tags` picks others. |
-| `systole frame` | What would be drawn, as text: each object, its color, distance and box on the screen, nearest first, and every element of the interface |
+| `systole frame` | What would be drawn, as text: each object, its color, distance and box on the screen, nearest first, and every element of the interface. What the game's `draw` function adds is only in `systole shot`. |
 | `systole shot FILE` | Saves a PNG. `--compare` compares with that file instead, and exits with 1 if more than one pixel in a thousand differs. |
 | `systole log` | Messages from the game since the last call |
 | `systole schema` | Every component and field, including the game's own |
@@ -864,17 +874,18 @@ Animation and generated shapes used to be a step here. They were taken out on 24
 With Blood 0.0.22 on an M2 Pro:
 
 - The player of the coin game falls, lands, walks and reaches a score of 3 at tick 113, using commands only. Replaying it, and going back to a snapshot and playing on, both give the same fingerprint. The recording is `systole/demos/coins/checks/three-coins.json`.
-- 88 tests of the libraries cover fonts, also damaged ones, sound files, mixing, sounds in the world, glTF files, clips, shadow maps, surfaces, what can be seen from where, scenes, transforms in 2D and 3D, data that exists once and is kept, messages about the old form, checking, saving, random numbers, the camera math, physics, pictures, Tailwind classes, layout, controls, undo and editing scenes.
+- 90 tests of the libraries cover fonts, also damaged ones, sound files, mixing, sounds in the world, glTF files, clips, shadow maps, surfaces, what can be seen from where, scenes, transforms in 2D and 3D, data that exists once and is kept, messages about the old form, checking, saving, random numbers, the camera math, physics, pictures, Tailwind classes, layout, controls, undo and editing scenes.
 - 38 physics scenes have to go exactly as recorded, to the last bit after every one of 600 to 900 ticks: 24 flat ones and 14 in 3D. They fall, tip, slide over tiles, roll, bounce, stand as a tower and a pyramid, pass triggers, hit thin walls with up to 3,000 meters per second, touch 70 to 80 others at once, and pile up in heaps of 150 mixed things. The flat ones gave the same numbers in the C code of Box2D before it was taken out.
-- `systole/tests/commands.sh` runs 505 commands through the real program, in parts that run at the same time: playing, comparing pictures with saved ones, misspellings, broken scenes, code that doesn't compile, crashes, endless loops, changing code while the game runs, an interface, models with their clips and shadows, each effect alone and all together, and the level editor.
+- `systole/tests/commands.sh` runs 564 commands through the real program, in parts that run at the same time: playing in 3D and flat, comparing pictures with saved ones, misspellings, broken scenes, code that doesn't compile, crashes, endless loops, changing code while the game runs, an interface, models with their clips and shadows, each effect alone and all together, and the level editor.
 - In the level editor, a coin is moved once with the mouse and once with commands. Both save the same file, with one line changed. Undoing everything gives the first file again, letter for letter. Scenes with mistakes and files outside the game's folder are refused.
 - `systole/tests/busy.sh`, which `commands.sh` also runs, sends 40 commands at once, reloads twice at the same moment while more commands arrive, kills a caller in the middle of a request, starts one session twice at the same moment, and kills a session.
 - Two commands may build the same game at the same moment. The new program replaces the old one in a single step, so a game that starts just then always finds one.
 - `systole/tests/playing.py` makes 21 checks of playing in real time.
-- `systole/tests/hearing.py` opens a window for three seconds and listens to a recording of what it plays: a loop, a different tone on each side, and a short beep. Reading Ogg Vorbis was compared with ffmpeg on 12 pieces of music, and no number was off by more than 2 of 32,768.
+- `systole/tests/api.py` compares every signature in `API.md` with the engine's code.
+- `systole/tests/hearing.py` opens a window for three seconds and listens to a recording of what it plays: a loop, a different tone on each side, and a short beep. Reading Ogg Vorbis was compared with ffmpeg on 12 pieces of music, and no number was off by more than 2 of 32,768. `hum.ogg` was made with `oggenc`: ffmpeg's own Vorbis encoder lets tones falter, and its fast decoder can differ from the format's description, which `-cpuflags 0` avoids.
 - The font of the tests is our own: `systole/tests/make-font.py` makes it.
 
-**A room from a real game.** Lido's room from Rock and Roar, a Godot game, was rebuilt in Systole: 208 things, 4 lights, two characters with skeletons, walking and two camera places. Its pictures and models are private, so it isn't part of this repository. The same views were drawn by both:
+**A room from a real game.** A room of a game made with Godot was rebuilt in Systole: 208 things, 4 lights, two characters with skeletons, walking and two camera places. It isn't part of this repository. The same views were drawn by both:
 
 | View | Average difference, out of 255 |
 |---|---|
@@ -964,7 +975,7 @@ Typical time for one tick with 1,000 bodies, in milliseconds. At 60 ticks per se
 
 Not tested: anything on Linux, Windows or the web, and other Macs than this one.
 
-To run the tests, with `blood` on the PATH and from the `systole/` folder: `tests/commands.sh`, then `blood test pkg/box pkg/bbox3d pkg/systole pkg/view pkg/type pkg/sound`, `python3 tests/playing.py` and `python3 tests/hearing.py`. Together they take about a minute and a half, building included.
+To run the tests, with `blood` on the PATH and from the `systole/` folder: `tests/commands.sh`, then `blood test pkg/box pkg/bbox3d pkg/systole pkg/view pkg/type pkg/sound`, `python3 tests/playing.py`, `python3 tests/hearing.py` and `python3 tests/api.py`. Together they take about a minute and a half, building included.
 
 ## 15. Open questions
 

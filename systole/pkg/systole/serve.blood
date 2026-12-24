@@ -254,7 +254,8 @@ fn write_line(text: str) needs { std.sys.Stdio } {
     let _sent = try std.sys.Stdio.write_out(bytes)
 }
 
-/// A question to `systole`: a scene of this game, or a file of the game that is being edited to `open` or `save`.
+/// A question to `systole`: a scene of this game, a file of the game that is being edited to `open` or `save`, something to
+/// `remember` or `recall`, or what the `window` is to do.
 @derive(std.Json) pub struct Wanted { want: str, @std.Json(omit_empty) file: str = "", @std.Json(omit_empty) text: str = "" }
 @derive(Copy, std.Json) struct Reached { at: u64 }
 @derive(std.Json) pub struct Fetched { @std.Json(omit_empty) scene: Option<str> = .None, @std.Json(omit_empty) error: Option<Failure> = .None }
@@ -279,6 +280,9 @@ pub layer Outside.Pipe: Outside needs { std.sys.Stdio } {
     }
     fn open(path: str) -> str fails { Refusal } { ask_outside(Wanted { want: "open", file: path.clone() })? }
     fn save(path: str, text: str) fails { Refusal } { let _done = ask_outside(Wanted { want: "save", file: path.clone(), text: text.clone() })? }
+    fn remember(name: str, text: str) fails { Refusal } { let _done = ask_outside(Wanted { want: "remember", file: name.clone(), text: text.clone() })? }
+    fn recall(name: str) -> str fails { Refusal } { ask_outside(Wanted { want: "recall", file: name.clone() })? }
+    fn wish(what: str) { let _done = try ask_outside(Wanted { want: "window", file: what.clone() }) }
 }
 
 /// Runs a game: the whole of a game's `main`.
