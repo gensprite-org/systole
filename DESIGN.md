@@ -720,7 +720,7 @@ Systole has no editor of its own. It offers parts, and an agent puts them togeth
 An editor is an ordinary Systole program with its own `tick`, scenes and components. It is started with the game it works on:
 
 ```text
-systole start demos/level-editor --edit games/coins
+systole start demos/level-editor --edit demos/coins
 systole play
 ```
 
@@ -795,7 +795,7 @@ Animation and generated shapes used to be a step here. They were taken out on 24
 
 With Blood 0.0.22 on an M2 Pro:
 
-- The player of the coin game falls, lands, walks and reaches a score of 3 at tick 113, using commands only. Replaying it, and going back to a snapshot and playing on, both give the same fingerprint. The recording is `systole/games/coins/checks/three-coins.json`.
+- The player of the coin game falls, lands, walks and reaches a score of 3 at tick 113, using commands only. Replaying it, and going back to a snapshot and playing on, both give the same fingerprint. The recording is `systole/demos/coins/checks/three-coins.json`.
 - 80 tests of the libraries cover fonts, also damaged ones, sound files, mixing, sounds in the world, glTF files, clips, shadow maps, scenes, transforms in 2D and 3D, data that exists once and is kept, messages about the old form, checking, saving, random numbers, the camera math, physics, pictures, Tailwind classes, layout, controls, undo and editing scenes.
 - 38 physics scenes have to go exactly as recorded, to the last bit after every one of 600 to 900 ticks: 24 flat ones and 14 in 3D. They fall, tip, slide over tiles, roll, bounce, stand as a tower and a pyramid, pass triggers, hit thin walls with up to 3,000 meters per second, touch 70 to 80 others at once, and pile up in heaps of 150 mixed things. The flat ones gave the same numbers in the C code of Box2D before it was taken out.
 - `systole/tests/commands.sh` runs 412 commands through the real program, in parts that run at the same time: playing, comparing pictures with saved ones, misspellings, broken scenes, code that doesn't compile, crashes, endless loops, changing code while the game runs, an interface, models with their clips and shadows, and the level editor.
