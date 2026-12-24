@@ -1,0 +1,101 @@
+/// `systole new`: a small game to begin with.
+namespace systole_cli
+
+/// Which systole this is. A release is tagged with it, and new games use the engine of the same tag.
+const VERSION: str = "0.1.0"
+/// The commit that a release was made from. tools/release.sh fills it in; it is empty in a program that was built by hand.
+const COMMIT: str = ""
+/// The version of Blood that the engine and its games are written in, the same as in workspace.blood.
+const BLOOD: str = "0.0.22"
+/// Where new games get the engine from. SYSTOLE_ENGINE names another repository, such as a fork.
+const ENGINE: str = "https://github.com/gensprite-org/systole.git"
+
+/// Its floor, its light, and a cube with the component `mover`, which the game adds itself.
+const NEW_SCENE: str = r#"{
+  "version": 1,
+  "entities": [
+    { "id": "camera", "transform": { "pos": { "y": 4, "z": 10 } }, "camera": { "look_at": "floor" } },
+    { "id": "sun", "transform": { "rot": { "x": -50, "y": 30 } }, "light": { "kind": "sun" } },
+    { "id": "floor", "transform": { "pos": { "y": -0.5 } }, "mesh": { "shape": "cube", "size": { "x": 12, "y": 1, "z": 6 } } },
+    { "id": "player", "transform": { "pos": { "y": 0.5 } }, "mesh": { "shape": "cube", "color": "red" }, "mover": { "speed": 5 } }
+  ]
+}
+"#
+
+const NEW_CODE: str = r#"namespace game
+
+/// Moves left and right with the keys, by this many meters per second.
+@derive(Copy, std.Json, systole.Part) @std.Json(deny_unknown_fields)
+pub struct Mover { speed: f64 }
+
+/// The components this game adds to the built-in ones.
+@derive(std.Json, systole.Part) @std.Json(deny_unknown_fields)
+pub struct Parts {
+    @std.Json(omit_empty) mover: Option<Mover> = .None
+}
+
+pub fn tick(mut w: systole.World<Parts>, input: systole.Input, mut cmd: systole.Commands) {
+    let way: f64 = 0.0
+    if input.is_held("right") { way += 1.0 }
+    if input.is_held("left") { way -= 1.0 }
+    for i in 0..w.entities.len() {
+        if w.entities[i].game.mover is .Some(m) { systole.change(mut w.entities[i].transform) { t => t.pos.x += way * m.speed / 60.0 } }
+    }
+}
+
+pub fn main() -> u8 needs { std.sys.Stdio } { systole.run<Parts>(tick) }
+"#
+
+/// What `systole --version` prints.
+fn version() -> str { "systole $VERSION (${if COMMIT == "" { "built by hand" } else { COMMIT.clone() }}), for Blood $BLOOD\n" }
+
+/// Which engine a new game uses: the one that this program was made with, so that the two always fit together.
+fn engine() -> str needs { std.sys.Fs, std.sys.Process } fails { systole.Refusal } {
+    if COMMIT != "" { return "tag: \"v$VERSION\"" }
+    // A program that was built by hand is in the folder `bin` of the engine's own repository.
+    let home = std.path.parent(std.path.parent(std.sys.Process.self_path() ?? "") ?? "") ?? ""
+    if home != "" && (std.sys.Fs.exists(std.path.join(home, "pkg/systole/package.blood")) ?? false) {
+        if (try std.sys.Process.run_status(command_in(home, "git", ["rev-parse", "HEAD"]))) is .Ok(out) { if out.status is .Code(0) { return "rev: \"${out.stdout.trim()}\"" } }
+    }
+    fail refuse("no_engine", "", "this systole was built by hand and can't tell from which commit", "run it from `systole/bin` in the engine's repository, or install a release")
+}
+
+/// A folder's name as a title: `my-game` becomes `My game`.
+fn title_of(dir: str) -> str {
+    let last = dir.rsplit_once("/") ?? std.text.Pair { before: "", after: dir.clone() }
+    let title = ""
+    for c in std.bytes.of_str(last.after) { title.push_byte(if c == '-' || c == '_' { ' ' } else if title.len() == 0 { std.text.ascii_upper(c) } else { c }) }
+    if title.trim() == "" { "Game" } else { title }
+}
+
+/// Writes the files of a new game and fetches the engine for it. It never replaces a file.
+fn new_game(a: Args) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Env } fails { systole.Refusal } {
+    let asked = a.words[0].clone()
+    let which = engine()?
+    let url = std.sys.Env.var("SYSTOLE_ENGINE") ?? ENGINE.clone()
+    if (try std.sys.Fs.make_dir_all(asked)) is .Err(e) { fail refuse("no_project", asked, "can't make the folder `$asked`: ${io_words(e)}", "") }
+    let dir = match try std.sys.Fs.resolve(asked) { .Ok(d) => d, .Err(e) => fail refuse("no_project", asked, "can't open the folder `$asked`: ${io_words(e)}", "") }
+    let files: Vec<(str, str)> = [
+        ("package.blood", "Package {\n    name: \"game\"\n    src: \"src\"\n    entry: \"game.main\"\n    toolchain: \"$BLOOD\"\n    caps: [.Stdio]\n    deps: [Dep { name: \"systole\", source: .Git { url: ${std.json.encode(url)}, $which, path: \"systole/pkg/systole\" }, caps: [.Stdio] }]\n}\n")
+        ("project.json", "{\n  \"title\": ${std.json.encode(title_of(dir))},\n  \"width\": 1280,\n  \"height\": 720,\n  \"scene\": \"scenes/main.json\",\n  \"actions\": { \"left\": [\"left\", \"a\"], \"right\": [\"right\", \"d\"] }\n}\n")
+        ("scenes/main.json", NEW_SCENE.clone())
+        ("src/game.blood", NEW_CODE.clone())
+    ]
+    for f in files { if std.sys.Fs.exists(std.path.join(dir, f.0)) ?? false { fail refuse("already_there", f.0, "there is already a `${f.0}` in `$asked`", "pick a folder that has no game yet") } }
+    // One that is there already may belong to a larger project.
+    if !(std.sys.Fs.exists(std.path.join(dir, ".gitignore")) ?? false) { files.push((".gitignore", "# Built programs and caches. What the game remembers for its player is in .systole too.\n.blood/\n.systole/\n")) }
+    for f in files {
+        let full = std.path.join(dir, f.0)
+        if (try std.sys.Fs.make_dir_all(std.path.parent(full) ?? dir)) is .Err(e) { fail refuse("no_file", f.0, "can't make a folder for `${f.0}`: ${io_words(e)}", "") }
+        if (try std.sys.write_text(full, f.1)) is .Err(e) { fail refuse("no_file", f.0, "can't write `${f.0}`: ${io_words(e)}", "") }
+    }
+    let compiler = std.sys.Env.var("SYSTOLE_BLOOD") ?? "blood"
+    let again = "the files are in `$asked`. Once this is solved, run `blood pkg lock` there"
+    match try std.sys.Process.run_status(command_in(dir, compiler, ["pkg", "lock"])) {
+        .Ok(out) => if !(out.status is .Code(0)) { fail refuse("no_engine", url, "can't fetch the engine: ${"${out.stdout}\n${out.stderr}".trim()}", again) }
+        .Err(e) => fail refuse("no_engine", compiler, "can't run the Blood compiler `$compiler`: ${io_words(e)}", "put `blood` on your PATH, or set SYSTOLE_BLOOD to its full path; $again")
+    }
+    systole.good_reply(0, std.json.encode(NewGame { dir, files: [f.0.clone() for f in files], next: "systole start ${if asked.contains(" ") { "'$asked'" } else { asked.clone() }} --window" }))
+}
+
+@derive(std.Json) struct NewGame { dir: str, files: Vec<str>, next: str }

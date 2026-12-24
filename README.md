@@ -15,62 +15,35 @@ A small 2D and 3D game engine in [Blood](https://blood-lang.org), built for codi
 
 ## Getting started
 
-Systole needs Blood **0.0.22** exactly. [Blood's installer](https://github.com/anomalyco/blood) puts it into `~/.blood`:
+```bash
+curl -fsSL https://github.com/gensprite-org/systole/raw/main/install.sh | sh
+```
+
+This puts `systole` into `~/.systole` and adds it to the PATH. If you don't have Blood **0.0.22**, the exact version that Systole needs, it also installs that into `~/.blood`. It needs macOS 15 and Apple's command line tools (`xcode-select --install`). Run it again to update. To remove Systole, delete `~/.systole` and the line that the installer added to your shell's settings.
+
+Then, in a new terminal, make a game and play it:
 
 ```bash
-curl -fsSLO https://github.com/anomalyco/blood/raw/HEAD/tools/install/install.sh
-sh install.sh --version 0.0.22
+systole new my-game
+systole start my-game --window
+systole play
 ```
 
-`workspace.blood` names this version too, so inside this repository Blood uses it even if you install a newer one later. Then, from the top of the repository:
+It has a cube that moves with the arrow keys. The window opens paused, and `systole play` lets the game run. `systole stop` ends it, and `systole help` lists all commands.
 
-```bash
-cd systole
-export PATH="$HOME/.blood/bin:$PWD/bin:$PATH"
-mkdir -p bin && blood build systole_cli.main -o bin/systole
-systole start demos/coins --window
-```
+## Your game
 
-The window opens paused. `systole play` lets the game run with the keyboard, and `systole stop` ends it. `systole help` lists the commands. The end of section 14 of the design says how to run the tests.
+`systole new` makes these files:
 
-## Make your own game
+| File | What is in it |
+|---|---|
+| `package.blood` | The versions of Blood and of the engine that the game is built with |
+| `package.lock` | What exactly was fetched for that. It belongs in your repository. |
+| `project.json` | The window, the first scene and the keys |
+| `scenes/main.json` | What is in the world |
+| `src/game.blood` | The game's code |
 
-A game is a folder of its own, outside this repository. This one has a cube that moves with the arrow keys. Use the same terminal as above, so that `blood` and `systole` are on the PATH.
-
-```text
-my-game/
-  package.blood
-  project.json
-  scenes/main.json
-  src/game.blood
-```
-
-`package.blood` names the exact versions of Blood and of the engine. Put the output of `git rev-parse HEAD`, run in your copy of Systole, in place of `<commit>`:
-
-```text
-Package {
-    name: "my_game"
-    src: "src"
-    entry: "my_game.main"
-    toolchain: "0.0.22"
-    caps: [.Stdio]
-    deps: [Dep { name: "systole", source: .Git { url: "https://github.com/gensprite-org/systole.git", rev: "<commit>", path: "systole/pkg/systole" }, caps: [.Stdio] }]
-}
-```
-
-`project.json` has the window, the first scene and the keys:
-
-```json
-{
-  "title": "My game",
-  "width": 1280,
-  "height": 720,
-  "scene": "scenes/main.json",
-  "actions": { "left": ["left", "a"], "right": ["right", "d"] }
-}
-```
-
-`scenes/main.json` says what is in the world. `mover` is a component that the game adds itself:
+This is the scene. `mover` is a component that the game adds itself:
 
 ```json
 {
@@ -87,7 +60,7 @@ Package {
 `src/game.blood` has that component, and what happens in every tick. There are 60 ticks in a second:
 
 ```blood
-namespace my_game
+namespace game
 
 /// Moves left and right with the keys, by this many meters per second.
 @derive(Copy, std.Json, systole.Part) @std.Json(deny_unknown_fields)
@@ -111,19 +84,10 @@ pub fn tick(mut w: systole.World<Parts>, input: systole.Input, mut cmd: systole.
 pub fn main() -> u8 needs { std.sys.Stdio } { systole.run<Parts>(tick) }
 ```
 
-Then, in `my-game`, fetch the engine once and start the game:
-
-```bash
-blood pkg lock
-systole start .
-systole play
-```
-
-`systole stop` ends it. `blood pkg lock` writes `package.lock`, which belongs in your repository. Run it again whenever you change `<commit>`, and build `bin/systole` from the same version.
-
 A coding agent plays the same game without a window or a clock. `input` holds a key for the next ticks, and `step` lets them pass:
 
 ```bash
+cd my-game
 systole start .
 systole input right --ticks 60
 systole step 60
@@ -132,7 +96,31 @@ systole shot moved.png
 systole stop
 ```
 
+After an update of Systole, change the engine's `tag` in `package.blood` to the version that `systole --version` shows, and run `blood pkg lock` in the game's folder.
+
 `systole schema` lists every component and field. The [API](API.md) lists the functions, and sections 4 to 6 of the [design](DESIGN.md) explain scenes, components and game code. Two slightly larger games to copy from are `systole/demos/coins`, in 3D with physics, and `systole/demos/meteors`, which is flat and uses the mouse.
+
+## Work on the engine
+
+To build `systole` from this repository instead, install Blood 0.0.22 with [its own installer](https://github.com/anomalyco/blood):
+
+```bash
+curl -fsSLO https://github.com/anomalyco/blood/raw/HEAD/tools/install/install.sh
+sh install.sh --version 0.0.22
+```
+
+`workspace.blood` names this version too, so inside this repository Blood uses it even if you install a newer one later. Then, from the top of the repository:
+
+```bash
+cd systole
+export PATH="$PWD/bin:$HOME/.blood/bin:$PATH"
+mkdir -p bin && blood build systole_cli.main -o bin/systole
+systole start demos/coins --window
+```
+
+With a `systole` that was built this way, `systole new` makes games that use the engine of your last commit, which has to be on GitHub. Set `SYSTOLE_ENGINE` to the address of your fork if you have one.
+
+The end of section 14 of the design says how to run the tests and how to make a release.
 
 ## Licenses
 

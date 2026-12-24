@@ -7,6 +7,7 @@ struct Verb { name: str, usage: str, about: str, example: str, min: u64, max: u6
 
 fn verbs() -> Vec<Verb> {
     [
+        Verb { name: "new", usage: "new DIR", about: "Makes a small game in the folder DIR and fetches the engine for it. It never replaces a file.", example: "systole new my-game", min: 1, max: 1 }
         Verb { name: "start", usage: "start [DIR] [--window] [--edit GAME]", about: "Builds the game in DIR, or in this folder, and starts it in the background, paused at tick 0. --window shows it in a window. --edit is for editors: it lets the program in DIR open and save the files in `scenes/` and `data/` of the game in GAME.", example: "systole start demos/coins", min: 0, max: 1, options: ["edit"], flags: ["window"] }
         Verb { name: "window", usage: "window", about: "Shows the session in a window. It stays paused until `systole play`.", example: "systole window", min: 0, max: 0 }
         Verb { name: "play", usage: "play", about: "Lets the game run in real time, with the keyboard and the mouse, in a window that is opened if there is none. Other commands keep working meanwhile.", example: "systole play", min: 0, max: 0 }
@@ -321,7 +322,7 @@ fn help(a: Args) -> str fails { systole.Refusal } {
         let end = v.about.split_once(". ") ?? std.text.Pair { before: v.about.clone(), after: "" }
         text = text.concat("$line${end.before}\n")
     }
-    text.concat("\nEvery command prints one line of JSON. Add --session NAME when several games are running.\nExit codes: 0 done, 1 a check was false, 2 a mistake in the request or a file, 3 no such session,\n4 the game crashed, 5 the game's code didn't compile.\nUse `systole help COMMAND` for details and an example.\n")
+    text.concat("\nEvery command prints one line of JSON, and `systole --version` which systole this is. Add --session NAME when several games are running.\nExit codes: 0 done, 1 a check was false, 2 a mistake in the request or a file, 3 no such session,\n4 the game crashed, 5 the game's code didn't compile.\nUse `systole help COMMAND` for details and an example.\n")
 }
 
 fn unknown_verb(name: str) -> systole.Refusal {
@@ -350,6 +351,7 @@ fn carry_out(name: str, given: Vec<str>) -> str needs { systole_view.Painting, s
     for v in verbs() { if v.name == name { found = .Some(v.clone()) } }
     let .Some(v) = found else { fail unknown_verb(name) }
     let a = read_args(v, given)?
+    if name == "new" { return new_game(a)? }
     if name == "start" { return start(v, a)? }
     if name == "check" { return check(a)? }
     let sessions = sessions_dir()?
@@ -381,6 +383,7 @@ fn command() -> u8 needs { Showing, std.sys.Process } {
         if (try show(rest[0], rest[1], if rest.len() > 2 { rest[2].clone() } else { "" })) is .Err(why) { print_line(systole.bad_reply(0, why)); return 2 }
         return 0
     }
+    if name == "--version" { let _sent = try std.sys.Stdio.write_out(std.bytes.of_str(version())); return 0 }
     if name == "help" || name == "--help" || name == "-h" {
         match try help(Args { words: rest, options: [] }) {
             .Ok(text) => { let _sent = try std.sys.Stdio.write_out(std.bytes.of_str(text)); return 0 }
