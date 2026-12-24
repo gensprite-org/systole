@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """Fetches what the engine can use of Intel's Sponza (2022, CC BY 4.0) into assets/: python3 get_sponza.py
 
-The whole package is 4 GB. Only its glTF file, its triangles and its 25 color pictures are fetched out of it, about 0.75 GB. Then
-sponza.gltf is written, which names only those pictures, because the engine loads every picture that a model names.
+The whole package is 4 GB. Only its glTF file, its triangles and its pictures of color, bumps, roughness and metal are fetched out
+of it, about 2 GB. Then sponza.gltf is written, which names only those pictures and has glass that light gets through.
 With --scenes it also writes scenes/, with the cameras, the sun and the lamps where Intel put them."""
 import concurrent.futures, io, json, math, os, struct, sys, urllib.error, urllib.parse, urllib.request, zipfile, zlib
 
@@ -63,15 +63,19 @@ def fetch(entry):
 
 
 def slim(g):
-    """Leaves only the color pictures."""
-    names, pictures = [], []
-    for m in g["materials"]:
-        s = m.get("pbrMetallicRoughness", {}); use = s.get("baseColorTexture")
-        m.pop("normalTexture", None); m.pop("occlusionTexture", None); s.pop("metallicRoughnessTexture", None)
-        if use:
-            uri = g["images"][g["textures"][use["index"]]["source"]]["uri"]
+    """Leaves only the pictures that the engine uses, and lets light through the glass, which the file has as solid and black."""
+    names = []
+    def keep(holder, key):
+        if key in holder:
+            uri = g["images"][g["textures"][holder[key]["index"]]["source"]]["uri"]
             if uri not in names: names.append(uri)
-            use["index"] = names.index(uri)
+            holder[key]["index"] = names.index(uri)
+    for m in g["materials"]:
+        s = m.setdefault("pbrMetallicRoughness", {}); m.pop("occlusionTexture", None)
+        keep(s, "baseColorTexture"); keep(s, "metallicRoughnessTexture"); keep(m, "normalTexture")
+        through = {"glass": 0.9, "lamp_glass_01": 0.7}.get(m.get("name"))
+        if through: s["baseColorFactor"] = [0.9, 0.95, 0.93, 1]; m["extensions"] = {"KHR_materials_transmission": {"transmissionFactor": through}}
+    g["extensionsUsed"] = sorted({*g.get("extensionsUsed", []), "KHR_materials_transmission"})
     g["images"] = [{"uri": n} for n in names]; g["textures"] = [{"source": i, "sampler": 0} for i in range(len(names))]
     return names
 
@@ -91,10 +95,11 @@ def scenes(g):
     def write(name, back, rest):
         out = [{**c, "camera": {**c["camera"], "background": back}} for c in cameras] + [building] + rest
         open(os.path.join(HERE, "scenes", name), "w").write('{\n  "version": 1,\n  "entities": [\n' + ",\n".join("    " + json.dumps(e) for e in out) + "\n  ]\n}\n")
-    # The sun in the file isn't the one in Intel's own pictures (Render_Main_A.png and so on). This one was fitted to them.
-    write("main.json", "#dfe8f2", [{"id": "air", "surroundings": {"top": "#7f8794", "bottom": "#5a554e", "strength": 1.2}}, {"id": "sun", "transform": {"rot": {"x": -75, "y": 34}}, "light": {"color": "#fff4e4", "strength": 10, "shadows": True}}])
-    lamps = [{"id": n["name"].replace("_", "-"), "transform": {"pos": spot(n)}, "light": {"kind": "point", "color": "#ffb46e", "strength": 1.6, "range": 9, "falloff": 1.2}} for n in g["nodes"] if n.get("name", "").startswith("lamp_light")]
-    write("night.json", "#05070d", [{"id": "air", "surroundings": {"top": "#27304a", "bottom": "#14161f", "strength": 0.5}}, *lamps])
+    # The sun in the file isn't the one in Intel's own pictures (Render_Main_A.png and so on). This one was fitted to them, and so was how
+    # much light comes from the sky.
+    write("main.json", "#dfe8f2", [{"id": "air", "surroundings": {"top": "#7f8794", "bottom": "#5a554e", "strength": 15, "inside": 0.05}, "sky": {"top": "#9dbde2", "horizon": "#e6edf4"}}, {"id": "sun", "transform": {"rot": {"x": -75, "y": 34}}, "light": {"color": "#fff4e4", "strength": 18, "shadows": True}}])
+    lamps = [{"id": n["name"].replace("_", "-"), "transform": {"pos": spot(n)}, "light": {"kind": "point", "color": "#ffb46e", "strength": 6, "range": 9, "falloff": 1.2, "shadows": True}} for n in g["nodes"] if n.get("name", "").startswith("lamp_light")]
+    write("night.json", "#05070d", [{"id": "air", "surroundings": {"top": "#4a4238", "bottom": "#4a3826", "strength": 2, "inside": 0.5}, "sky": {"top": "#04060c", "horizon": "#10162a", "ground": "#05060a", "sun": False}}, *lamps])
 
 
 if __name__ == "__main__":

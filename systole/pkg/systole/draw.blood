@@ -35,6 +35,9 @@ namespace systole
     lights: Vec<f32>
     /// The light from above and from below, and the fog's color with 1 if there is any, then where it starts and ends.
     surroundings: Vec<f32>
+    /// 1 for the full look, the exposure, how much light from everywhere is left inside, and 1 if there is a sky, 2 if it shows
+    /// suns; then its colors at the top, at the horizon and below it.
+    look: Vec<f32>
     shown: Vec<ModelShown>
     /// To be drawn in this order.
     groups: Vec<Group>
@@ -277,15 +280,37 @@ fn World.lights<G>(w: World<G>) -> Vec<f32> {
         let along = p.z.unit().times(-1.0)
         let kind = match l.kind { .Sun => 0.0, .Point => 1.0, .Spot => 2.0 }
         for v in [from.x, from.y, from.z, kind, c.r.to_f64() * l.strength, c.g.to_f64() * l.strength, c.b.to_f64() * l.strength, l.range] { out.push(v.to_f32()) }
-        for v in [along.x, along.y, along.z, std.f64.cos(std.f64.clamp(l.angle, 1.0, 179.0) * 0.5 * 0.017453292519943295), l.falloff, std.f64.clamp(l.edge, 0.001, 1.0), if l.shadows && !(l.kind is .Point) { 1.0 } else { 0.0 }, 0.0] { out.push(v.to_f32()) }
+        for v in [along.x, along.y, along.z, std.f64.cos(std.f64.clamp(l.angle, 1.0, 179.0) * 0.5 * 0.017453292519943295), l.falloff, std.f64.clamp(l.edge, 0.001, 1.0), if l.shadows { 1.0 } else { 0.0 }, 0.0] { out.push(v.to_f32()) }
     }
     if out.len() == 0 { for v in [0.35f32, 0.8, 0.5, 0.0, 1.0, 1.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0] { out.push(v) } }
+    out
+}
+
+fn World.sky<G>(w: World<G>) -> Option<Sky> {
+    for i in 0..w.entities.len() { if w.entities[i].sky is .Some(s) { if w.is_shown(i) { return .Some(s.clone()) } } }
+    .None
+}
+
+/// How the camera shows things, and the sky.
+fn World.tones<G>(w: World<G>, sight: Sight) -> Vec<f32> {
+    let inside = 0.3
+    for i in 0..w.entities.len() { if w.entities[i].surroundings is .Some(s) { if w.is_shown(i) { inside = s.inside; break } } }
+    let out: Vec<f32> = [if sight.look is .Full { 1.0f32 } else { 0.0 }, std.f64.max(sight.exposure, 0.0).to_f32(), std.f64.clamp(inside, 0.0, 1.0).to_f32()]
+    let sky = w.sky()
+    out.push(if sky is .Some(s) { if s.sun { 2.0 } else { 1.0 } } else { 0.0 })
+    let s = sky ?? Sky {}
+    for c in [color_of(s.top), color_of(s.horizon), color_of(s.ground)] { for x in [c.r, c.g, c.b] { out.push(x) } }
     out
 }
 
 /// The light from everywhere and the fog, each from the first visible entity that has it.
 fn World.air<G>(w: World<G>) -> Vec<f32> {
     let out = [0.30f32, 0.31, 0.34, 0.16, 0.16, 0.19]
+    if w.sky() is .Some(s) {
+        // What faces up sees all of the sky, from the top down to the horizon.
+        let (a, b, c, by) = (color_of(s.top), color_of(s.horizon), color_of(s.ground), s.strength.to_f32())
+        out = [(a.r + b.r) * 0.5 * by, (a.g + b.g) * 0.5 * by, (a.b + b.b) * 0.5 * by, c.r * by, c.g * by, c.b * by]
+    }
     for i in 0..w.entities.len() {
         let .Some(s) = w.entities[i].surroundings else { continue }
         if !w.is_shown(i) { continue }
@@ -315,7 +340,7 @@ pub fn World.scenery<G: std.Json + Part>(w: World<G>, width: u64, height: u64, k
     for p in d.sorted_glass() { groups.push(p.sealed(.Clear)) }
     for p in d.over { groups.push(p.sealed(.Over)) }
     Scenery {
-        width, height, background: [b.r, b.g, b.b, 1.0], eye: d.sight.rows(), lights: w.lights(), surroundings: w.air()
+        width, height, background: [b.r, b.g, b.b, 1.0], eye: d.sight.rows(), lights: w.lights(), surroundings: w.air(), look: w.tones(d.sight)
         shown: d.shown, groups, models: d.models
     }
 }
@@ -324,7 +349,7 @@ pub fn World.scenery<G: std.Json + Part>(w: World<G>, width: u64, height: u64, k
 pub fn message_picture(text: str, width: u64, height: u64) -> Scenery {
     let place = turned(Vec3 {})
     let eye = Eye { at: Vec3 {}, right: place.x, up: place.y, forward: vec3(0.0, 0.0, -1.0) }
-    let d = Draw.on(Sight { camera: "", eye, flat: true, width: width.to_f64(), height: height.to_f64(), half_wide: 1.0, half_high: 1.0, near: 0.1, far: 10.0, background: "#20242c" }, width, height, [])
+    let d = Draw.on(Sight { camera: "", eye, flat: true, width: width.to_f64(), height: height.to_f64(), half_wide: 1.0, half_high: 1.0, near: 0.1, far: 10.0, background: "#20242c", look: .Plain, exposure: 1.0 }, width, height, [])
     let across = std.num.max((width - std.num.min(width, 80)) / 12, 10)
     let y = 40.0
     for paragraph in text.split("\n") {
@@ -336,5 +361,5 @@ pub fn message_picture(text: str, width: u64, height: u64) -> Scenery {
         d.text(line, 40.0, y, 18.0, "white")
         y += 26.0
     }
-    Scenery { width, height, background: [0.014, 0.018, 0.026, 1.0], eye: d.sight.rows(), lights: [], surroundings: [], shown: [], groups: [p.sealed(.Over) for p in d.over], models: [] }
+    Scenery { width, height, background: [0.014, 0.018, 0.026, 1.0], eye: d.sight.rows(), lights: [], surroundings: [], look: [], shown: [], groups: [p.sealed(.Over) for p in d.over], models: [] }
 }

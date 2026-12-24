@@ -116,6 +116,10 @@ models() {
 # Models from files, their clips, lights with shadows, and fog.
 want 0 '"entities":12' start tests/models
 want 0 '"met":true' shot tests/models/checks/models.png --compare
+want 0 '' patch camera '{"camera":{"look":"plain"}}'
+want 0 '"met":true' shot tests/models/checks/plain.png --compare
+want 0 '' patch camera '{"camera":{"look":"full"}}'
+want 0 '"met":true' shot tests/models/checks/models.png --compare
 want 0 '"draws":"model post.glb"' frame
 want 0 '"faces_camera"' schema
 want 0 '' step 15
@@ -139,7 +143,8 @@ want 0 '' patch pillar '{"mesh":{"glow":true,"color":"#4080ff80","fogless":true}
 want 0 '' patch table '{"model":{"hide":["post"]}}'
 want 0 '"met":true' shot tests/models/checks/hidden.png --compare
 want 2 'needs a `model`' patch pillar '{"animation":{"clip":"Bend"}}'
-want 2 "a point light can't throw shadows" patch sun '{"light":{"kind":"point"}}'
+want 2 'is not a color' patch air '{"sky":{"top":"bluish"}}'
+want 2 'plain' patch camera '{"camera":{"look":"fancy"}}'
 want 2 'is not a color' patch air '{"fog":{"color":"foggy"}}'
 want 0 '' patch post '{"animation":{"clip":"Swim"}}'
 want 0 'has no clip' frame
@@ -149,6 +154,14 @@ want 2 'did you mean `high`' check tests/models/scenes/broken.json
 want 2 'it is cut off' check tests/models/scenes/broken.json
 want 2 '`post.obj` isn'"'"'t a glTF file' check tests/models/scenes/broken.json
 want 0 '"warnings":[]' check tests/models/scenes/main.json
+# A lamp behind a wall, the sky, and what surfaces are like.
+want 0 '' load scenes/lamp.json
+want 0 '"met":true' shot tests/models/checks/lamp.png --compare
+want 0 '' patch wall '{"transform":{"pos":{"x":-3}}}'
+want 0 '"met":true' shot tests/models/checks/lamp-moved.png --compare
+want 0 '' shot "$T/lamp.png"
+want 0 '' patch camera '{"camera":{"exposure":0.4}}'
+want 1 '"met":false' shot "$T/lamp.png" --compare
 want 0 '' stop
 }
 

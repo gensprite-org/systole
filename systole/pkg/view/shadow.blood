@@ -14,14 +14,18 @@ fn across(along: systole.Vec3) -> (systole.Vec3, systole.Vec3) {
 
 fn push_row(mut out: Vec<f32>, v: systole.Vec3, more: f64, at: systole.Vec3) { for x in [v.x, v.y, v.z, more - v.dot(at)] { out.push(x.to_f32()) } }
 
-/// A spot sees its cone. Its dots grow with the distance, so their size is for one meter.
-fn spot_map(l: Vec<f32>) -> (Vec<f32>, f32) {
+/// How far to each side a lamp's map sees one meter away. That is a little more than a sixth of everything.
+const LAMP_HALF: f64 = 1.02
+
+/// A spot sees its cone, or `fixed` meters to each side one meter away. Its dots grow with the distance, so their size is for
+/// one meter.
+fn spot_map(l: Vec<f32>, fixed: f64) -> (Vec<f32>, f32) {
     let at = systole.vec3(l[0].to_f64(), l[1].to_f64(), l[2].to_f64())
     let along = systole.vec3(l[8].to_f64(), l[9].to_f64(), l[10].to_f64())
     let far = std.f64.max(l[7].to_f64(), 0.01)
     let near = far * 0.004
     let cosine = std.f64.max(l[11].to_f64(), 0.001)
-    let half = std.f64.sqrt(1.0 - cosine * cosine) / cosine
+    let half = if fixed > 0.0 { fixed } else { std.f64.sqrt(1.0 - cosine * cosine) / cosine }
     let (right, up) = across(along)
     let deep = far / (far - near)
     let out: Vec<f32> = []
@@ -51,17 +55,106 @@ fn ball_at(data: [u8], at: u64, low: systole.Vec3, high: systole.Vec3) -> Ball {
 
 fn whole(v: f64, step: f64) -> f64 { std.f64.floor(v / step) * step }
 
-/// A sun sees what the camera sees, as far as there is anything that throws shadows, and whatever is on the way there.
-fn Painter.sun_map(p: Painter, s: systole.Scenery, l: Vec<f32>, data: [u8], starts: Vec<u64>, stands: Vec<Stands>) -> (Vec<f32>, f32) {
-    let balls: Vec<Ball> = []
+/// Something that throws shadows: the ball around it, which group or model it belongs to, where its row begins, and if it has
+/// bones, where their places begin.
+@derive(Copy) struct Caster { ball: Ball, group: Option<u64>, shown: u64, at: u64, pose: Option<(u64, u64)> }
+
+fn Painter.casters(p: Painter, s: systole.Scenery, data: [u8], starts: Vec<u64>, stands: Vec<Stands>) -> Vec<Caster> {
+    let out: Vec<Caster> = []
     let half = systole.vec3(0.5, 0.5, 0.5)
     for i in 0..s.groups.len() {
         if !(s.groups[i].layer is .Solid) || !throws(s.groups[i].look.shadows) { continue }
         let at = starts[i]
-        while at < starts[i + 1] { balls.push(ball_at(data, at, half.times(-1.0), half)); at += THING_SIZE }
+        while at < starts[i + 1] { out.push(Caster { ball: ball_at(data, at, half.times(-1.0), half), group: .Some(i), shown: 0, at, pose: .None }); at += THING_SIZE }
     }
-    for x in stands { if throws(x.shadows) { for k in 0..x.many { balls.push(ball_at(data, x.thing + k * THING_SIZE, p.models[x.built].file.low, p.models[x.built].file.high)) } } }
+    for x in stands { if throws(x.shadows) {
+        let bones = p.models[x.built].file.joints.len()
+        for k in 0..x.many { let at = x.thing + k * THING_SIZE; out.push(Caster { ball: ball_at(data, at, p.models[x.built].file.low, p.models[x.built].file.high), group: .None, shown: x.shown, at, pose: if bones > 0 { .Some((x.pose, bones * 48)) } else { .None } }) }
+    } }
+    out
+}
 
+/// Everything about it that its shadow depends on.
+fn Caster.describe(c: Caster, mut out: Vec<u8>, s: systole.Scenery, data: [u8], poses: [u8]) {
+    for b in data[c.at..c.at + 48] { out.push(b) }
+    if c.pose is .Some((at, long)) { for b in poses[at..at + long] { out.push(b) } }
+    let name = if c.group is .Some(i) { s.groups[i].look.shape.clone() } else { "${s.shown[c.shown].file} ${std.text.join(s.shown[c.shown].hide, " ")}" }
+    for b in std.bytes.of_str(name) { out.push(b) }
+}
+
+/// Farther from the camera than this many meters it isn't checked how much of the sky can be seen.
+const SKY_REACH: f64 = 50.0
+
+/// What the maps of the sky show: everything, or if that is too much, what is around the camera. That moves in large steps, so
+/// that the maps can be kept for a while.
+fn sky_ball(s: systole.Scenery, casters: Vec<Caster>) -> Ball {
+    let all = around(casters)
+    if all.radius <= SKY_REACH { return all }
+    let step = SKY_REACH * 0.2
+    Ball { at: systole.vec3(whole(s.eye[16].to_f64(), step), whole(s.eye[17].to_f64(), step), whole(s.eye[18].to_f64(), step)), radius: SKY_REACH }
+}
+
+/// The smallest ball around the box around all of them.
+fn around(casters: Vec<Caster>) -> Ball {
+    let (low, top) = (systole.vec3(1000000000.0, 1000000000.0, 1000000000.0), systole.vec3(-1000000000.0, -1000000000.0, -1000000000.0))
+    for c in casters {
+        let b = c.ball
+        low = systole.vec3(std.f64.min(low.x, b.at.x - b.radius), std.f64.min(low.y, b.at.y - b.radius), std.f64.min(low.z, b.at.z - b.radius))
+        top = systole.vec3(std.f64.max(top.x, b.at.x + b.radius), std.f64.max(top.y, b.at.y + b.radius), std.f64.max(top.z, b.at.z + b.radius))
+    }
+    Ball { at: low.add(top).times(0.5), radius: top.sub(low).length() * 0.5 }
+}
+
+/// What can be seen from the place in the sky with this number: the way there, the rows, and how large a dot is. All places
+/// together are spread evenly.
+fn sky_map(n: u64, ball: Ball, casters: Vec<Caster>) -> (systole.Vec3, Vec<f32>, f64) {
+    let y = (n.to_f64() + 0.5) / SKY_WAYS.to_f64()
+    let (s, c) = std.f64.sin_cos(n.to_f64() * 2.399963229728653)
+    let wide = std.f64.sqrt(1.0 - y * y)
+    let way = systole.vec3(wide * c, y, wide * s)
+    let along = way.times(-1.0)
+    let (right, up) = across(along)
+    let (near, far) = (0.0 - ball.radius, ball.radius)
+    for x in casters { near = std.f64.min(near, x.ball.at.sub(ball.at).dot(along) - x.ball.radius) }
+    let out: Vec<f32> = []
+    push_row(mut out, right.times(1.0 / ball.radius), 0.0, ball.at)
+    push_row(mut out, up.times(1.0 / ball.radius), 0.0, ball.at)
+    push_row(mut out, along.times(1.0 / (far - near)), 0.0 - near / (far - near), ball.at)
+    push_row(mut out, systole.Vec3 {}, 1.0, ball.at)
+    (way, out, ball.radius * 2.0 / SKY_SIDE.to_f64())
+}
+
+/// What the camera sees one meter away, to the right, up and forward, and the two numbers that turn depths into meters.
+fn sight_rows(eye: Vec<f32>) -> Vec<f32> {
+    let e = [x.to_f64() for x in eye]
+    let (x, y, z) = (systole.vec3(e[0], e[1], e[2]), systole.vec3(e[4], e[5], e[6]), systole.vec3(e[8], e[9], e[10]))
+    let forward = z.unit()
+    let (wide, high) = (x.length(), y.length())
+    let out: Vec<f32> = []
+    for v in [x.times(1.0 / (wide * wide)), y.times(1.0 / (high * high)), forward] { for n in [v.x, v.y, v.z, 0.0] { out.push(n.to_f32()) } }
+    for n in [z.dot(forward), z.dot(systole.vec3(e[16], e[17], e[18])) + e[11], 0.0, 0.0] { out.push(n.to_f32()) }
+    out
+}
+
+/// Without a fourth row nothing gets smaller with the distance.
+fn row_of(rows: Vec<f32>, i: u64) -> [f64; 4] { if i * 4 < rows.len() { [rows[i * 4].to_f64(), rows[i * 4 + 1].to_f64(), rows[i * 4 + 2].to_f64(), rows[i * 4 + 3].to_f64()] } else { [0.0, 0.0, 0.0, 1.0] } }
+
+/// Whether some of a ball may be in what a camera or a light with these rows sees.
+fn is_in_sight(rows: Vec<f32>, b: Ball) -> bool {
+    let last = row_of(rows, 3)
+    for (i, by) in [(0u64, 1.0f64), (0, -1.0), (1, 1.0), (1, -1.0), (2, 1.0), (2, -1.0)] {
+        let r = row_of(rows, i)
+        // Depths begin at 0, everything else at -1.
+        let more = if i == 2 && by > 0.0 { 0.0 } else { 1.0 }
+        let v = systole.vec3(last[0] * more + r[0] * by, last[1] * more + r[1] * by, last[2] * more + r[2] * by)
+        if v.dot(b.at) + last[3] * more + r[3] * by < 0.0 - v.length() * b.radius { return false }
+    }
+    true
+}
+
+/// A sun sees what the camera sees, as far as there is anything that throws shadows, and whatever is on the way there.
+fn sun_map(s: systole.Scenery, l: Vec<f32>, casters: Vec<Caster>) -> (Vec<f32>, f32) {
+    let balls = [c.ball for c in casters]
     let e = [x.to_f64() for x in s.eye]
     let eye = systole.vec3(e[16], e[17], e[18])
     let flat = e[19] > 0.5
@@ -77,12 +170,8 @@ fn Painter.sun_map(p: Painter, s: systole.Scenery, l: Vec<f32>, data: [u8], star
         Ball { at: eye.add(forward.times(middle)), radius: std.f64.sqrt((reach - middle) * (reach - middle) + out_by * out_by * reach * reach) }
     }
     // If all that throws shadows fits into less, that is enough.
-    let (low, top) = (systole.vec3(1000000000.0, 1000000000.0, 1000000000.0), systole.vec3(-1000000000.0, -1000000000.0, -1000000000.0))
-    for b in balls {
-        low = systole.vec3(std.f64.min(low.x, b.at.x - b.radius), std.f64.min(low.y, b.at.y - b.radius), std.f64.min(low.z, b.at.z - b.radius))
-        top = systole.vec3(std.f64.max(top.x, b.at.x + b.radius), std.f64.max(top.y, b.at.y + b.radius), std.f64.max(top.z, b.at.z + b.radius))
-    }
-    if balls.len() > 0 && top.sub(low).length() * 0.5 < seen.radius { seen = Ball { at: low.add(top).times(0.5), radius: top.sub(low).length() * 0.5 } }
+    let all = around(casters)
+    if balls.len() > 0 && all.radius < seen.radius { seen = all }
 
     let along = systole.vec3(0.0 - l[0].to_f64(), 0.0 - l[1].to_f64(), 0.0 - l[2].to_f64())
     let (right, up) = across(along)
