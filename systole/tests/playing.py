@@ -1,14 +1,17 @@
 #!/usr/bin/env python3
 """Plays the part of the window: sends a session what a window sends, without opening one.
 Needs `bin/systole` and `blood` on the PATH. Run from anywhere: tests/playing.py"""
-import json, os, socket, subprocess, sys, tempfile, time
+import json, os, subprocess, sys, tempfile, time
+import faulthandler, wire
+# If it hangs, this says where.
+faulthandler.dump_traceback_later(int(os.environ.get("PLAYING_PATIENCE", 240)), exit=True)
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 os.chdir(ROOT)
 tmp = tempfile.TemporaryDirectory()
 os.environ["TMPDIR"] = tmp.name
 os.environ.pop("XDG_RUNTIME_DIR", None)
-S = os.path.join(ROOT, "bin", "systole")
+S = wire.program(ROOT)
 wrong = checks = 0
 
 def run(*args):
@@ -24,14 +27,14 @@ def check(what, good, got=""):
         print("WRONG:", what, str(got)[:400])
 
 def beat(pressed=(), released=(), point=None, typed=(), gone=False, seen=0):
-    path = os.path.join(tmp.name, f"systole-{os.getuid()}", "trouble.sock")
-    c = socket.socket(socket.AF_UNIX)
-    c.connect(path)
+    c = wire.connect(tmp.name, "trouble")
     b = {"seen": seen, "known": [], "pressed": list(pressed), "released": list(released), "point": point, "typed": list(typed), "gone": gone}
     c.sendall((json.dumps({"ask": "beat", "beat": b}) + "\n").encode())
     data = b""
     while not data.endswith(b"\n"):
-        data += c.recv(1 << 20)
+        part = c.recv(1 << 20)
+        if not part: raise ConnectionError("the session hung up")
+        data += part
     c.close()
     return json.loads(data)
 
@@ -103,7 +106,7 @@ try:
 
     # What a game wants of its window is said once. F11 is a key like others.
     beat(); run("play"); keep_going(0.1)
-    beat(pressed=["f11"], released=["f11"]); wishes = []
+    wishes = [beat(pressed=["f11"], released=["f11"])["data"]["wish"]]
     for _ in range(20):
         time.sleep(0.01); wishes.append(beat()["data"]["wish"])
     check("full screen is asked for once", [w for w in wishes if w] == ["full-screen"], wishes)

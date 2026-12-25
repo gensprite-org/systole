@@ -1,0 +1,28 @@
+/// Paths as the system writes them: on Windows with `\` as well as `/`, and with a drive in front.
+namespace systole_cli
+
+fn is_full(path: str) -> bool { std.path.is_abs_in(std.path.host_flavor(), path) }
+
+/// The folder that something is in, or nothing if there is none.
+fn folder_of(path: str) -> str { std.path.parent_in(std.path.host_flavor(), path) ?? "" }
+
+/// The last part of a path.
+fn last_name(path: str) -> str { std.path.file_name_in(std.path.host_flavor(), path) ?? path.clone() }
+
+/// Whether `path` is somewhere in the folder `dir`. Both have to be full paths without links in them.
+fn is_within(path: str, dir: str) -> bool { path != dir && std.path.is_under_in(std.path.host_flavor(), path, dir) }
+
+/// Whether a path in a game's data could lead out of the game's folder.
+fn leads_out(path: str) -> bool { leads_out_in(std.path.host_flavor(), path) }
+
+fn leads_out_in(system: std.path.PathFlavor, path: str) -> bool {
+    if path == "" || std.path.is_abs_in(system, path) || path.split("/").contains("..") { return true }
+    // `C:x` is on another drive, or names a hidden part of a file.
+    system is .Windows && (path.contains(":") || path.starts_with("\\") || path.replace("\\", "/").split("/").contains(".."))
+}
+
+test "paths that lead out of a game's folder are found on every system" {
+    for good in ["scenes/main.json", "a..b/c", "x"] { assert !leads_out_in(.Posix, good) && !leads_out_in(.Windows, good) }
+    for bad in ["", "/etc", "../x", "a/../../x"] { assert leads_out_in(.Posix, bad) && leads_out_in(.Windows, bad) }
+    for bad in ["C:/x", "C:x", "\\x", "a\\..\\..\\x", "a/..\\x", "\\\\host\\x"] { assert leads_out_in(.Windows, bad) }
+}

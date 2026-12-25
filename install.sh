@@ -1,12 +1,12 @@
 #!/bin/sh
-# Installs Systole, and Blood if this Mac doesn't have the version that Systole needs. Running it again updates Systole.
+# Installs Systole on a Mac or on Linux, and Blood if the version that Systole needs isn't there. Running it again updates
+# Systole.
 #
 #   curl -fsSL https://github.com/gensprite-org/systole/raw/main/install.sh | sh
 set -eu
 
 BLOOD=0.0.22
 RELEASES=https://github.com/gensprite-org/systole/releases
-NAME=systole-macos-arm64.tar.gz
 
 usage() {
   cat <<'END'
@@ -43,13 +43,23 @@ main() {
     [ -z "$version" ] || die "--archive and --version don't go together"
   fi
 
-  [ "$(uname -s)" = Darwin ] || die "Systole only works on Macs so far"
-  # A shell that runs under Rosetta calls the machine x86_64.
-  [ "$(uname -m)" = arm64 ] || [ "$(sysctl -n hw.optional.arm64 2>/dev/null || true)" = 1 ] || die "Systole needs a Mac with Apple silicon"
-  macos=$(sw_vers -productVersion)
-  [ "${macos%%.*}" -ge 15 ] || die "Systole needs macOS 15 or newer, and this is $macos"
-  # Blood builds games with Apple's clang, and fetches the engine with git.
-  xcrun --find clang >/dev/null 2>&1 || die "Apple's command line tools are missing. Run \`xcode-select --install\`, and then this again"
+  case "$(uname -s)" in
+    Darwin)
+      NAME=systole-macos-arm64.tar.gz
+      # A shell that runs under Rosetta calls the machine x86_64.
+      [ "$(uname -m)" = arm64 ] || [ "$(sysctl -n hw.optional.arm64 2>/dev/null || true)" = 1 ] || die "Systole needs a Mac with Apple silicon"
+      macos=$(sw_vers -productVersion)
+      [ "${macos%%.*}" -ge 15 ] || die "Systole needs macOS 15 or newer, and this is $macos"
+      # Blood builds games with Apple's clang, and fetches the engine with git.
+      xcrun --find clang >/dev/null 2>&1 || die "Apple's command line tools are missing. Run \`xcode-select --install\`, and then this again" ;;
+    Linux)
+      NAME=systole-linux-x86_64.tar.gz
+      [ "$(uname -m)" = x86_64 ] || die "Systole needs an x86-64 processor on Linux, and this is $(uname -m)"
+      # Blood builds games with clang and lld, and fetches the engine with git.
+      for tool in clang ld.lld git curl; do command -v $tool >/dev/null 2>&1 || die "\`$tool\` is missing. Install clang (16 or newer), lld, git and curl from your distribution's packages, and then run this again"; done
+      clang=$(clang -dumpversion); [ "${clang%%.*}" -ge 16 ] || die "Blood needs clang 16 or newer, and this is $clang" ;;
+    *) die "this installer is for Macs and Linux. For Windows there is install.ps1" ;;
+  esac
 
   root=${SYSTOLE_HOME:-$HOME/.systole}
   case "$root" in /*) ;; *) die "SYSTOLE_HOME must be a full path, not $root" ;; esac
@@ -64,10 +74,10 @@ main() {
     fetch "$from/$NAME" "$work/$NAME"; fetch "$from/SHA256SUMS.txt" "$work/SHA256SUMS.txt"
   fi
   want=$(awk -v name="$NAME" '$2 == name { print $1 }' "$work/SHA256SUMS.txt")
-  got=$(shasum -a 256 "$work/$NAME" | awk '{ print $1 }')
+  got=$(if command -v sha256sum >/dev/null; then sha256sum "$work/$NAME"; else shasum -a 256 "$work/$NAME"; fi | awk '{ print $1 }')
   [ -n "$want" ] && [ "$got" = "$want" ] || die "the download is damaged: its checksum isn't the one in SHA256SUMS.txt"
   tar -xzf "$work/$NAME" -C "$work" || die "can't unpack the download"
-  told=$("$work/systole/bin/systole" --version) || die "the downloaded program doesn't run on this Mac"
+  told=$("$work/systole/bin/systole" --version) || die "the downloaded program doesn't run on this computer"
   case "$told" in *"for Blood $BLOOD") ;; *) die "this installer is for Blood $BLOOD, but it got: $told" ;; esac
 
   if [ -x "$HOME/.blood/toolchains/v$BLOOD/blood" ] && [ -x "$HOME/.blood/bin/blood" ]; then
@@ -92,7 +102,7 @@ main() {
   [ "$(command -v systole 2>/dev/null || true)" = "$root/bin/systole" ] && command -v blood >/dev/null 2>&1 || found=no
   if [ $found = no ]; then
     file=""
-    case "${SHELL:-}" in */zsh) file=${ZDOTDIR:-$HOME}/.zshrc ;; */bash) file=$HOME/.bash_profile ;; esac
+    case "${SHELL:-}" in */zsh) file=${ZDOTDIR:-$HOME}/.zshrc ;; */bash) if [ "$(uname -s)" = Darwin ]; then file=$HOME/.bash_profile; else file=$HOME/.bashrc; fi ;; esac
     if [ $path = yes ] && [ -n "$file" ]; then
       if ! { [ -f "$file" ] && grep -qxF "$line" "$file"; }; then printf '\n# Systole and Blood\n%s\n' "$line" >> "$file"; say "Added both to the PATH in $file"; fi
       say ""; say "Open a new terminal, or run this in the one you have:"

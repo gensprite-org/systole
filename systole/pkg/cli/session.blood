@@ -13,7 +13,15 @@ fn my_uid() -> u32 needs { std.sys.Unix, std.sys.Net } fails { std.sys.IoError }
 fn no_folder(dir: str, why: str) -> systole.Refusal { refuse("no_folder", dir, "can't use `$dir` for sessions: $why", "") }
 
 /// The folder that holds this user's sockets. No other user can open it.
-pub fn sessions_dir() -> str needs { std.sys.Unix, std.sys.Net, std.sys.Env, std.sys.Fs } fails { systole.Refusal } {
+pub fn sessions_dir() -> str needs { Wire, std.sys.Env, std.sys.Fs } fails { systole.Refusal } {
+    if std.os.target() is std.os.Os.Windows {
+        // A user's own folder there, which others can't open, and neither can they what is in it.
+        let base = std.sys.Env.var("TMPDIR") ?? std.sys.Env.var("LOCALAPPDATA") ?? ""
+        if base == "" { fail no_folder("", "LOCALAPPDATA isn't set") }
+        let dir = std.path.join(base, "systole-sessions")
+        if (try std.sys.Fs.make_dir_all(dir)) is .Err(e) { fail no_folder(dir, io_words(e)) }
+        return dir
+    }
     let uid = match try my_uid() { .Ok(u) => u, .Err(e) => fail no_folder("", io_words(e)) }
     let base = std.sys.Env.var("XDG_RUNTIME_DIR") ?? std.sys.Env.var("TMPDIR") ?? "/tmp"
     let dir = std.path.join(base, "systole-$uid")
@@ -64,19 +72,15 @@ fn session_names(dir: str) -> Vec<str> needs { std.sys.Fs } {
 }
 
 /// Connects to a session. If many commands are waiting already, it keeps trying for a while.
-fn reach(dir: str, name: str) -> Option<std.os.Fd> needs { std.sys.Unix, std.sys.Net, std.sys.Fs, std.sys.Clock } {
+fn reach(dir: str, name: str) -> Option<Link> needs { Wire, std.sys.Fs, std.sys.Clock } {
     for turn in 0..1500u64 {
-        match try std.sys.Unix.connect(socket_path(dir, name)) {
-            .Ok(fd) => {
-                let mine = try my_uid()
-                let theirs = try std.sys.Unix.peer(fd)
-                let same = false
-                if mine is .Ok(a) { if theirs is .Ok(b) { same = a == b.uid() } }
-                if same { return .Some(move fd) }
-                std.sys.Net.close_quiet(move fd)
+        match Link.connect(socket_path(dir, name)) {
+            .Some(l) => {
+                if l.is_mine() { return .Some(move l) }
+                Link.close(move l)
                 return .None
             }
-            .Err(_) => {
+            .None => {
                 if !is_running(dir, name) { return .None }
                 std.sys.Clock.sleep(std.time.millis(20))
             }
@@ -98,29 +102,29 @@ pub fn pick_session(dir: str, named: str) -> str needs { std.sys.Fs } fails { sy
 }
 
 /// Reads up to the end of a line, or answers nothing if the other side has gone.
-pub fn receive_line(fd: std.os.Fd) -> Option<str> needs { std.sys.Net } {
+pub fn receive_line(l: Link) -> Option<str> needs { Wire } {
     let line = std.bytes.Bytes.new()
     loop {
-        let n = std.sys.Net.recv(fd, mut line) ?? 0
+        let n = l.receive(mut line)
         if n == 0 { return .None }
         if line.view_of()[line.len() - 1] == '\n' { return (try line.to_str_range(0, line.len() - 1)).ok() }
     }
 }
 
-pub fn send_line(fd: std.os.Fd, line: str) -> bool needs { std.sys.Net } {
+pub fn send_line(l: Link, line: str) -> bool needs { Wire } {
     let bytes = std.bytes.of_str(line)
     bytes.push('\n')
-    (try std.sys.Net.send(fd, bytes)).is_ok()
+    l.send(bytes)
 }
 
 /// Sends one request to a session and answers its reply.
-pub fn call(dir: str, name: str, line: str) -> str needs { std.sys.Unix, std.sys.Net, std.sys.Fs, std.sys.Clock } fails { systole.Refusal } {
+pub fn call(dir: str, name: str, line: str) -> str needs { Wire, std.sys.Fs, std.sys.Clock } fails { systole.Refusal } {
     match reach(dir, name) {
         .None => fail refuse("no_session", name, "there is no session `$name`", "start one with `systole start DIR`")
-        .Some(fd) => {
-            let sent = send_line(fd, line)
-            let reply: Option<str> = if sent { receive_line(fd) } else { .None }
-            std.sys.Net.close_quiet(move fd)
+        .Some(l) => {
+            let sent = send_line(l, line)
+            let reply: Option<str> = if sent { receive_line(l) } else { .None }
+            Link.close(move l)
             match reply {
                 .Some(text) => text.clone()
                 .None => fail refuse("no_session", name, "the session `$name` ended without answering", "")

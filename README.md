@@ -2,7 +2,7 @@
 
 A small 2D and 3D game engine in [Blood](https://blood-lang.org), built for coding agents. Scenes are JSON, game code is ordinary Blood, and everything can be run and checked with commands.
 
-> **Experimental, and made for Macs with Apple silicon.** On Macs it has only been tested on one, with an M2 Pro. It also works on Linux, tried on one PC (x86-64, Hyprland, Radeon). Windows and browsers don't work yet. Blood itself is pre-alpha, and scenes, commands and game code may change from one version of Systole to the next.
+> **Experimental.** It runs on Macs with Apple silicon, and on Linux and Windows on x86-64. People have only played it on one Mac (M2 Pro) and one Linux PC (Hyprland, Radeon). On Windows only automatic tests have run, on a computer without a graphics card or speakers. Browsers don't work yet. Blood itself is pre-alpha, and scenes, commands and game code may change from one version of Systole to the next.
 
 [API.md](API.md) lists the functions that games need. [DESIGN.md](DESIGN.md) explains how it all works, what is built and what comes next.
 
@@ -15,13 +15,24 @@ A small 2D and 3D game engine in [Blood](https://blood-lang.org), built for codi
 
 ## Getting started
 
-On a Mac, this installs Systole. On Linux, [build it from source](#work-on-the-engine) instead, because there is no installer for it yet.
+On a Mac or on Linux, this installs Systole:
 
 ```bash
 curl -fsSL https://github.com/gensprite-org/systole/raw/main/install.sh | sh
 ```
 
-This puts `systole` into `~/.systole` and adds it to the PATH. If you don't have Blood **0.0.22**, the exact version that Systole needs, it also installs that into `~/.blood`. It needs macOS 15 and Apple's command line tools (`xcode-select --install`). Run it again to update. To remove Systole, delete `~/.systole` and the line that the installer added to your shell's settings.
+This puts `systole` into `~/.systole` and adds it to the PATH. If you don't have Blood **0.0.22**, the exact version that Systole needs, it also installs that into `~/.blood`. Run it again to update. To remove Systole, delete `~/.systole` and the line that the installer added to your shell's settings.
+
+- A Mac needs macOS 15 and Apple's command line tools (`xcode-select --install`).
+- Linux has to be as new as Ubuntu 24.04 or Debian 13 (glibc 2.38). It needs Clang 16 or newer, lld, git and curl from your distribution's packages, and a graphics driver with Vulkan.
+
+On Windows 10 or 11, run this in PowerShell:
+
+```powershell
+irm https://github.com/gensprite-org/systole/raw/main/install.ps1 | iex
+```
+
+It needs Git, LLVM and Microsoft's C++ build tools, and says how to install the ones that are missing. Systole goes into `%LOCALAPPDATA%\Programs\Systole`, and Blood into `Blood` next to it. To remove Systole, delete its folder and its entry in your PATH.
 
 Then, in a new terminal, make a game and play it:
 
@@ -111,7 +122,7 @@ curl -fsSLO https://github.com/anomalyco/blood/raw/HEAD/tools/install/install.sh
 sh install.sh --version 0.0.22
 ```
 
-On Linux, Blood also needs Clang 16 or newer and lld, from your distribution's packages.
+On Linux, Blood also needs Clang 16 or newer and lld, from your distribution's packages. On Windows, Blood has `tools/install/install.ps1`, the program has to be called `bin/systole.exe`, and the commands below work in Git Bash.
 
 `workspace.blood` names this version too, so inside this repository Blood uses it even if you install a newer one later. Then, from the top of the repository:
 

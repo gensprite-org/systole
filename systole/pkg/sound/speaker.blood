@@ -1,9 +1,11 @@
-/// The way to the speakers: on macOS through its AudioToolbox framework, and on Linux as [[Alsa]] does. Other systems are silent so far.
+/// The way to the speakers: on macOS through its AudioToolbox framework, on Linux as [[Alsa]] does, and on Windows as [[Wave]] does. Other systems are silent so far.
 namespace systole_sound
 
 pub shareable extern service Speakers {
     @target(os: "linux", os: "macos") priv fn dlopen(name: std.ffi.CStr, flags: i32) -> u64 = "dlopen"
     @target(os: "linux", os: "macos") priv fn dlsym(library: i64, name: std.ffi.CStr) -> u64 = "dlsym"
+    @target(os: "windows") priv fn load_library(name: std.ffi.CStr) -> u64 = "LoadLibraryA"
+    @target(os: "windows") priv fn find(library: u64, name: std.ffi.CStr) -> u64 = "GetProcAddress"
     priv fn malloc(size: u64) -> u64 = "malloc"
     priv fn put_f32(to: u64, @ptr xs: [f32], bytes: u64) -> u64 = "memcpy"
     priv fn put_u32(to: u64, @ptr xs: [u32], bytes: u64) -> u64 = "memcpy"
@@ -20,6 +22,10 @@ pub shareable extern service Speakers {
     @indirect priv fn ask_device(fp: u64, device: u64) -> i64
     @indirect priv fn write_device(fp: u64, device: u64, @ptr frames: [f32], count: u64) -> i64
     @indirect priv fn recover_device(fp: u64, device: u64, error: i32, silent: i32) -> i32
+    // Those of `waveOut`.
+    @indirect priv fn open_wave(fp: u64, @ptr mut device: [u64], which: u32, @ptr format: [u32], callback: u64, data: u64, flags: u32) -> u32
+    @indirect priv fn do_buffer(fp: u64, device: u64, header: u64, size: u32) -> u32
+    @indirect priv fn do_wave(fp: u64, device: u64) -> u32
 }
 
 /// Frames in one buffer, and how many buffers wait for their turn. All of them together last 60 milliseconds.
@@ -27,12 +33,17 @@ const PART: u64 = 480
 const BUFFERS: u64 = 6
 
 /// An open way to the speakers. `count` is an address where the system counts the buffers that it has played.
-/// On Linux there is only `alsa`.
-pub struct Speaker { queue: u64 = 0, put: u64 = 0, stop: u64 = 0, buffers: Vec<u64> = [], data: Vec<u64> = [], count: u64 = 0, sent: u32 = 0, alsa: Alsa = Alsa {} }
+/// On Linux there is only `alsa`, and on Windows only `wave` and `sent`.
+pub struct Speaker { queue: u64 = 0, put: u64 = 0, stop: u64 = 0, buffers: Vec<u64> = [], data: Vec<u64> = [], count: u64 = 0, sent: u32 = 0, alsa: Alsa = Alsa {}, wave: Wave = Wave {} }
 
 /// Finds the speakers. There is no answer if there are none, or if this system isn't supported.
 pub fn Speaker.open() -> Option<Speaker> needs { Speakers } {
     if Alsa.open() is .Some(alsa) { return .Some(Speaker { alsa }) }
+    if Wave.open() is .Some(wave) {
+        let s = Speaker { wave }
+        for _ in 0..BUFFERS { s.send(Vec.filled(PART * 2, 0.0f32)) }
+        return .Some(s)
+    }
     if !(std.os.target() is std.os.Os.MacOs) { return .None }
     if Speakers.dlopen(c"/System/Library/Frameworks/AudioToolbox.framework/AudioToolbox", 2) == 0 { return .None }
     let (make, buffer, put, begin, stop) = (Speakers.dlsym(-2, c"AudioQueueNewOutput"), Speakers.dlsym(-2, c"AudioQueueAllocateBuffer"), Speakers.dlsym(-2, c"AudioQueueEnqueueBuffer"), Speakers.dlsym(-2, c"AudioQueueStart"), Speakers.dlsym(-2, c"AudioQueueDispose"))
@@ -65,6 +76,10 @@ pub fn Speaker.open() -> Option<Speaker> needs { Speakers } {
 
 fn Speaker.send(mut s: Speaker, part: Vec<f32>) needs { Speakers } {
     let i = s.sent.to_u64() % BUFFERS
+    if s.wave.device != 0 {
+        if s.wave.send(i, part) { s.sent = s.sent.wrapping_add(1) }
+        return
+    }
     let _ = Speakers.put_f32(s.data[i], part, PART * 8)
     let _ = Speakers.put_u32(s.buffers[i] + 16, [(PART * 8).to_u32()], 4)
     if Speakers.enqueue(s.put, s.queue, s.buffers[i], 0, 0) == 0 { s.sent = s.sent.wrapping_add(1) }
@@ -76,6 +91,7 @@ pub fn Speaker.played(s: Speaker) -> u32 needs { Speakers } { let n: [u32; 1] = 
 /// How many frames are needed now, so that it doesn't run dry.
 pub fn Speaker.room(s: Speaker) -> u64 needs { Speakers } {
     if s.alsa.device != 0 { return s.alsa.room() }
+    if s.wave.device != 0 { return s.wave.room(s.sent.to_u64() % BUFFERS) }
     (BUFFERS - std.num.min(s.sent.wrapping_sub(s.played()).to_u64(), BUFFERS)) * PART
 }
 
@@ -85,4 +101,4 @@ pub fn Speaker.say(mut s: Speaker, frames: Vec<f32>) needs { Speakers } {
     for i in 0..frames.len() / (PART * 2) { s.send([frames[i * PART * 2 + k] for k in 0..PART * 2]) }
 }
 
-pub fn Speaker.close(s: Speaker) needs { Speakers } { if s.alsa.device != 0 { s.alsa.end() } else { let _ = Speakers.dispose(s.stop, s.queue, 1) } }
+pub fn Speaker.close(s: Speaker) needs { Speakers } { if s.alsa.device != 0 { s.alsa.end() } else if s.wave.device != 0 { s.wave.end() } else { let _ = Speakers.dispose(s.stop, s.queue, 1) } }

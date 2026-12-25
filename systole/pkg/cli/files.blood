@@ -14,9 +14,9 @@ fn data_file(e: Edited, path: str) -> str needs { std.sys.Fs } fails { systole.R
     let full = std.path.join(e.dir, path)
     // A link in the game's folder could lead out of it.
     let home = std.sys.Fs.resolve(e.dir) ?? e.dir
-    let real = std.sys.Fs.resolve(std.path.parent(full) ?? e.dir) ?? ""
-    if real != "" && !real.starts_with("$home/") { fail refuse("bad_path", path, "`$path` isn't inside the game's folder", "") }
-    if (std.sys.Fs.exists(full) ?? false) && !((std.sys.Fs.resolve(full) ?? "").starts_with("$home/")) { fail refuse("bad_path", path, "`$path` isn't inside the game's folder", "") }
+    let real = std.sys.Fs.resolve(folder_of(full)) ?? ""
+    if real != "" && !is_within(real, home) { fail refuse("bad_path", path, "`$path` isn't inside the game's folder", "") }
+    if (std.sys.Fs.exists(full) ?? false) && !is_within(std.sys.Fs.resolve(full) ?? "", home) { fail refuse("bad_path", path, "`$path` isn't inside the game's folder", "") }
     full
 }
 
@@ -40,7 +40,7 @@ fn save_data(p: Project, path: str, text: str) needs { std.sys.Fs, std.sys.Proce
         Game.end(move g)
         if result is .Err(why) { fail why.clone() }
     }
-    if (try std.sys.Fs.make_dir_all(std.path.parent(full) ?? e.dir)) is .Err(why) { fail refuse("no_file", path, "can't make a folder for `$path`: ${io_words(why)}", "") }
+    if (try std.sys.Fs.make_dir_all(folder_of(full))) is .Err(why) { fail refuse("no_file", path, "can't make a folder for `$path`: ${io_words(why)}", "") }
     // Written next to it first, so that the old file is whole until the new one is.
     let half = "$full.saving"
     if (try std.sys.write_text(half, text)) is .Err(why) { fail refuse("no_file", path, "can't write `$path`: ${io_words(why)}", "") }
