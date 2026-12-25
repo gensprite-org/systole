@@ -1,19 +1,48 @@
 name: debug
-on:
-  push:
-    branches: [claude/windows]
 permissions:
   contents: read
+concurrency:
+  group: debug-${{ github.ref }}
+  cancel-in-progress: true
 jobs:
   test:
     strategy:
       fail-fast: false
       matrix:
-        os: [windows-2025, windows-2022]
+        os:
+        - windows-2025
+        - windows-2022
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 5
+    timeout-minutes: 45
+    defaults:
+      run:
+        shell: bash
+        working-directory: systole
     steps:
-      - uses: actions/checkout@v7
-        with:
-          persist-credentials: false
-      - run: python -u systole/tests/pending.py
+    - run: git config --global core.autocrlf false
+      working-directory: .
+    - uses: actions/checkout@v7
+      with:
+        persist-credentials: false
+        fetch-depth: 0
+    - name: Install Blood on Windows
+      if: runner.os == 'Windows'
+      shell: pwsh
+      run: '$version = (Select-String -Path ../install.sh -Pattern ''^BLOOD=(.*)$'').Matches[0].Groups[1].Value
+
+        Invoke-WebRequest "https://github.com/anomalyco/blood/raw/v$version/tools/install/install.ps1" -OutFile "$env:RUNNER_TEMP\blood.ps1"
+
+        pwsh -File "$env:RUNNER_TEMP\blood.ps1" -Version $version
+
+        "$env:LOCALAPPDATA\Programs\Blood\bin" | Out-File $env:GITHUB_PATH -Append
+
+        '
+    - name: Build
+      run: mkdir -p bin && blood build systole_cli.main -o "bin/systole$([ "$RUNNER_OS" = Windows ] && echo .exe)"
+    - name: Leaving
+      timeout-minutes: 14
+      run: PYTHONUTF8=1 python -u tests/leaving.py 540
+'on':
+  push:
+    branches:
+    - claude/windows
