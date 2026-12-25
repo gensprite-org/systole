@@ -15,7 +15,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: ${{ fromJSON(github.event_name == 'push' && '["windows-2025"]' || '["macos-15", "ubuntu-24.04", "windows-2025"]') }}
+        os: [macos-15, ubuntu-24.04, windows-2025]
     runs-on: ${{ matrix.os }}
     timeout-minutes: 45
     defaults:
@@ -26,7 +26,7 @@ jobs:
       # Without this, Git on Windows changes how lines end.
       - run: git config --global core.autocrlf false
         working-directory: .
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           persist-credentials: false
           fetch-depth: 0
@@ -67,10 +67,12 @@ jobs:
       - name: What a window does
         if: success() || failure()
         run: |
-          python=$(command -v python3 || command -v python); on=$([ "$RUNNER_OS" = Linux ] && echo 'xvfb-run -a')
-          $python tests/api.py; $python tests/playing.py; $on $python tests/hearing.py
+          wrong=0; on=""; if [ "$RUNNER_OS" = Linux ]; then on="xvfb-run -a"; fi
+          python=$(command -v python3 || command -v python); export PYTHONUTF8=1
+          $python tests/api.py || wrong=1; $python tests/playing.py || wrong=1; $on $python tests/hearing.py || wrong=1
+          exit $wrong
       - name: A busy session
-        if: (success() || failure()) && runner.os != 'Windows'
+        if: success() || failure()
         run: tests/busy.sh
       - name: A window of Windows
         if: (success() || failure()) && runner.os == 'Windows'

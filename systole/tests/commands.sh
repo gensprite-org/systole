@@ -12,6 +12,8 @@ if [ -z "$1" ]; then
 fi
 # Each part keeps its sessions in a folder of its own.
 T=$(mktemp -d); export TMPDIR="$T"; unset XDG_RUNTIME_DIR; bad=0; n=0
+# Without this, `ln -s` makes copies on Windows.
+export MSYS=winsymlinks:nativestrict
 trap 'for s in coins meteors trouble models looks menu mouse words sounds; do "$S" stop --session $s >/dev/null 2>&1; done; rm -rf "$T"' EXIT
 # want EXIT TEXT ARGUMENTS...: the command must exit with EXIT and its reply must contain TEXT.
 want() {

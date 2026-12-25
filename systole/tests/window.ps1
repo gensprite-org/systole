@@ -23,7 +23,7 @@ try {
     $r = Systole start tests/trouble --window; Check 'the game starts in a window' $r.ok ($r | ConvertTo-Json -Compress)
     Check 'it plays' (Systole play).ok
     Start-Sleep 1
-    $w = [Win]::FindWindowA('bgpu_window', $null); Check 'there is a window' ($w -ne [IntPtr]::Zero) $w
+    $w = [Win]::FindWindowA('bgpu_window', [NullString]::Value); Check 'there is a window' ($w -ne [IntPtr]::Zero) $w
     # hi,/.-=
     Press 0x48, 0x49, 0xBC, 0xBF, 0xBE, 0xBD, 0xBB; Start-Sleep -Milliseconds 300
     $words = (Systole get match.run.words).data; Check 'letters and signs arrive' ("$words" -like '*hi,/.-=*') $words

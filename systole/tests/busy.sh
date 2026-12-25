@@ -4,6 +4,19 @@ cd "$(dirname "$0")/.." || exit 1
 S="$PWD/bin/systole"; T=$(mktemp -d); export TMPDIR="$T"; unset XDG_RUNTIME_DIR; bad=0
 trap '"$S" stop --session busy >/dev/null 2>&1; rm -rf "$T"' EXIT
 same() { if [ "$2" != "$3" ]; then bad=$((bad+1)); echo "WRONG: $1: wanted $2, got $3"; fi; }
+case "$(uname -s)" in
+  MINGW*)
+    processes() { powershell.exe -NoProfile -Command "Get-CimInstance Win32_Process | Where-Object { $1 } | ForEach-Object ProcessId" | tr -d '\r' | head -1; }
+    host_of() { processes "\$_.Name -eq 'systole.exe' -and \$_.CommandLine -like '*--host $1 *'"; }
+    child_of() { processes "\$_.ParentProcessId -eq $1 -and \$_.Name -like 'game-*'"; }
+    end() { taskkill //F //PID "$1" >/dev/null; }
+    runs() { tasklist //NH //FI "PID eq $1" | grep -qw "$1"; } ;;
+  *)
+    host_of() { pgrep -f -- "--host $1 $PWD/demos/coins" | head -1; }
+    child_of() { pgrep -P "$1"; }
+    end() { kill -9 "$1"; }
+    runs() { kill -0 "$1" 2>/dev/null; } ;;
+esac
 tick() { "$S" status --session busy | sed 's/.*"tick":\([0-9]*\).*/\1/'; }
 
 "$S" start demos/coins --session busy >/dev/null || exit 1
@@ -29,10 +42,10 @@ same "one built program is left" 1 "$(ls demos/coins/.systole | grep -c '^game-b
 same "one of two starts wins" 1 "$(cat "$T/a" "$T/b" | grep -c '"ok":true')"
 
 # The session itself is killed: its game must end, and a new one can start under the same name.
-host=$(pgrep -f -- "--host busy $PWD/demos/coins" | head -1); game=$(pgrep -P "$host")
-kill -9 "$host"; sleep 0.5
+host=$(host_of busy); game=$(child_of "$host"); same "its programs are found" yes "$([ -n "$host" ] && [ -n "$game" ] && echo yes)"
+end "$host"; sleep 0.5
 "$S" step --session busy >/dev/null; same "a killed session is reported as gone" 3 $?
-kill -0 "$game" 2>/dev/null; same "its game ended too" 1 $?
+runs "$game"; same "its game ended too" 1 $?
 "$S" start demos/coins --session busy >/dev/null; same "the name can be used again" 0 $?
 "$S" stop --session busy >/dev/null; same "and stopped" 0 $?
 same "no sockets are left" 0 "$(ls "$T"/systole-*/ | grep -c '\.sock$')"
