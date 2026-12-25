@@ -2,7 +2,7 @@
 
 Systole (SIS-tuh-lee) is a small 2D and 3D game engine in Blood, built so that coding agents can make, run and check games without a person at the screen.
 
-Status, 24 December 2026: steps 1 to 6 of section 12 are built and tested on a Mac: scenes, commands, code reloading, physics, pictures and a window, interfaces, parts for editors, and all data as components. Next come better pictures (section 10), Linux, Windows and the browser.
+Status, 24 December 2026: steps 1 to 6 of section 12 are built and tested on a Mac: scenes, commands, code reloading, physics, pictures and a window, interfaces, parts for editors, and all data as components. It also runs on Linux and Windows. Next come better pictures (section 10) and the browser.
 
 Systole is the part of a heartbeat that pushes blood forward. Here, every tick is one beat that moves the world on. The command is `systole`, always written in full, because a short form like `sys` could clash with other tools.
 
@@ -521,7 +521,7 @@ If a tick fails, for example because it spawns a prefab that doesn't exist or a 
 
 **What a game remembers.** `cmd.remember("place", value)` keeps any JSON value under a name, even after the session has ended, and `cmd.recall("place")` asks for it. The answer comes in the next tick as the act `recalled`, whose value is `{ "name": "place", "value": … }`, with `null` if nothing was kept. The files are in `.systole/saves/SESSION/`, so sessions of the same game don't disturb each other. A recording keeps the answers that the game got, so replaying it gives the same result and changes no files.
 
-**The window.** `cmd.close_window()` closes it, which pauses the game like closing it by hand, and `cmd.toggle_full_screen()` fills the screen or goes back. Without a window, both only leave a message in the log. Full screen works on macOS and in Wayland windows on Linux so far. `f11` can be used as a key for it.
+**The window.** `cmd.close_window()` closes it, which pauses the game like closing it by hand, and `cmd.toggle_full_screen()` fills the screen or goes back. Without a window, both only leave a message in the log. Full screen works everywhere but in X11 windows on Linux. `f11` can be used as a key for it.
 
 `hit.is_between(a, b)` accepts IDs or tags, and `hit.other` is the entity that matched `b`.
 
@@ -732,11 +732,13 @@ Light doesn't really bounce yet: `inside` is one number for the whole scene.
 | System | Route | State today |
 |---|---|---|
 | macOS | bgpu, Metal | Built and tested |
-| Linux | bgpu, Vulkan | Works on the one PC where we tried it, built from source |
-| Windows | bgpu, Direct3D 12 or Vulkan | Not tried by us; Blood on Windows is experimental |
+| Linux | bgpu, Vulkan | Built and tested, and played on one PC |
+| Windows | bgpu, Direct3D 12 or Vulkan | Built, and tested by programs only; Blood on Windows is experimental |
 | Browser | WebGPU | bgpu doesn't support it, so we write a small drawing layer for the browser |
 
-bgpu handles windows, keyboard and mouse. It has no text drawing, gamepads or sound. Letters are drawn from TrueType files by our own `pkg/type`, once in each size that is needed. Sound files are read and mixed by our own `pkg/sound`, and go to the speakers through the sound queues of macOS, or on Linux through ALSA, which PipeWire and PulseAudio answer too. Other systems are silent so far.
+bgpu handles windows, keyboard and mouse. It has no text drawing, gamepads or sound. Letters are drawn from TrueType files by our own `pkg/type`, once in each size that is needed. Sound files are read and mixed by our own `pkg/sound`, and go to the speakers through the sound queues of macOS, on Linux through ALSA, which PipeWire and PulseAudio answer too, and on Windows through `waveOut`. Nobody has listened to it on Windows yet.
+
+Commands reach a session through a Unix socket. Windows 10 and newer have these too, but Blood's library doesn't use them there, so `pkg/cli/wire.blood` calls Windows itself.
 
 The interface is drawn after the world, in a step of its own, because its colors are mixed differently.
 
@@ -852,7 +854,7 @@ Each step ends with something an agent can check.
 10. **Models, clips, spots, shadows and fog. Built** ahead of its turn. *Done when* a glTF file from another program looks right next to its reference picture: section 14 compares a room with the same one in Godot.
 11. **Meshlets.** *Done when* a scene with many millions of triangles runs at 60 frames per second on an M2 Pro, and looks the same as without them.
 12. **Bounced light.** *Done when* a white wall next to a red one turns reddish, follows a light that moves, and `shot` gives the same picture twice.
-13. **Linux and Windows.**
+13. **Linux and Windows. Built.** *Done when* all tests pass on both. Still missing: full screen in X11 windows, and somebody who plays on Windows.
 14. **Browser.**
 15. **The rest of the "later" list** in section 5, starting with whichever a real game needs first.
 
@@ -884,7 +886,8 @@ With Blood 0.0.22 on an M2 Pro:
 - Two commands may build the same game at the same moment. The new program replaces the old one in a single step, so a game that starts just then always finds one.
 - `systole/tests/playing.py` makes 23 checks of playing in real time.
 - `systole/tests/api.py` compares every signature in `API.md`, and the game in `README.md`, with the engine's code.
-- `systole/tests/installing.sh` makes a release of a copy of this repository, installs it into an empty home folder and plays a new game with it, in 31 checks. Damaged downloads, installing twice, and an update while a game is running are among them.
+- `systole/tests/installing.sh` makes a release of a copy of this repository, installs it into an empty home folder and plays a new game with it, in 31 checks. Damaged downloads, installing twice, and an update while a game is running are among them. `installing.ps1` does the same on Windows, in 10 checks.
+- `systole/tests/window.ps1` opens a window on Windows, presses keys in it, and fills the screen and goes back with F11.
 - `systole/tests/hearing.py` opens a window for three seconds and listens to a recording of what it plays: a loop, a different tone on each side, and a short beep. Reading Ogg Vorbis was compared with ffmpeg on 12 pieces of music, and no number was off by more than 2 of 32,768. `hum.ogg` was made with `oggenc`: ffmpeg's own Vorbis encoder lets tones falter, and its fast decoder can differ from the format's description, which `-cpuflags 0` avoids.
 - The font of the tests is our own: `systole/tests/make-font.py` makes it.
 
@@ -976,11 +979,11 @@ Typical time for one tick with 1,000 bodies, in milliseconds. At 60 ticks per se
 | A heap, 10 by 10 | 4.6 | 4.1 | 9.2 | 59 |
 | A deep heap, 6 by 6 | 4.1 | 3.8 | 8.5 | 52 |
 
-Not tested: anything on Windows or the web, and other Macs than this one. On Linux the tests ran on one PC. There, 20 checks of `models` find slightly more different pixels than are allowed, because their pictures were made on a Mac.
+Not tested: anything on the web, and Windows with a graphics card or speakers. The workflow `test` on GitHub runs all tests on macOS, Linux and Windows for every pull request. The saved pictures of `models` were made on a Mac. On Linux, 1 pixel in 100 may differ from them instead of 1 in 1,000, because drivers there smooth textures a little differently.
 
 To run the tests, with `blood` on the PATH and from the `systole/` folder: `tests/commands.sh`, then `blood test pkg/box pkg/bbox3d pkg/systole pkg/view pkg/type pkg/sound`, `python3 tests/playing.py`, `python3 tests/hearing.py`, `python3 tests/api.py` and `tests/installing.sh`. Together they take about two minutes, building included.
 
-**Making a release.** Set `VERSION` in `systole/pkg/cli/new.blood`, commit, and run `tools/release.sh` on a Mac with Apple silicon. It builds `systole` from that commit, packs it with all licenses into `dist/`, and prints the command that publishes it on GitHub, but doesn't run it. The tag has to be `v` and the version, because `systole new` writes it into the `package.blood` of new games. A new version of Blood has to be set in `workspace.blood`, `new.blood` and `install.sh`; the script refuses if they differ.
+**Making a release.** Set `VERSION` in `systole/pkg/cli/new.blood` and get that into `main`. Then start the workflow `release` on GitHub, under Actions. It runs `tools/release.sh` on macOS, Linux and Windows, which builds `systole` from that commit and packs it with all licenses. What comes out is collected in a draft under Releases, and nobody else sees it until you publish it there. `tools/release.sh` also works by hand, for the system that it runs on. The tag has to be `v` and the version, because `systole new` writes it into the `package.blood` of new games. A new version of Blood has to be set in `workspace.blood`, `new.blood`, `install.sh` and `install.ps1`; the script refuses if they differ.
 
 ## 15. Open questions
 

@@ -40,6 +40,7 @@ same "one built program is left" 1 "$(ls demos/coins/.systole | grep -c '^game-b
 "$S" stop --session busy >/dev/null
 "$S" start demos/coins --session busy > "$T/a" & a=$!; "$S" start demos/coins --session busy > "$T/b" & b=$!; wait $a $b
 same "one of two starts wins" 1 "$(cat "$T/a" "$T/b" | grep -c '"ok":true')"
+[ $bad = 0 ] || cat "$T/a" "$T/b" | cut -c1-600
 
 # The session itself is killed: its game must end, and a new one can start under the same name.
 host=$(host_of busy); game=$(child_of "$host"); same "its programs are found" yes "$([ -n "$host" ] && [ -n "$game" ] && echo yes)"

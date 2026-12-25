@@ -2,7 +2,9 @@
 """Plays the part of the window: sends a session what a window sends, without opening one.
 Needs `bin/systole` and `blood` on the PATH. Run from anywhere: tests/playing.py"""
 import json, os, subprocess, sys, tempfile, time
-import wire
+import faulthandler, wire
+# If it hangs, this says where.
+faulthandler.dump_traceback_later(240, exit=True)
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 os.chdir(ROOT)
@@ -30,7 +32,9 @@ def beat(pressed=(), released=(), point=None, typed=(), gone=False, seen=0):
     c.sendall((json.dumps({"ask": "beat", "beat": b}) + "\n").encode())
     data = b""
     while not data.endswith(b"\n"):
-        data += c.recv(1 << 20)
+        part = c.recv(1 << 20)
+        if not part: raise ConnectionError("the session hung up")
+        data += part
     c.close()
     return json.loads(data)
 

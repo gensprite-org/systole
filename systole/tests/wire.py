@@ -21,7 +21,9 @@ class WindowsSocket:
             data = data[n:]
     def recv(self, most):
         into = self.c.create_string_buffer(most)
-        return into.raw[: max(self.ws.recv(self.s, into, most, 0), 0)]
+        n = self.ws.recv(self.s, into, most, 0)
+        if n <= 0: raise ConnectionError("the session hung up")
+        return into.raw[:n]
     def close(self): self.ws.closesocket(self.s)
 
 def connect(tmp, name):

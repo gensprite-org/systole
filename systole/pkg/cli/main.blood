@@ -253,6 +253,15 @@ fn launch(command: std.sys.Command, trouble: str, code: str, early: str) -> str 
     }
 }
 
+/// A session answers `stop` before it closes its game, which can take a while. Until then nobody can start another one with
+/// its name.
+fn wait_for_end(sessions: str, name: str) needs { std.sys.Fs, std.sys.Clock } {
+    for turn in 0..1000u64 {
+        if !is_running(sessions, name) { return }
+        std.sys.Clock.sleep(std.time.millis(10))
+    }
+}
+
 /// Opens a window if there is none, and lets the game run if `play`.
 fn watch(sessions: str, name: str, play: bool) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Env, Wire, std.sys.Clock } fails { systole.Refusal } {
     let status = read_reply(call(sessions, name, std.json.encode(Ask.Status))?)
@@ -359,7 +368,9 @@ fn carry_out(name: str, given: Vec<str>) -> str needs { systole_view.Painting, s
     if name == "play" || name == "window" { return watch(sessions, session, name == "play")? }
     if name == "shot" { return shot(sessions, session, full_path(a.words[0]), a.last("compare") is .Some(_))? }
     let line = std.json.encode(ask_for(v, a)?)
-    call(sessions, session, line)?
+    let reply = call(sessions, session, line)?
+    if v.name == "stop" { wait_for_end(sessions, session) }
+    reply
 }
 
 pub fn main() -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Unix, std.sys.Net, std.sys.Stdio, std.sys.Clock } {
