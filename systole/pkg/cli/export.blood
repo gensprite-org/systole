@@ -1,0 +1,352 @@
+/// `systole export`: a game in a folder that people can play without Systole and without Blood. And how such a game plays.
+///
+/// What people start is a copy of `systole` with the game's own name. It finds the packed game beside it, and then it is
+/// session and window in one: it has no sockets, takes no commands and remembers nothing that only commands need.
+namespace systole_cli
+
+/// The folder with the packed game. No name that [[name_for]] gives has a dot, so the program never has the same one.
+const PACKED: str = "game.data"
+/// The file in it that says that `systole export` made it.
+const MARK: str = "export.json"
+/// The folders of a game that are packed.
+const SHIPPED: [str; 3] = ["scenes", "data", "assets"]
+
+/// `name` is the name of the folder for what the game remembers on a player's computer.
+@derive(std.Json) struct Mark { systole_export: u32, name: str, engine: str }
+
+/// Where the parts of a packed game are: its data, and the program made from its code.
+struct Packed { data: str, code: str }
+
+/// The packed game that belongs to the program `me`. An app of macOS has programs and other files in different folders.
+fn packed_of(me: str) -> Packed {
+    let dir = folder_of(me)
+    if std.os.target() is std.os.Os.MacOs { return Packed { data: std.path.join(std.path.join(folder_of(dir), "Resources"), PACKED), code: std.path.join(dir, "game-code") } }
+    let data = std.path.join(dir, PACKED)
+    Packed { data: data.clone(), code: std.path.join(data, "code$PROGRAM") }
+}
+
+/// The packed game beside this program, or nothing if this is the `systole` that developers use.
+fn packed_here() -> Option<Packed> needs { std.sys.Fs, std.sys.Process } {
+    let me = std.sys.Process.self_path() ?? ""
+    if me == "" { return .None }
+    let p = packed_of(std.sys.Fs.resolve(me) ?? me)
+    if std.sys.Fs.exists(std.path.join(p.data, MARK)) ?? false { .Some(p) } else { .None }
+}
+
+/// The computers that this systole exports for, which are those like the one it runs on.
+fn system_name() -> str {
+    let cpu = match std.os.host_cpu() { .X86_64 => "x86_64", .Aarch64 => "arm64" }
+    match std.os.target() { .MacOs => "macos-$cpu", .Windows => "windows-$cpu", _ => "linux-$cpu" }
+}
+
+/// A title as the name of a file: without what Windows doesn't allow in one.
+fn file_name_for(title: str) -> str {
+    let kept: Vec<u8> = []
+    for c in std.bytes.of_str(title) { if c >= 32 && c != 127 && !is_reserved(c) { kept.push(c) } }
+    let out = std.text.from_utf8_lossy(kept)
+    while out.ends_with(".") || out.ends_with(" ") { out = (out.strip_suffix(".") ?? out.strip_suffix(" ") ?? "").clone() }
+    while out.starts_with(".") || out.starts_with(" ") { out = (out.strip_prefix(".") ?? out.strip_prefix(" ") ?? "").clone() }
+    out
+}
+
+fn is_reserved(c: u8) -> bool { for r in std.bytes.of_str("/\\:*?\"<>|") { if r == c { return true } }; false }
+
+test "a title becomes the name of a file" {
+    assert file_name_for("My game") == "My game"
+    assert file_name_for("Who? Me: a/b\\c...") == "Who Me abc"
+    assert file_name_for(" .hidden. ") == "hidden"
+    assert file_name_for("Übung") == "Übung"
+    assert file_name_for("???") == ""
+}
+
+/// Text inside an XML element.
+fn xml_text(text: str) -> str { text.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;") }
+
+/// What macOS wants to know about an app.
+fn info_plist(name: str, id: str) -> str {
+    let rows = ""
+    for (key, value) in [
+        ("CFBundleName", name.clone()), ("CFBundleDisplayName", name.clone()), ("CFBundleExecutable", name.clone()), ("CFBundleIdentifier", "org.systole.game.${id.replace("_", "-")}")
+        ("CFBundlePackageType", "APPL"), ("CFBundleInfoDictionaryVersion", "6.0"), ("CFBundleVersion", "1"), ("CFBundleShortVersionString", "1.0"), ("LSMinimumSystemVersion", "15.0")
+    ] { rows = rows.concat("\t<key>$key</key>\n\t<string>${xml_text(value)}</string>\n") }
+    "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n<plist version=\"1.0\">\n<dict>\n$rows\t<key>NSHighResolutionCapable</key>\n\t<true/>\n</dict>\n</plist>\n"
+}
+
+test "an app's name can have signs that mean something in XML" { assert info_plist("Salt & <Pepper>", "a_b").contains("<string>Salt &amp; &lt;Pepper&gt;</string>") && info_plist("x", "a_b").contains("org.systole.game.a-b") }
+
+/// Marks a program for Windows as one with windows of its own. Otherwise a console opens beside the game. Answers whether
+/// it was such a program.
+fn without_console(mut program: Vec<u8>) -> bool {
+    if program.len() < 64 || program[0] != 'M' || program[1] != 'Z' { return false }
+    // The file says at 60 where its header is. In that, the subsystem is 68 bytes into the second part, which follows 24.
+    let header = std.bytes.load_u32_le(program, 60).to_u64()
+    let at = header + 24 + 68
+    if at + 2 > program.len() || program[header] != 'P' || program[header + 1] != 'E' || program[at + 1] != 0 { return false }
+    // 3 is a program for the console, and 2 one with windows.
+    if program[at] != 3 && program[at] != 2 { return false }
+    program[at] = 2
+    true
+}
+
+test "only a program for Windows loses its console" {
+    let p: Vec<u8> = Vec.filled(400, 0u8)
+    assert !without_console(mut p)
+    p[0] = 'M'; p[1] = 'Z'; p[60] = 128; p[128] = 'P'; p[129] = 'E'; p[220] = 3
+    assert without_console(mut p) && p[220] == 2
+    p[220] = 9
+    assert !without_console(mut p) && p[220] == 9
+    p[61] = 255
+    assert !without_console(mut p)
+}
+
+@derive(std.Json) struct Exported { folder: str, start: str, system: str, files: u64, bytes: u64 }
+
+/// How much was packed.
+@derive(Copy) struct Packing { files: u64 = 0, bytes: u64 = 0 }
+
+fn cant_write(path: str, e: std.sys.IoError) -> systole.Refusal { refuse("no_file", path, "can't write `$path`: ${io_words(e)}", "") }
+
+fn make_folder(path: str) needs { std.sys.Fs } fails { systole.Refusal } { if (try std.sys.Fs.make_dir_all(path)) is .Err(e) { fail cant_write(path, e) } }
+
+fn Packing.add(mut p: Packing, from: str, to: str) needs { std.sys.Fs } fails { systole.Refusal } {
+    match try std.sys.Fs.copy_file(from, to) {
+        .Ok(n) => { p.files += 1; p.bytes += n }
+        .Err(e) => fail refuse("no_file", from, "can't copy `$from` to `$to`: ${io_words(e)}", "")
+    }
+}
+
+/// Copies a folder and all in it but hidden files. Links are followed, because what they lead to isn't there for a player.
+fn Packing.add_folder(mut p: Packing, from: str, to: str, depth: u64) needs { std.sys.Fs } fails { systole.Refusal } {
+    if depth > 32 { fail refuse("no_file", from, "the folder `$from` is too deep; a link in it may lead back to a folder above", "") }
+    make_folder(to)?
+    let entries: Vec<std.sys.DirEntry> = match try std.sys.Fs.list(from) { .Ok(all) => all, .Err(e) => fail refuse("no_file", from, "can't read the folder `$from`: ${io_words(e)}", "") }
+    for e in entries {
+        if e.name.starts_with(".") || e.hidden { continue }
+        let path = std.path.join(from, e.name)
+        let is_folder = e.kind is .Dir
+        if e.kind is .Symlink {
+            path = match try std.sys.Fs.resolve(path) { .Ok(real) => real, .Err(why) => fail refuse("no_file", path, "the link `$path` leads nowhere: ${io_words(why)}", "") }
+            is_folder = if (try std.sys.Fs.stat(path)).ok() is .Some(s) { s.kind is .Dir } else { false }
+        }
+        let place = std.path.join(to, e.name)
+        if is_folder { p.add_folder(path, place, depth + 1)? } else { p.add(path, place)? }
+    }
+}
+
+/// Whether `name` is a license or a notice.
+fn is_license(name: str) -> bool { name.starts_with("LICENSE") || name == "THIRD-PARTY-NOTICES.md" || name == "UNICODE-LICENSE.txt" }
+
+/// The engine and Blood are in every exported game, and their licenses ask to be passed on. A release has them beside its
+/// program. A systole that was built by hand takes them from the repository, and those of Blood from where that is installed.
+fn Packing.licenses(mut p: Packing, me: str, to: str) needs { std.sys.Fs, std.sys.Env } fails { systole.Refusal } {
+    let home = folder_of(folder_of(me))
+    let ready = std.path.join(home, "licenses")
+    if std.sys.Fs.exists(ready) ?? false { p.add_folder(ready, to, 0)?; return }
+    make_folder(to)?
+    let before = p.files
+    p.gather(folder_of(home), "", to, 0)?
+    for part in ["bgpu", "pkg"] { p.gather(std.path.join(home, part), "systole-$part-", to, 5)? }
+    let blood = if std.os.target() is std.os.Os.Windows { std.path.join(std.sys.Env.var("LOCALAPPDATA") ?? "", "Programs/Blood") } else { std.path.join(std.sys.Env.var("HOME") ?? "", ".blood/toolchains/v$BLOOD") }
+    p.gather(blood, "blood-", to, 0)?
+    if p.files == before { fail refuse("no_licenses", home, "can't find the licenses of the engine, which have to go with a game", "install Systole again") }
+}
+
+/// Copies the licenses in a folder, and in folders up to `deeper` levels below it. Their names say where they were.
+fn Packing.gather(mut p: Packing, from: str, prefix: str, to: str, deeper: u64) needs { std.sys.Fs } fails { systole.Refusal } {
+    let entries: Vec<std.sys.DirEntry> = std.sys.Fs.list(from) ?? []
+    for e in entries {
+        let path = std.path.join(from, e.name)
+        if e.kind is .Dir { if deeper > 0 && !e.name.starts_with(".") { p.gather(path, "$prefix${e.name}-", to, deeper - 1)? } }
+        else if is_license(e.name) { p.add(path, std.path.join(to, "$prefix${e.name}"))? }
+    }
+}
+
+/// Whether `systole export` made this folder, so that it may be replaced.
+fn is_export(folder: str) -> bool needs { std.sys.Fs } {
+    if std.sys.Fs.exists(std.path.join(std.path.join(folder, PACKED), MARK)) ?? false { return true }
+    let entries: Vec<std.sys.DirEntry> = std.sys.Fs.list(folder) ?? []
+    for e in entries { if e.name.ends_with(".app") && (std.sys.Fs.exists(std.path.join(std.path.join(folder, e.name), "Contents/Resources/$PACKED/$MARK")) ?? false) { return true } }
+    false
+}
+
+/// Checks every scene with the program that is going to load it: a player can't do anything about a mistake.
+fn check_scenes(project: Project, code: str) needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env } fails { systole.Refusal } {
+    let g = Game.start(code, project, "$code.err", patience())?
+    let scenes: Vec<str> = [project.scene.clone()]
+    let folders: Vec<str> = ["scenes"]
+    while (try folders.pop()).ok() is .Some(folder) {
+        let entries: Vec<std.sys.DirEntry> = std.sys.Fs.list(std.path.join(project.dir, folder)) ?? []
+        for e in entries {
+            let path = "$folder/${e.name}"
+            if e.name.starts_with(".") { continue }
+            if e.kind is .Dir { folders.push(path) } else if e.name.ends_with(".json") && !scenes.contains(path) { scenes.push(path) }
+        }
+    }
+    let wrong: Option<systole.Refusal> = .None
+    for scene in scenes {
+        let result: Result<str, systole.Refusal> = match try project.scene_text(scene) { .Ok(text) => try g.check(text, project), .Err(why) => .Err(why) }
+        if result is .Err(why) { let told = why.clone(); told.message = "`$scene` can't be exported: ${why.message}"; wrong = .Some(told); break }
+    }
+    Game.end(move g)
+    if wrong is .Some(why) { fail why }
+}
+
+/// Builds a game and packs it with everything that it takes to play it.
+fn export_game(a: Args) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env } fails { systole.Refusal } {
+    let asked = if a.words.len() > 0 { a.words[0].clone() } else { "." }
+    let dir = match try std.sys.Fs.resolve(asked) { .Ok(d) => d, .Err(e) => fail refuse("no_project", asked, "can't open the folder `$asked`: ${io_words(e)}", "") }
+    let project = Project.open(dir)?
+    let _inside = project.file(project.scene)?
+    let shipped = false
+    for folder in SHIPPED { if project.scene.starts_with("$folder/") { shipped = true } }
+    if !shipped { fail refuse("bad_path", project.scene, "the first scene `${project.scene}` wouldn't be in the exported game", "only `scenes/`, `data/` and `assets/` are packed, so move it to `scenes/`") }
+
+    let into = if a.last("to") is .Some(given) { full_path(given) } else { std.path.join(dir, "dist") }
+    make_folder(into)?
+    into = std.sys.Fs.resolve(into) ?? into
+    for folder in SHIPPED {
+        let part = std.sys.Fs.resolve(std.path.join(dir, folder)) ?? ""
+        if part != "" && (into == part || is_within(into, part)) { fail refuse("bad_path", into, "the exported game can't be in `$folder/`, which is packed itself", "leave out --to, or name another folder") }
+    }
+    let short = name_for(dir)
+    let folder = std.path.join(into, "$short-${system_name()}")
+    if (std.sys.Fs.exists(folder) ?? false) && !is_export(folder) { fail refuse("conflict", folder, "`$folder` exists and isn't an exported game, so it was left alone", "move it away, or name another folder with --to") }
+    // Only the usual place is ours to keep out of the repository.
+    if a.last("to") is .None { let _kept = try std.sys.write_text(std.path.join(into, ".gitignore"), "*\n") }
+
+    let pid = std.sys.Process.pid()
+    let code = project.build("export-$pid")?
+    // The old export stays until the new one is whole.
+    let half = std.path.join(into, ".new-$short-$pid")
+    let made = try pack(project, short, code, half)
+    let _gone = try std.sys.Fs.remove(code)
+    match made {
+        .Err(why) => { let _left = try std.sys.Fs.remove_tree(half); fail why.clone() }
+        .Ok(done) => {
+            if std.sys.Fs.exists(folder) ?? false { if (try std.sys.Fs.remove_tree(folder)) is .Err(e) { let _left = try std.sys.Fs.remove_tree(half); fail refuse("no_file", folder, "can't replace `$folder`: ${io_words(e)}", "close the game if it is running") } }
+            if (try std.sys.Fs.rename(half, folder)) is .Err(e) { fail cant_write(folder, e) }
+            let (start, p) = done
+            systole.good_reply(0, std.json.encode(Exported { folder: folder.clone(), start: std.path.join(folder, start), system: system_name(), files: p.files, bytes: p.bytes }))
+        }
+    }
+}
+
+/// Writes the exported game into the folder `root`. Answers what in it people start, and how much it is.
+fn pack(project: Project, short: str, code: str, root: str) -> (str, Packing) needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env } fails { systole.Refusal } {
+    check_scenes(project, code)?
+    let name = file_name_for(project.title)
+    if name == "" { name = short.clone() }
+    let me = match try std.sys.Process.self_path() { .Ok(p) => std.sys.Fs.resolve(p) ?? p, .Err(e) => fail refuse("no_file", "", "can't find the systole program: ${io_words(e)}", "") }
+    let is_mac = std.os.target() is std.os.Os.MacOs
+    let start = match std.os.target() { .MacOs => "$name.app", .Windows => "$name.exe", _ => short.clone() }
+    let program = if is_mac { std.path.join(root, "$start/Contents/MacOS/$name") } else { std.path.join(root, start) }
+    let to = packed_of(program)
+    make_folder(folder_of(program))?
+    make_folder(to.data)?
+
+    let p = Packing {}
+    p.add(me, program)?
+    if std.os.target() is std.os.Os.Windows {
+        let bytes: Vec<u8> = match try std.sys.Fs.read(program) { .Ok(b) => b, .Err(e) => fail cant_write(program, e) }
+        if !without_console(mut bytes) { fail refuse("no_file", program, "`$program` isn't a program for Windows", "") }
+        if (try std.sys.Fs.write(program, bytes)) is .Err(e) { fail cant_write(program, e) }
+    }
+    p.add(code, to.code)?
+    p.add(std.path.join(project.dir, "project.json"), std.path.join(to.data, "project.json"))?
+    for folder in SHIPPED {
+        let from = std.path.join(project.dir, folder)
+        if std.sys.Fs.exists(from) ?? false { p.add_folder(from, std.path.join(to.data, folder), 0)? }
+    }
+    p.licenses(me, std.path.join(to.data, "licenses"))?
+    let mark = std.path.join(to.data, MARK)
+    if (try std.sys.write_text(mark, std.json.encode(Mark { systole_export: 1, name: name.clone(), engine: version().trim() }).concat("\n"))) is .Err(e) { fail cant_write(mark, e) }
+    if is_mac {
+        let about = std.path.join(root, "$start/Contents/Info.plist")
+        if (try std.sys.write_text(about, info_plist(name, short))) is .Err(e) { fail cant_write(about, e) }
+        // Macs with Apple silicon only start what is signed. This signature has no name in it.
+        for part in [to.code.clone(), std.path.join(root, start)] {
+            match try std.sys.Process.run_status(command_in(root, "/usr/bin/codesign", ["--force", "--sign", "-", part.clone()])) {
+                .Ok(out) => if !(out.status is .Code(0)) { fail refuse("not_signed", part, "can't sign the app: ${out.stderr.trim()}", "") }
+                .Err(e) => fail refuse("not_signed", part, "can't run codesign: ${io_words(e)}", "")
+            }
+        }
+    }
+    (start, p)
+}
+
+/// The folder in which this computer keeps what programs remember for a player.
+fn player_folder(name: str) -> str needs { std.sys.Env } {
+    let home = std.sys.Env.var("HOME") ?? ""
+    let base = match std.os.target() {
+        .Windows => std.sys.Env.var("APPDATA") ?? ""
+        .MacOs => if home == "" { "" } else { std.path.join(home, "Library/Application Support") }
+        _ => {
+            let given = std.sys.Env.var("XDG_DATA_HOME") ?? ""
+            if is_full(given) { given } else if home == "" { "" } else { std.path.join(home, ".local/share") }
+        }
+    }
+    if base == "" { "" } else { std.path.join(base, name) }
+}
+
+/// Plays the packed game in a window until that is closed. With `proof`, the first picture also goes to that PNG file.
+/// Nobody reads JSON here, so what goes wrong is told in words. Answers how the program ends.
+fn play_packed(p: Packed, proof: str) -> u8 needs { Showing } {
+    match try play_or_why(p, proof) {
+        .Ok(is_good) => if is_good { 0 } else { 1 }
+        .Err(why) => {
+            let words = "${why.message}${if why.hint == "" { "" } else { " (${why.hint})" }}\n"
+            let _said = try std.sys.Stdio.write_err_bytes(std.bytes.of_str(words))
+            let folder = player_folder(mark_of(p).name)
+            if folder != "" { let _kept = try std.sys.write_text(std.path.join(folder, TROUBLE), words) }
+            1
+        }
+    }
+}
+
+fn mark_of(p: Packed) -> Mark needs { std.sys.Fs } {
+    std.json.decode<Mark>(std.sys.Fs.read_text(std.path.join(p.data, MARK)) ?? "") ?? Mark { systole_export: 1, name: "Systole game", engine: "" }
+}
+
+/// The file beside a player's saves that says why the game stopped by itself the last time.
+const TROUBLE: str = "trouble.txt"
+
+fn play_or_why(p: Packed, proof: str) -> bool needs { Showing } fails { systole.Refusal } {
+    std.sys.Process.ignore_sigpipe()
+    let mark = mark_of(p)
+    let folder = player_folder(mark.name)
+    if folder == "" { fail refuse("no_folder", "", "there is no folder for what the game remembers: HOME or APPDATA isn't set", "") }
+    make_folder(folder)?
+    // Games that were killed leave these behind.
+    let entries: Vec<std.sys.DirEntry> = std.sys.Fs.list(folder) ?? []
+    for e in entries { if e.name.starts_with("running-") { let _gone = try std.sys.Fs.remove(std.path.join(folder, e.name)) } }
+    let project = Project.open(p.data)?
+    project.edits = .Some(Edited { dir: p.data.clone(), program: p.code.clone() })
+    let first = project.scene.clone()
+    let h = new_host(mark.name, project.clone(), p.code, std.path.join(folder, "running-${std.sys.Process.pid()}"), std.path.join(folder, "saves"), true)
+    h.report = std.path.join(folder, TROUBLE)
+    if (try h.load(first)) is .Err(why) { Host.leave(move h); fail why }
+    let behind = Behind { sessions: "", name: mark.name.clone(), here: [] }
+    behind.here.push(move h)
+    let shown = try show_window(mut behind, project, proof)
+    let is_good = behind.here[0].live.trouble is .None
+    Behind.leave(move behind)
+    shown?
+    is_good
+}
+
+/// What a player sees when the game has stopped by itself. The reason goes to a file that they can send to its author.
+fn Host.sorry(mut h: Host) -> str needs { std.sys.Fs } {
+    if h.said != "" { return h.said.clone() }
+    let why = h.live.trouble.clone() ?? refuse("crashed", "", "the game's answer made no sense", "")
+    let text = "${h.name}, tick ${h.tick}\n${why.message}\n"
+    for l in h.log { text = text.concat("tick ${l.tick}: ${l.text}\n") }
+    let kept = (try std.sys.write_text(h.report, text)).is_ok()
+    h.said = "${h.name} has stopped because of a mistake in the game.\nPress Escape to close it.\n${if kept { "What happened is in ${h.report}" } else { why.message }}"
+    h.said.clone()
+}
+
+/// Ends the game, whose program stays.
+fn Host.leave(move h: Host) needs { std.sys.Fs, std.sys.Process } {
+    let Host { game, .. } = move h
+    game.drain_with { move g => Game.end(move g) }
+}
