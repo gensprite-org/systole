@@ -8,6 +8,8 @@ namespace systole_cli
 const PACKED: str = "game.data"
 /// The file in it that says that `systole export` made it.
 const MARK: str = "export.json"
+/// The program that an app of macOS starts. Nobody sees its name, and codesign gets confused if that has an umlaut.
+const APP_PROGRAM: str = "game"
 /// The folders of a game that are packed.
 const SHIPPED: [str; 3] = ["scenes", "data", "assets"]
 
@@ -66,7 +68,7 @@ fn xml_text(text: str) -> str { text.replace("&", "&amp;").replace("<", "&lt;").
 fn info_plist(name: str, id: str) -> str {
     let rows = ""
     for (key, value) in [
-        ("CFBundleName", name.clone()), ("CFBundleDisplayName", name.clone()), ("CFBundleExecutable", name.clone()), ("CFBundleIdentifier", "org.systole.game.${id.replace("_", "-")}")
+        ("CFBundleName", name.clone()), ("CFBundleDisplayName", name.clone()), ("CFBundleExecutable", APP_PROGRAM.clone()), ("CFBundleIdentifier", "org.systole.game.${id.replace("_", "-")}")
         ("CFBundlePackageType", "APPL"), ("CFBundleInfoDictionaryVersion", "6.0"), ("CFBundleVersion", "1"), ("CFBundleShortVersionString", "1.0"), ("LSMinimumSystemVersion", "15.0")
     ] { rows = rows.concat("\t<key>$key</key>\n\t<string>${xml_text(value)}</string>\n") }
     "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n<plist version=\"1.0\">\n<dict>\n$rows\t<key>NSHighResolutionCapable</key>\n\t<true/>\n</dict>\n</plist>\n"
@@ -239,7 +241,7 @@ fn pack(project: Project, short: str, code: str, root: str) -> (str, Packing) ne
     let me = match try std.sys.Process.self_path() { .Ok(p) => std.sys.Fs.resolve(p) ?? p, .Err(e) => fail refuse("no_file", "", "can't find the systole program: ${io_words(e)}", "") }
     let is_mac = std.os.target() is std.os.Os.MacOs
     let start = match std.os.target() { .MacOs => "$name.app", .Windows => "$name.exe", _ => short.clone() }
-    let program = if is_mac { std.path.join(root, "$start/Contents/MacOS/$name") } else { std.path.join(root, start) }
+    let program = if is_mac { std.path.join(root, "$start/Contents/MacOS/$APP_PROGRAM") } else { std.path.join(root, start) }
     let to = packed_of(program)
     make_folder(folder_of(program))?
     make_folder(to.data)?

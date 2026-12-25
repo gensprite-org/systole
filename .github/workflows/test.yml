@@ -51,7 +51,8 @@ jobs:
       - name: The packages
         if: success() || failure()
         run: |
-          blood test pkg/box pkg/bbox3d pkg/systole pkg/view pkg/type pkg/sound
+          # The towers in 3D take 15 s on a fast computer and are not alone here. The usual limit is 30 s.
+          blood test --timeout 120 pkg/box pkg/bbox3d pkg/systole pkg/view pkg/type pkg/sound
           blood test pkg/cli bgpu/bgpu-window
       - name: The commands
         if: success() || failure()
@@ -84,5 +85,6 @@ jobs:
       - name: Installing on Windows
         if: (success() || failure()) && runner.os == 'Windows'
         run: |
-          git tag "v$(sed -n 's/^const VERSION: str = "\(.*\)"$/\1/p' pkg/cli/new.blood)"
+          # Only in this checkout. If the version is out already, its tag came along and is moved to this commit.
+          git tag -f "v$(sed -n 's/^const VERSION: str = "\(.*\)"$/\1/p' pkg/cli/new.blood)"
           ../tools/release.sh && pwsh -File tests/installing.ps1

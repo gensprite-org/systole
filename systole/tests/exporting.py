@@ -28,7 +28,7 @@ try:
     shutil.copytree("tests/exported", G, ignore=shutil.ignore_patterns(".*", "dist"))
     # Blood wants each name only once in a repository.
     for f in ("package.blood", "src/exported.blood"): write(f"{G}/{f}", read(f"{G}/{f}").replace("exported", "taken"))
-    write(G + "/assets/.hidden", "x"); write(G + "/notes.txt", "x"); write(G + "/assets/deep/er/x.txt", "x")
+    write(G + "/assets/.hidden", "x"); write(G + "/notes.txt", "x"); write(G + "/assets/deep/er/Übung.txt", "x")
 
     code, d = export(G); short = os.path.basename(G)
     check("it exports", code == 0, d)
@@ -39,7 +39,7 @@ try:
     check("the built program is gone", not glob.glob(G + "/.systole/*export*"), glob.glob(G + "/.systole/*"))
     inside = f"{NAME}.app/Contents/Resources/game.data" if MAC else "game.data"
     has = {os.path.relpath(os.path.join(a, f), os.path.join(folder, inside)).replace("\\", "/") for a, _, fs in os.walk(os.path.join(folder, inside)) for f in fs}
-    check("what the game needs is in it", {"project.json", "scenes/main.json", "scenes/two.json", "data/words.json", "assets/ship.png", "assets/beep.wav", "assets/deep/er/x.txt"} <= has, has)
+    check("what the game needs is in it", {"project.json", "scenes/main.json", "scenes/two.json", "data/words.json", "assets/ship.png", "assets/beep.wav", "assets/deep/er/Übung.txt"} <= has, has)
     check("nothing else is in it", not [f for f in has if f.endswith(("notes.txt", ".hidden", ".blood", ".lock", "dist"))], has)
     ours = subprocess.run(["git", "ls-files", "..", "--full-name"], capture_output=True, text=True).stdout.split("\n")
     ours = {f.replace("/", "-") for f in ours if os.path.basename(f).startswith("LICENSE") or f.endswith("THIRD-PARTY-NOTICES.md")}
@@ -58,13 +58,13 @@ try:
 
     # On another computer: elsewhere, and with nothing of ours to be found.
     there = os.path.join(T, "a player's games"); shutil.move(folder, there)
-    start = os.path.join(there, f"{NAME}.app/Contents/MacOS/{NAME}" if MAC else f"{NAME}.exe" if WINDOWS else short)
+    start = os.path.join(there, f"{NAME}.app/Contents/MacOS/game" if MAC else f"{NAME}.exe" if WINDOWS else short)
     check("people start a file that is there", os.path.exists(start), os.listdir(there))
     if WINDOWS:
         b = open(start, "rb").read(); at = int.from_bytes(b[60:64], "little") + 92
         check("no console opens beside it", b[at:at + 2] == b"\2\0", b[at:at + 2])
     if MAC:
-        r = subprocess.run(["codesign", "--verify", "--deep", "--strict", f"{there}/{NAME}.app"], capture_output=True, text=True); check("the app is signed", r.returncode == 0, r.stderr)
+        r = subprocess.run(["codesign", "--verify", "--deep", "--strict", "--verbose=4", f"{there}/{NAME}.app"], capture_output=True, text=True); check("the app is signed", r.returncode == 0, r.stderr)
     home = os.path.join(T, "home"); os.makedirs(home)
     env = {k: v for k, v in os.environ.items() if k not in ("SYSTOLE_BLOOD", "XDG_DATA_HOME", "XDG_RUNTIME_DIR", "TMPDIR")}
     env.update(HOME=home, APPDATA=home, SYSTOLE_SOUND="off")
