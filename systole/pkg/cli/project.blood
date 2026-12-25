@@ -118,7 +118,7 @@ pub fn Project.font_info(p: Project) -> Vec<systole.FontInfo> needs { std.sys.Fs
 pub fn project_above(path: str) -> str needs { std.sys.Fs } fails { systole.Refusal } {
     let dir = path.clone()
     for step in 0..64u64 {
-        let up = std.path.parent(dir) ?? ""
+        let up = folder_of(dir)
         if up == "" || up == dir { break }
         dir = up
         if std.sys.Fs.exists(std.path.join(dir, "project.json")) ?? false { return dir }
@@ -128,7 +128,7 @@ pub fn project_above(path: str) -> str needs { std.sys.Fs } fails { systole.Refu
 
 /// The full path of a file inside the game's folder. A path that leads out of it is refused.
 pub fn Project.file(p: Project, path: str) -> str fails { systole.Refusal } {
-    if path == "" || std.path.is_abs(path) || path.split("/").contains("..") { fail refuse("bad_path", path, "`$path` isn't inside the game's folder", "write it from the game's folder, like scenes/main.json") }
+    if leads_out(path) { fail refuse("bad_path", path, "`$path` isn't inside the game's folder", "write it from the game's folder, like scenes/main.json") }
     std.path.join(p.dir, path)
 }
 
@@ -265,6 +265,8 @@ fn Project.build_now(p: Project, work: str, name: str) -> str needs { std.sys.Fs
         .Ok(out) => {
             if out.status is .Code(0) {
                 if (try std.sys.Fs.rename(fresh, program)) is .Err(e) { fail refuse("build_failed", work, "can't put the built game in its place: ${io_words(e)}", "") }
+                // On Windows the compiler also leaves a file for debuggers, and nobody would take it away.
+                if std.os.target() is std.os.Os.Windows { let _gone = try std.sys.Fs.remove(std.path.join(work, "new-$name.pdb")) }
                 return program
             }
             let words = "${out.stdout}\n${out.stderr}".trim()

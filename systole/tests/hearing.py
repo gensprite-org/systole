@@ -2,11 +2,12 @@
 """Opens a small window for about three seconds, silently, and listens to a recording of what it would play: a hum that loops
 (440 on the left, 660 on the right) and a beep. Needs `bin/systole`, `blood` on the PATH, and a screen."""
 import array, json, math, os, subprocess, sys, tempfile, time, wave
+import wire
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__))); os.chdir(ROOT)
 tmp = tempfile.TemporaryDirectory(); heard = os.path.join(tmp.name, "heard.wav")
 os.environ.update(TMPDIR=tmp.name, SYSTOLE_SOUND=heard); os.environ.pop("XDG_RUNTIME_DIR", None)
-S = os.path.join(ROOT, "bin", "systole"); wrong = checks = 0
+S = wire.program(ROOT); wrong = checks = 0
 def run(*a): r = subprocess.run([S, *a, "--session", "hearing"], capture_output=True, text=True); return json.loads(r.stdout)
 def check(what, good, got=""):
     global wrong, checks

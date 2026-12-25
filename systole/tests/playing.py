@@ -1,14 +1,15 @@
 #!/usr/bin/env python3
 """Plays the part of the window: sends a session what a window sends, without opening one.
 Needs `bin/systole` and `blood` on the PATH. Run from anywhere: tests/playing.py"""
-import json, os, socket, subprocess, sys, tempfile, time
+import json, os, subprocess, sys, tempfile, time
+import wire
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 os.chdir(ROOT)
 tmp = tempfile.TemporaryDirectory()
 os.environ["TMPDIR"] = tmp.name
 os.environ.pop("XDG_RUNTIME_DIR", None)
-S = os.path.join(ROOT, "bin", "systole")
+S = wire.program(ROOT)
 wrong = checks = 0
 
 def run(*args):
@@ -24,9 +25,7 @@ def check(what, good, got=""):
         print("WRONG:", what, str(got)[:400])
 
 def beat(pressed=(), released=(), point=None, typed=(), gone=False, seen=0):
-    path = os.path.join(tmp.name, f"systole-{os.getuid()}", "trouble.sock")
-    c = socket.socket(socket.AF_UNIX)
-    c.connect(path)
+    c = wire.connect(tmp.name, "trouble")
     b = {"seen": seen, "known": [], "pressed": list(pressed), "released": list(released), "point": point, "typed": list(typed), "gone": gone}
     c.sendall((json.dumps({"ask": "beat", "beat": b}) + "\n").encode())
     data = b""

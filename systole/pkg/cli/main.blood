@@ -111,7 +111,7 @@ fn position(v: Verb, text: str) -> systole.Vec3 fails { systole.Refusal } {
 
 /// The path of a file that the background program reads or writes: it works in another folder.
 fn full_path(path: str) -> str needs { std.sys.Fs } {
-    if std.path.is_abs(path) { path.clone() } else { std.path.join(std.sys.Fs.resolve(".") ?? ".", path) }
+    if is_full(path) { path.clone() } else { std.path.join(std.sys.Fs.resolve(".") ?? ".", path) }
 }
 
 fn filter_of(v: Verb, a: Args) -> systole.Filter fails { systole.Refusal } {
@@ -189,7 +189,7 @@ fn ask_for(v: Verb, a: Args) -> Ask needs { std.sys.Fs } fails { systole.Refusal
 fn name_for(dir: str) -> str {
     let name = ""
     let letters: u64 = 0
-    for c in std.bytes.of_str(std.path.file_name(dir) ?? dir) {
+    for c in std.bytes.of_str(last_name(dir)) {
         let low = std.text.ascii_lower(c)
         if name.len() >= 32 { break }
         if std.text.is_ascii_alnum(low) && low < 128 { name.push_byte(low); letters += 1 }
