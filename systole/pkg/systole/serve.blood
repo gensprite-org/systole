@@ -6,8 +6,8 @@ namespace systole
 pub enum Request {
     /// Sets up the project. Comes first.
     Open { actions: Vec<str>, width: u64, height: u64 }
-    /// Tells what is in the project's models, fonts and sounds. Comes before a scene is loaded.
-    Assets { models: Vec<ModelInfo>, fonts: Vec<FontInfo>, sounds: Vec<SoundInfo> }
+    /// Tells what is in the project's models, fonts and sounds, and its theme if it names one. Comes before a scene is loaded.
+    Assets { models: Vec<ModelInfo>, fonts: Vec<FontInfo>, sounds: Vec<SoundInfo>, @std.Json(omit_empty) theme: str = "" }
     Check { scene: str }
     /// With `drop`, fields that this code doesn't have are left out instead of being mistakes.
     Load { scene: str, drop: bool = false }
@@ -78,6 +78,7 @@ pub struct Running<G> {
     models: Vec<ModelInfo>
     fonts: Vec<FontInfo>
     sounds: Vec<SoundInfo>
+    theme: Theme = .Slate
 }
 
 pub fn Running.new<G>() -> Running<G> { Running { world: .None, log: [], dropped: 0, actions: [], width: 1280, height: 720, models: [], fonts: [], sounds: [] } }
@@ -97,7 +98,7 @@ pub fn Running.answer<G: std.Json + Part + std.Clone + std.Storable>(mut r: Runn
             r.height = height
             return "{}"
         }
-        .Assets { models, fonts, sounds } => { r.models = models.clone(); r.fonts = fonts.clone(); r.sounds = sounds.clone(); return "{}" }
+        .Assets { models, fonts, sounds, theme } => { r.theme = theme_named(theme); r.models = models.clone(); r.fonts = fonts.clone(); r.sounds = sounds.clone(); return "{}" }
         .Schema => { return std.json.encode(schema<G>()) }
         .Check { scene } => {
             let e = expand<G>(scene)
@@ -111,6 +112,7 @@ pub fn Running.answer<G: std.Json + Part + std.Clone + std.Storable>(mut r: Runn
             w.models = r.models.clone()
             w.fonts = r.fonts.clone()
             w.sounds = r.sounds.clone()
+            w.theme = r.theme
             let n = w.entities.len()
             r.world = .Some(w)
             return std.json.encode(CheckData { entities: n, warnings: e.warnings.clone(), pictures: e.pictures.clone(), dropped: d.dropped.clone() })

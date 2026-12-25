@@ -7,10 +7,19 @@ pub fn picture_file(folders: Vec<str>, name: str) -> Image needs { std.sys.Fs } 
     missing_picture()
 }
 
-/// The data of a font. It is empty if there is no such file.
+/// The data of a font. It is empty if there is no such file. Those of a theme are in this program, not in a file.
 pub fn font_file(folders: Vec<str>, name: str) -> Vec<u8> needs { std.sys.Fs } {
+    if theme_font(name) is .Some(b) { return b }
     for folder in folders { if (try std.sys.Fs.read(std.path.join(folder, name))).ok() is .Some(b) { return b } }
     []
+}
+
+/// The letters that a theme brings along, by the names that `systole.Theme.fonts` gives them.
+pub fn theme_font(name: str) -> Option<Vec<u8>> {
+    let text = match name { "systole:sans" => SANS, "systole:mono" => MONO, _ => { return .None } }
+    let packed: Vec<u8> = Vec.with_capacity(text.len())
+    for i in 0..text.len() { let c = std.text.byte(text, i); if c != 10 { packed.push(c) } }
+    (try std.enc.base64_decode_vec(packed, .Standard)).ok()
 }
 
 /// The same for a model.
