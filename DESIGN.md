@@ -979,7 +979,7 @@ Typical time for one tick with 1,000 bodies, in milliseconds. At 60 ticks per se
 | A heap, 10 by 10 | 4.6 | 4.1 | 9.2 | 59 |
 | A deep heap, 6 by 6 | 4.1 | 3.8 | 8.5 | 52 |
 
-Not tested: anything on the web, and Windows with a graphics card or speakers. The workflow `test` on GitHub runs all tests on macOS, Linux and Windows for every pull request. The saved pictures of `models` were made on a Mac. On Linux, 1 pixel in 100 may differ from them instead of 1 in 1,000, because drivers there smooth textures a little differently.
+Not tested: anything on the web, and Windows with a graphics card or speakers. The workflow `test` on GitHub runs all tests on macOS, Linux and Windows for every pull request. On Windows, `playing.py` hung once and `hearing.py` once got no recording from its window. Neither happened again in more than 100 repetitions each, and we don't know why they did. Both tests now say more if it happens again. The saved pictures of `models` were made on a Mac. On Linux, 1 pixel in 100 may differ from them instead of 1 in 1,000, because drivers there smooth textures a little differently.
 
 To run the tests, with `blood` on the PATH and from the `systole/` folder: `tests/commands.sh`, then `blood test pkg/box pkg/bbox3d pkg/systole pkg/view pkg/type pkg/sound`, `python3 tests/playing.py`, `python3 tests/hearing.py`, `python3 tests/api.py` and `tests/installing.sh`. Together they take about two minutes, building included.
 
