@@ -213,7 +213,7 @@ fn World.lay<G: std.Json + Part>(w: World<G>, mut r: Reader, u: Ui, key: str, c:
         if c.deep && text.starts_with("item") { text = c.path(text) }
         if !r.holds(w, text) { return }
     }
-    let style = style_of(u.kind, r.fill(w, c, u.class), Moment { active: state.grab == key || state.open == key, focus: state.focus == key, real: w.fonts.len() > 0 })
+    let style = style_of(u.kind, r.fill(w, c, u.class), Moment { active: state.grab == key || state.open == key, focus: state.focus == key, real: w.fonts.len() > 0, theme: w.theme })
     if style.hidden { return }
     let l = Laid { key: key.clone(), ui: u.clone(), style, lines: [], words: 0.0, bend: .None, path: c.path(r.fill(w, c, u.value)), value: .Null, options: u.options.clone(), marks: [], items: [], box: NOWHERE, cut: NOWHERE, over: 0.0, wants: (0.0, 0.0) }
     l.ui.items = []
@@ -437,7 +437,7 @@ fn Laid.place_free(mut l: Laid, on: ScreenBox, state: UiState) {
 
 fn UiState.scroll_of(s: UiState, key: str) -> f64 { for x in s.scrolled { if x.id == key { return x.by } }; 0.0 }
 
-fn Laid.list_row(l: Laid) -> f64 { l.style.size + 8.0 }
+fn Laid.list_row(l: Laid) -> f64 { if l.style.theme is .Graphite { std.f64.max(l.style.size + 8.0, 24.0) } else { l.style.size + 8.0 } }
 
 /// Lists an element and everything in it, those on top last.
 fn Laid.flatten(move l: Laid, cut: ScreenBox, mut out: Vec<Laid>) {

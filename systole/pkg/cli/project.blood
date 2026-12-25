@@ -2,9 +2,9 @@
 namespace systole_cli
 
 @derive(std.Json, systole.Part) @std.Json(deny_unknown_fields)
-struct Settings { title: str = "", width: u64 = 1280, height: u64 = 720, scene: str = "scenes/main.json", actions: std.json.Value = .Null, fonts: std.json.Value = .Null }
+struct Settings { title: str = "", width: u64 = 1280, height: u64 = 720, scene: str = "scenes/main.json", actions: std.json.Value = .Null, fonts: std.json.Value = .Null, theme: str = "" }
 
-pub struct Project { dir: str, title: str, width: u64, height: u64, scene: str, actions: Vec<Action>, fonts: Vec<FontFiles>, edits: Option<Edited> = .None }
+pub struct Project { dir: str, title: str, width: u64, height: u64, scene: str, actions: Vec<Action>, fonts: Vec<FontFiles>, theme: str = "", edits: Option<Edited> = .None }
 
 /// The game whose files an editor opens and saves, and its program, which knows what a scene of that game may contain.
 pub struct Edited { dir: str, program: str }
@@ -92,10 +92,13 @@ pub fn Project.open(dir: str) -> Project needs { std.sys.Fs } fails { systole.Re
         }
         if keys.len() > 0 && systole.field(named, "sans") is .None { problems.push(systole.Problem { code: "missing_field", at: "fonts.sans", message: "there is no font called `sans`, which is the one that everything uses at first", hint: "for example {\"sans\": [\"fonts/Rubik.ttf\"]}" }) }
     } else { problems.push(systole.Problem { code: "wrong_type", at: "fonts", message: "this must be an object, not ${systole.describe(named)}", hint: "for example {\"sans\": [\"fonts/Rubik.ttf\"]}" }) }
+    if systole.field(doc, "theme") is .Some(.Str { value }) && !systole.theme_names().contains(value) {
+        problems.push(systole.Problem { code: "wrong_value", at: "theme", message: "there is no theme `$value`", hint: systole.hint_for(value, systole.theme_names()) })
+    }
     if problems.len() > 0 { fail systole.Refusal.of_all("bad_project", "project.json", problems) }
     let s = match try std.json.decode<Settings>(text) { .Ok(s) => s, .Err(b) => fail refuse("bad_project", "project.json", b.format(), "") }
     if s.width == 0 || s.height == 0 { fail refuse("bad_project", "project.json", "`width` and `height` must be at least 1", "") }
-    Project { dir: dir.clone(), title: s.title.clone(), width: s.width, height: s.height, scene: s.scene.clone(), actions: known, fonts }
+    Project { dir: dir.clone(), title: s.title.clone(), width: s.width, height: s.height, scene: s.scene.clone(), actions: known, fonts, theme: s.theme.clone() }
 }
 
 fn opened_font(dir: str, file: str) -> systole_type.Font needs { std.sys.Fs } fails { systole_type.Trouble } {

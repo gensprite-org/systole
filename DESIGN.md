@@ -62,7 +62,7 @@ Browser builds put both halves in one WebAssembly file.
 
 ```text
 my-game/
-  project.json      title, window size, first scene, input actions, fonts
+  project.json      title, window size, first scene, input actions, fonts, theme
   package.blood
   src/game.blood    your components and tick
   scenes/main.json
@@ -448,6 +448,27 @@ Colors that can be seen through are mixed as in a browser, which looks darker th
 They are TrueType files in `assets/`, for any alphabet that is written from left to right in single letters. A letter that isn't in the first file is taken from the next. `font-display` chooses a font, `font-bold` a weight, if the file has several, and `italic` the font called `-italic`, or else leaning letters. Beyond Tailwind there are `stroke-4 stroke-red-600` for a line around letters, and `rotate-[-4deg]`, `skew-x-6`, `scale-110` and `scale-x-50` turn any element with all that is in it, but clicks go by where it was before. Letters keep their distance from each other in every pair, because kerning isn't read.
 
 A project without fonts gets letters made of dots, only those of an American keyboard, whose height is always a multiple of 9 pixels: `text-xs` is 9, `text-sm` to `text-lg` are 18, and `text-xl` and `text-2xl` are 27.
+
+**Themes.** `"theme": "graphite"` in `project.json` changes how everything looks where its classes say nothing: controls, open lists, marks, and words. It is made for tools: gray and small, with red only for what is chosen, held or typed in, and yellow for danger. A project that names no theme gets `slate`, which is blue. A class always wins over the theme.
+
+Classes can also name a color by what it is for, as in `bg-panel`, `text-dim` or `border-danger/40`. The names work in both themes, so an interface that uses only them can change its theme with that one line:
+
+| Name | For | `slate` | `graphite` |
+|---|---|---|---|
+| `ground` | What is behind panels | `#020617` | `#121010` |
+| `panel` | Panels | `#0f172a` | `#211d1d` |
+| `field` | Buttons and boxes with values | `#1e293b` | `#2a2626` |
+| `hover` | What the mouse is over | `#334155` | `#363030` |
+| `line` | Borders | `#475569` | `#3b3535` |
+| `soft` | A checkbox that is on | `#64748b` | `#857b78` |
+| `dim` | Captions | `#94a3b8` | `#a59c99` |
+| `text` | Words | `#f1f5f9` | `#e8e2e0` |
+| `value` | Values and headings | `#f8fafc` | `#f4efed` |
+| `active` | The border of what is held or typed in | `#3b82f6` | `#e5484d` |
+| `selected` | What is behind something chosen | `#3b82f6` | `#5c2328` |
+| `danger` | Mistakes, and buttons that delete | `#fbbf24` | `#f2b63c` |
+
+In `graphite` letters are 13 pixels high at first, if the project has fonts, and a slider is one block with its number on it.
 
 One thing differs from a browser: the outermost elements are always placed on the screen by `left`, `top`, `right` and `bottom`, from the top left if nothing is said.
 
@@ -878,7 +899,7 @@ With Blood 0.0.22 on an M2 Pro:
 - The player of the coin game falls, lands, walks and reaches a score of 3 at tick 113, using commands only. Replaying it, and going back to a snapshot and playing on, both give the same fingerprint. The recording is `systole/demos/coins/checks/three-coins.json`.
 - 90 tests of the libraries cover fonts, also damaged ones, sound files, mixing, sounds in the world, glTF files, clips, shadow maps, surfaces, what can be seen from where, scenes, transforms in 2D and 3D, data that exists once and is kept, messages about the old form, checking, saving, random numbers, the camera math, physics, pictures, Tailwind classes, layout, controls, undo and editing scenes.
 - 38 physics scenes have to go exactly as recorded, to the last bit after every one of 600 to 900 ticks: 24 flat ones and 14 in 3D. They fall, tip, slide over tiles, roll, bounce, stand as a tower and a pyramid, pass triggers, hit thin walls with up to 3,000 meters per second, touch 70 to 80 others at once, and pile up in heaps of 150 mixed things. The flat ones gave the same numbers in the C code of Box2D before it was taken out.
-- `systole/tests/commands.sh` runs 564 commands through the real program, in parts that run at the same time: playing in 3D and flat, comparing pictures with saved ones, misspellings, broken scenes, code that doesn't compile, crashes, endless loops, changing code while the game runs, an interface, models with their clips and shadows, each effect alone and all together, and the level editor.
+- `systole/tests/commands.sh` runs 580 commands through the real program, in parts that run at the same time: playing in 3D and flat, comparing pictures with saved ones, misspellings, broken scenes, code that doesn't compile, crashes, endless loops, changing code while the game runs, an interface, models with their clips and shadows, each effect alone and all together, and the level editor.
 - In the level editor, a coin is moved once with the mouse and once with commands. Both save the same file, with one line changed. Undoing everything gives the first file again, letter for letter. Scenes with mistakes and files outside the game's folder are refused.
 - `systole/tests/busy.sh`, which `commands.sh` also runs, sends 40 commands at once, reloads twice at the same moment while more commands arrive, kills a caller in the middle of a request, starts one session twice at the same moment, and kills a session.
 - Two commands may build the same game at the same moment. The new program replaces the old one in a single step, so a game that starts just then always finds one.

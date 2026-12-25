@@ -6,13 +6,13 @@ cd "$(dirname "$0")/.." || exit 1
 S="$PWD/bin/systole"; HOME_DIR="$PWD"
 if [ -z "$1" ]; then
   mkdir -p bin && blood build systole_cli.main -o bin/systole || exit 1
-  pids=""; for part in coins meteors pictures models trouble files reload parts menu words sounds editor busy; do "$0" $part & pids="$pids $!"; done
+  pids=""; for part in coins meteors pictures models trouble files reload parts menu graphite words sounds editor busy; do "$0" $part & pids="$pids $!"; done
   wrong=0; for p in $pids; do wait $p || wrong=1; done
   exit $wrong
 fi
 # Each part keeps its sessions in a folder of its own.
 T=$(mktemp -d); export TMPDIR="$T"; unset XDG_RUNTIME_DIR; bad=0; n=0
-trap 'for s in coins meteors trouble models looks menu mouse words sounds; do "$S" stop --session $s >/dev/null 2>&1; done; rm -rf "$T"' EXIT
+trap 'for s in coins meteors trouble models looks menu graphite mouse words sounds; do "$S" stop --session $s >/dev/null 2>&1; done; rm -rf "$T"' EXIT
 # want EXIT TEXT ARGUMENTS...: the command must exit with EXIT and its reply must contain TEXT.
 want() {
   code=$1; text=$2; shift 2; n=$((n+1)); out=$("$S" "$@" 2>&1); got=$?
@@ -526,6 +526,27 @@ want 0 '"same":true' replay "$T/menu.json"
 want 0 '' stop
 }
 
+graphite() {
+# The same controls in the theme that project.json chooses: drawn, open, and a slider that is as wide as it looks.
+want 0 '"entities":4' start tests/graphite
+want 0 '"met":true' shot tests/graphite/controls.png --compare
+want 0 '' point 252,206 --press
+want 0 '' step
+want 0 '"met":true' expect 'data.panel.bloom == 0.25'
+want 0 '"met":true' shot tests/graphite/held.png --compare
+want 0 '' point 252,206 --release
+want 0 '' step
+want 0 '' point 400,278 --click
+want 0 '' step
+want 0 '' point 300,325
+want 0 '' step
+want 0 '"met":true' shot tests/graphite/open.png --compare
+want 2 'did you mean `bg-panel`' patch top '{"ui":{"class":"bg-pannel"}}'
+want 0 '' stop
+mkdir "$T/odd"; echo '{ "theme": "grafite" }' > "$T/odd/project.json"
+want 2 'did you mean `graphite`' start "$T/odd"
+}
+
 editor() {
 # The level editor, on two copies of the coin game: a coin is moved once with the mouse and once with commands.
 mkdir -p "$T/w/pkg" "$T/a/pkg" "$T/b/pkg" "$T/w/demos/level-editor" && cp -R pkg/systole pkg/box pkg/bbox3d "$T/w/pkg/" && cp -R demos/level-editor/* "$T/w/demos/level-editor/" && cd "$T/w" || exit 1
@@ -648,6 +669,6 @@ want 2 'did you mean `beep.wav`' step
 want 0 '' stop
 }
 
-case "$1" in coins|meteors|pictures|models|trouble|files|reload|parts|menu|words|sounds|editor) "$1";; busy) exec tests/busy.sh;; *) echo "parts: coins, meteors, pictures, models, trouble, files, reload, parts, menu, words, sounds, editor, busy"; exit 2;; esac
+case "$1" in coins|meteors|pictures|models|trouble|files|reload|parts|menu|graphite|words|sounds|editor) "$1";; busy) exec tests/busy.sh;; *) echo "parts: coins, meteors, pictures, models, trouble, files, reload, parts, menu, graphite, words, sounds, editor, busy"; exit 2;; esac
 echo "$1: $n commands, $bad wrong"
 [ $bad = 0 ]

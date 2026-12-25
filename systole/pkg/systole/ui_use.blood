@@ -65,6 +65,8 @@ fn Laid.control_box(l: Laid) -> ScreenBox {
 
 fn Laid.low(l: Laid) -> f64 { l.ui.min ?? 0.0 }
 fn Laid.high(l: Laid) -> f64 { l.ui.max ?? (l.low() + 1.0) }
+/// Where the lowest value of a slider is, and how far it is to the highest.
+fn Laid.track(l: Laid, c: ScreenBox) -> (f64, f64) { if l.style.theme is .Graphite { (c.x + 1.0, std.f64.max(c.width - 2.0, 1.0)) } else { (c.x + 8.0, std.f64.max(c.width - 80.0, 1.0)) } }
 fn Laid.seconds(l: Laid) -> f64 { std.f64.max(l.ui.length ?? 1.0, 0.001) }
 
 /// `x` as this control would take it: on a step, and not beyond its ends.
@@ -295,7 +297,8 @@ fn World.drag<G: std.Json + Part>(w: World<G>, l: Laid, sight: Option<Sight>, mu
     let c = l.control_box()
     match l.ui.kind {
         .Slider => {
-            let part = std.f64.clamp((p.x - c.x - 8.0) / std.f64.max(c.width - 64.0 - 16.0, 1.0), 0.0, 1.0)
+            let (left, wide) = l.track(c)
+            let part = std.f64.clamp((p.x - left) / wide, 0.0, 1.0)
             let x = l.low() + part * (l.high() - l.low())
             d.set(l, number_value(l.allowed(if l.ui.step is .Some(_) { x } else { round(x, 1000.0) })))
         }

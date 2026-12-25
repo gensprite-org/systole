@@ -1,0 +1,127 @@
+/// Themes: how an interface looks where its classes say nothing, and what the names of its colors stand for.
+namespace systole
+
+/// `project.json` chooses one, as in `"theme": "graphite"`. A project that doesn't gets `slate`.
+@derive(Copy, Eq) pub enum Theme { Slate, Graphite }
+
+/// The names of the themes, as `project.json` has them.
+pub fn theme_names() -> Vec<str> { ["slate", "graphite"] }
+
+pub fn theme_named(name: str) -> Theme { if name == "graphite" { .Graphite } else { .Slate } }
+
+/// Colors that classes such as `bg-panel` and `text-dim` name by what they are for: in `slate`, and in `graphite`.
+const ROLES: [(str, str, str); 12] = [
+    ("ground", "#020617", "#121010"),
+    ("panel", "#0f172a", "#211d1d"),
+    ("field", "#1e293b", "#2a2626"),
+    ("hover", "#334155", "#363030"),
+    ("line", "#475569", "#3b3535"),
+    ("soft", "#64748b", "#857b78"),
+    ("dim", "#94a3b8", "#a59c99"),
+    ("text", "#f1f5f9", "#e8e2e0"),
+    ("value", "#f8fafc", "#f4efed"),
+    ("active", "#3b82f6", "#e5484d"),
+    ("selected", "#3b82f6", "#5c2328"),
+    ("danger", "#fbbf24", "#f2b63c"),
+]
+
+fn role_names() -> Vec<str> { [n.clone() for (n, _, _) in ROLES] }
+
+fn Theme.color(t: Theme, name: str) -> Option<str> {
+    for (role, slate, graphite) in ROLES { if role == name { return .Some(if t is .Graphite { graphite.clone() } else { slate.clone() }) } }
+    .None
+}
+
+/// How an element looks before its own classes.
+fn Theme.classes(t: Theme, k: UiKind) -> str {
+    match t {
+        .Slate => match k {
+            .Button => "px-3 py-1.5 rounded border border-slate-600 bg-slate-700 hover:bg-slate-600 active:bg-blue-500 text-center"
+            .Checkbox | .Slider => "py-1.5 border border-slate-600 bg-slate-700 hover:bg-slate-600"
+            .Number | .Input | .Color | .Choice => "py-1.5 border border-slate-600 bg-slate-800 hover:bg-slate-700 focus:border-blue-500 active:border-blue-500 rounded"
+            .List => "border border-slate-700 bg-slate-800 rounded overflow-auto"
+            .Timeline => "py-1.5 border border-slate-600 bg-slate-800 rounded"
+            .Curve => "border border-slate-600 bg-slate-800 rounded"
+            _ => ""
+        }
+        // Red is only for what is active: chosen, held or typed in.
+        .Graphite => match k {
+            .Button => "min-h-7 px-3 py-1 rounded-[3px] border border-line bg-field hover:bg-hover active:bg-selected active:border-active text-center"
+            .Checkbox => "min-h-7 py-1 border border-[#5a5150] bg-field hover:bg-hover accent-soft"
+            .Slider => "min-h-7 py-1 rounded-[3px] border border-line bg-field text-value accent-[#433c3a] hover:accent-[#4a4341] active:accent-selected active:border-active"
+            .Number | .Input | .Color | .Choice => "min-h-7 py-1 rounded-[3px] border border-line bg-field text-value hover:bg-hover focus:border-active active:border-active"
+            .List => "rounded-[3px] bg-panel overflow-auto"
+            .Timeline => "min-h-7 py-1 rounded-[3px] border border-line bg-field"
+            .Curve => "rounded-[3px] border border-line bg-field accent-text"
+            _ => ""
+        }
+    }
+}
+
+/// What an element has if no class says otherwise.
+fn Theme.style(t: Theme, real: bool) -> Style {
+    match t {
+        .Slate => Style { theme: t, real, size: if real { 16.0 } else { 18.0 } }
+        .Graphite => Style { theme: t, real, size: if real { 13.0 } else { 18.0 }, color: "#e8e2e0", border_color: "#3b3535", accent: "#5c2328" }
+    }
+}
+
+/// The colors of what controls draw besides their own box.
+struct Paints {
+    /// Words in an open list, captions of curves, and what the mouse is over in a list.
+    ink: str
+    faint: str
+    lit: str
+    scroll: str
+    /// The round handle of a slider, also while the mouse is on it.
+    knob: str
+    knob_lit: str
+    /// The lines for parts of a second and for whole seconds, the present moment, and marks, also the one at that moment.
+    parts: str
+    seconds: str
+    now: str
+    mark: str
+    mark_now: str
+    /// The box of an open list.
+    menu: str
+    menu_edge: str
+    /// The box around a thing in the world.
+    outline: str
+    /// The border of a button whose value is chosen, and the lines inside of a number. If empty, that of the control.
+    chosen: str
+    divider: str
+}
+
+fn Theme.paints(t: Theme) -> Paints {
+    match t {
+        .Slate => Paints {
+            ink: "#f1f5f9", faint: "#94a3b8", lit: "#ffffff18", scroll: "#94a3b8a0", knob: "#cbd5e1", knob_lit: "#ffffff"
+            parts: "#334155", seconds: "#64748b", now: "#ffffffc0", mark: "#fbbf24", mark_now: "#fbbf24"
+            menu: "#0f172a", menu_edge: "#3b82f6", outline: "#facc15", chosen: "", divider: ""
+        }
+        .Graphite => Paints {
+            ink: "#e8e2e0", faint: "#a59c99", lit: "#363030", scroll: "#857b78a0", knob: "#a59c99", knob_lit: "#e8e2e0"
+            parts: "#363030", seconds: "#554c4b", now: "#e5484d", mark: "#a59c99", mark_now: "#e5484d"
+            menu: "#2a2626", menu_edge: "#554c4b", outline: "#f4efed", chosen: "#e5484d", divider: "#3b3535"
+        }
+    }
+}
+
+test "themes" {
+    // Names of colors work in both themes, also half solid. What a class says wins over the theme.
+    let slate = style_of(.Div, "bg-panel text-dim border-active/50", Moment {})
+    let gray = style_of(.Div, "bg-panel text-dim border-active/50", Moment { theme: .Graphite })
+    assert slate.background == "#0f172a" && slate.color == "#94a3b8" && slate.border_color == "#3b82f680"
+    assert gray.background == "#211d1d" && gray.color == "#a59c99" && gray.border_color == "#e5484d80"
+    assert style_of(.Button, "bg-blue-500", Moment { theme: .Graphite }).background == "#3b82f6"
+    // Without a theme everything is as it was before there were any.
+    let plain = style_of(.Button, "", Moment { real: true })
+    assert plain.background == "#334155" && plain.border_color == "#475569" && plain.color == "#f1f5f9" && plain.accent == "#3b82f6" && plain.size == 16.0
+    // Red is only for what is active.
+    assert style_of(.Input, "", Moment { theme: .Graphite }).border_color == "#3b3535" && style_of(.Input, "", Moment { theme: .Graphite, focus: true }).border_color == "#e5484d"
+    // The classes of every theme are ones that there are.
+    for t in [Theme.Slate, Theme.Graphite] { for k in [UiKind.Button, .Checkbox, .Slider, .Number, .Input, .Color, .Choice, .List, .Timeline, .Curve] { for word in t.classes(k).split(" ") { assert class_problem(word) is .None } } }
+    for name in role_names() { assert class_problem("bg-$name") is .None }
+    let .Some((_, hint)) = class_problem("bg-pannel") else { assert false; return }
+    assert hint == "did you mean `bg-panel`?"
+}
