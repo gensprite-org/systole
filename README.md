@@ -128,4 +128,4 @@ The end of section 14 of the design says how to run the tests and how to make a 
 
 ## Licenses
 
-Systole is under the [MIT license](LICENSE). bgpu, bbox3d and the parts of Box2D are the work of others, also under the MIT license. Their license files, and the notices of what they include, are beside their code.
+Systole is under the [MIT license](LICENSE). bgpu, bbox3d and the parts of Box2D are the work of others, also under the MIT license. The letters of the theme `graphite` are made from IBM Plex, under the [SIL Open Font License](systole/pkg/view/LICENSE-IBM-Plex). Their license files, and the notices of what they include, are beside their code.

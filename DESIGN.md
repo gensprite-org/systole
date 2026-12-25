@@ -447,7 +447,7 @@ Colors that can be seen through are mixed as in a browser, which looks darker th
 
 They are TrueType files in `assets/`, for any alphabet that is written from left to right in single letters. A letter that isn't in the first file is taken from the next. `font-display` chooses a font, `font-bold` a weight, if the file has several, and `italic` the font called `-italic`, or else leaning letters. Beyond Tailwind there are `stroke-4 stroke-red-600` for a line around letters, and `rotate-[-4deg]`, `skew-x-6`, `scale-110` and `scale-x-50` turn any element with all that is in it, but clicks go by where it was before. Letters keep their distance from each other in every pair, because kerning isn't read.
 
-A project without fonts gets letters made of dots, only those of an American keyboard, whose height is always a multiple of 9 pixels: `text-xs` is 9, `text-sm` to `text-lg` are 18, and `text-xl` and `text-2xl` are 27.
+A project without fonts whose theme brings none either gets letters made of dots, only those of an American keyboard, whose height is always a multiple of 9 pixels: `text-xs` is 9, `text-sm` to `text-lg` are 18, and `text-xl` and `text-2xl` are 27.
 
 **Themes.** `"theme": "graphite"` in `project.json` changes how everything looks where its classes say nothing: controls, open lists, marks, and words. It is made for tools: gray and small, with red only for what is chosen, held or typed in, and yellow for danger. A project that names no theme gets `slate`, which is blue. A class always wins over the theme.
 
@@ -468,7 +468,7 @@ Classes can also name a color by what it is for, as in `bg-panel`, `text-dim` or
 | `selected` | What is behind something chosen | `#3b82f6` | `#5c2328` |
 | `danger` | Mistakes, and buttons that delete | `#fbbf24` | `#f2b63c` |
 
-In `graphite` letters are 13 pixels high at first, if the project has fonts, and a slider is one block with its number on it.
+`graphite` brings its own letters, 13 pixels high at first: `sans` for words and `mono` for the values of controls, for Latin, Greek and Cyrillic alphabets. They are in the program `systole`, so a project needs no files for them. A project that names fonts uses only its own, with its `sans` for values if it has no `mono`. A slider is one block with its number on it.
 
 One thing differs from a browser: the outermost elements are always placed on the screen by `left`, `top`, `right` and `bottom`, from the top left if nothing is said.
 

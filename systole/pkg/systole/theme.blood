@@ -9,6 +9,18 @@ pub fn theme_names() -> Vec<str> { ["slate", "graphite"] }
 
 pub fn theme_named(name: str) -> Theme { if name == "graphite" { .Graphite } else { .Slate } }
 
+/// The fonts of a theme, for projects that name none themselves: what classes call each, and its file, which is in the
+/// program that draws.
+pub fn Theme.fonts(t: Theme) -> Vec<(str, str)> { if t is .Graphite { [("sans", "systole:sans"), ("mono", "systole:mono")] } else { [] } }
+
+/// How the value of a control is written, next to its caption. In `graphite` the digits stand below each other. A project
+/// whose own fonts have no `mono` gets its `sans`.
+fn Style.for_values(s: Style) -> Style {
+    let v = s.clone()
+    if s.theme is .Graphite && s.font == "sans" { v.font = "mono" }
+    v
+}
+
 /// Colors that classes such as `bg-panel` and `text-dim` name by what they are for: in `slate`, and in `graphite`.
 const ROLES: [(str, str, str); 12] = [
     ("ground", "#020617", "#121010"),
@@ -119,6 +131,9 @@ test "themes" {
     assert plain.background == "#334155" && plain.border_color == "#475569" && plain.color == "#f1f5f9" && plain.accent == "#3b82f6" && plain.size == 16.0
     // Red is only for what is active.
     assert style_of(.Input, "", Moment { theme: .Graphite }).border_color == "#3b3535" && style_of(.Input, "", Moment { theme: .Graphite, focus: true }).border_color == "#e5484d"
+    // Values are written in another font than captions, unless a class chooses one.
+    assert gray.for_values().font == "mono" && slate.for_values().font == "sans"
+    assert style_of(.Number, "font-title", Moment { theme: .Graphite }).for_values().font == "title"
     // The classes of every theme are ones that there are.
     for t in [Theme.Slate, Theme.Graphite] { for k in [UiKind.Button, .Checkbox, .Slider, .Number, .Input, .Color, .Choice, .List, .Timeline, .Curve] { for word in t.classes(k).split(" ") { assert class_problem(word) is .None } } }
     for name in role_names() { assert class_problem("bg-$name") is .None }

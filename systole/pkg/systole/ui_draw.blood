@@ -141,11 +141,12 @@ fn Draw.slider(mut d: Draw, l: Laid, c: ScreenBox, lit: bool, held: bool) {
     let middle = c.y + c.height * 0.5
     let number = shown(number_value(round(x, 100.0)))
     if s.theme is .Graphite {
+        let v = s.for_values()
         // One block as high as the control, with the number on it.
         d.surface(c, s)
         d.box(left, c.y + 1.0, wide * part, c.height - 2.0, s.accent)
         d.box(std.f64.max(std.f64.round(left + wide * part) - 2.0, left), c.y + 1.0, 2.0, c.height - 2.0, if held { s.border_color } else if lit { paints.knob_lit } else { paints.knob })
-        d.in_box(number, c, c.width - 8.0 - width_in(d.fonts, number, s.lettering()), s, s.color)
+        d.in_box(number, c, c.width - 8.0 - width_in(d.fonts, number, v.lettering()), v, s.color)
         return
     }
     d.rounded(left, middle - 3.0, wide, 6.0, 3.0, 0.0, s.background)
@@ -156,7 +157,7 @@ fn Draw.slider(mut d: Draw, l: Laid, c: ScreenBox, lit: bool, held: bool) {
 
 /// The controls that hold a value in a box: `number`, `input`, `color` and `choice`.
 fn Draw.entry(mut d: Draw, l: Laid, c: ScreenBox, state: UiState) {
-    let s = l.style.clone()
+    let s = l.style.for_values()
     let line = s.size
     d.surface(c, s)
     let typing = state.focus == l.key
@@ -249,7 +250,7 @@ fn Draw.popup(mut d: Draw, l: Laid, p: Pointer) {
         if r.y + r.height > o.box.y + o.box.height + 1.0 { break }
         if o.columns > 1 { d.fill(r.within(3.0), o.options[i]); if over == o.options[i] { d.frame(r.x + 1.0, r.y + 1.0, r.width - 2.0, r.height - 2.0, 1.0, "white") }; continue }
         if shown(l.value) == o.options[i] { d.fill(r, l.style.accent) } else if over == o.options[i] { d.fill(r, paints.lit) }
-        d.in_box(o.options[i], r, 6.0, l.style, paints.ink)
+        d.in_box(o.options[i], r, 6.0, l.style.for_values(), paints.ink)
     }
 }
 

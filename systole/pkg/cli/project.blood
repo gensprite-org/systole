@@ -97,11 +97,13 @@ pub fn Project.open(dir: str) -> Project needs { std.sys.Fs } fails { systole.Re
     }
     if problems.len() > 0 { fail systole.Refusal.of_all("bad_project", "project.json", problems) }
     let s = match try std.json.decode<Settings>(text) { .Ok(s) => s, .Err(b) => fail refuse("bad_project", "project.json", b.format(), "") }
+    if fonts.len() == 0 { for (name, file) in systole.theme_named(s.theme).fonts() { fonts.push(FontFiles { name: name.clone(), files: [file.clone()] }) } }
     if s.width == 0 || s.height == 0 { fail refuse("bad_project", "project.json", "`width` and `height` must be at least 1", "") }
     Project { dir: dir.clone(), title: s.title.clone(), width: s.width, height: s.height, scene: s.scene.clone(), actions: known, fonts, theme: s.theme.clone() }
 }
 
 fn opened_font(dir: str, file: str) -> systole_type.Font needs { std.sys.Fs } fails { systole_type.Trouble } {
+    if systole_view.theme_font(file) is .Some(b) { return systole_type.Font.open(move b)? }
     let data: Vec<u8> = match try std.sys.Fs.read(std.path.join(std.path.join(dir, "assets"), file)) { .Ok(b) => b, .Err(e) => fail systole_type.Trouble { message: io_words(e) } }
     systole_type.Font.open(move data)?
 }
