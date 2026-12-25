@@ -111,7 +111,7 @@ fn position(v: Verb, text: str) -> systole.Vec3 fails { systole.Refusal } {
 
 /// The path of a file that the background program reads or writes: it works in another folder.
 fn full_path(path: str) -> str needs { std.sys.Fs } {
-    if std.path.is_abs(path) { path.clone() } else { std.path.join(std.sys.Fs.resolve(".") ?? ".", path) }
+    if is_full(path) { path.clone() } else { std.path.join(std.sys.Fs.resolve(".") ?? ".", path) }
 }
 
 fn filter_of(v: Verb, a: Args) -> systole.Filter fails { systole.Refusal } {
@@ -187,10 +187,9 @@ fn ask_for(v: Verb, a: Args) -> Ask needs { std.sys.Fs } fails { systole.Refusal
 
 /// A session's name if none is given: the name of the game's folder, with `-` for anything an ID may not have.
 fn name_for(dir: str) -> str {
-    let last = dir.rsplit_once("/") ?? std.text.Pair { before: "", after: dir.clone() }
     let name = ""
     let letters: u64 = 0
-    for c in std.bytes.of_str(last.after) {
+    for c in std.bytes.of_str(last_name(dir)) {
         let low = std.text.ascii_lower(c)
         if name.len() >= 32 { break }
         if std.text.is_ascii_alnum(low) && low < 128 { name.push_byte(low); letters += 1 }
@@ -201,7 +200,7 @@ fn name_for(dir: str) -> str {
 }
 
 /// Builds a game and starts its session. Answers the session's first reply.
-fn start(v: Verb, a: Args) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Unix, std.sys.Net } fails { systole.Refusal } {
+fn start(v: Verb, a: Args) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Env, Wire } fails { systole.Refusal } {
     let asked = if a.words.len() > 0 { a.words[0].clone() } else { "." }
     let dir = match try std.sys.Fs.resolve(asked) { .Ok(d) => d, .Err(e) => fail refuse("no_project", asked, "can't open the folder `$asked`: ${io_words(e)}", "") }
     let project = Project.open(dir)?
@@ -254,8 +253,17 @@ fn launch(command: std.sys.Command, trouble: str, code: str, early: str) -> str 
     }
 }
 
+/// A session answers `stop` before it closes its game, which can take a while. Until then nobody can start another one with
+/// its name.
+fn wait_for_end(sessions: str, name: str) needs { std.sys.Fs, std.sys.Clock } {
+    for turn in 0..1000u64 {
+        if !is_running(sessions, name) { return }
+        std.sys.Clock.sleep(std.time.millis(10))
+    }
+}
+
 /// Opens a window if there is none, and lets the game run if `play`.
-fn watch(sessions: str, name: str, play: bool) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Unix, std.sys.Net, std.sys.Clock } fails { systole.Refusal } {
+fn watch(sessions: str, name: str, play: bool) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Env, Wire, std.sys.Clock } fails { systole.Refusal } {
     let status = read_reply(call(sessions, name, std.json.encode(Ask.Status))?)
     let v = std.json.decode<std.json.Value>(status.data) ?? .Null
     if !(systole.field(v, "window") is .Some(.Bool { value: true })) { open_window(sessions, name, systole.text_field(v, "dir"))? }
@@ -283,7 +291,7 @@ fn check(a: Args) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.s
 }
 
 /// Builds the game again and has the session switch to it. The session keeps running during the build.
-fn reload(sessions: str, name: str, a: Args) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Unix, std.sys.Net, std.sys.Clock } fails { systole.Refusal } {
+fn reload(sessions: str, name: str, a: Args) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Env, Wire, std.sys.Clock } fails { systole.Refusal } {
     let status = read_reply(call(sessions, name, std.json.encode(Ask.Status))?)
     let dir = systole.text_field(std.json.decode<std.json.Value>(status.data) ?? .Null, "dir")
     let other = systole.text_field(std.json.decode<std.json.Value>(status.data) ?? .Null, "edits")
@@ -346,7 +354,7 @@ fn exit_code(line: str) -> u8 {
     }
 }
 
-fn carry_out(name: str, given: Vec<str>) -> str needs { systole_view.Painting, std.sys.Process, std.sys.Env, std.sys.Unix, std.sys.Net, std.sys.Clock } fails { systole.Refusal } {
+fn carry_out(name: str, given: Vec<str>) -> str needs { systole_view.Painting, std.sys.Process, std.sys.Env, Wire, std.sys.Clock } fails { systole.Refusal } {
     let found: Option<Verb> = .None
     for v in verbs() { if v.name == name { found = .Some(v.clone()) } }
     let .Some(v) = found else { fail unknown_verb(name) }
@@ -360,11 +368,13 @@ fn carry_out(name: str, given: Vec<str>) -> str needs { systole_view.Painting, s
     if name == "play" || name == "window" { return watch(sessions, session, name == "play")? }
     if name == "shot" { return shot(sessions, session, full_path(a.words[0]), a.last("compare") is .Some(_))? }
     let line = std.json.encode(ask_for(v, a)?)
-    call(sessions, session, line)?
+    let reply = call(sessions, session, line)?
+    if v.name == "stop" { wait_for_end(sessions, session) }
+    reply
 }
 
 pub fn main() -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Unix, std.sys.Net, std.sys.Stdio, std.sys.Clock } {
-    provide { std.Unsafe } { provide { bgpu.Gpu, bgpu_window.System, systole_sound.Speakers, std.Log.Null, std.tasks.PoolTasks } { command() } }
+    provide { std.Unsafe } { provide { bgpu.Gpu, bgpu_window.System, systole_sound.Speakers, WindowsSockets, std.Log.Null, std.tasks.PoolTasks } { command() } }
 }
 
 fn command() -> u8 needs { Showing, std.sys.Process } {

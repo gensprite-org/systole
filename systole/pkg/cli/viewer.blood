@@ -7,7 +7,7 @@ fn key_name(key: bgpu_window.Key) -> str {
         .Escape => "escape", .Enter => "enter", .Space => "space", .Tab => "tab", .Backspace => "backspace"
         .Left => "left", .Right => "right", .Up => "up", .Down => "down", .Shift => "shift", .Control => "control", .Alt => "alt"
         .Char(c) => { let out = ""; out.push_byte(std.text.ascii_lower(c)); out }
-        .Other(code) => if std.os.target() is std.os.Os.Linux { linux_key(code) } else { macos_key(code) }
+        .Other(code) => match std.os.target() { .Linux => linux_key(code), .Windows => windows_key(code), _ => macos_key(code) }
     }
 }
 
@@ -22,10 +22,16 @@ fn linux_key(code: u32) -> str {
     match code { 0x2C => ",", 0x2E => ".", 0x2F => "/", 0x2D | 0xFFAD => "-", 0x3D => "=", 0xFFC8 => "f11", _ => "" }
 }
 
-test "signs and F11 have the same names on macOS and Linux" {
+/// By the numbers that Windows gives keys, on a keyboard with the American layout. The last three are on the keypad.
+fn windows_key(code: u32) -> str {
+    match code { 0xBC => ",", 0xBE | 0x6E => ".", 0xBF | 0x6F => "/", 0xBD | 0x6D => "-", 0xBB => "=", 0x7A => "f11", _ => "" }
+}
+
+test "signs and F11 have the same names everywhere" {
     let names = [",", ".", "/", "-", "=", "f11"]
     assert [macos_key(c) for c in [43u32, 47, 44, 27, 24, 103]] == names
     assert [linux_key(c) for c in [0x2Cu32, 0x2E, 0x2F, 0x2D, 0x3D, 0xFFC8]] == names
+    assert [windows_key(c) for c in [0xBCu32, 0xBE, 0xBF, 0xBD, 0xBB, 0x7A]] == names
     assert linux_key(43) == "" && macos_key(0x2E) == ""
 }
 
@@ -78,7 +84,7 @@ fn Gathered.take(mut g: Gathered, seen: u64, known: Vec<str>) -> Beat {
 struct Answered { playing: bool, code: u64, stamp: u64, picture: Option<systole.Scenery>, wish: str = "" }
 
 /// Sends a beat to the session. Nothing comes back if the session is gone.
-fn send_beat(sessions: str, name: str, move b: Beat, width: u64, height: u64) -> Option<Answered> needs { std.sys.Unix, std.sys.Net, std.sys.Fs, std.sys.Clock } {
+fn send_beat(sessions: str, name: str, move b: Beat, width: u64, height: u64) -> Option<Answered> needs { Wire, std.sys.Fs, std.sys.Clock } {
     let line = (try call(sessions, name, std.json.encode(Ask.Beat { beat: b }))).ok()
     let .Some(text) = line else { return .None }
     let r = read_reply(text)
@@ -93,7 +99,7 @@ fn send_beat(sessions: str, name: str, move b: Beat, width: u64, height: u64) ->
     } catch { std.json.Bad { .. } => .None }
 }
 
-pub bundle Showing = { systole_view.Painting, systole_sound.Speakers, std.tasks.Tasks, bgpu_window.System, std.sys.Unix, std.sys.Net, std.sys.Stdio }
+pub bundle Showing = { systole_view.Painting, systole_sound.Speakers, std.tasks.Tasks, bgpu_window.System, Wire, std.sys.Stdio }
 
 /// Shows a session in a window until either is closed. With `proof`, the first picture also goes to that PNG file, as the
 /// window got it, which is for testing.
@@ -283,7 +289,7 @@ fn open_window(sessions: str, name: str, dir: str) needs { std.sys.Fs, std.sys.P
 @derive(std.Json) struct CompareData { met: bool, different: u64, pixels: u64, @std.Json(omit_empty) new: str = "" }
 
 /// Draws what the camera sees into a PNG file, or compares it with the file that is there.
-fn shot(sessions: str, name: str, file: str, compare: bool) -> str needs { systole_view.Painting, std.sys.Unix, std.sys.Net } fails { systole.Refusal } {
+fn shot(sessions: str, name: str, file: str, compare: bool) -> str needs { systole_view.Painting, Wire } fails { systole.Refusal } {
     let status = read_reply(call(sessions, name, std.json.encode(Ask.Status))?)
     let assets = picture_folders(std.json.decode<std.json.Value>(status.data) ?? .Null)
     let line = call(sessions, name, std.json.encode(Ask.Game { request: .Picture { known: [] } }))?

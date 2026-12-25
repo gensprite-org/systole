@@ -53,7 +53,7 @@ fn version() -> str { "systole $VERSION (${if COMMIT == "" { "built by hand" } e
 fn engine() -> str needs { std.sys.Fs, std.sys.Process } fails { systole.Refusal } {
     if COMMIT != "" { return "tag: \"v$VERSION\"" }
     // A program that was built by hand is in the folder `bin` of the engine's own repository.
-    let home = std.path.parent(std.path.parent(std.sys.Process.self_path() ?? "") ?? "") ?? ""
+    let home = folder_of(folder_of(std.sys.Process.self_path() ?? ""))
     if home != "" && (std.sys.Fs.exists(std.path.join(home, "pkg/systole/package.blood")) ?? false) {
         if (try std.sys.Process.run_status(command_in(home, "git", ["rev-parse", "HEAD"]))) is .Ok(out) { if out.status is .Code(0) { return "rev: \"${out.stdout.trim()}\"" } }
     }
@@ -62,9 +62,8 @@ fn engine() -> str needs { std.sys.Fs, std.sys.Process } fails { systole.Refusal
 
 /// A folder's name as a title: `my-game` becomes `My game`.
 fn title_of(dir: str) -> str {
-    let last = dir.rsplit_once("/") ?? std.text.Pair { before: "", after: dir.clone() }
     let title = ""
-    for c in std.bytes.of_str(last.after) { title.push_byte(if c == '-' || c == '_' { ' ' } else if title.len() == 0 { std.text.ascii_upper(c) } else { c }) }
+    for c in std.bytes.of_str(last_name(dir)) { title.push_byte(if c == '-' || c == '_' { ' ' } else if title.len() == 0 { std.text.ascii_upper(c) } else { c }) }
     if title.trim() == "" { "Game" } else { title }
 }
 
@@ -86,7 +85,7 @@ fn new_game(a: Args) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Env } f
     if !(std.sys.Fs.exists(std.path.join(dir, ".gitignore")) ?? false) { files.push((".gitignore", "# Built programs and caches. What the game remembers for its player is in .systole too.\n.blood/\n.systole/\n")) }
     for f in files {
         let full = std.path.join(dir, f.0)
-        if (try std.sys.Fs.make_dir_all(std.path.parent(full) ?? dir)) is .Err(e) { fail refuse("no_file", f.0, "can't make a folder for `${f.0}`: ${io_words(e)}", "") }
+        if (try std.sys.Fs.make_dir_all(folder_of(full))) is .Err(e) { fail refuse("no_file", f.0, "can't make a folder for `${f.0}`: ${io_words(e)}", "") }
         if (try std.sys.write_text(full, f.1)) is .Err(e) { fail refuse("no_file", f.0, "can't write `${f.0}`: ${io_words(e)}", "") }
     }
     let compiler = std.sys.Env.var("SYSTOLE_BLOOD") ?? "blood"

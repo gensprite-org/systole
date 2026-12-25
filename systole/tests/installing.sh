@@ -15,9 +15,11 @@ want() {
 is() { n=$((n+1)); if [ "$2" != "$3" ]; then bad=$((bad+1)); echo "WRONG: $1: wanted $2, got $3"; fi; }
 new_home() { rm -rf "$H"; mkdir -p "$H"; ln -s "$REAL/.blood" "$H/.blood"; }
 # As in a new terminal of somebody who has nothing yet.
-clean() { env -i HOME="$H" TMPDIR="$S" SHELL=/bin/zsh PATH=/usr/bin:/bin:/usr/sbin:/sbin SYSTOLE_ENGINE="file://$T/repo" BLOOD_PKG_ALLOW_LOCAL=1 "$@"; }
+# New terminals are zsh on a Mac, and bash on most of Linux.
+if [ "$(uname -s)" = Darwin ]; then SH=zsh; RC=.zshrc; NAME=systole-macos-arm64.tar.gz; else SH=bash; RC=.bashrc; NAME=systole-linux-x86_64.tar.gz; fi
+clean() { env -i HOME="$H" TMPDIR="$S" SHELL=/bin/$SH PATH=/usr/bin:/bin:/usr/sbin:/sbin SYSTOLE_ENGINE="file://$T/repo" BLOOD_PKG_ALLOW_LOCAL=1 "$@"; }
 # As in a new terminal after the installer has run.
-zsh_in() { dir=$1; shift; clean zsh -ic "cd '$dir' && $*"; }
+in_shell() { dir=$1; shift; clean $SH -ic "cd '$dir' && $*"; }
 
 mkdir "$T/repo"
 git ls-files -co --exclude-standard | tar -cf - -T - | tar -xf - -C "$T/repo"
@@ -27,46 +29,46 @@ VERSION=$(sed -n 's/^const VERSION: str = "\(.*\)"$/\1/p' systole/pkg/cli/new.bl
 new_home
 echo change >> "$T/repo/README.md"; want 1 "aren't committed" clean "$T/repo/tools/release.sh"; git -C "$T/repo" checkout -q README.md
 want 0 "gh release create v$VERSION" env PATH="$REAL/.blood/bin:/usr/bin:/bin:/usr/sbin:/sbin" "$T/repo/tools/release.sh"
-A="$T/repo/dist/systole-macos-arm64.tar.gz"; C="$T/repo/dist/SHA256SUMS.txt"
+A="$T/repo/dist/$NAME"; C="$T/repo/dist/SHA256SUMS.txt"
 [ -f "$A" ] || exit 1
 is "licenses in the release" "$(git ls-files | grep -cE '(^|/)(LICENSE[^/]*|THIRD-PARTY-NOTICES\.md)$')" "$(tar -tzf "$A" | grep '/licenses/.' | grep -vc '/blood-')"
 
 # Mistakes leave nothing behind.
-echo "$(printf '0%.0s' $(seq 64))  systole-macos-arm64.tar.gz" > "$T/wrong.txt"
+echo "$(printf '0%.0s' $(seq 64))  $NAME" > "$T/wrong.txt"
 want 1 'the download is damaged' clean ./install.sh --archive "$A" --checksums "$T/wrong.txt"
 want 1 'there is no option' clean ./install.sh --nonsense
 want 1 'needs --checksums' clean ./install.sh --archive "$A"
 want 1 'a version looks like' clean ./install.sh --version '1;ls'
 is "nothing was installed" no "$([ -e "$H/.systole" ] && echo yes || echo no)"
-is "the settings were left alone" no "$([ -e "$H/.zshrc" ] && echo yes || echo no)"
+is "the settings were left alone" no "$([ -e "$H/$RC" ] && echo yes || echo no)"
 
 want 0 "Installed systole $VERSION ($COMMIT)" clean ./install.sh --archive "$A" --checksums "$C"
 want 0 'is already here' clean ./install.sh --archive "$A" --checksums "$C"
-is "lines in .zshrc after two times" 1 "$(grep -c '\.systole/bin' "$H/.zshrc")"
-want 0 "systole $VERSION ($COMMIT)" zsh_in "$H" systole --version
+is "lines in $RC after two times" 1 "$(grep -c '\.systole/bin' "$H/$RC")"
+want 0 "systole $VERSION ($COMMIT)" in_shell "$H" systole --version
 
 # A new game asks for the engine of the release, and runs.
-want 2 'can'"'"'t fetch the engine' zsh_in "$H" SYSTOLE_ENGINE=file:///nowhere systole new no-engine
-want 0 'systole start my-game --window' zsh_in "$H" systole new my-game
+want 2 'can'"'"'t fetch the engine' in_shell "$H" SYSTOLE_ENGINE=file:///nowhere systole new no-engine
+want 0 'systole start my-game --window' in_shell "$H" systole new my-game
 want 0 "tag: \"v$VERSION\"" cat "$H/my-game/package.blood"
 want 0 "$COMMIT" cat "$H/my-game/package.lock"
-want 2 '"already_there"' zsh_in "$H" systole new my-game
-want 0 '"entities":4' zsh_in "$H/my-game" systole start .
-want 0 '' zsh_in "$H/my-game" systole input right --ticks 60
-want 0 '"tick":60' zsh_in "$H/my-game" systole step 60
-want 0 '"met":true' zsh_in "$H/my-game" "systole expect 'player.transform.pos.x > 4.9'"
-want 0 '"width":1280' zsh_in "$H/my-game" systole shot moved.png
+want 2 '"already_there"' in_shell "$H" systole new my-game
+want 0 '"entities":4' in_shell "$H/my-game" systole start .
+want 0 '' in_shell "$H/my-game" systole input right --ticks 60
+want 0 '"tick":60' in_shell "$H/my-game" systole step 60
+want 0 '"met":true' in_shell "$H/my-game" "systole expect 'player.transform.pos.x > 4.9'"
+want 0 '"width":1280' in_shell "$H/my-game" systole shot moved.png
 # An update while a session is running doesn't disturb it.
 want 0 'Installed systole' clean ./install.sh --archive "$A" --checksums "$C"
-want 0 '"tick":61' zsh_in "$H/my-game" systole step
-want 0 '' zsh_in "$H/my-game" systole stop
+want 0 '"tick":61' in_shell "$H/my-game" systole step
+want 0 '' in_shell "$H/my-game" systole stop
 # A folder with other files in it is fine, and they stay.
 mkdir "$H/other"; echo mine > "$H/other/.gitignore"
-want 0 '"My other"' zsh_in "$H/other" "mkdir my-other; cp .gitignore my-other/; systole new my-other >/dev/null; cat my-other/project.json"
+want 0 '"My other"' in_shell "$H/other" "mkdir my-other; cp .gitignore my-other/; systole new my-other >/dev/null; cat my-other/project.json"
 want 0 'mine' cat "$H/other/my-other/.gitignore"
 
 new_home
 want 0 "Add this to your shell's settings" clean SYSTOLE_HOME="$H/else where" ./install.sh --no-path --archive "$A" --checksums "$C"
-is "the settings were left alone with --no-path" no "$([ -e "$H/.zshrc" ] && echo yes || echo no)"
+is "the settings were left alone with --no-path" no "$([ -e "$H/$RC" ] && echo yes || echo no)"
 want 0 "systole $VERSION" "$H/else where/bin/systole" --version
 echo "installing: $n checks, $bad wrong"; [ $bad = 0 ]

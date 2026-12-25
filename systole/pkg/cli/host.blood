@@ -533,7 +533,7 @@ fn Host.reply(mut h: Host, ask: Ask) -> str needs { std.sys.Fs, std.sys.Process,
 
 /// Runs a session until it is told to stop, holding its lock all the while. The first reply goes to `systole start`,
 /// which is waiting for it.
-pub fn serve(name: str, dir: str, program: str, edits: Edited) needs { std.sys.Fs, std.sys.Process, std.sys.Unix, std.sys.Net, std.sys.Env, std.sys.Stdio, std.sys.Clock } fails { systole.Refusal } {
+pub fn serve(name: str, dir: str, program: str, edits: Edited) needs { std.sys.Fs, std.sys.Process, Wire, std.sys.Env, std.sys.Stdio, std.sys.Clock } fails { systole.Refusal } {
     let sessions = sessions_dir()?
     // A command that is looking whether the session is alive has the lock for a moment, so one try isn't enough.
     for turn in 0..40u64 {
@@ -549,7 +549,7 @@ pub fn serve(name: str, dir: str, program: str, edits: Edited) needs { std.sys.F
     fail refuse("already_running", name, "the session `$name` is already running", "end it with `systole stop --session $name`")
 }
 
-fn run_session(sessions: str, name: str, dir: str, program: str, edits: Edited) needs { std.sys.Fs, std.sys.Process, std.sys.Unix, std.sys.Net, std.sys.Env, std.sys.Stdio, std.sys.Clock } fails { systole.Refusal } {
+fn run_session(sessions: str, name: str, dir: str, program: str, edits: Edited) needs { std.sys.Fs, std.sys.Process, Wire, std.sys.Env, std.sys.Stdio, std.sys.Clock } fails { systole.Refusal } {
     std.sys.Process.ignore_sigpipe()
     let project = Project.open(dir)?
     project.edits = .Some(edits.clone())
@@ -562,30 +562,29 @@ fn run_session(sessions: str, name: str, dir: str, program: str, edits: Edited) 
     match try h.load(first) {
         .Err(why) => { Host.close(move h); fail why }
         .Ok(loaded) => {
-            // 384 is read and write for the owner alone.
-            match try std.sys.Unix.listen_with_mode(path, 128, 384) {
-                .Err(e) => { Host.close(move h); fail refuse("no_session", name, "can't open the session's socket: ${io_words(e)}", "") }
+            match try Link.listen(path) {
+                .Err(why) => { Host.close(move h); fail why }
                 .Ok(listener) => {
                     let hello = systole.merge(std.json.decode<std.json.Value>(loaded) ?? .Null, systole.with_field(systole.with_field(systole.empty_object(), "session", systole.text_value(name)), "scene", systole.text_value(first)))
                     print_line(systole.good_reply(0, std.json.encode(hello)))
                     let running = true
                     while running {
-                        match try std.sys.Unix.accept(listener) {
-                            .Err(_) => std.sys.Clock.sleep(std.time.millis(50))
-                            .Ok(fd) => {
-                                if receive_line(fd) is .Some(line) {
+                        match listener.accept() {
+                            .None => std.sys.Clock.sleep(std.time.millis(50))
+                            .Some(l) => {
+                                if receive_line(l) is .Some(line) {
                                     let reply = match try std.json.decode<Ask>(line) {
                                         .Ok(ask) => { if ask is .Stop { running = false }; h.reply(ask) }
                                         .Err(b) => systole.bad_reply(h.tick, refuse("bad_request", "", "the session didn't understand: ${b.format()}", ""))
                                     }
                                     if !running { let _gone = try std.sys.Fs.remove(path) }
-                                    let _sent = send_line(fd, reply)
+                                    let _sent = send_line(l, reply)
                                 }
-                                std.sys.Net.close_quiet(move fd)
+                                Link.close(move l)
                             }
                         }
                     }
-                    std.sys.Net.close_quiet(move listener)
+                    Link.close(move listener)
                 }
             }
         }

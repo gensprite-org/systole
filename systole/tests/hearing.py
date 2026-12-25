@@ -1,12 +1,13 @@
 #!/usr/bin/env python3
 """Opens a small window for about three seconds, silently, and listens to a recording of what it would play: a hum that loops
 (440 on the left, 660 on the right) and a beep. Needs `bin/systole`, `blood` on the PATH, and a screen."""
-import array, json, math, os, subprocess, sys, tempfile, time, wave
+import array, glob, json, math, os, subprocess, sys, tempfile, time, wave
+import wire
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__))); os.chdir(ROOT)
 tmp = tempfile.TemporaryDirectory(); heard = os.path.join(tmp.name, "heard.wav")
 os.environ.update(TMPDIR=tmp.name, SYSTOLE_SOUND=heard); os.environ.pop("XDG_RUNTIME_DIR", None)
-S = os.path.join(ROOT, "bin", "systole"); wrong = checks = 0
+S = wire.program(ROOT); wrong = checks = 0
 def run(*a): r = subprocess.run([S, *a, "--session", "hearing"], capture_output=True, text=True); return json.loads(r.stdout)
 def check(what, good, got=""):
     global wrong, checks
@@ -20,8 +21,10 @@ try:
 finally: run("stop")
 end = time.time() + 5
 while not os.path.exists(heard) and time.time() < end: time.sleep(0.05)
+if not os.path.exists(heard):
+    print("WRONG: the window left no recording. It printed:", *[open(f, errors="replace").read()[-3000:] for f in glob.glob(tmp.name + "/systole-*/*.view")]); sys.exit(1)
 time.sleep(0.3)
-w = wave.open(heard); rate, n = w.getframerate(), w.getnframes(); a = array.array("h", w.readframes(n)); left, right = a[0::2], a[1::2]
+w = wave.open(heard); rate, n = w.getframerate(), w.getnframes(); a = array.array("h", w.readframes(n)); w.close(); left, right = a[0::2], a[1::2]
 def strength(x, at, tone, long=0.05):
     """How much of a tone there is at a time, by comparing with it."""
     i, k = int(at * rate), int(long * rate); t = 2 * math.pi * tone / rate

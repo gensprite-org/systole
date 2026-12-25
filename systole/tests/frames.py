@@ -1,15 +1,16 @@
 #!/usr/bin/env python3
 """How fast a game's first scene is: tests/frames.py FOLDER [WIDTH HEIGHT]. Needs `bin/systole` and `blood` on the PATH."""
-import json, os, socket, subprocess, sys, tempfile, time
+import json, os, subprocess, sys, tempfile, time
+import wire
 
 folder = os.path.abspath(sys.argv[1]); size = sys.argv[2:4] or ["2560", "1440"]
-ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__))); os.chdir(ROOT); S = os.path.join(ROOT, "bin", "systole")
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__))); os.chdir(ROOT); S = wire.program(ROOT)
 with tempfile.TemporaryDirectory() as tmp:
     env = {**os.environ, "TMPDIR": tmp}; env.pop("XDG_RUNTIME_DIR", None)
     run = lambda *a: json.loads(subprocess.run([S, *a], capture_output=True, text=True, env=env).stdout)
     name = run("start", folder)["data"]["session"]
     def ask(what):
-        c = socket.socket(socket.AF_UNIX); c.connect(os.path.join(tmp, f"systole-{os.getuid()}", name + ".sock")); c.sendall((json.dumps(what) + "\n").encode()); data = b""
+        c = wire.connect(tmp, name); c.sendall((json.dumps(what) + "\n").encode()); data = b""
         while not data.endswith(b"\n"): data += c.recv(1 << 20)
         c.close(); return data
     def often(what, n=60):

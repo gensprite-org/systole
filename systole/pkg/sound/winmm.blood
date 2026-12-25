@@ -1,0 +1,68 @@
+/// The way to the speakers on Windows: its old `waveOut` functions, which every version of it has. The library is loaded at
+/// run time, as on other systems.
+namespace systole_sound
+
+/// An open device, the functions for it, and one block of memory with a header and room for sound for each buffer. Or zeros.
+@derive(Copy) struct Wave { device: u64 = 0, write: u64 = 0, unprepare: u64 = 0, reset: u64 = 0, close: u64 = 0, memory: u64 = 0 }
+
+/// A `WAVEHDR` has 48 bytes, and its flags are at 24. The sound of a buffer comes 64 bytes after the start of its header.
+const HEADER: u64 = 48
+const FLAGS: u64 = 24
+const BLOCK: u64 = 64 + PART * 8
+
+fn Wave.open() -> Option<Wave> needs { Speakers } {
+    if std.os.target() is std.os.Os.Windows {
+        let library = Speakers.load_library(c"winmm.dll")
+        if library == 0 { return .None }
+        let (open, prepare) = (Speakers.find(library, c"waveOutOpen"), Speakers.find(library, c"waveOutPrepareHeader"))
+        let w = Wave { write: Speakers.find(library, c"waveOutWrite"), unprepare: Speakers.find(library, c"waveOutUnprepareHeader"), reset: Speakers.find(library, c"waveOutReset"), close: Speakers.find(library, c"waveOutClose") }
+        if open == 0 || prepare == 0 || w.write == 0 || w.unprepare == 0 || w.reset == 0 || w.close == 0 { return .None }
+        // A `WAVEFORMATEX`: floats, two of them in 8 bytes, the rate, the bytes in a second, and 32 bits for each.
+        let format: [u32; 5] = [0x0002_0003, RATE.to_u32(), (RATE * 8).to_u32(), 0x0020_0008, 0]
+        let device: [u64; 1] = [0]
+        // The device that the user has chosen, without anything to call.
+        if Speakers.open_wave(open, mut device, 0xFFFF_FFFF, format, 0, 0, 0) != 0 { return .None }
+        w.device = device[0]
+        w.memory = Speakers.malloc(BLOCK * BUFFERS)
+        if w.memory == 0 { let _ = Speakers.do_wave(w.close, w.device); return .None }
+        for i in 0..BUFFERS {
+            let at = w.memory + i * BLOCK
+            // Where the sound is, and how many bytes it has.
+            let header: [u32; 12] = [0; 12]
+            header[0] = ((at + 64) & 0xFFFF_FFFF).to_u32()
+            header[1] = ((at + 64) >> 32).to_u32()
+            header[2] = (PART * 8).to_u32()
+            let _ = Speakers.put_u32(at, header, HEADER)
+            if Speakers.do_buffer(prepare, w.device, at, HEADER.to_u32()) != 0 { w.end(); return .None }
+        }
+        return .Some(w)
+    }
+    .None
+}
+
+/// Whether Windows is done with a buffer, or never had it. `WHDR_INQUEUE` is 16.
+fn Wave.is_free(w: Wave, i: u64) -> bool needs { Speakers } {
+    let flags: [u32; 1] = [0]
+    let _ = Speakers.get_u32(mut flags, w.memory + i * BLOCK + FLAGS, 4)
+    flags[0] & 16 == 0
+}
+
+/// How many frames fit in now, if the next buffer in turn is `next`.
+fn Wave.room(w: Wave, next: u64) -> u64 needs { Speakers } {
+    let n: u64 = 0
+    while n < BUFFERS && w.is_free((next + n) % BUFFERS) { n += 1 }
+    n * PART
+}
+
+fn Wave.send(w: Wave, i: u64, part: Vec<f32>) -> bool needs { Speakers } {
+    let at = w.memory + i * BLOCK
+    let _ = Speakers.put_f32(at + 64, part, PART * 8)
+    Speakers.do_buffer(w.write, w.device, at, HEADER.to_u32()) == 0
+}
+
+/// Windows has to let go of the buffers before the device can be closed. Their memory stays, in case it doesn't.
+fn Wave.end(w: Wave) needs { Speakers } {
+    let _ = Speakers.do_wave(w.reset, w.device)
+    for i in 0..BUFFERS { let _ = Speakers.do_buffer(w.unprepare, w.device, w.memory + i * BLOCK, HEADER.to_u32()) }
+    let _ = Speakers.do_wave(w.close, w.device)
+}
