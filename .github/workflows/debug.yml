@@ -11,6 +11,7 @@ jobs:
       matrix:
         os:
         - windows-2025
+        - windows-2022
     runs-on: ${{ matrix.os }}
     timeout-minutes: 45
     defaults:
@@ -53,22 +54,9 @@ jobs:
       timeout-minutes: 6
     - name: Build
       run: mkdir -p bin && blood build systole_cli.main -o "bin/systole$([ "$RUNNER_OS" = Windows ] && echo .exe)"
-    - name: What a window does
-      if: success() || failure()
-      run: 'wrong=0; on=""; if [ "$RUNNER_OS" = Linux ]; then on="xvfb-run -a"; fi
-
-        python=$(command -v python3 || command -v python); export PYTHONUTF8=1
-
-        $python tests/api.py || wrong=1; timeout 300 $python -X faulthandler -u tests/playing.py || wrong=1; $on $python tests/hearing.py || wrong=1
-
-        exit $wrong
-
-        '
-      timeout-minutes: 6
-    - name: Many requests
-      if: success() || failure()
-      timeout-minutes: 8
-      run: export PYTHONUTF8=1; timeout 400 python -u tests/many.py; for i in 1 2 3 4 5; do timeout 200 python -u tests/playing.py; done
+    - name: Again and again
+      timeout-minutes: 18
+      run: tests/again.sh
 'on':
   push:
     branches:

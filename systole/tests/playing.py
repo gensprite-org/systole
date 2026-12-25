@@ -4,7 +4,7 @@ Needs `bin/systole` and `blood` on the PATH. Run from anywhere: tests/playing.py
 import json, os, subprocess, sys, tempfile, time
 import faulthandler, wire
 # If it hangs, this says where.
-faulthandler.dump_traceback_later(240, exit=True)
+faulthandler.dump_traceback_later(int(os.environ.get("PLAYING_PATIENCE", 240)), exit=True)
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 os.chdir(ROOT)
