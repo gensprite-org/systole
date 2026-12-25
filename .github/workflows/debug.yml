@@ -1,0 +1,80 @@
+name: debug
+permissions:
+  contents: read
+concurrency:
+  group: debug-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  test:
+    strategy:
+      fail-fast: false
+      matrix:
+        os:
+        - windows-2025
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    defaults:
+      run:
+        shell: bash
+        working-directory: systole
+    steps:
+    - run: git config --global core.autocrlf false
+      working-directory: .
+    - uses: actions/checkout@v7
+      with:
+        persist-credentials: false
+        fetch-depth: 0
+    - name: Install Blood
+      if: runner.os != 'Windows'
+      run: 'version=$(sed -n ''s/^BLOOD=//p'' ../install.sh)
+
+        curl -fsSLo "$RUNNER_TEMP/blood.sh" "https://github.com/anomalyco/blood/raw/v$version/tools/install/install.sh"
+
+        sh "$RUNNER_TEMP/blood.sh" --version "$version"
+
+        echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+
+        '
+    - name: Install Blood on Windows
+      if: runner.os == 'Windows'
+      shell: pwsh
+      run: '$version = (Select-String -Path ../install.sh -Pattern ''^BLOOD=(.*)$'').Matches[0].Groups[1].Value
+
+        Invoke-WebRequest "https://github.com/anomalyco/blood/raw/v$version/tools/install/install.ps1" -OutFile "$env:RUNNER_TEMP\blood.ps1"
+
+        pwsh -File "$env:RUNNER_TEMP\blood.ps1" -Version $version
+
+        "$env:LOCALAPPDATA\Programs\Blood\bin" | Out-File $env:GITHUB_PATH -Append
+
+        '
+    - name: Install a graphics driver without a graphics card, and a screen
+      if: runner.os == 'Linux'
+      run: sudo apt-get update -q && sudo apt-get install -qy mesa-vulkan-drivers libvulkan1 libasound2t64 xvfb libxkbcommon0 lld
+      timeout-minutes: 6
+    - name: Build
+      run: mkdir -p bin && blood build systole_cli.main -o "bin/systole$([ "$RUNNER_OS" = Windows ] && echo .exe)"
+    - name: What a window does
+      if: success() || failure()
+      run: 'wrong=0; on=""; if [ "$RUNNER_OS" = Linux ]; then on="xvfb-run -a"; fi
+
+        python=$(command -v python3 || command -v python); export PYTHONUTF8=1
+
+        $python tests/api.py || wrong=1; timeout 300 $python -X faulthandler -u tests/playing.py || wrong=1; $on $python tests/hearing.py || wrong=1
+
+        exit $wrong
+
+        '
+      timeout-minutes: 6
+    - name: A busy session
+      if: success() || failure()
+      run: tests/busy.sh
+      timeout-minutes: 6
+    - name: A window of Windows
+      if: (success() || failure()) && runner.os == 'Windows'
+      shell: pwsh
+      run: tests/window.ps1
+      timeout-minutes: 6
+'on':
+  push:
+    branches:
+    - claude/windows
