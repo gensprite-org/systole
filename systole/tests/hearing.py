@@ -36,6 +36,8 @@ check("the hum goes on for longer than its file lasts", len(hum) * 0.05 > 1.7 an
 # A tone can waver when it is made into an Ogg file, so only the whole of it counts.
 sides = [(strength(left, t, 660), strength(right, t, 440), strength(right, t, 660)) for t in hum[2:-2]]
 check("each side has its own tone", all(a < 0.03 and b < 0.03 for a, b, _ in sides) and sum(c for _, _, c in sides) / len(sides) > 0.15, sides)
-check("the beep is short, and twice as high as its file", 2 <= len(beep) <= 5, beep)
+# Its file lasts a second, so it is heard for half of one. A window on a slow computer hears of it late, and leaves out what
+# should have been heard by then.
+check("the beep is short, and twice as high as its file", 4 <= len(beep) <= 15, beep)
 check("nothing is heard before and after", max(hum) < long - 0.3 and max(map(abs, left[-rate // 10:])) < 20)
 print(f"hearing: {checks} checks, {wrong} wrong"); sys.exit(1 if wrong else 0)
