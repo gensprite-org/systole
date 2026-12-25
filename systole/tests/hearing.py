@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Opens a small window for about three seconds, silently, and listens to a recording of what it would play: a hum that loops
 (440 on the left, 660 on the right) and a beep. Needs `bin/systole`, `blood` on the PATH, and a screen."""
-import array, json, math, os, subprocess, sys, tempfile, time, wave
+import array, glob, json, math, os, subprocess, sys, tempfile, time, wave
 import wire
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__))); os.chdir(ROOT)
@@ -21,6 +21,8 @@ try:
 finally: run("stop")
 end = time.time() + 5
 while not os.path.exists(heard) and time.time() < end: time.sleep(0.05)
+if not os.path.exists(heard):
+    print("WRONG: the window left no recording. It printed:", *[open(f, errors="replace").read()[-3000:] for f in glob.glob(tmp.name + "/systole-*/*.view")]); sys.exit(1)
 time.sleep(0.3)
 w = wave.open(heard); rate, n = w.getframerate(), w.getnframes(); a = array.array("h", w.readframes(n)); w.close(); left, right = a[0::2], a[1::2]
 def strength(x, at, tone, long=0.05):

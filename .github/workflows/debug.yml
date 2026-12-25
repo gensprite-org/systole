@@ -39,9 +39,11 @@ jobs:
         '
     - name: Build
       run: mkdir -p bin && blood build systole_cli.main -o "bin/systole$([ "$RUNNER_OS" = Windows ] && echo .exe)"
-    - name: Leaving
-      timeout-minutes: 14
-      run: PYTHONUTF8=1 python -u tests/leaving.py 540
+    - name: Hearing
+      timeout-minutes: 16
+      shell: pwsh
+      run: "\n$dumps = \"$env:RUNNER_TEMP\\dumps\"; New-Item -ItemType Directory $dumps | Out-Null\n$key = 'HKLM:\\SOFTWARE\\Microsoft\\Windows\\Windows Error Reporting\\LocalDumps'; New-Item -Force $key | Out-Null\nSet-ItemProperty $key DumpFolder $dumps; Set-ItemProperty $key DumpType 1 -Type DWord\n$cdb = 'C:\\Program Files (x86)\\Windows Kits\\10\\Debuggers\\x64\\cdb.exe'; $env:PYTHONUTF8 = '1'\n$end = (Get-Date).AddMinutes(11); $n = 0; $bad = 0\nwhile ((Get-Date) -lt $end -and $bad -lt 4) {\n    $n++; $t = Get-Date; $out = python -u tests/hearing.py 2>&1 | Out-String\n    if ($LASTEXITCODE -ne 0) {\n        $bad++; Write-Host \"run ${n}: exit $LASTEXITCODE after $(((Get-Date) - $t).TotalSeconds) s\"; Write-Host $out\n        pwsh -File tests/left.ps1\n        Get-WinEvent -FilterHashtable @{ LogName = 'Application'; StartTime = $t } -ErrorAction SilentlyContinue | Where-Object ProviderName -match 'Error|Report' | ForEach-Object { Write-Host $_.Message }\n        Get-ChildItem $dumps\
+        \ -Filter *.dmp | ForEach-Object { & $cdb -z $_.FullName -c '.symopt+ 0x40; .ecxr; k 40; ~*k 12; q' | Select-Object -Last 120 | Out-String | Write-Host; Remove-Item $_.FullName }\n    }\n}\nWrite-Host \"$n runs, $bad wrong\"\n"
 'on':
   push:
     branches:
