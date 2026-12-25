@@ -42,11 +42,15 @@ struct Snapshot { world: str, scene: str, start: str, history: Vec<Done>, code: 
 
 /// `game` holds the game, or nothing after a crash that couldn't be undone. `now` is the world after the last command,
 /// and `hash` its fingerprint.
+/// `for_player` is for an exported game: nobody gives commands, so nothing is remembered that only commands need.
 struct Host {
     name: str
     project: Project
     program: str
     errors: str
+    /// Where the game keeps what it remembers.
+    saves: str
+    for_player: bool
     starts: u64
     code: u64
     patience: u64
@@ -66,6 +70,15 @@ struct Host {
     /// Ticks since then.
     loose: u64
     live: Live
+    /// What a player was told when the game stopped by itself.
+    said: str = ""
+    /// The file for the reason.
+    report: str = ""
+}
+
+/// A host that has no game yet. [[Host.load]] starts it.
+fn new_host(name: str, project: Project, program: str, errors: str, saves: str, for_player: bool) -> Host needs { std.sys.Env } {
+    Host { name: name.clone(), project: project.clone(), program: program.clone(), errors: errors.clone(), saves: saves.clone(), for_player, starts: 0, code: 0, patience: patience(), game: [], crashed: .None, tick: 0, now: "", hash: "", log: [], dropped: 0, scene: "", start: "", history: [], snapshots: Map.new(), kept: 0, loose: 0, live: Live {} }
 }
 
 /// How a game that plays keeps up with the clock and the keyboard.
@@ -130,7 +143,7 @@ fn Host.end_game(mut h: Host) needs { std.sys.Fs, std.sys.Process } {
 
 /// Makes a program that has started the one that this session runs. What the game remembers is kept for this session alone.
 fn Host.take_in(mut h: Host, move g: Game) {
-    g.saves = std.path.join(h.project.dir, ".systole/saves/${h.name}")
+    g.saves = h.saves.clone()
     h.game.push(move g)
 }
 
@@ -141,7 +154,7 @@ fn Host.errors_file(mut h: Host) -> str { h.starts += 1; "${h.errors}-${h.starts
 fn Host.recover(mut h: Host) -> bool needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env } {
     while h.history.len() > h.kept { let _undone = try h.history.pop() }
     h.loose = 0
-    if h.now == "" { return false }
+    if h.now == "" || h.for_player { return false }
     match try Game.start(h.program, h.project, h.errors_file(), h.patience) {
         .Err(_) => false
         .Ok(g) => {
@@ -174,6 +187,7 @@ fn Host.keep(mut h: Host) needs { std.sys.Fs, std.sys.Process, std.sys.Clock, st
 
 /// Catches up with what was left undone while playing, so that commands find everything in order.
 fn Host.settle(mut h: Host) needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env } fails { systole.Refusal } {
+    if h.for_player { return }
     if h.history.len() == h.kept && h.loose == 0 { return }
     h.keep()?
     let last = h.history.len()
@@ -195,9 +209,10 @@ fn Host.quick(mut h: Host, request: systole.Request) needs { std.sys.Fs, std.sys
     h.live.stamp += 1
     let files = h.game[0].take_files()
     let last = h.history.len()
+    if request is .Step { .. } { if (std.json.decode<StepCount>(data) ?? StepCount { logs: 0 }).logs > 0 { h.pull_log() } }
+    if h.for_player { return }
     if request is .Step { ticks } {
         h.loose += ticks
-        if (std.json.decode<StepCount>(data) ?? StepCount { logs: 0 }).logs > 0 { h.pull_log() }
         if last > h.kept { if h.history[last - 1].request is .Step { ticks: before } {
             h.history[last - 1].request = .Step { ticks: before + ticks }
             h.history[last - 1].tick = h.tick
@@ -271,6 +286,8 @@ fn Host.catch_up(mut h: Host, b: Beat, passed: u64) needs { std.sys.Fs, std.sys.
 fn Host.beat(mut h: Host, b: Beat) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env } fails { systole.Refusal } {
     let now = std.sys.Clock.now()
     let passed = if h.live.watched == 0 { 0 } else { now - h.live.watched }
+    // An exported game plays from its first picture on.
+    if h.for_player && h.live.watched == 0 && h.live.trouble is .None { h.live.playing = true }
     h.live.watched = now
     if b.gone { h.pause()?; h.live.watched = 0 }
     if h.live.playing {
@@ -282,7 +299,13 @@ fn Host.beat(mut h: Host, b: Beat) -> str needs { std.sys.Fs, std.sys.Process, s
             h.live.stamp += 1
         }
     }
-    let picture = if b.seen == h.live.stamp || b.gone { "null" } else { h.data(.Picture { known: b.known.clone() })? }
+    if h.for_player { if h.live.trouble is .Some(why) { fail why.clone() } }
+    let picture = if b.seen == h.live.stamp || b.gone { "null" } else {
+        match try h.data(.Picture { known: b.known.clone() }) {
+            .Ok(p) => p.clone()
+            .Err(why) => { if h.for_player { h.live.playing = false; h.live.trouble = .Some(why.clone()) }; fail why.clone() }
+        }
+    }
     let wish = if h.game.len() > 0 { h.game[0].take_wish() } else { "" }
     std.json.encode(BeatData { playing: h.live.playing, code: h.code, stamp: h.live.stamp, picture, wish })
 }
@@ -293,12 +316,16 @@ fn Host.pull_log(mut h: Host) needs { std.sys.Fs, std.sys.Process, std.sys.Clock
     let text = (try h.data(.Log)).ok() ?? ""
     let more = std.json.decode<systole.LogData>(text) ?? systole.LogData { messages: [], dropped: 0 }
     h.dropped += more.dropped
+    // For a player only the last messages matter, and only if something goes wrong.
+    if h.for_player { for m in more.messages { if h.log.len() >= 20 { let _old = try h.log.remove(0) }; h.log.push(m.clone()) }; return }
     for m in more.messages { if h.log.len() < MAX_LOG { h.log.push(m.clone()) } else { h.dropped += 1 } }
 }
 
 fn Host.load(mut h: Host, path: str) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env } fails { systole.Refusal } {
     let text = h.project.scene_text(path)?
     h.revive()?
+    // `systole export` has checked it.
+    if h.for_player { h.data(.Load { scene: text })?; h.scene = path.clone(); return "{}" }
     let seen = std.json.decode<Checked>(h.data(.Check { scene: text.clone() })?) ?? Checked { entities: 0, warnings: [], pictures: [] }
     let problems = h.project.missing_pictures(seen.pictures)
     if problems.len() > 0 { fail systole.Refusal.of_all("bad_scene", "the scene", problems) }
@@ -553,9 +580,8 @@ fn run_session(sessions: str, name: str, dir: str, program: str, edits: Edited) 
     std.sys.Process.ignore_sigpipe()
     let project = Project.open(dir)?
     project.edits = .Some(edits.clone())
-    let errors = std.path.join(sessions, "$name.err")
     let first = project.scene.clone()
-    let h = Host { name: name.clone(), project, program: program.clone(), errors: errors.clone(), starts: 0, code: 0, patience: patience(), game: [], crashed: .None, tick: 0, now: "", hash: "", log: [], dropped: 0, scene: "", start: "", history: [], snapshots: Map.new(), kept: 0, loose: 0, live: Live {} }
+    let h = new_host(name, project, program, std.path.join(sessions, "$name.err"), std.path.join(dir, ".systole/saves/$name"), false)
     let path = socket_path(sessions, name)
     // A session that was killed leaves its socket behind. The lock says that nobody is using it.
     let _stale = try std.sys.Fs.remove(path)

@@ -32,7 +32,7 @@ jobs:
         if: runner.os != 'Windows'
         run: |
           version=$(sed -n 's/^BLOOD=//p' ../install.sh)
-          curl -fsSLo "$RUNNER_TEMP/blood.sh" "https://github.com/anomalyco/blood/raw/v$version/tools/install/install.sh"
+          curl -fsSL --retry 5 --retry-delay 5 -o "$RUNNER_TEMP/blood.sh" "https://github.com/anomalyco/blood/raw/v$version/tools/install/install.sh"
           sh "$RUNNER_TEMP/blood.sh" --version "$version"
           echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
       - name: Install Blood on Windows
@@ -40,7 +40,7 @@ jobs:
         shell: pwsh
         run: |
           $version = (Select-String -Path ../install.sh -Pattern '^BLOOD=(.*)$').Matches[0].Groups[1].Value
-          Invoke-WebRequest "https://github.com/anomalyco/blood/raw/v$version/tools/install/install.ps1" -OutFile "$env:RUNNER_TEMP\blood.ps1"
+          Invoke-WebRequest "https://github.com/anomalyco/blood/raw/v$version/tools/install/install.ps1" -MaximumRetryCount 5 -RetryIntervalSec 5 -OutFile "$env:RUNNER_TEMP\blood.ps1"
           pwsh -File "$env:RUNNER_TEMP\blood.ps1" -Version $version
           "$env:LOCALAPPDATA\Programs\Blood\bin" | Out-File $env:GITHUB_PATH -Append
       - name: Install a graphics driver without a graphics card, and a screen
@@ -51,7 +51,8 @@ jobs:
       - name: The packages
         if: success() || failure()
         run: |
-          blood test pkg/box pkg/bbox3d pkg/systole pkg/view pkg/type pkg/sound
+          # The towers in 3D take 15 s on a fast computer and are not alone here. The usual limit is 30 s.
+          blood test --timeout 120 pkg/box pkg/bbox3d pkg/systole pkg/view pkg/type pkg/sound
           blood test pkg/cli bgpu/bgpu-window
       - name: The commands
         if: success() || failure()
@@ -69,6 +70,7 @@ jobs:
           wrong=0; on=""; if [ "$RUNNER_OS" = Linux ]; then on="xvfb-run -a"; fi
           python=$(command -v python3 || command -v python); export PYTHONUTF8=1
           $python tests/api.py || wrong=1; $python tests/playing.py || wrong=1; $on $python tests/hearing.py || wrong=1
+          $on $python tests/exporting.py || wrong=1
           exit $wrong
       - name: A busy session
         if: success() || failure()
@@ -83,5 +85,6 @@ jobs:
       - name: Installing on Windows
         if: (success() || failure()) && runner.os == 'Windows'
         run: |
-          git tag "v$(sed -n 's/^const VERSION: str = "\(.*\)"$/\1/p' pkg/cli/new.blood)"
+          # Only in this checkout. If the version is out already, its tag came along and is moved to this commit.
+          git tag -f "v$(sed -n 's/^const VERSION: str = "\(.*\)"$/\1/p' pkg/cli/new.blood)"
           ../tools/release.sh && pwsh -File tests/installing.ps1

@@ -70,6 +70,7 @@ my-game/
   assets/           pictures, models, fonts and sounds
   checks/           recorded agent checks
   .systole/         the built game; made by the engine, safe to delete
+  dist/             the exported game; made by `systole export`, safe to delete
 ```
 
 A game can be in a repository of its own. Its `package.blood` then names the engine's repository and the exact version that it was made with, and `blood pkg lock` writes that down in a lock file:
@@ -540,9 +541,9 @@ If a tick fails, for example because it spawns a prefab that doesn't exist or a 
 
 `cmd.load_scene` keeps the tick number and held actions, and every entity with `"keep": true`, so a score survives a change of level. If the new scene has an entity with the same ID, that one is used. Something kept can't have a parent that is gone.
 
-**What a game remembers.** `cmd.remember("place", value)` keeps any JSON value under a name, even after the session has ended, and `cmd.recall("place")` asks for it. The answer comes in the next tick as the act `recalled`, whose value is `{ "name": "place", "value": … }`, with `null` if nothing was kept. The files are in `.systole/saves/SESSION/`, so sessions of the same game don't disturb each other. A recording keeps the answers that the game got, so replaying it gives the same result and changes no files.
+**What a game remembers.** `cmd.remember("place", value)` keeps any JSON value under a name, even after the session has ended, and `cmd.recall("place")` asks for it. The answer comes in the next tick as the act `recalled`, whose value is `{ "name": "place", "value": … }`, with `null` if nothing was kept. The files are in `.systole/saves/SESSION/`, so sessions of the same game don't disturb each other. An exported game keeps them in the player's own folder. A recording keeps the answers that the game got, so replaying it gives the same result and changes no files.
 
-**The window.** `cmd.close_window()` closes it, which pauses the game like closing it by hand, and `cmd.toggle_full_screen()` fills the screen or goes back. Without a window, both only leave a message in the log. Full screen works everywhere but in X11 windows on Linux. `f11` can be used as a key for it.
+**The window.** `cmd.close_window()` closes it, which pauses the game like closing it by hand and ends an exported one, and `cmd.toggle_full_screen()` fills the screen or goes back. Without a window, both only leave a message in the log. Full screen works everywhere but in X11 windows on Linux. `f11` can be used as a key for it.
 
 `hit.is_between(a, b)` accepts IDs or tags, and `hit.other` is the entity that matched `b`.
 
@@ -676,6 +677,12 @@ A condition is `PATH OP VALUE`, with `==`, `!=`, `<`, `<=`, `>` or `>=`, or it i
 
 A condition that isn't met is a normal answer: `"met": false` with the actual value, and exit code 1. An entity or component that isn't there counts as not met. A field that can't exist, such as `match.scor`, is a mistake and exits with 2.
 
+### Give it to others
+
+| Command | Does |
+|---|---|
+| `systole export [DIR] [--to FOLDER]` | Packs a game so that others can play it, into `dist/` or into FOLDER. The end of section 9 explains it. |
+
 ### A typical session
 
 ```text
@@ -717,6 +724,26 @@ If game code crashes or never finishes, `systole` starts the game again with the
 Messages from `cmd.log` survive, except those of the command that crashed. Use `dbg(...)` to look into a crash.
 
 The one exception is a world that already holds something that can't be saved, such as a number divided by zero in a component. Then the session waits for `reload`, `load` or `restore`.
+
+### Exported games
+
+`systole export` makes a folder that people can play without Systole and without Blood. It is called after the game's folder and the system, such as `my-game-linux-x86_64`:
+
+| System | What people start | Where the game is |
+|---|---|---|
+| macOS | `My game.app` | In the app |
+| Windows | `My game.exe` | `game.data\` beside it |
+| Linux | `my-game` | `game.data/` beside it |
+
+What people start is a copy of `systole` itself. When it finds a packed game beside it, it is session and window in one, without sockets and commands, and plays from the first picture on. The game's code is still a program of its own. It is the same build that `systole start` makes, so what was tested is what people get. Built without `--dev` it would be about a third faster per tick, but Blood then leaves out `dbg`, and with it the reason why the engine stopped a tick.
+
+- **What is packed:** `project.json`, `scenes/`, `data/` and `assets/` without hidden files, the built code, and the licenses of the engine and of Blood. A game can't load anything else.
+- **Before that, every file in `scenes/` is checked,** as with `systole check`. A mistake in any of them stops the export, and the last export stays as it was.
+- **It works on computers like the one that made it.** A game for Windows is exported on Windows. GitHub's computers can do that for the systems you don't have.
+- **What the game remembers** goes into a folder with the game's title, so a new title starts from nothing: `~/Library/Application Support` on macOS, `%APPDATA%` on Windows, and `$XDG_DATA_HOME` or `~/.local/share` on Linux.
+- **If the game crashes,** the window says so, and the reason is in `trouble.txt` in that folder, with the last 20 messages of `cmd.log`.
+
+Players need macOS 15 on Apple silicon, or a processor with AVX2, which is most since 2013. On Linux they also need glibc 2.38 and a graphics driver with Vulkan. The app for macOS is signed without a name, so people who download it have to allow it once in the system settings under Privacy & Security. Only an account with Apple changes that. Nothing has an icon of its own yet.
 
 ## 10. Rendering
 
@@ -907,8 +934,9 @@ With Blood 0.0.22 on an M2 Pro:
 - Two commands may build the same game at the same moment. The new program replaces the old one in a single step, so a game that starts just then always finds one.
 - `systole/tests/playing.py` makes 23 checks of playing in real time.
 - `systole/tests/api.py` compares every signature in `API.md`, and the game in `README.md`, with the engine's code.
-- `systole/tests/installing.sh` makes a release of a copy of this repository, installs it into an empty home folder and plays a new game with it, in 31 checks. Damaged downloads, installing twice, and an update while a game is running are among them. `installing.ps1` does the same on Windows, in 10 checks.
+- `systole/tests/installing.sh` makes a release of a copy of this repository, installs it into an empty home folder and plays a new game with it, in 33 checks. Damaged downloads, installing twice, and an update while a game is running are among them. `installing.ps1` does the same on Windows, in 11 checks.
 - `systole/tests/window.ps1` opens a window on Windows, presses keys in it, and fills the screen and goes back with F11.
+- `systole/tests/exporting.py` exports a game, moves it to another folder and plays it there with an empty home folder and without Blood, in 22 checks: that it has all files and licenses, goes to another scene, remembers something for the next run, closes itself, and leaves a reason when it crashes.
 - `systole/tests/hearing.py` opens a window for three seconds and listens to a recording of what it plays: a loop, a different tone on each side, and a short beep. Reading Ogg Vorbis was compared with ffmpeg on 12 pieces of music, and no number was off by more than 2 of 32,768. `hum.ogg` was made with `oggenc`: ffmpeg's own Vorbis encoder lets tones falter, and its fast decoder can differ from the format's description, which `-cpuflags 0` avoids.
 - The font of the tests is our own: `systole/tests/make-font.py` makes it.
 
@@ -1002,7 +1030,7 @@ Typical time for one tick with 1,000 bodies, in milliseconds. At 60 ticks per se
 
 Not tested: anything on the web, and Windows with a graphics card or speakers. The workflow `test` on GitHub runs all tests on macOS, Linux and Windows for every pull request. On Windows, `playing.py` hung once and `hearing.py` once got no recording from its window. Neither happened again in more than 100 repetitions each, and we don't know why they did. Both tests now say more if it happens again. The saved pictures of `models` were made on a Mac. On Linux, 1 pixel in 100 may differ from them instead of 1 in 1,000, because drivers there smooth textures a little differently.
 
-To run the tests, with `blood` on the PATH and from the `systole/` folder: `tests/commands.sh`, then `blood test pkg/box pkg/bbox3d pkg/systole pkg/view pkg/type pkg/sound`, `python3 tests/playing.py`, `python3 tests/hearing.py`, `python3 tests/api.py` and `tests/installing.sh`. Together they take about two minutes, building included.
+To run the tests, with `blood` on the PATH and from the `systole/` folder: `tests/commands.sh`, then `blood test pkg/box pkg/bbox3d pkg/systole pkg/view pkg/type pkg/sound`, `python3 tests/playing.py`, `python3 tests/hearing.py`, `python3 tests/exporting.py`, `python3 tests/api.py` and `tests/installing.sh`. Together they take about two minutes, building included.
 
 **Making a release.** Set `VERSION` in `systole/pkg/cli/new.blood` and get that into `main`. Then start the workflow `release` on GitHub, under Actions. It runs `tools/release.sh` on macOS, Linux and Windows, which builds `systole` from that commit and packs it with all licenses. What comes out is collected in a draft under Releases, and nobody else sees it until you publish it there. `tools/release.sh` also works by hand, for the system that it runs on. The tag has to be `v` and the version, because `systole new` writes it into the `package.blood` of new games. A new version of Blood has to be set in `workspace.blood`, `new.blood`, `install.sh` and `install.ps1`; the script refuses if they differ.
 

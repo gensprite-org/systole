@@ -1,0 +1,28 @@
+/// Counts how often it was played, with what it remembers. The first time it goes to another scene, reads a file and closes
+/// its window. The second time it crashes.
+namespace exported
+
+@derive(Copy, std.Json, systole.Part) @std.Json(deny_unknown_fields) pub struct Run { ticks: u64 = 0, number: u64 = 0 }
+@derive(std.Json, systole.Part) @std.Json(deny_unknown_fields) pub struct Parts { @std.Json(omit_empty) run: Option<Run> = .None }
+
+pub fn tick(mut w: systole.World<Parts>, input: systole.Input, mut cmd: systole.Commands) {
+    let at = w.only("run")
+    let .Some(run) = w.entities[at].game.run else { return }
+    let r = run
+    r.ticks += 1
+    if r.ticks == 1 { cmd.recall("runs") }
+    if input.act("recalled") is .Some(a) {
+        r.number = 1
+        if systole.field(a, "value") is .Some(v) { if v.as_i64() is .Some(n) { r.number = n.to_u64() + 1 } }
+        cmd.remember("runs", systole.to_value(r.number))
+        cmd.log("this is run ${r.number}")
+    }
+    if r.number == 1 && r.ticks == 10 { cmd.load_scene("scenes/two.json") }
+    if r.number == 1 && r.ticks == 20 { cmd.open("data/words.json") }
+    if input.act("opened") is .Some(a) { cmd.remember("words", a) }
+    if r.number == 1 && r.ticks == 60 { cmd.close_window() }
+    if r.number == 2 && r.ticks == 30 { let none: Vec<u64> = []; r.ticks = none[r.number] }
+    w.entities[at].game.run = .Some(r)
+}
+
+pub fn main() -> u8 needs { std.sys.Stdio } { systole.run<Parts>(tick) }

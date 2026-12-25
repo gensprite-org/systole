@@ -81,16 +81,24 @@ fn Gathered.take(mut g: Gathered, seen: u64, known: Vec<str>) -> Beat {
     b
 }
 
-struct Answered { playing: bool, code: u64, stamp: u64, picture: Option<systole.Scenery>, wish: str = "" }
+struct Answered { playing: bool, code: u64, stamp: u64, picture: Option<systole.Scenery>, wish: str = "", failed: bool = false }
 
-/// Sends a beat to the session. Nothing comes back if the session is gone.
-fn send_beat(sessions: str, name: str, move b: Beat, width: u64, height: u64) -> Option<Answered> needs { Wire, std.sys.Fs, std.sys.Clock } {
-    let line = (try call(sessions, name, std.json.encode(Ask.Beat { beat: b }))).ok()
+/// What a window shows: a session, or in an exported game the one host that is `here`, in the same program.
+struct Behind { sessions: str, name: str, here: Vec<Host> }
+
+/// Nothing comes back if the session is gone.
+fn Behind.ask(mut b: Behind, ask: Ask) -> Option<str> needs { Wire, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Env } {
+    if b.here.len() > 0 { .Some(b.here[0].reply(ask)) } else { (try call(b.sessions, b.name, std.json.encode(ask))).ok() }
+}
+
+fn send_beat(mut to: Behind, move b: Beat, width: u64, height: u64) -> Option<Answered> needs { Wire, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Env } {
+    let line = to.ask(.Beat { beat: b })
     let .Some(text) = line else { return .None }
     let r = read_reply(text)
     if !r.ok {
         let f = std.json.decode<systole.Failure>(r.data) ?? systole.Failure { code: "bad_reply", message: "the session's answer made no sense" }
-        return .Some(Answered { playing: false, code: 0, stamp: 0, picture: .Some(systole.message_picture("${f.message}\n${f.hint}", width, height)) })
+        let words = if to.here.len() > 0 { to.here[0].sorry() } else { "${f.message}\n${f.hint}" }
+        return .Some(Answered { playing: false, code: 0, stamp: 0, picture: .Some(systole.message_picture(words, width, height)), failed: true })
     }
     try {
         let c = std.json.Cursor.new(std.bytes.of_str(r.data))
@@ -99,14 +107,23 @@ fn send_beat(sessions: str, name: str, move b: Beat, width: u64, height: u64) ->
     } catch { std.json.Bad { .. } => .None }
 }
 
-pub bundle Showing = { systole_view.Painting, systole_sound.Speakers, std.tasks.Tasks, bgpu_window.System, Wire, std.sys.Stdio }
+pub bundle Showing = { systole_view.Painting, systole_sound.Speakers, std.tasks.Tasks, bgpu_window.System, Wire, std.sys.Stdio, std.sys.Process }
 
 /// Shows a session in a window until either is closed. With `proof`, the first picture also goes to that PNG file, as the
 /// window got it, which is for testing.
 fn show(name: str, dir: str, proof: str) needs { Showing } fails { systole.Refusal } {
     let sessions = sessions_dir()?
     let project = Project.open(dir)?
-    show_window(sessions, name, project, proof)?
+    let behind = Behind { sessions, name: name.clone(), here: [] }
+    let shown = try show_window(mut behind, project, proof)
+    Behind.leave(move behind)
+    shown?
+}
+
+/// Ends the game if it was in this program.
+fn Behind.leave(move b: Behind) needs { std.sys.Fs, std.sys.Process } {
+    let Behind { here, .. } = move b
+    here.drain_with { move h => Host.leave(move h) }
 }
 
 /// What the window and its threads for sound share.
@@ -161,15 +178,15 @@ fn heard_in(s: systole.Scenery, playing: bool) -> Vec<systole_sound.Playing> {
     [systole_sound.Playing { id: x.id.clone(), file: x.file.clone(), volume: x.volume, pitch: x.pitch, loops: x.loops, time: x.time, low_pass: x.low_pass } for x in s.sounds]
 }
 
-fn show_window(sessions: str, name: str, project: Project, proof: str) needs { Showing } fails { systole.Refusal } {
-    let status = read_reply((try call(sessions, name, std.json.encode(Ask.Status))).ok() ?? "")
+fn show_window(mut behind: Behind, project: Project, proof: str) needs { Showing } fails { systole.Refusal } {
+    let status = read_reply(behind.ask(.Status) ?? "")
     let assets = picture_folders(std.json.decode<std.json.Value>(status.data) ?? .Null)
     let instead = std.sys.Env.var("SYSTOLE_SOUND") ?? ""
     let deck = std.sync.Mutex.new(Deck { mixer: systole_sound.Mixer.new() })
     let shown: Result<(), systole.Refusal> = scope {
         let player = fork { play_sounds(deck, instead) }
         let loader = fork { load_sounds(deck, assets) }
-        let result = try pictures_or_why(sessions, name, project, proof, deck, assets)
+        let result = try pictures_or_why(mut behind, project, proof, deck, assets)
         deck.with { mut d => d.over = true }
         player.join_ok()
         loader.join_ok()
@@ -179,15 +196,15 @@ fn show_window(sessions: str, name: str, project: Project, proof: str) needs { S
     shown?
 }
 
-fn pictures_or_why(sessions: str, name: str, project: Project, proof: str, deck: std.sync.Mutex<Deck>, assets: Vec<str>) needs { Showing } fails { systole.Refusal } {
-    try { show_pictures(sessions, name, project, proof, deck, assets)? } catch {
+fn pictures_or_why(mut behind: Behind, project: Project, proof: str, deck: std.sync.Mutex<Deck>, assets: Vec<str>) needs { Showing } fails { systole.Refusal } {
+    try { show_pictures(mut behind, project, proof, deck, assets)? } catch {
         bgpu.Error { message, .. } => fail refuse("no_window", "", "can't draw in a window: $message", "`systole shot FILE` may still work")
         bgpu_window.Error { message } => fail refuse("no_window", "", "can't open a window: $message", "`systole shot FILE` works without one")
     }
 }
 
-fn show_pictures(sessions: str, name: str, project: Project, proof: str, deck: std.sync.Mutex<Deck>, assets: Vec<str>) needs { Showing } fails { bgpu.Error, bgpu_window.Error } {
-    let window = bgpu_window.Window.open(title: if project.title == "" { name.clone() } else { project.title.clone() }, width: project.width.to_u32(), height: project.height.to_u32())?
+fn show_pictures(mut behind: Behind, project: Project, proof: str, deck: std.sync.Mutex<Deck>, assets: Vec<str>) needs { Showing } fails { bgpu.Error, bgpu_window.Error } {
+    let window = bgpu_window.Window.open(title: if project.title == "" { behind.name.clone() } else { project.title.clone() }, width: project.width.to_u32(), height: project.height.to_u32())?
     defer window.close()
     let scale = window.scale()
     if scale > 1.0 { window.resize((project.width.to_f64() * scale).to_u32(), (project.height.to_f64() * scale).to_u32()) }
@@ -230,8 +247,10 @@ fn show_pictures(sessions: str, name: str, project: Project, proof: str, deck: s
                 _ => {}
             }
         }
-        let .Some(a) = send_beat(sessions, name, g.take(seen, painter.known()), project.width, project.height) else { return }
+        let .Some(a) = send_beat(mut behind, g.take(seen, painter.known()), project.width, project.height) else { return }
         if a.code != code { code = a.code; painter.forget(d); deck.with { mut x => x.mixer.forget() }; if seen != 0 { seen = 0; continue } }
+        // The player of an exported game may have no other way out of a full screen.
+        if a.failed && behind.here.len() > 0 && g.down.contains("escape") { break }
         match a.wish { "close" => break, "full-screen" => window.toggle_full_screen(), _ => {} }
         let fresh = a.picture is .Some(_)
         if a.picture is .Some(s) { scene = .Some(s.clone()) }
@@ -258,11 +277,11 @@ fn show_pictures(sessions: str, name: str, project: Project, proof: str, deck: s
             if got is .Some(m) { let _saved = try write_png(proof, m) }
         }
         frame.present(surface, d)
-        if !said_ready { said_ready = true; print_line("{\"ok\":true,\"tick\":0,\"data\":{\"window\":true}}") }
+        if !said_ready { said_ready = true; if behind.here.len() == 0 { print_line("{\"ok\":true,\"tick\":0,\"data\":{\"window\":true}}") } }
     }
     let last = g.take(seen, [])
     last.gone = true
-    let _told = send_beat(sessions, name, move last, 1, 1)
+    let _told = send_beat(mut behind, move last, 1, 1)
 }
 
 /// Where a session's pictures are: with an editor, also those of the game that it edits.
