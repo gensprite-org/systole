@@ -106,7 +106,7 @@ try:
 
     # What a game wants of its window is said once. F11 is a key like others.
     beat(); run("play"); keep_going(0.1)
-    beat(pressed=["f11"], released=["f11"]); wishes = []
+    wishes = [beat(pressed=["f11"], released=["f11"])["data"]["wish"]]
     for _ in range(20):
         time.sleep(0.01); wishes.append(beat()["data"]["wish"])
     check("full screen is asked for once", [w for w in wishes if w] == ["full-screen"], wishes)

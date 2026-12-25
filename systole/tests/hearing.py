@@ -22,7 +22,7 @@ finally: run("stop")
 end = time.time() + 5
 while not os.path.exists(heard) and time.time() < end: time.sleep(0.05)
 time.sleep(0.3)
-w = wave.open(heard); rate, n = w.getframerate(), w.getnframes(); a = array.array("h", w.readframes(n)); left, right = a[0::2], a[1::2]
+w = wave.open(heard); rate, n = w.getframerate(), w.getnframes(); a = array.array("h", w.readframes(n)); w.close(); left, right = a[0::2], a[1::2]
 def strength(x, at, tone, long=0.05):
     """How much of a tone there is at a time, by comparing with it."""
     i, k = int(at * rate), int(long * rate); t = 2 * math.pi * tone / rate

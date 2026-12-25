@@ -31,3 +31,7 @@ def connect(tmp, name):
     if WINDOWS: socket.socket().close(); return WindowsSocket(os.path.join(tmp, "systole-sessions", name + ".sock"))
     c = socket.socket(socket.AF_UNIX); c.connect(os.path.join(tmp, f"systole-{os.getuid()}", name + ".sock"))
     return c
+
+def last_error():
+    import ctypes
+    return ctypes.WinDLL("ws2_32").WSAGetLastError() if WINDOWS else ""

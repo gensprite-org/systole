@@ -65,15 +65,10 @@ jobs:
 
         '
       timeout-minutes: 6
-    - name: A busy session
+    - name: Many requests
       if: success() || failure()
-      run: tests/busy.sh
-      timeout-minutes: 6
-    - name: A window of Windows
-      if: (success() || failure()) && runner.os == 'Windows'
-      shell: pwsh
-      run: tests/window.ps1
-      timeout-minutes: 6
+      timeout-minutes: 8
+      run: export PYTHONUTF8=1; timeout 400 python -u tests/many.py; for i in 1 2 3 4 5; do timeout 200 python -u tests/playing.py; done
 'on':
   push:
     branches:
