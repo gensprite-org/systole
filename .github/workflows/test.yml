@@ -8,16 +8,9 @@ concurrency:
   group: test-${{ github.ref }}
   cancel-in-progress: true
 jobs:
-  shaders:
-    runs-on: windows-2025
-    timeout-minutes: 30
-    defaults: { run: { shell: bash } }
-    steps:
-      - run: git config --global core.autocrlf false
-      - uses: actions/checkout@v7
-      - run: cd .github/hang && bash shaders.sh
   pictures:
-    runs-on: windows-2025
+    strategy: { fail-fast: false, matrix: { include: [{ os: windows-2025, size: 3072 }, { os: windows-2025, size: 768 }, { os: windows-2025, size: 256 }, { os: ubuntu-24.04, size: 3072 }] } }
+    runs-on: ${{ matrix.os }}
     timeout-minutes: 40
     defaults: { run: { shell: bash, working-directory: systole } }
     env: { SYSTOLE_SOUND: "off", SYSTOLE_LIMIT: 240 }
@@ -33,5 +26,17 @@ jobs:
           Invoke-WebRequest "https://github.com/anomalyco/blood/raw/v$version/tools/install/install.ps1" -MaximumRetryCount 5 -RetryIntervalSec 5 -OutFile "$env:RUNNER_TEMP\blood.ps1"
           pwsh -File "$env:RUNNER_TEMP\blood.ps1" -Version $version
           "$env:LOCALAPPDATA\Programs\Blood\bin" | Out-File $env:GITHUB_PATH -Append
-      - run: mkdir -p bin && blood build systole_cli.main -o bin/systole.exe
-      - run: time bash -x tests/commands.sh pictures 2>&1 | grep -vE '^\+\+? (code|text|shift|n=|case|bad=|\[)' | while IFS= read -r l; do echo "$(date +%T) $l" | cut -c1-300; done
+      - name: Install Blood
+        if: runner.os != 'Windows'
+        run: |
+          version=$(sed -n 's/^BLOOD=//p' ../install.sh)
+          curl -fsSL --retry 5 --retry-delay 5 -o "$RUNNER_TEMP/blood.sh" "https://github.com/anomalyco/blood/raw/v$version/tools/install/install.sh"
+          sh "$RUNNER_TEMP/blood.sh" --version "$version"
+          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+      - name: Install a graphics driver without a graphics card, and a screen
+        if: runner.os == 'Linux'
+        run: sudo apt-get update -q && sudo apt-get install -qy mesa-vulkan-drivers libvulkan1 libasound2t64 xvfb libxkbcommon0 lld
+      - run: |
+          sed -i "s/SKY_PICTURE: u32 = 3072/SKY_PICTURE: u32 = ${{ matrix.size }}/" pkg/view/camera.blood; sed -i "s/3072\.0/${{ matrix.size }}.0/g" pkg/view/*.blood; git diff --stat
+          mkdir -p bin && blood build systole_cli.main -o "bin/systole$([ "$RUNNER_OS" = Windows ] && echo .exe)"
+      - run: bash ../.github/hang/parts.sh 900
