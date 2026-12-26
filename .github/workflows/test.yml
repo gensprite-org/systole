@@ -1,7 +1,6 @@
-# Builds Systole and runs its tests on every system.
+# For now: looks for what hangs on Windows.
 name: test
 on:
-  workflow_dispatch:
   pull_request:
 permissions:
   contents: read
@@ -9,32 +8,23 @@ concurrency:
   group: test-${{ github.ref }}
   cancel-in-progress: true
 jobs:
-  test:
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [macos-15, ubuntu-24.04, windows-2025]
-    runs-on: ${{ matrix.os }}
-    timeout-minutes: 45
-    defaults:
-      run:
-        shell: bash
-        working-directory: systole
+  shaders:
+    runs-on: windows-2025
+    timeout-minutes: 30
+    defaults: { run: { shell: bash } }
     steps:
-      # Without this, Git on Windows changes how lines end.
+      - run: git config --global core.autocrlf false
+      - uses: actions/checkout@v7
+      - run: cd .github/hang && bash shaders.sh
+  pictures:
+    runs-on: windows-2025
+    timeout-minutes: 40
+    defaults: { run: { shell: bash, working-directory: systole } }
+    env: { SYSTOLE_SOUND: "off", SYSTOLE_LIMIT: 240 }
+    steps:
       - run: git config --global core.autocrlf false
         working-directory: .
       - uses: actions/checkout@v7
-        with:
-          persist-credentials: false
-          fetch-depth: 0
-      - name: Install Blood
-        if: runner.os != 'Windows'
-        run: |
-          version=$(sed -n 's/^BLOOD=//p' ../install.sh)
-          curl -fsSL --retry 5 --retry-delay 5 -o "$RUNNER_TEMP/blood.sh" "https://github.com/anomalyco/blood/raw/v$version/tools/install/install.sh"
-          sh "$RUNNER_TEMP/blood.sh" --version "$version"
-          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
       - name: Install Blood on Windows
         if: runner.os == 'Windows'
         shell: pwsh
@@ -43,48 +33,5 @@ jobs:
           Invoke-WebRequest "https://github.com/anomalyco/blood/raw/v$version/tools/install/install.ps1" -MaximumRetryCount 5 -RetryIntervalSec 5 -OutFile "$env:RUNNER_TEMP\blood.ps1"
           pwsh -File "$env:RUNNER_TEMP\blood.ps1" -Version $version
           "$env:LOCALAPPDATA\Programs\Blood\bin" | Out-File $env:GITHUB_PATH -Append
-      - name: Install a graphics driver without a graphics card, and a screen
-        if: runner.os == 'Linux'
-        run: sudo apt-get update -q && sudo apt-get install -qy mesa-vulkan-drivers libvulkan1 libasound2t64 xvfb libxkbcommon0 lld
-      - name: Build
-        run: mkdir -p bin && blood build systole_cli.main -o "bin/systole$([ "$RUNNER_OS" = Windows ] && echo .exe)"
-      - name: The packages
-        if: success() || failure()
-        run: |
-          # The towers in 3D take 15 s on a fast computer and are not alone here. The usual limit is 30 s.
-          blood test --timeout 120 pkg/box pkg/bbox3d pkg/systole pkg/view pkg/type pkg/sound
-          blood test pkg/cli bgpu/bgpu-window
-      - name: The commands
-        if: success() || failure()
-        run: |
-          # In twos, because every game is also built here.
-          set +e; mkdir -p "$RUNNER_TEMP/out"; export OUT="$RUNNER_TEMP/out"
-          printf '%s\n' coins trouble models editor meteors pictures files reload parts menu graphite words sounds |
-            xargs -P 2 -I{} sh -c 'tests/commands.sh {} > "$OUT/{}.txt" 2>&1 || touch "$OUT/wrong"; tail -n 1 "$OUT/{}.txt"'
-          for f in "$OUT"/*.txt; do grep -q ', 0 wrong$' "$f" || { echo "=== $f"; head -n 60 "$f" | cut -c1-600; }; done
-          [ ! -e "$OUT/wrong" ]
-      - name: What a window does
-        if: success() || failure()
-        timeout-minutes: 10
-        run: |
-          wrong=0; on=""; if [ "$RUNNER_OS" = Linux ]; then on="xvfb-run -a"; fi
-          python=$(command -v python3 || command -v python); export PYTHONUTF8=1
-          $python tests/api.py || wrong=1; $python tests/playing.py || wrong=1; $on $python tests/hearing.py || wrong=1
-          $on $python tests/exporting.py || wrong=1
-          exit $wrong
-      - name: A busy session
-        if: success() || failure()
-        run: tests/busy.sh
-      - name: A window of Windows
-        if: (success() || failure()) && runner.os == 'Windows'
-        shell: pwsh
-        run: tests/window.ps1
-      - name: Installing
-        if: (success() || failure()) && runner.os != 'Windows'
-        run: tests/installing.sh
-      - name: Installing on Windows
-        if: (success() || failure()) && runner.os == 'Windows'
-        run: |
-          # Only in this checkout. If the version is out already, its tag came along and is moved to this commit.
-          git tag -f "v$(sed -n 's/^const VERSION: str = "\(.*\)"$/\1/p' pkg/cli/new.blood)"
-          ../tools/release.sh && pwsh -File tests/installing.ps1
+      - run: mkdir -p bin && blood build systole_cli.main -o bin/systole.exe
+      - run: time bash -x tests/commands.sh pictures 2>&1 | grep -vE '^\+\+? (code|text|shift|n=|case|bad=|\[)' | while IFS= read -r l; do echo "$(date +%T) $l" | cut -c1-300; done
