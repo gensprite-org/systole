@@ -172,7 +172,7 @@ fn Painter.pipeline(mut p: Painter, d: bgpu.Device, k: Kind) -> bgpu.RenderPipel
         let is_last = k.fragment == "develop"
         d.create_render_pipeline(
             label: name.clone(), layout: .Some(d.create_pipeline_layout(bind_group_layouts: [.Some(p.full_layout)])), vertex: .{ module: module, entry_point: "whole_uv", buffers: [] }
-            fragment: .Some(.{ module: module, entry_point: k.fragment.clone(), targets: [.Some(.{ format: if is_last { p.format } else { FULL_FORMAT }, blend: if k.mix is .Through { .Some(blend(.SrcAlpha, .OneMinusSrcAlpha)) } else { .None } })] })
+            fragment: .Some(.{ module: module, entry_point: k.fragment.clone(), constants: if k.fragment == "draw_sky" { [bnaga.PipelineConstant { key: "SKY_SIZE", value: sky_size(d).to_f64() }] } else { [] }, targets: [.Some(.{ format: if is_last { p.format } else { FULL_FORMAT }, blend: if k.mix is .Through { .Some(blend(.SrcAlpha, .OneMinusSrcAlpha)) } else { .None } })] })
             multisample: .{ count: if is_last { SAMPLES } else { 1 } }
         )
     } else if k.vertex == "whole_picture" {

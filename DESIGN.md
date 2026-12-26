@@ -1022,7 +1022,7 @@ With all of them, 2560 by 1440 took 13.0 by day and 22.1 by night. Before the ef
 
 `bloom` was measured with `demos/courtyard`, also at 1920 by 1080: 5.1 milliseconds without it, and 6.4 with it.
 
-The `camera` curve with all of its effects, baked light and soft shadows was measured in a town of stone, on Linux with a Radeon RX 7700 XT or 7800 XT, also at 1920 by 1080, with 2,772 pictures of somebody who runs through it. One usually takes 10.8 milliseconds, the slowest hundredth 13.7, and the longest 15.4, waiting for the graphics card included. 60 pictures a second allow 16.7. The sky is drawn anew only when it or the sun changes, in 16 strips, because all of it at once took half a second.
+The `camera` curve with all of its effects, baked light and soft shadows was measured in a town of stone, on Linux with a Radeon RX 7700 XT or 7800 XT, also at 1920 by 1080, with 2,772 pictures of somebody who runs through it. One usually takes 10.8 milliseconds, the slowest hundredth 13.7, and the longest 15.4, waiting for the graphics card included. 60 pictures a second allow 16.7. The sky is drawn anew only when it or the sun changes, in 16 strips, because all of it at once took half a second. Without a graphics card the picture of the sky is 512 dots wide instead of 3,072: on GitHub's computers with Windows, a cloudy one of the full size took more than six minutes.
 
 These are for a camera and things that stand still. One picture with `systole shot`, with loading, takes 11 seconds and 7.2 GB of memory at its peak.
 

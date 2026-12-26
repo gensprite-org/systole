@@ -138,6 +138,8 @@ fn sun_left(at: vec3<f32>) -> vec3<f32> {
 }
 
 const SKY_TURNS: u32 = 4u;
+// How many dots wide and high the picture of the sky is.
+override SKY_SIZE: f32 = 3072.0;
 const CLOUD_LOW: f32 = 1.1;
 const CLOUD_TOP: f32 = 2.5;
 // Round heaps next to each other from 0 to 1, like the outside of a cloud.
@@ -178,7 +180,7 @@ fn cloud_at(p: vec3<f32>, fine: u32) -> f32 {
 // Everything that can be seen of the sky, once. It stays until the sun or the clouds change.
 @fragment
 fn draw_sky(@builtin(position) at: vec4<f32>) -> @location(0) vec4<f32> {
-    let v = (at.xy / 3072.0 - 0.5) / 0.4995;
+    let v = (at.xy / SKY_SIZE - 0.5) / 0.4995;
     let q = vec2<f32>(v.x + v.y, v.x - v.y) * 0.5;
     let way = normalize(vec3<f32>(q.x, max(1.0 - abs(q.x) - abs(q.y), 0.0), q.y));
     let sun = scene.sun.xyz;

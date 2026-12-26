@@ -7,8 +7,10 @@ const HAZE_WIDE: u32 = 160
 const HAZE_HIGH: u32 = 90
 const HAZE_DEEP: u32 = 64
 const HAZE_REACH: f64 = 220.0
-/// The picture of a real sky has so many dots each way. The shader knows it too.
+/// The picture of a real sky has so many dots each way.
 const SKY_PICTURE: u32 = 3072
+/// The same where the processor has to draw everything. There a cloudy sky of the full size took more than six minutes.
+const SKY_PICTURE_WITHOUT_GPU: u32 = 512
 const SKY_STRIPS: u32 = 16
 /// How many pictures have to be put together until edges are as smooth as they get.
 const STEADY_TURNS: u64 = 16
@@ -68,6 +70,9 @@ struct Before {
     was: Vec<f32>
     came: Vec<f32>
 }
+
+/// How many dots wide and high the picture of the sky is on this computer.
+fn sky_size(d: bgpu.Device) -> u32 { if d.adapter_info().device_type is .Cpu { SKY_PICTURE_WITHOUT_GPU } else { SKY_PICTURE } }
 
 fn target_view(d: bgpu.Device, width: u32, height: u32) -> bgpu.TextureView needs { Gpu } {
     d.create_view(d.create_texture(size: .{ width: width, height: height }, format: FULL_FORMAT, usage: bgpu_types.TextureUsages.RENDER_ATTACHMENT | bgpu_types.TextureUsages.TEXTURE_BINDING))
@@ -155,7 +160,7 @@ fn Painter.join_lasting(mut p: Painter, d: bgpu.Device) needs { Gpu } {
     let module = p.full_module ?? p.module
     if p.fill_haze is .None { p.fill_haze = .Some(d.create_compute_pipeline(label: "fill_haze", layout: .Some(d.create_pipeline_layout(bind_group_layouts: [.Some(layout)])), module: module, entry_point: "fill_haze")) }
     let key: Vec<f32> = if p.lasting is .Some(x) { x.sky_key.clone() } else { [] }
-    let (haze, sky) = if p.lasting is .Some(x) { (x.haze, x.sky) } else { (box_texture(d, HAZE_WIDE, HAZE_HIGH, HAZE_DEEP, bgpu_types.TextureUsages.STORAGE_BINDING), target_view(d, SKY_PICTURE, SKY_PICTURE)) }
+    let (haze, sky) = if p.lasting is .Some(x) { (x.haze, x.sky) } else { (box_texture(d, HAZE_WIDE, HAZE_HIGH, HAZE_DEEP, bgpu_types.TextureUsages.STORAGE_BINDING), target_view(d, sky_size(d), sky_size(d))) }
     let boxes = p.bounced_boxes()
     let group = d.create_bind_group(layout: layout, entries: [
         .{ binding: 0, resource: p.scene.as_entire_binding() }, .{ binding: 1, resource: .TextureView(p.maps.all) }, .{ binding: 2, resource: .Sampler(p.shadow_sampler) }, .{ binding: 20, resource: .TextureView(haze) }
@@ -304,10 +309,11 @@ fn Painter.prepare_full(mut p: Painter, d: bgpu.Device, mut encoder: bgpu.Comman
         if key != old {
             p.lasting = if p.lasting is .Some(x) { .Some(Lasting { haze: x.haze, haze_group, sky, sky_key: key }) } else { .None }
             // In strips, each of them work of its own for the GPU, so that a slow one doesn't seem to be stuck.
-            let high = SKY_PICTURE.to_f64() / SKY_STRIPS.to_f64()
+            let wide = sky_size(d).to_f64()
+            let high = wide / SKY_STRIPS.to_f64()
             for i in 0..SKY_STRIPS {
                 let part = d.create_command_encoder()
-                p.step(d, mut part, "draw_sky", gather, sky, .Solid, .Some((0.0, high * i.to_f64(), SKY_PICTURE.to_f64(), high)), i > 0)
+                p.step(d, mut part, "draw_sky", gather, sky, .Solid, .Some((0.0, high * i.to_f64(), wide, high)), i > 0)
                 let _ = d.submit([part.finish()])
             }
         }
