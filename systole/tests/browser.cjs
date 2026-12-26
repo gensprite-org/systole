@@ -1,14 +1,12 @@
 #!/usr/bin/env node
 // Plays the coin game in a real browser, and compares what it draws with the pictures of the native build at the same ticks.
-// Needs `blood` and `python3` on the PATH, and Playwright with its Chromium. Run from anywhere: node tests/browser.cjs
-// `node tests/browser.cjs FOLDER` takes a page that web/build.py has made already.
+// Needs bin/systole, `blood` on the PATH, and Playwright with its Chromium. Run from anywhere: node tests/browser.cjs
 const { chromium } = require('playwright')
-const { execFileSync } = require('child_process')
-const fs = require('fs'), http = require('http'), os = require('os'), path = require('path')
+const { spawn } = require('child_process')
+const fs = require('fs'), os = require('os'), path = require('path')
 
 const home = path.join(__dirname, '..')
 const temporary = fs.mkdtempSync(path.join(os.tmpdir(), 'systole-browser-'))
-const kinds = { '.html': 'text/html', '.js': 'text/javascript', '.wasm': 'application/wasm', '.json': 'application/json' }
 // A computer without a graphics card draws with SwiftShader. Chromium only shows that on a canvas with all of these.
 const args = ['--enable-unsafe-webgpu', '--ignore-gpu-blocklist', '--use-webgpu-adapter=swiftshader', '--use-angle=swiftshader', '--enable-features=Vulkan', '--use-vulkan=swiftshader', '--disable-vulkan-surface']
 let checks = 0, wrong = 0
@@ -42,15 +40,16 @@ async function differences([a, b]) {
 }
 
 async function main() {
-  const folder = process.argv[2] ? path.resolve(process.argv[2]) : path.join(temporary, 'coins')
-  if (!process.argv[2]) execFileSync('python3', [path.join(home, 'web/build.py'), path.join(home, 'demos/coins'), folder], { stdio: 'inherit' })
-  const server = http.createServer((request, answer) => {
-    const file = path.join(folder, path.normalize(decodeURIComponent(request.url === '/' ? '/index.html' : request.url)))
-    if (!fs.existsSync(file)) { answer.writeHead(404); answer.end(); return }
-    answer.writeHead(200, { 'content-type': kinds[path.extname(file)] ?? 'application/octet-stream' }); answer.end(fs.readFileSync(file))
+  // It exports the game, says so in a line, and then answers browsers until it is stopped.
+  const systole = spawn(path.join(home, 'bin/systole'), ['export', path.join(home, 'demos/coins'), '--web', '--serve', '--to', temporary], { stdio: ['ignore', 'pipe', 'inherit'] })
+  process.on('exit', () => systole.kill())
+  const line = await new Promise((done, fail) => {
+    let said = ''
+    systole.stdout.on('data', data => { said += data; if (said.includes('\n')) done(said) })
+    systole.on('error', fail); systole.on('close', () => fail(new Error(`systole export said: ${said}`)))
   })
-  await new Promise(done => server.listen(0, 'localhost', done))
-  const address = `http://localhost:${server.address().port}/`
+  const address = JSON.parse(line).data?.url
+  if (!address) throw new Error(`systole export said: ${line}`)
   const browser = await chromium.launch({ args })
   const SMALL = { width: 320, height: 180 }, FULL = { width: 1280, height: 720 }
   const open = async before => {
@@ -121,7 +120,6 @@ async function main() {
     says('a scene with a mistake is named', page => page.route('**/scenes/main.json', route => route.fulfill({ body: '{ "entities": [{ "id": "a", "colour": 1 }] }' })), ['`version` is required', 'no field `colour`']),
   ])
   await browser.close()
-  server.close()
 }
 
 main().catch(e => { wrong++; console.log(e) }).finally(() => {

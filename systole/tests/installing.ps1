@@ -26,6 +26,8 @@ try {
     $o = & $systole expect 'player.transform.pos.x > 4.9' --session new | ConvertFrom-Json; Check 'the game works' $o.data.met ($o | ConvertTo-Json -Compress)
     [void](& $systole stop --session new)
     $o = & $systole export "$t\my-game" | ConvertFrom-Json; Check 'it exports the game' ($o.ok -and (Test-Path $o.data.start) -and (Test-Path "$($o.data.folder)\game.data\licenses\blood-LICENSE")) ($o | ConvertTo-Json -Compress)
+    # A page is built from the code of the engine that the release has with it.
+    $o = & $systole export "$t\my-game" --web | ConvertFrom-Json; Check 'it exports a page' ($o.ok -and (Test-Path "$($o.data.folder)\game.wasm") -and (Test-Path $o.data.start)) ($o | ConvertTo-Json -Compress)
     # With the PATH, twice, which is put back afterwards.
     [void](Install -Archive $zip -Checksums $sums); [void](Install -Archive $zip -Checksums $sums)
     $n = @([Environment]::GetEnvironmentVariable('Path', 'User') -split ';' -eq "$env:SYSTOLE_HOME\bin").Count; Check 'it is in the PATH once' ($n -eq 1) $n

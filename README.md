@@ -116,7 +116,7 @@ To give the game to others, export it:
 systole export my-game
 ```
 
-This makes a folder in `my-game/dist` that people can play without installing anything. It works on computers like yours: export on Windows for Windows, on a Mac for Macs, and on Linux for Linux. `export` doesn't make pages for browsers yet, but [there is a first version](#in-a-browser). "Exported games" in section 9 of the [design](DESIGN.md) says what is in the folder and what players need.
+This makes a folder in `my-game/dist` that people can play without installing anything. It works on computers like yours: export on Windows for Windows, on a Mac for Macs, and on Linux for Linux. With `--web` it makes a [page for browsers](#in-a-browser) instead. "Exported games" in section 9 of the [design](DESIGN.md) says what is in the folder and what players need.
 
 After an update of Systole, change the engine's `tag` in `package.blood` to the version that `systole --version` shows, and run `blood pkg lock` in the game's folder.
 
@@ -124,13 +124,15 @@ After an update of Systole, change the engine's `tag` in `package.blood` to the 
 
 ## In a browser
 
-This is a first version. It needs a copy of this repository, Python 3 and Blood 0.0.23. A Mac also needs `brew install llvm lld`, because Apple's tools can't make WebAssembly, and Linux needs Clang 16 or newer and lld. From the top of the repository:
+This is a first version, and newer than the release 0.2.0. Until the next release it needs a `systole` that you [build yourself](#work-on-the-engine).
 
 ```bash
-python3 systole/web/build.py systole/demos/coins my-page --serve
+systole export my-game --web --serve
 ```
 
-This makes a page with the coin game in the folder `my-page`, and plays it on <http://localhost:8000>. Any game's folder works in place of `systole/demos/coins`, and its code stays as it is. Any web server can serve `my-page`, but the browser needs WebGPU, which it only offers over https and on `localhost`.
+This makes a page in `my-game/dist/my-game-web` that plays the game, without a change to its code. `--serve` then shows it on <http://localhost:8000>, or at the address that the command prints, until you press Ctrl+C. To give the page to others, put the folder on any web server with https: browsers offer WebGPU, which the page draws with, only there and on `localhost`.
+
+A Mac needs `brew install llvm lld` for this, because Apple's tools can't make WebAssembly.
 
 Games get the keyboard and draw as they do in a window. The mouse, typing, sound, 3D model files, data files and `remember` don't work there yet. It has only been tested in Chromium, on a computer without a graphics card.
 

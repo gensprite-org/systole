@@ -72,6 +72,13 @@ jobs:
           $python tests/api.py || wrong=1; $python tests/playing.py || wrong=1; $on $python tests/hearing.py || wrong=1
           $on $python tests/exporting.py || wrong=1
           exit $wrong
+      - name: A page for browsers
+        if: success() || failure()
+        timeout-minutes: 15
+        run: |
+          # Apple's own tools can't make WebAssembly.
+          if [ "$RUNNER_OS" = macOS ]; then brew install --quiet llvm lld; fi
+          python=$(command -v python3 || command -v python); PYTHONUTF8=1 $python tests/pages.py
       - name: In a browser
         if: (success() || failure()) && runner.os == 'Linux'
         timeout-minutes: 10

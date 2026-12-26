@@ -39,7 +39,7 @@ fn verbs() -> Vec<Verb> {
         Verb { name: "hash", usage: "hash", about: "Shows a fingerprint of the world. Two worlds with the same one are the same.", example: "systole hash", min: 0, max: 0 }
         Verb { name: "record", usage: "record FILE", about: "Saves everything that was done since the scene was loaded or the code was reloaded, checks included.", example: "systole record checks/three-coins.json", min: 1, max: 1 }
         Verb { name: "replay", usage: "replay FILE", about: "Repeats a recording in a separate copy of the game and compares fingerprints. Exits with 1 and the first difference if something changed.", example: "systole replay checks/three-coins.json", min: 1, max: 1 }
-        Verb { name: "export", usage: "export [DIR] [--to FOLDER]", about: "Packs the game in DIR, or in this folder, so that others can play it without Systole and without Blood. It checks every scene first. The result works on computers like this one: a game for Windows is exported on Windows. It goes into `dist/` in the game's folder, or into FOLDER.", example: "systole export my-game", min: 0, max: 1, options: ["to"] }
+        Verb { name: "export", usage: "export [DIR] [--to FOLDER] [--web] [--serve]", about: "Packs the game in DIR, or in this folder, so that others can play it without Systole and without Blood. It checks every scene first. The result works on computers like this one: a game for Windows is exported on Windows. With --web it is a page that plays the game in a browser, and --serve then shows that to browsers on this computer until you stop it. It goes into `dist/` in the game's folder, or into FOLDER.", example: "systole export my-game", min: 0, max: 1, options: ["to"], flags: ["web", "serve"] }
         Verb { name: "help", usage: "help [COMMAND]", about: "Shows the commands, or one of them with an example.", example: "systole help until", min: 0, max: 1 }
     ]
 }
@@ -367,7 +367,7 @@ fn carry_out(name: str, given: Vec<str>) -> str needs { systole_view.Painting, s
     if name == "new" { return new_game(a)? }
     if name == "start" { return start(v, a)? }
     if name == "check" { return check(a)? }
-    if name == "export" { return export_game(a)? }
+    if name == "export" { if a.last("serve") is .Some(_) && a.last("web") is .None { fail bad_use(v, "`--serve` shows a page, which `--web` makes") }; return systole.good_reply(0, std.json.encode(export_game(a)?)) }
     let sessions = sessions_dir()?
     if name == "reload" { return reload(sessions, pick_session(sessions, a.last("session") ?? "")?, a)? }
     let session = pick_session(sessions, a.last("session") ?? "")?
@@ -383,11 +383,11 @@ fn carry_out(name: str, given: Vec<str>) -> str needs { systole_view.Painting, s
     reply
 }
 
-pub fn main() -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Unix, std.sys.Net, std.sys.Stdio, std.sys.Clock } {
+pub fn main() -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Stdio, std.sys.Clock } {
     provide { std.Unsafe } { provide { bgpu.Gpu, bgpu_window.System, systole_sound.Speakers, WindowsSockets, std.Log.Null, std.tasks.PoolTasks } { command() } }
 }
 
-fn command() -> u8 needs { Showing, std.sys.Process } {
+fn command() -> u8 needs { Showing, std.sys.Process, std.sys.Poll } {
     let given: Vec<str> = []
     let i: u64 = 0
     while std.sys.Env.arg(i) is .Some(word) { given.push(word.clone()); i += 1 }
@@ -413,6 +413,7 @@ fn command() -> u8 needs { Showing, std.sys.Process } {
         }
     }
     let line = match try carry_out(name, rest) { .Ok(line) => line, .Err(why) => systole.bad_reply(0, why) }
+    if name == "export" && rest.contains("--serve") && read_reply(line).ok { return serve_page(line) }
     print_line(line)
     exit_code(line)
 }

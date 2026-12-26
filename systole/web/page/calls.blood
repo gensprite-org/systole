@@ -1,0 +1,62 @@
+/// What the page calls. `systole export --web` adds this file to its copy of a game, with the words in capitals replaced.
+namespace NAMESPACE
+
+/// Shows the player why the game can't go on.
+extern service SystolePage { fn say(text: [u8]) = "systole_say" }
+
+fn systole_trouble(why: systole.Refusal) needs { SystolePage } { SystolePage.say(std.bytes.of_str(systole_web.explained(why))) }
+
+/// Makes a game that has nothing yet. The other functions want the number that this gives.
+@export("systole_open")
+pub fn systole_open() -> u64 { std.hot.box_new<systole_web.Page<PARTS>>(systole_web.Page.new<PARTS>()) }
+
+/// Brings a file, by its path from the game's folder.
+@export("systole_file")
+pub fn systole_file(page: u64, path: [u8], data: [u8]) {
+    let .Some(p) = std.hot.try_box_take<systole_web.Page<PARTS>>(page) else { return }
+    p.add_file((try std.text.from_utf8_slice(path)).ok() ?? "", data)
+    std.hot.box_put<systole_web.Page<PARTS>>(page, move p)
+}
+
+/// Starts the game, when all files are there. Gives 0 if it can't.
+@export("systole_start")
+pub fn systole_start(page: u64) -> u32 {
+    let .Some(p) = std.hot.try_box_take<systole_web.Page<PARTS>>(page) else { return 0 }
+    let good: u32 = 1
+    provide { std.Unsafe } { provide { SystolePage } {
+        try { p.start(TICK, DRAW)? } catch { why => { systole_trouble(why); good = 0 } }
+    } }
+    std.hot.box_put<systole_web.Page<PARTS>>(page, move p)
+    good
+}
+
+/// A key went down, or up if `pressed` is 0.
+@export("systole_key")
+pub fn systole_key(page: u64, name: [u8], pressed: u32) {
+    let .Some(p) = std.hot.try_box_take<systole_web.Page<PARTS>>(page) else { return }
+    p.key((try std.text.from_utf8_slice(name)).ok() ?? "", pressed != 0)
+    std.hot.box_put<systole_web.Page<PARTS>>(page, move p)
+}
+
+/// The page doesn't hear of keys any more.
+@export("systole_let_go")
+pub fn systole_let_go(page: u64) {
+    let .Some(p) = std.hot.try_box_take<systole_web.Page<PARTS>>(page) else { return }
+    p.let_go()
+    std.hot.box_put<systole_web.Page<PARTS>>(page, move p)
+}
+
+/// Plays for as long as has passed since the last time, in seconds, and draws on the canvas, which has this size. Gives 1 if
+/// there is a new picture.
+@export("systole_beat")
+pub fn systole_beat(page: u64, passed: f64, width: u32, height: u32) -> u32 {
+    let .Some(p) = std.hot.try_box_take<systole_web.Page<PARTS>>(page) else { return 0 }
+    let drew: u32 = 0
+    provide { std.Unsafe } { provide { SystolePage, bgpu.Gpu, std.Log.Null } {
+        let d = bgpu.Device.of_page()
+        try { if p.beat(d, (width, height), passed, |d| d.canvas(), TICK, DRAW)? { drew = 1 } } catch { why => systole_trouble(why) }
+        d.close()
+    } }
+    std.hot.box_put<systole_web.Page<PARTS>>(page, move p)
+    drew
+}

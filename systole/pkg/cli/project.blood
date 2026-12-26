@@ -266,13 +266,19 @@ pub fn Project.tidy(p: Project, name: str) needs { std.sys.Fs } {
 /// How the names of programs end.
 const PROGRAM: str = if std.os.target() is std.os.Os.Windows { ".exe" } else { "" }
 
+/// The compiler gives up on a build when another one of the same code starts, so they take turns. A turn ends when what this
+/// gives is closed. `work` is the game's folder for what is built.
+fn take_turn(work: str) -> std.os.Fd needs { std.sys.Fs } fails { systole.Refusal } {
+    if (try std.sys.Fs.make_dir_all(work)) is .Err(e) { fail refuse("build_failed", work, "can't make the folder for the built game: ${io_words(e)}", "") }
+    let turn = match try std.sys.Fs.open(std.path.join(work, ".building"), .ReadWriteCreateNoFollow) { .Ok(fd) => fd, .Err(e) => fail refuse("build_failed", work, "can't write in the folder for the built game: ${io_words(e)}", "") }
+    let _waited = try std.sys.Fs.lock(turn, .Exclusive)
+    turn
+}
+
 /// Builds the game's code. `name` keeps programs of different sessions apart. Answers the program's path.
 pub fn Project.build(p: Project, name: str) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Env } fails { systole.Refusal } {
     let work = std.path.join(p.dir, ".systole")
-    if (try std.sys.Fs.make_dir_all(work)) is .Err(e) { fail refuse("build_failed", work, "can't make the folder for the built game: ${io_words(e)}", "") }
-    // The compiler gives up on a build when another one of the same code starts, so they take turns.
-    let turn = match try std.sys.Fs.open(std.path.join(work, ".building"), .ReadWriteCreateNoFollow) { .Ok(fd) => fd, .Err(e) => fail refuse("build_failed", work, "can't write in the folder for the built game: ${io_words(e)}", "") }
-    let _waited = try std.sys.Fs.lock(turn, .Exclusive)
+    let turn = take_turn(work)?
     let built = try p.build_now(work, name)
     let _closed = try std.sys.Fs.close(move turn)
     match built { .Ok(program) => program.clone(), .Err(why) => fail why.clone() }

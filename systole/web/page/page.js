@@ -1,4 +1,4 @@
-// Runs a game that web/build.py has built: brings it its files, tells it about keys, and lets it play and draw for every
+// Runs a game that `systole export --web` has built: brings it its files, tells it about keys, and lets it play and draw for every
 // picture that the browser shows.
 import { gpuImports, openGpu } from './gpu.js'
 
