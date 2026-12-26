@@ -81,14 +81,13 @@ jobs:
           python=$(command -v python3 || command -v python); PYTHONUTF8=1 $python tests/pages.py
       - name: In a browser
         if: success() || failure()
-        timeout-minutes: 10
+        timeout-minutes: 15
         run: |
           npm install --silent --no-save --prefix "$RUNNER_TEMP/browser" playwright@1.63.0
           more=""; if [ "$RUNNER_OS" = Linux ]; then more="--with-deps"; fi
           "$RUNNER_TEMP/browser/node_modules/.bin/playwright" install $more --only-shell chromium
           export NODE_PATH="$RUNNER_TEMP/browser/node_modules"; wrong=0
-          node tests/tab.cjs || wrong=1
-          if [ "$RUNNER_OS" = Linux ]; then node tests/browser.cjs || wrong=1; fi
+          node tests/tab.cjs || wrong=1; node tests/browser.cjs || wrong=1
           exit $wrong
       - name: The commands, with games in a browser
         if: (success() || failure()) && runner.os == 'Linux'

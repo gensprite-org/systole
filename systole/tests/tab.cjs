@@ -3,7 +3,7 @@
 // Needs bin/systole, `blood` on the PATH, and Playwright with its Chromium. Run from anywhere: node tests/tab.cjs
 // or only a part of it, which is `playing`, `looking` or `hearing`: node tests/tab.cjs looking
 // What commands do with a game in a tab is tested with `node tests/in-tabs.cjs tests/commands.sh coins`, and so on.
-const { launch, holdsMouse, record, differences } = require('./launch.cjs')
+const { launch, holdsMouse, record, differences, print, settled } = require('./launch.cjs')
 const { spawn } = require('child_process')
 const fs = require('fs'), os = require('os'), path = require('path')
 
@@ -62,6 +62,7 @@ async function main() {
     await page.setViewportSize({ width, height })
     const n = await until(() => differ(picture), n => n < most)
     check(what, n < most, `${n} pixels differ`)
+    if (n >= most) for (const [who, bytes] of [['The tab', await page.screenshot()], ['It should be', fs.readFileSync(picture)]]) await print(page, who, `data:image/png;base64,${bytes.toString('base64')}`)
   }
 
   async function playing() {
@@ -113,7 +114,7 @@ async function main() {
       await pause(200)
       await page.mouse.click(160, 120)
       check('a game can hold the mouse', await until(isHeld, x => x))
-      const before = (await run()).turned
+      const before = await settled(async () => (await run()).turned)
       if (holds === 'moves') await page.mouse.move(190, 120)
       else {
         console.log(`This browser tells pages wrong movements: ${holds}. So the test tells the tab itself.`)

@@ -111,3 +111,24 @@ exports.differences = async ([a, b]) => {
   for (let i = 0; i < x.data.length; i += 4) if ([0, 1, 2].some(c => Math.abs(x.data[i + c] - y.data[i + c]) > 8)) n++
   return n
 }
+
+// Prints a picture for whoever only has the log of a test: small, as an address that any browser opens.
+exports.print = async (page, what, url) => console.log(`${what}: ${await page.evaluate(async url => {
+  const image = new Image(); image.src = url; await image.decode()
+  const small = new OffscreenCanvas(480, Math.round(480 * image.height / image.width)); small.getContext('2d').drawImage(image, 0, 0, small.width, small.height)
+  const bytes = new Uint8Array(await (await small.convertToBlob({ type: 'image/webp', quality: 0.7 })).arrayBuffer())
+  return `data:image/webp;base64,${btoa(Array.from(bytes, b => String.fromCharCode(b)).join(''))}`
+}, url)}`)
+
+// Asks for a number until it has stayed the same for half a second, for at most 10 seconds. Some browsers tell pages of movements that
+// nobody has made, and take a while to do so.
+exports.settled = async ask => {
+  let last = await ask()
+  for (let same = 0, end = Date.now() + 10000; same < 5 && Date.now() < end;) {
+    await new Promise(done => setTimeout(done, 100))
+    const now = await ask()
+    same = now === last ? same + 1 : 0
+    last = now
+  }
+  return last
+}

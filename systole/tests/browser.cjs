@@ -3,7 +3,7 @@
 // models. Pictures are compared with those of the native build.
 // Needs bin/systole, `blood` on the PATH, and Playwright with its Chromium. Run from anywhere: node tests/browser.cjs
 // or only a part of it, which is `coins`, `trouble`, `exported` or `courtyard`: node tests/browser.cjs coins
-const { launch, holdsMouse, record, differences } = require('./launch.cjs')
+const { launch, holdsMouse, record, differences, print, settled } = require('./launch.cjs')
 const { spawn } = require('child_process')
 const fs = require('fs'), os = require('os'), path = require('path')
 
@@ -69,9 +69,8 @@ async function main() {
     const drawn = await page.evaluate(() => picture())
     const saved = fs.readFileSync(path.join(home, file))
     const n = await page.evaluate(differences, [drawn, `data:image/png;base64,${saved.toString('base64')}`])
-    const kept = path.join(os.tmpdir(), `browser-${path.basename(file)}`)
-    if (n * 100 > width * height) fs.writeFileSync(kept, Buffer.from(drawn.split(',')[1], 'base64'))
-    check(`the picture is like ${file}`, n * 100 <= width * height, `${n} pixels differ, see ${kept}`)
+    check(`the picture is like ${file}`, n * 100 <= width * height, `${n} pixels differ`)
+    if (n * 100 > width * height) await print(page, 'The page', drawn)
     await page.setViewportSize(SMALL)
   }
 
@@ -165,7 +164,7 @@ async function main() {
       check('nobody holds the mouse without a click', !await isHeld())
       await page.mouse.click(160, 90)
       check('a game can hold the mouse', await page.waitForFunction(() => document.pointerLockElement !== null, null, { polling: 50, timeout: 5000 }).then(() => true, () => false))
-      const { turned } = await run()
+      const turned = await settled(async () => (await run()).turned)
       if (holds === 'moves') { await page.mouse.move(190, 90); await page.waitForTimeout(100) }
       else {
         console.log(`This browser tells pages wrong movements: ${holds}. So the test tells the page itself.`)
