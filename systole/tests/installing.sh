@@ -13,7 +13,8 @@ want() {
   if [ $got != "$code" ] || [ $found = no ]; then bad=$((bad+1)); echo "WRONG: $*"; echo "  wanted exit $code and: $text"; echo "  got exit $got: $out" | cut -c1-900; fi
 }
 is() { n=$((n+1)); if [ "$2" != "$3" ]; then bad=$((bad+1)); echo "WRONG: $1: wanted $2, got $3"; fi; }
-new_home() { rm -rf "$H"; mkdir -p "$H"; ln -s "$REAL/.blood" "$H/.blood"; }
+# Blood is the real one, but its two upper folders can't be links: Blood refuses that.
+new_home() { rm -rf "$H"; mkdir -p "$H/.blood/toolchains"; ln -s "$REAL/.blood/bin" "$REAL/.blood/default" "$H/.blood/"; ln -s "$REAL"/.blood/toolchains/v* "$H/.blood/toolchains/"; }
 # As in a new terminal of somebody who has nothing yet.
 # New terminals are zsh on a Mac, and bash on most of Linux.
 if [ "$(uname -s)" = Darwin ]; then SH=zsh; RC=.zshrc; NAME=systole-macos-arm64.tar.gz; else SH=bash; RC=.bashrc; NAME=systole-linux-x86_64.tar.gz; fi

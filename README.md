@@ -21,7 +21,7 @@ On a Mac or on Linux, this installs Systole:
 curl -fsSL https://github.com/gensprite-org/systole/raw/main/install.sh | sh
 ```
 
-This puts `systole` into `~/.systole` and adds it to the PATH. If you don't have Blood **0.0.22**, the exact version that Systole needs, it also installs that into `~/.blood`. Run it again to update. To remove Systole, delete `~/.systole` and the line that the installer added to your shell's settings.
+This puts `systole` into `~/.systole` and adds it to the PATH. If you don't have Blood **0.0.23**, the exact version that Systole needs, it also installs that into `~/.blood`. Run it again to update. To remove Systole, delete `~/.systole` and the line that the installer added to your shell's settings.
 
 - A Mac needs macOS 15 and Apple's command line tools (`xcode-select --install`).
 - Linux has to be as new as Ubuntu 24.04 or Debian 13 (glibc 2.38). It needs Clang 16 or newer, lld, git and curl from your distribution's packages, and a graphics driver with Vulkan.
@@ -123,11 +123,11 @@ After an update of Systole, change the engine's `tag` in `package.blood` to the 
 
 ## Work on the engine
 
-To build `systole` from this repository instead, install Blood 0.0.22 with [its own installer](https://github.com/anomalyco/blood):
+To build `systole` from this repository instead, install Blood 0.0.23 with [its own installer](https://github.com/anomalyco/blood):
 
 ```bash
 curl -fsSLO https://github.com/anomalyco/blood/raw/HEAD/tools/install/install.sh
-sh install.sh --version 0.0.22
+sh install.sh --version 0.0.23
 ```
 
 On Linux, Blood also needs Clang 16 or newer and lld, from your distribution's packages. On Windows, Blood has `tools/install/install.ps1`, the program has to be called `bin/systole.exe`, and the commands below work in Git Bash.
