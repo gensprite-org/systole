@@ -912,7 +912,7 @@ Animation and generated shapes used to be a step here. They were taken out on 24
 
 | Risk | What we do |
 |---|---|
-| Blood is pre-alpha, and new versions break code | Use exactly 0.0.22 and upgrade on purpose |
+| Blood is pre-alpha, and new versions break code | Use exactly 0.0.23 and upgrade on purpose |
 | bgpu is new, and its API may change | Keep a fixed copy, and use it only inside the viewer part of `systole` |
 | JSON is too slow for frames in big scenes | 5,000 coins run at about 52 frames per second. Switch that one link to binary if a real game needs more. |
 | Bounced light is hard to get both fast and free of flicker | It comes last, stays optional, and is dropped if it can't meet its test |

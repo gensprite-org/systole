@@ -5,7 +5,7 @@
 #   curl -fsSL https://github.com/gensprite-org/systole/raw/main/install.sh | sh
 set -eu
 
-BLOOD=0.0.22
+BLOOD=0.0.23
 RELEASES=https://github.com/gensprite-org/systole/releases
 
 usage() {
