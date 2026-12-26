@@ -4,16 +4,13 @@ namespace systole_cli
 @derive(std.Json, systole.Part) @std.Json(deny_unknown_fields)
 struct Settings { title: str = "", width: u64 = 1280, height: u64 = 720, scene: str = "scenes/main.json", actions: std.json.Value = .Null, fonts: std.json.Value = .Null, theme: str = "" }
 
-pub struct Project { dir: str, title: str, width: u64, height: u64, scene: str, actions: Vec<Action>, fonts: Vec<FontFiles>, theme: str = "", edits: Option<Edited> = .None }
+pub struct Project { dir: str, title: str, width: u64, height: u64, scene: str, actions: Vec<systole.Action>, fonts: Vec<FontFiles>, theme: str = "", edits: Option<Edited> = .None }
 
 /// The game whose files an editor opens and saves, and its program, which knows what a scene of that game may contain.
 pub struct Edited { dir: str, program: str }
 
 /// A font that classes like `font-title` name, and its files in `assets/`. A letter comes from the first that has it.
 pub struct FontFiles { name: str, files: Vec<str> }
-
-/// Something the player can do, and the keys for it.
-pub struct Action { name: str, keys: Vec<str> }
 
 pub fn Project.action_names(p: Project) -> Vec<str> { [a.name.clone() for a in p.actions] }
 
@@ -66,7 +63,7 @@ pub fn Project.open(dir: str) -> Project needs { std.sys.Fs } fails { systole.Re
     }
     let problems: Vec<systole.Problem> = []
     systole.check_fields(Settings.outline(), doc, "", false, mut problems)
-    let known: Vec<Action> = []
+    let known: Vec<systole.Action> = []
     let actions = systole.field(doc, "actions") ?? systole.empty_object()
     if actions is .Object { keys, values } {
         for i in 0..keys.len() { systole.check_fields(.List { item: [.Text] }, values[i], "actions.${keys[i]}", false, mut problems) }
@@ -78,7 +75,7 @@ pub fn Project.open(dir: str) -> Project needs { std.sys.Fs } fails { systole.Re
                 used.push(value.clone())
                 if !is_key(value) { problems.push(systole.Problem { code: "wrong_value", at: "actions.${keys[i]}.$k", message: "there is no key `$value`", hint: systole.hint_for(value, [n.clone() for n in KEYS]).concat("; letters are lowercase, like `a`") }) }
             }
-            known.push(Action { name: keys[i].clone(), keys: used })
+            known.push(systole.Action { name: keys[i].clone(), keys: used })
         }
     } else { problems.push(systole.Problem { code: "wrong_type", at: "actions", message: "this must be an object, not ${systole.describe(actions)}", hint: "for example {\"jump\": [\"space\"]}" }) }
     let fonts: Vec<FontFiles> = []
@@ -289,20 +286,26 @@ fn Project.build_now(p: Project, work: str, name: str) -> str needs { std.sys.Fs
     // The compiler takes the old program away while it writes, and another command may be starting it. So it writes beside it.
     let fresh = std.path.join(work, "new-$name$PROGRAM")
     let _kept = try std.sys.write_text(std.path.join(work, ".gitignore"), "*\n")
-    let compiler = std.sys.Env.var("SYSTOLE_BLOOD") ?? "blood"
     // Without `--opt 1` physics is about ten times slower.
-    let cmd = command_in(p.dir, compiler, ["build", "--dev", "--opt", "1", "-o", fresh.clone()])
-    match try std.sys.Process.run_status(cmd) {
-        .Ok(out) => {
-            if out.status is .Code(0) {
-                if (try std.sys.Fs.rename(fresh, program)) is .Err(e) { fail refuse("build_failed", work, "can't put the built game in its place: ${io_words(e)}", "") }
-                // On Windows the compiler also leaves a file for debuggers, and nobody would take it away.
-                if std.os.target() is std.os.Os.Windows { let _gone = try std.sys.Fs.remove(std.path.join(work, "new-$name.pdb")) }
-                return program
-            }
-            let words = "${out.stdout}\n${out.stderr}".trim()
-            fail refuse("build_failed", p.dir, words, "fix the game's code and try again")
-        }
+    let words: Vec<str> = ["build", "--dev", "--opt", "1", "-o", fresh.clone()]
+    let out = run_blood(p.dir, words)?
+    for _again in 0..3 {
+        // Games in one repository share what the compiler knows of it. When two are built just after a change, one of them gives up.
+        if out.status is .Code(0) || !out.stderr.contains("superseded by a newer owner") { break }
+        out = run_blood(p.dir, words)?
+    }
+    if !(out.status is .Code(0)) { fail refuse("build_failed", p.dir, "${out.stdout}\n${out.stderr}".trim(), "fix the game's code and try again") }
+    if (try std.sys.Fs.rename(fresh, program)) is .Err(e) { fail refuse("build_failed", work, "can't put the built game in its place: ${io_words(e)}", "") }
+    // On Windows the compiler also leaves a file for debuggers, and nobody would take it away.
+    if std.os.target() is std.os.Os.Windows { let _gone = try std.sys.Fs.remove(std.path.join(work, "new-$name.pdb")) }
+    program
+}
+
+/// Runs the Blood compiler in a folder.
+fn run_blood(dir: str, words: Vec<str>) -> std.sys.Output needs { std.sys.Process, std.sys.Env } fails { systole.Refusal } {
+    let compiler = std.sys.Env.var("SYSTOLE_BLOOD") ?? "blood"
+    match try std.sys.Process.run_status(command_in(dir, compiler, words)) {
+        .Ok(out) => out
         .Err(e) => fail refuse("build_failed", compiler, "can't run the Blood compiler `$compiler`: ${io_words(e)}", "put `blood` on your PATH, or set SYSTOLE_BLOOD to its full path")
     }
 }

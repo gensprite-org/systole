@@ -1,5 +1,5 @@
-/// What the tab of a session and the worker with the game call. `systole start --web` adds this file to its copy of a game, with
-/// the words in capitals replaced.
+/// What the worker with a session's game calls, and what only the tab needs of the viewer. `systole start --web` adds this file and
+/// viewer_calls.blood to its copy of a game, with the words in capitals replaced.
 namespace NAMESPACE
 
 /// Makes a game that has nothing yet. [[systole_answer]] wants the number that this gives.
@@ -14,55 +14,11 @@ pub fn systole_answer(game: u64, line: [u8]) {
     std.hot.box_put<systole.Running<PARTS>>(game, move g)
 }
 
-/// Makes what shows a session. The other functions want the number that this gives.
-@export("systole_viewer")
-pub fn systole_viewer() -> u64 {
-    provide { std.Unsafe } { provide { bgpu.Gpu, std.Log.Null } {
-        let d = bgpu.Device.of_page()
-        let v = systole_web.Viewer.new(d, |x| x.canvas())
-        d.close()
-        std.hot.box_new<systole_web.Viewer>(move v)
-    } }
-}
-
-extern service SystoleTab {
-    /// Brings a list of names, as JSON.
-    fn names(list: [u8]) = "systole_names"
-    /// Brings a list of sounds, as JSON.
-    fn sounds(list: [u8]) = "systole_sounds"
-    /// Brings the next moments for the speakers, left and right in turn.
-    fn mixed(samples: [f32]) = "systole_mixed"
-    /// Brings what is in a sound file.
-    fn sound(rate: u32, channels: u32, samples: [i16]) = "systole_sound"
-}
-
-/// Takes the next picture. Gives 1 if it holds the mouse.
+/// Takes the next picture.
 @export("systole_take_picture")
-pub fn systole_take_picture(viewer: u64, picture: [u8]) -> u32 {
-    let .Some(v) = std.hot.try_box_take<systole_web.Viewer>(viewer) else { return 0 }
-    let holds = v.take((try std.text.from_utf8_slice(picture)).ok() ?? "")
-    std.hot.box_put<systole_web.Viewer>(viewer, move v)
-    if holds { 1 } else { 0 }
-}
-
-/// Names the shapes that needn't be sent again, or if `files` isn't 0, the files that the picture needs.
-@export("systole_name")
-pub fn systole_name(viewer: u64, files: u32) {
+pub fn systole_take_picture(viewer: u64, picture: [u8]) {
     let .Some(v) = std.hot.try_box_take<systole_web.Viewer>(viewer) else { return }
-    let list = std.json.encode(if files != 0 { v.wanted() } else { v.known() })
-    provide { std.Unsafe } { provide { SystoleTab } { SystoleTab.names(std.bytes.of_str(list)) } }
-    std.hot.box_put<systole_web.Viewer>(viewer, move v)
-}
-
-/// Brings a file by its name in `assets/`. Without any data there is none.
-@export("systole_add_file")
-pub fn systole_add_file(viewer: u64, name: [u8], data: [u8]) {
-    let .Some(v) = std.hot.try_box_take<systole_web.Viewer>(viewer) else { return }
-    provide { std.Unsafe } { provide { bgpu.Gpu, std.Log.Null, std.tasks.PoolTasks } {
-        let d = bgpu.Device.of_page()
-        v.add_file(d, (try std.text.from_utf8_slice(name)).ok() ?? "", data)
-        d.close()
-    } }
+    v.take((try std.text.from_utf8_slice(picture)).ok() ?? "")
     std.hot.box_put<systole_web.Viewer>(viewer, move v)
 }
 
@@ -72,66 +28,4 @@ pub fn systole_forget(viewer: u64) {
     let .Some(v) = std.hot.try_box_take<systole_web.Viewer>(viewer) else { return }
     provide { std.Unsafe } { provide { bgpu.Gpu, std.Log.Null } { let d = bgpu.Device.of_page(); v.forget(d); d.close() } }
     std.hot.box_put<systole_web.Viewer>(viewer, move v)
-}
-
-/// Draws on the canvas, which has this size, if there is anything new.
-@export("systole_paint")
-pub fn systole_paint(viewer: u64, width: u32, height: u32) {
-    let .Some(v) = std.hot.try_box_take<systole_web.Viewer>(viewer) else { return }
-    provide { std.Unsafe } { provide { bgpu.Gpu, std.Log.Null } { let d = bgpu.Device.of_page(); v.paint(d, (width, height), |d| d.canvas()); d.close() } }
-    std.hot.box_put<systole_web.Viewer>(viewer, move v)
-}
-
-/// Names what can be heard in the picture.
-@export("systole_heard")
-pub fn systole_heard(viewer: u64) {
-    let .Some(v) = std.hot.try_box_take<systole_web.Viewer>(viewer) else { return }
-    provide { std.Unsafe } { provide { SystoleTab } { SystoleTab.sounds(std.bytes.of_str(std.json.encode(v.sounds()))) } }
-    std.hot.box_put<systole_web.Viewer>(viewer, move v)
-}
-
-/// Makes a mixer that has nothing to play. The functions below want the number that this gives.
-@export("systole_mixer")
-pub fn systole_mixer() -> u64 { std.hot.box_new<systole_sound.Mixer>(systole_sound.Mixer.new()) }
-
-/// Says what is to be heard from now on, as JSON, and names the files that this needs.
-@export("systole_hear")
-pub fn systole_hear(mixer: u64, sounds: [u8]) {
-    let .Some(m) = std.hot.try_box_take<systole_sound.Mixer>(mixer) else { return }
-    let all: Vec<systole_sound.Playing> = std.json.decode<Vec<systole_sound.Playing>>((try std.text.from_utf8_slice(sounds)).ok() ?? "") ?? []
-    m.hear(all)
-    provide { std.Unsafe } { provide { SystoleTab } { SystoleTab.names(std.bytes.of_str(std.json.encode(m.wanted()))) } }
-    std.hot.box_put<systole_sound.Mixer>(mixer, move m)
-}
-
-/// Mixes the next moments.
-@export("systole_mix")
-pub fn systole_mix(mixer: u64, frames: u32) {
-    let .Some(m) = std.hot.try_box_take<systole_sound.Mixer>(mixer) else { return }
-    let samples = m.next(frames.to_u64())
-    provide { std.Unsafe } { provide { SystoleTab } { SystoleTab.mixed(samples) } }
-    std.hot.box_put<systole_sound.Mixer>(mixer, move m)
-}
-
-/// Brings what [[systole_read_sound]] found in a file. It has no samples if the file can't be used.
-@export("systole_add_sound")
-pub fn systole_add_sound(mixer: u64, name: [u8], samples: [i16], rate: u32, channels: u32) {
-    let .Some(m) = std.hot.try_box_take<systole_sound.Mixer>(mixer) else { return }
-    m.add((try std.text.from_utf8_slice(name)).ok() ?? "", systole_sound.Sound { rate, channels: channels.to_u64(), samples: samples.to_vec() })
-    std.hot.box_put<systole_sound.Mixer>(mixer, move m)
-}
-
-/// Forgets all sound files.
-@export("systole_forget_sounds")
-pub fn systole_forget_sounds(mixer: u64) {
-    let .Some(m) = std.hot.try_box_take<systole_sound.Mixer>(mixer) else { return }
-    m.forget()
-    std.hot.box_put<systole_sound.Mixer>(mixer, move m)
-}
-
-/// Reads a sound file, which takes a moment.
-@export("systole_read_sound")
-pub fn systole_read_sound(data: [u8]) {
-    let s = (try systole_sound.read_sound(data)).ok() ?? systole_sound.Sound { rate: 48000, channels: 1, samples: [] }
-    provide { std.Unsafe } { provide { SystoleTab } { SystoleTab.sound(s.rate, s.channels.to_u32(), s.samples) } }
 }

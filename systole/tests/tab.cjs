@@ -3,7 +3,7 @@
 // Needs bin/systole, `blood` on the PATH, and Playwright with its Chromium. Run from anywhere: node tests/tab.cjs
 // or only a part of it, which is `playing`, `looking` or `hearing`: node tests/tab.cjs looking
 // What commands do with a game in a tab is tested with `node tests/in-tabs.cjs tests/commands.sh coins`, and so on.
-const { launch, holdsMouse } = require('./launch.cjs')
+const { launch, holdsMouse, record, differences } = require('./launch.cjs')
 const { spawn } = require('child_process')
 const fs = require('fs'), os = require('os'), path = require('path')
 
@@ -261,37 +261,6 @@ async function main() {
     check('nothing went wrong in the tab with sounds', page.said.length === 0, page.said)
     await systole(['stop'])
   }
-}
-
-// Writes down in `heard` what the page plays, left and right. It runs before the page's own code.
-function record() {
-  const code = `registerProcessor('record', class extends AudioWorkletProcessor {
-    process([sides]) { if (sides.length > 0) this.port.postMessage(sides.map(side => Array.from(side))); return true }
-  })`
-  window.heard = [[], []]
-  const connect = AudioNode.prototype.connect
-  AudioNode.prototype.connect = function (to, ...others) {
-    if (to instanceof AudioDestinationNode) this.context.audioWorklet.addModule(URL.createObjectURL(new Blob([code], { type: 'text/javascript' }))).then(() => {
-      const recorder = new AudioWorkletNode(this.context, 'record', { numberOfOutputs: 0 })
-      recorder.port.onmessage = ({ data }) => data.forEach((side, i) => window.heard[i].push(...side))
-      connect.call(this, recorder)
-    })
-    return connect.call(this, to, ...others)
-  }
-}
-
-// How many pixels differ by more than 8 in any color.
-async function differences([a, b]) {
-  const pixels = async url => {
-    const image = new Image(); image.src = url; await image.decode()
-    const flat = new OffscreenCanvas(image.width, image.height).getContext('2d'); flat.drawImage(image, 0, 0)
-    return flat.getImageData(0, 0, image.width, image.height)
-  }
-  const [x, y] = [await pixels(a), await pixels(b)]
-  if (x.width !== y.width || x.height !== y.height) return Infinity
-  let n = 0
-  for (let i = 0; i < x.data.length; i += 4) if ([0, 1, 2].some(c => Math.abs(x.data[i + c] - y.data[i + c]) > 8)) n++
-  return n
 }
 
 main().catch(e => { wrong++; console.log(e) }).finally(async () => {

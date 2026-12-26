@@ -103,7 +103,7 @@ test "only a program for Windows loses its console" {
 
 @derive(std.Json) struct Exported {
     folder: str, start: str, system: str, files: u64, bytes: u64
-    @std.Json(omit_empty) url: str = "", @std.Json(omit_empty) warnings: Vec<systole.Problem> = []
+    @std.Json(omit_empty) url: str = ""
 }
 
 /// How much was packed.
@@ -250,7 +250,7 @@ fn export_game(a: Args) -> Exported needs { Hosting } fails { systole.Refusal } 
             if std.sys.Fs.exists(folder) ?? false { if (try std.sys.Fs.remove_tree(folder)) is .Err(e) { let _left = try std.sys.Fs.remove_tree(half); fail refuse("no_file", folder, "can't replace `$folder`: ${io_words(e)}", "close the game if it is running") } }
             if (try std.sys.Fs.rename(half, folder)) is .Err(e) { fail cant_write(folder, e) }
             let (start, p) = done
-            Exported { folder: folder.clone(), start: std.path.join(folder, start), system, files: p.files, bytes: p.bytes, warnings: if is_page { not_in_pages(dir) } else { [] } }
+            Exported { folder: folder.clone(), start: std.path.join(folder, start), system, files: p.files, bytes: p.bytes }
         }
     }
 }

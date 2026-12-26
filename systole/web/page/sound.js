@@ -1,10 +1,12 @@
 // Lets a page be heard. The game's own program mixes the sounds, as in a window on a computer, but in a worker, so that they don't
 // stutter while the page draws.
 export class Sound {
-  // `hint` is an element that is shown while the browser wants a click first.
-  constructor(module, hint) {
+  // `hint` is an element that is shown while the browser wants a click first. `files` are the sound files by their names. Without them,
+  // they are fetched from `assets/` when somebody is to hear them.
+  constructor(module, hint, files) {
     this.module = module
     this.hint = hint
+    this.files = files
     // Browsers keep a page silent until somebody has done something in it.
     for (const kind of ['pointerdown', 'keydown']) addEventListener(kind, () => this.wake(), true)
     // A game that nobody sees stands still.
@@ -19,7 +21,7 @@ export class Sound {
     this.context = new AudioContext({ sampleRate: 48000 })
     this.mixer = new Worker('mixer.js', { type: 'module' })
     const { port1, port2 } = new MessageChannel()
-    this.mixer.postMessage({ module: this.module, speaker: port1 }, [port1])
+    this.mixer.postMessage({ module: this.module, speaker: port1, files: this.files }, [port1])
     this.context.audioWorklet.addModule('speaker.js').then(() => {
       const speaker = new AudioWorkletNode(this.context, 'speaker', { numberOfInputs: 0, outputChannelCount: [2] })
       speaker.port.postMessage(port2, [port2])

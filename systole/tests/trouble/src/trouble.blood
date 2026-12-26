@@ -37,6 +37,11 @@ pub fn tick(mut w: systole.World<Parts>, input: systole.Input, mut cmd: systole.
     if input.was_pressed("wide") { cmd.toggle_full_screen() }
     if input.was_pressed("look") { cmd.hold_mouse(true) }
     if input.was_pressed("quit") { cmd.close_window() }
+    if input.was_pressed("tell") { cmd.log(std.json.encode(run)) }
+    // The second one is no scene, so it is refused.
+    if input.was_pressed("note") { for path in ["data/notes.json", "scenes/notes.json"] { cmd.save(systole.Doc { path: path.clone(), value: systole.to_value(run.presses) }) } }
+    if input.was_pressed("read") { cmd.open("data/notes.json") }
+    for id in ["saved", "opened", "refused"] { for a in input.acts { if a.id == id { cmd.log("$id: ${std.json.encode(a.value)}") } } }
     if input.is_held("orphan") { w.entities.retain { e => e.id != "arm" } }
     if input.is_held("two") { w.entities[1].game.run = .Some(Run {}) }
     if input.is_held("none") { w.entities[at].game.run = .None; return }

@@ -18,15 +18,10 @@ pub enum Ask {
     Play
     Pause
     /// What a window sends many times a second. It gets the next picture back.
-    Beat { beat: Beat }
+    Beat { beat: systole.Beat }
     Stop
 }
 
-/// What happened in the window since the last beat. `seen` is the stamp of the picture it shows, `known` are the shapes it
-/// has, and `gone` says that it is being closed.
-@derive(std.Json) pub struct Beat { seen: u64, known: Vec<str>, pressed: Vec<str>, released: Vec<str>, point: Option<Moved>, typed: Vec<str>, gone: bool = false }
-/// The mouse, in pixels of the project. `dx` and `dy` are how far it moved while the game holds it.
-@derive(Copy, std.Json) pub struct Moved { x: f64, y: f64, press: bool, release: bool, right: bool, scroll: f64, dx: f64 = 0.0, dy: f64 = 0.0 }
 /// `picture` is null if the window has it already. `wish` is what the game wants of the window, see `Commands`. `code` changes when shapes and pictures have to be loaded again.
 @derive(std.Json) struct BeatData { playing: bool, code: u64, stamp: u64, @std.Json(raw) picture: str, wish: str }
 
@@ -88,15 +83,11 @@ struct Live {
     playing: bool = false
     /// Why it stopped playing by itself.
     trouble: Option<systole.Refusal> = .None
-    /// When the window last sent something, and the time that hasn't been turned into ticks, in nanoseconds.
+    /// When the window last sent something, in nanoseconds.
     watched: u64 = 0
-    owed: u64 = 0
     /// Goes up with every change that can be seen.
     stamp: u64 = 1
-    /// Keys that are down, actions that no tick has seen yet, and those among them that were already let go of.
-    keys: Vec<str> = []
-    fresh: Vec<str> = []
-    late: Vec<str> = []
+    hands: systole.Hands = systole.Hands {}
 }
 
 /// Whether a request belongs in a recording: it changes the world, or it checks it.
@@ -155,9 +146,7 @@ fn Host.take_in(mut h: Host, move g: Game) {
 /// Stops playing without a word to the game, which is gone.
 fn Host.stand_still(mut h: Host) {
     h.live.playing = false
-    h.live.keys = []
-    h.live.fresh = []
-    h.live.late = []
+    h.live.hands.drop()
     h.live.watched = 0
 }
 
@@ -224,13 +213,6 @@ fn Host.settle(mut h: Host) needs { Hosting } fails { systole.Refusal } {
     if last > 0 { h.history[last - 1].hash = h.hash.clone() }
 }
 
-/// How long a tick takes, in nanoseconds.
-const TICK: u64 = 1000000000 / 60
-/// The most ticks that one picture may be behind. A computer that is too slow for more plays slower.
-const MOST_DUE: u64 = 4
-/// How long an action stays down if nobody lets go of it.
-const FOR_LONG: u64 = 1000000
-
 fn Host.is_watched(h: Host) -> bool needs { std.sys.Clock } { h.live.watched != 0 && std.sys.Clock.now() - h.live.watched < 2000000000 }
 
 /// Carries out a request while playing: fast, because the world is only saved now and then.
@@ -255,65 +237,24 @@ fn Host.quick(mut h: Host, request: systole.Request) needs { Hosting } fails { s
 
 @derive(std.Json) struct StepCount { logs: u64 }
 
-/// Turns keys into actions. An action that is let go of before a tick has seen it stays down until one has.
-fn Host.use_keys(mut h: Host, b: Beat) needs { Hosting } fails { systole.Refusal } {
-    for key in b.pressed {
-        for a in h.project.actions.clone() { if a.keys.contains(key) {
-            h.quick(.Input { action: a.name.clone(), ticks: FOR_LONG })?
-            h.live.fresh.push(a.name.clone())
-        } }
-        if !h.live.keys.contains(key) { h.live.keys.push(key.clone()) }
-    }
-    for key in b.released {
-        h.live.keys.retain { k => k != key }
-        for a in h.project.actions.clone() {
-            if !a.keys.contains(key) { continue }
-            let held = false
-            for k in a.keys { if h.live.keys.contains(k) { held = true } }
-            if held { continue }
-            if h.live.fresh.contains(a.name) { h.live.late.push(a.name.clone()) } else { h.quick(.Input { action: a.name.clone(), ticks: 0 })? }
-        }
-    }
-    if b.point is .Some(p) { h.quick(.Point { x: p.x, y: p.y, press: p.press, release: p.release, right: p.right, scroll: p.scroll, dx: p.dx, dy: p.dy })? }
-    if b.typed.len() > 0 { h.quick(.Type { keys: b.typed.clone() })? }
-}
-
-/// Lets go of all that the window holds down.
-fn Host.let_go(mut h: Host) needs { Hosting } fails { systole.Refusal } {
-    h.live.late = []
-    h.live.fresh = []
-    let keys = h.live.keys.clone()
-    h.live.keys = []
-    for a in h.project.actions.clone() {
-        let held = false
-        for k in a.keys { if keys.contains(k) { held = true } }
-        if held { h.quick(.Input { action: a.name.clone(), ticks: 0 })? }
-    }
-}
-
 fn Host.pause(mut h: Host) needs { Hosting } fails { systole.Refusal } {
     if !h.live.playing { return }
     h.live.playing = false
-    h.let_go()?
+    for r in h.live.hands.let_go(h.project.actions) { h.quick(r)? }
     h.settle()?
 }
 
 /// Runs the ticks that are due.
-fn Host.catch_up(mut h: Host, b: Beat, passed: u64) needs { Hosting } fails { systole.Refusal } {
-    h.use_keys(b)?
-    h.live.owed = std.num.min(h.live.owed + passed, MOST_DUE * TICK)
-    let due = h.live.owed / TICK
+fn Host.catch_up(mut h: Host, b: systole.Beat, passed: u64) needs { Hosting } fails { systole.Refusal } {
+    for r in h.live.hands.before(h.project.actions, b) { h.quick(r)? }
+    let due = h.live.hands.due(passed)
     if due == 0 { return }
-    h.live.owed -= due * TICK
     h.quick(.Step { ticks: due })?
-    h.live.fresh = []
-    let late = h.live.late.clone()
-    h.live.late = []
-    for action in late { h.quick(.Input { action: action.clone(), ticks: 0 })? }
+    for r in h.live.hands.after() { h.quick(r)? }
     if h.loose >= systole.TICKS_PER_SECOND { h.settle()? }
 }
 
-fn Host.beat(mut h: Host, b: Beat) -> BeatData needs { Hosting } fails { systole.Refusal } {
+fn Host.beat(mut h: Host, b: systole.Beat) -> BeatData needs { Hosting } fails { systole.Refusal } {
     let now = std.sys.Clock.now()
     let passed = if h.live.watched == 0 { 0 } else { now - h.live.watched }
     // An exported game plays from its first picture on.
@@ -324,7 +265,7 @@ fn Host.beat(mut h: Host, b: Beat) -> BeatData needs { Hosting } fails { systole
         if (try h.catch_up(b, passed)) is .Err(why) {
             // The window stays open on the last good moment, and `systole status` tells what happened.
             h.live.playing = false
-            h.live.keys = []
+            h.live.hands.drop()
             h.live.trouble = .Some(why.clone())
             h.live.stamp += 1
         }
@@ -525,7 +466,7 @@ fn Host.answer(mut h: Host, ask: Ask) -> str needs { Hosting } fails { systole.R
             if h.game.len() == 0 && h.tab.len() > 0 { h.data(.Status)? }
             if !h.is_watched() { fail refuse("no_window", "", "no window is open, so there is nobody to play for", "") }
             h.live.playing = true
-            h.live.owed = 0
+            h.live.hands.owed = 0
             h.live.trouble = .None
             "{\"state\":\"playing\"}"
         }
@@ -670,7 +611,7 @@ fn Host.find_tab(mut h: Host) needs { Hosting, std.sys.Stdio } fails { systole.R
 @derive(std.Json) struct OpenThis { open: str }
 
 /// What the page sends for a window's beat: where the mouse is in it is for the session to find out.
-@derive(std.Json) struct PageBeat { beat: Beat, width: f64, height: f64 }
+@derive(std.Json) struct PageBeat { beat: systole.Beat, width: f64, height: f64 }
 /// What it gets back. On the next line is the picture, if there is a new one.
 @derive(std.Json) struct PageData { playing: bool = false, code: u64 = 0, stamp: u64 = 0, @std.Json(omit_empty) wish: str = "", @std.Json(omit_empty) trouble: str = "" }
 
@@ -713,7 +654,7 @@ fn Host.lose_tab(mut h: Host) needs { Hosting } {
 /// Answers a page as a window is answered.
 fn Host.show_page(mut h: Host, text: str) -> str needs { Hosting } {
     let .Ok(p) = try std.json.decode<PageBeat>(text) else { return std.json.encode(PageData { trouble: "the session didn't understand the page" }) }
-    if p.beat.point is .Some(m) { p.beat.point = .Some(h.project.mouse_at(m, p.width, p.height)) }
+    if p.beat.point is .Some(m) { p.beat.point = .Some(systole_view.mouse_at(m, h.project.width, h.project.height, (p.width, p.height))) }
     match try h.beat(p.beat) {
         .Ok(b) => {
             let line = std.json.encode(PageData { playing: b.playing, code: b.code, stamp: b.stamp, wish: b.wish.clone() })

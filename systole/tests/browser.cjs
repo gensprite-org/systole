@@ -1,14 +1,17 @@
 #!/usr/bin/env node
-// Plays the coin game in a real browser, and compares what it draws with the pictures of the native build at the same ticks.
+// Plays exported pages in a real browser: the coin game, one that is told what a player does, one that ends by itself, and one with
+// models. Pictures are compared with those of the native build.
 // Needs bin/systole, `blood` on the PATH, and Playwright with its Chromium. Run from anywhere: node tests/browser.cjs
-const { launch } = require('./launch.cjs')
+// or only a part of it, which is `coins`, `trouble`, `exported` or `courtyard`: node tests/browser.cjs coins
+const { launch, holdsMouse, record, differences } = require('./launch.cjs')
 const { spawn } = require('child_process')
 const fs = require('fs'), os = require('os'), path = require('path')
 
 const home = path.join(__dirname, '..')
 const temporary = fs.mkdtempSync(path.join(os.tmpdir(), 'systole-browser-'))
 let checks = 0, wrong = 0
-const check = (what, good, seen) => { checks++; if (!good) { wrong++; console.log(`WRONG: ${what}${seen === undefined ? '' : `: ${seen}`}`) } }
+const check = (what, good, seen) => { checks++; if (!good) { wrong++; console.log(`WRONG: ${what}${seen === undefined ? '' : `: ${typeof seen === 'string' ? seen : JSON.stringify(seen)}`.slice(0, 600)}`) } }
+const SMALL = { width: 320, height: 180 }
 
 // Takes the place of the browser's own calls for each picture, so that a test decides how much time passes.
 function holdTime() {
@@ -23,100 +26,241 @@ function holdTime() {
   window.pass0 = () => { for (const f of waiting.splice(0)) f(now) }
 }
 
-// How many pixels differ by more than 8 in any color, as `systole shot --compare` counts them.
-async function differences([a, b]) {
-  const pixels = async url => {
-    const image = new Image(); image.src = url; await image.decode()
-    const flat = new OffscreenCanvas(image.width, image.height).getContext('2d'); flat.drawImage(image, 0, 0)
-    return flat.getImageData(0, 0, image.width, image.height)
-  }
-  const [x, y] = [await pixels(a), await pixels(b)]
-  if (x.width !== y.width || x.height !== y.height) return Infinity
-  let n = 0
-  for (let i = 0; i < x.data.length; i += 4) if ([0, 1, 2, 3].some(c => Math.abs(x.data[i + c] - y.data[i + c]) > 8)) n++
-  return n
-}
+const servers = []
+process.on('exit', () => servers.forEach(s => s.kill()))
 
-async function main() {
-  // It exports the game, says so in a line, and then answers browsers until it is stopped.
-  const systole = spawn(path.join(home, 'bin/systole'), ['export', path.join(home, 'demos/coins'), '--web', '--serve', '--to', temporary], { stdio: ['ignore', 'pipe', 'inherit'] })
-  process.on('exit', () => systole.kill())
+// Exports a game. Answers where a server has its page, which runs until the tests are over.
+async function exported(game) {
+  const systole = spawn(path.join(home, 'bin/systole'), ['export', path.join(home, game), '--web', '--serve', '--to', temporary], { stdio: ['ignore', 'pipe', 'inherit'] })
+  servers.push(systole)
   const line = await new Promise((done, fail) => {
     let said = ''
     systole.stdout.on('data', data => { said += data; if (said.includes('\n')) done(said) })
     systole.on('error', fail); systole.on('close', () => fail(new Error(`systole export said: ${said}`)))
   })
-  const address = JSON.parse(line).data?.url
-  if (!address) throw new Error(`systole export said: ${line}`)
+  const { url, warnings } = JSON.parse(line).data ?? {}
+  if (!url) throw new Error(`systole export said: ${line}`)
+  check(`${game} is exported without warnings`, warnings === undefined, warnings)
+  return url
+}
+
+async function main() {
   const browser = await launch()
-  const SMALL = { width: 320, height: 180 }, FULL = { width: 1280, height: 720 }
-  const open = async before => {
-    const page = await browser.newPage({ viewport: SMALL }); page.said = []
-    page.on('console', m => { if (m.type() === 'error') page.said.push(m.text()) }); page.on('pageerror', e => page.said.push(String(e)))
-    await page.addInitScript(holdTime); await before?.(page)
-    await page.goto(address); await page.waitForFunction(() => isReady(), null, { polling: 50 })
+  const trouble = page => page.textContent('#trouble')
+  // Opens a page in which time stands still. `said` are its mistakes, and `told` is what the game logs.
+  const listen = page => {
+    page.said = []; page.told = []
+    page.on('console', m => { if (m.type() === 'error') page.said.push(m.text()); if (m.type() === 'log') page.told.push(m.text()) })
+    page.on('pageerror', e => page.said.push(String(e)))
     return page
   }
-  const trouble = page => page.textContent('#trouble')
-  // Ticks run while the picture is small, because drawing without a graphics card is slow.
-  const looksLike = async (page, name) => {
-    await page.setViewportSize(FULL)
+  const go = async (page, address) => { await page.goto(address); await page.waitForFunction(() => isReady(), null, { polling: 50 }) }
+  const open = async (address, before, context = browser) => {
+    const page = listen(await context.newPage()); await page.setViewportSize(SMALL)
+    await page.addInitScript(holdTime); await before?.(page)
+    await go(page, address)
+    return page
+  }
+  const pass = (page, n) => page.evaluate(n => pass(n), n)
+  // Whether the page shows the same as a picture of the native build, but for one pixel in a hundred. Ticks run while the picture is
+  // small, because drawing without a graphics card is slow.
+  const looksLike = async (page, file, [width, height] = [1280, 720]) => {
+    await page.setViewportSize({ width, height })
     const drawn = await page.evaluate(() => picture())
-    const saved = fs.readFileSync(path.join(home, 'demos/coins/checks', name))
+    const saved = fs.readFileSync(path.join(home, file))
     const n = await page.evaluate(differences, [drawn, `data:image/png;base64,${saved.toString('base64')}`])
-    const kept = path.join(os.tmpdir(), `browser-${name}`)
-    if (n * 100 > FULL.width * FULL.height) fs.writeFileSync(kept, Buffer.from(drawn.split(',')[1], 'base64'))
-    check(`the picture is like ${name}`, n * 100 <= FULL.width * FULL.height, `${n} pixels differ, see ${kept}`)
+    const kept = path.join(os.tmpdir(), `browser-${path.basename(file)}`)
+    if (n * 100 > width * height) fs.writeFileSync(kept, Buffer.from(drawn.split(',')[1], 'base64'))
+    check(`the picture is like ${file}`, n * 100 <= width * height, `${n} pixels differ, see ${kept}`)
     await page.setViewportSize(SMALL)
   }
 
-  const plays = async () => {
-    const page = await open()
-    await page.evaluate(() => pass(1))
-    await looksLike(page, 'start.png')
-    await page.keyboard.down('ArrowRight')
-    await page.evaluate(() => pass(60))
-    // The other key for the same action, on a keyboard with Cyrillic letters. One of the two is enough to go on walking.
-    await page.evaluate(() => dispatchEvent(new KeyboardEvent('keydown', { code: 'KeyD', key: 'в' })))
-    await page.keyboard.up('ArrowRight')
-    await page.evaluate(() => pass(53))
-    await looksLike(page, 'three-coins.png')
-    check('nothing went wrong', page.said.length === 0 && await trouble(page) === '', page.said.join('\n'))
+  async function coins() {
+    const address = await exported('demos/coins')
+    const plays = async () => {
+      const page = await open(address)
+      await pass(page, 1)
+      await looksLike(page, 'demos/coins/checks/start.png')
+      await page.keyboard.down('ArrowRight')
+      await pass(page, 60)
+      // The other key for the same action, on a keyboard with Cyrillic letters. One of the two is enough to go on walking.
+      await page.evaluate(() => dispatchEvent(new KeyboardEvent('keydown', { code: 'KeyD', key: 'в' })))
+      await page.keyboard.up('ArrowRight')
+      await pass(page, 53)
+      await looksLike(page, 'demos/coins/checks/three-coins.png')
+      check('nothing went wrong', page.said.length === 0 && await trouble(page) === '', page.said)
+      await page.close()
+    }
+
+    const letsGo = async () => {
+      const page = await open(address)
+      const change = () => page.evaluate(() => { const before = picture(); pass(10); return [before, picture()] }).then(two => page.evaluate(differences, two))
+      // The player falls from 3 m first. After that, only the edges of the coins move by themselves.
+      await pass(page, 61)
+      const still = await change()
+      check('nothing much moves before a key is pressed', still < 100, `${still} pixels changed`)
+      await page.keyboard.down('ArrowRight')
+      const walking = await change()
+      check('the player walks', walking > 1000, `${walking} pixels changed`)
+      await page.evaluate(() => { dispatchEvent(new Event('blur')); pass(2) })
+      const stopped = await change()
+      check('the player stops when the window has no keyboard any more', stopped < 100, `${stopped} pixels changed`)
+      // A screen that is faster than the ticks asks for pictures when nothing has changed. Then the last one has to stay.
+      const [one, two] = await page.evaluate(() => { pass(1); const kept = document.querySelector('canvas').toDataURL(); return [kept, picture()] })
+      check('a picture without a tick is the last one', one === two)
+      check('nothing went wrong', page.said.length === 0, page.said)
+      await page.close()
+    }
+
+    const says = async (what, before, words) => {
+      const page = await open(address, before), text = await trouble(page)
+      check(what, words.every(w => text.includes(w)), text)
+      await page.close()
+    }
+
+    await Promise.all([
+      plays(), letsGo(),
+      says('a browser without WebGPU is told so', page => page.addInitScript(() => Object.defineProperty(Navigator.prototype, 'gpu', { get: () => undefined })), ['no WebGPU']),
+      says('a file that is missing is named', page => page.route('**/scenes/main.json', route => route.fulfill({ status: 404 })), ['scenes/main.json', '404']),
+      says('a scene with a mistake is named', page => page.route('**/scenes/main.json', route => route.fulfill({ body: '{ "entities": [{ "id": "a", "colour": 1 }] }' })), ['`version` is required', 'no field `colour`']),
+    ])
+  }
+
+  // What a player does. The game tells what it knows of that when `t` is pressed.
+  async function troubled() {
+    const address = await exported('tests/trouble')
+    const player = await browser.newContext(), page = await open(address, undefined, player)
+    const tap = async key => { await page.keyboard.press(key); await pass(page, 2) }
+    const last = words => page.told.findLast(t => t.includes(words)) ?? ''
+    const run = async () => { await tap('t'); return JSON.parse(/\{.*/.exec(last('"level"'))?.[0] ?? '{}') }
+    await pass(page, 1)
+    await page.keyboard.press('c')
+    await pass(page, 2)
+    check('a tap between two ticks is one press', (await run()).presses === 1)
+    await page.keyboard.down('ArrowUp')
+    const before = (await run()).held
+    await pass(page, 10)
+    const after = (await run()).held
+    check('a key is held until it goes up', after - before === 12, [before, after])
+    await page.keyboard.up('ArrowUp')
+    await page.keyboard.type('Hi!')
+    const typed = (await run()).words
+    check('letters are typed', typed === 'ctupttHi!t', typed)
+
+    // The game is 800 by 600 pixels, and the page has room for 240 by 180 of them in its middle.
+    await page.mouse.move(100, 60)
+    await page.mouse.down()
+    await page.mouse.move(160, 90)
+    await page.mouse.wheel(0, -240)
+    await page.waitForTimeout(100)
+    const dragged = await run()
+    check('the mouse is where the game has it, in its own size', Math.abs(dragged.drag - 400) < 1e-6, dragged)
+    check('the wheel scrolls', dragged.scrolled !== 0, dragged)
+    await page.mouse.up()
+
+    const isHeld = () => page.evaluate(() => document.pointerLockElement !== null)
+    const holds = await holdsMouse(browser)
+    if (holds !== 'nothing') {
+      await tap('l')
+      check('nobody holds the mouse without a click', !await isHeld())
+      await page.mouse.click(160, 90)
+      check('a game can hold the mouse', await page.waitForFunction(() => document.pointerLockElement !== null, null, { polling: 50, timeout: 5000 }).then(() => true, () => false))
+      const { turned } = await run()
+      if (holds === 'moves') { await page.mouse.move(190, 90); await page.waitForTimeout(100) }
+      else {
+        console.log(`This browser tells pages wrong movements: ${holds}. So the test tells the page itself.`)
+        await page.evaluate(() => document.querySelector('canvas').dispatchEvent(new PointerEvent('pointermove', { movementX: 30, bubbles: true })))
+      }
+      const by = (await run()).turned - turned
+      check('then it learns how far the mouse moves', Math.abs(by - 100) < 1e-6, by)
+    } else console.log('This browser never lets a page hold the mouse, so that is not tested here.')
+
+    await tap('n')
+    await pass(page, 2)
+    check('a game can save its files', last('saved: ').includes('data/notes.json'), page.told)
+    check('but not a scene with mistakes', last('refused: ').includes('scenes/notes.json'), page.told)
+    await tap('r')
+    await pass(page, 2)
+    check('and open them', /opened: .*"value":2\b/.test(last('opened: ')), last('opened: '))
+    check('nothing went wrong', page.said.length === 0 && await trouble(page) === '', [page.said, await trouble(page)])
+
+    await tap('F11')
+    // Without the game's wish, this key would be the browser's own, and it does nothing in a browser without a window.
+    check('a game can fill the screen', await page.waitForFunction(() => document.fullscreenElement !== null, null, { polling: 50, timeout: 5000 }).then(() => true, () => false))
+    await tap('q')
+    check('a game can close its window', (await trouble(page)).includes('Load the page again') && !await isHeld(), await trouble(page))
+
+    page.told.length = 0
+    await go(page, address)
+    await pass(page, 1)
+    await tap('r')
+    await pass(page, 2)
+    check('what it saved is there on the next visit', /opened: .*"value":2\b/.test(last('opened: ')), page.told)
+    // Another export may have other files.
+    await page.route('**/game.json', async route => { const a = await (await route.fetch()).json(); await route.fulfill({ json: { ...a, build: 'newer' } }) })
+    page.told.length = 0
+    await go(page, address)
+    await pass(page, 1)
+    await tap('r')
+    await pass(page, 2)
+    check('but not in another export', last('refused: ').includes('no such file'), page.told)
+    check('and nothing of it stays', await page.evaluate(() => Object.keys(localStorage).every(k => !k.includes('/files/'))))
+
+    await tap('x')
+    check('a crash is told', await trouble(page) === 'The game crashed.', await trouble(page))
+    await player.close()
+  }
+
+  // The first visit ends by itself, and the second one crashes. See tests/exporting.py, which plays the same outside of a browser.
+  async function twice() {
+    const address = await exported('tests/exported')
+    const player = await browser.newContext(), page = await open(address, p => p.addInitScript(record), player)
+    const saves = () => page.evaluate(() => Object.fromEntries(Object.entries(localStorage).map(([k, v]) => [decodeURIComponent(k), v])))
+    await pass(page, 41)
+    const heard = await page.waitForFunction(() => heard[0].some(x => Math.abs(x) > 0.05), null, { polling: 100, timeout: 20000 }).then(() => true, () => false)
+    check('it is heard', heard)
+    check('without a click nobody is asked for one when it is heard already', !await page.isVisible('#hint'))
+    await pass(page, 30)
+    const now = await saves(), names = Object.keys(now)
+    check('it remembers for its player', now['systole/Salz & Übung: the test/saves/runs'] === '1', now)
+    check('it goes to other scenes and reads its files', now['systole/Salz & Übung: the test/saves/words']?.includes('from a file'), now)
+    check('it keeps nothing else', names.length === 2, names)
+    check('the first visit ends by itself', (await trouble(page)).includes('The game is over'), await trouble(page))
+    await page.waitForTimeout(300)
+    const length = () => page.evaluate(() => heard[0].length), a = await length()
+    await page.waitForTimeout(300)
+    check('and is silent then', await length() === a)
+    check('nothing went wrong', page.said.length === 0, page.said)
+
+    await go(page, address)
+    await pass(page, 40)
+    check('the second visit remembers the first', (await saves())['systole/Salz & Übung: the test/saves/runs'] === '2', await saves())
+    check('what the game logs is in the console', page.told.some(t => t.endsWith('this is run 2')), page.told)
+    check('a crash is told', await trouble(page) === 'The game crashed.', await trouble(page))
+    await player.close()
+
+    // Some browsers keep nothing. The game goes on for as long as the page is open.
+    const other = await open(address, p => p.addInitScript(() => Object.defineProperty(window, 'localStorage', { get() { throw new Error('not here') } })))
+    await pass(other, 71)
+    check('a browser that keeps nothing plays all the same', (await trouble(other)).includes('The game is over'), await trouble(other))
+    await other.close()
+  }
+
+  // Models of three kinds, with their pictures, and all of the light.
+  async function courtyard() {
+    const address = await exported('demos/courtyard')
+    const page = await open(address)
+    await pass(page, 1)
+    await looksLike(page, 'demos/courtyard/checks/evening.png')
+    check('nothing went wrong', page.said.length === 0 && await trouble(page) === '', [page.said, await trouble(page)])
     await page.close()
   }
 
-  const letsGo = async () => {
-    const page = await open()
-    const change = () => page.evaluate(() => { const before = picture(); pass(10); return [before, picture()] }).then(two => page.evaluate(differences, two))
-    // The player falls from 3 m first. After that, only the edges of the coins move by themselves.
-    await page.evaluate(() => pass(61))
-    const still = await change()
-    check('nothing much moves before a key is pressed', still < 100, `${still} pixels changed`)
-    await page.keyboard.down('ArrowRight')
-    const walking = await change()
-    check('the player walks', walking > 1000, `${walking} pixels changed`)
-    await page.evaluate(() => { dispatchEvent(new Event('blur')); pass(2) })
-    const stopped = await change()
-    check('the player stops when the window has no keyboard any more', stopped < 100, `${stopped} pixels changed`)
-    // A screen that is faster than the ticks asks for pictures when nothing has changed. Then the last one has to stay.
-    const [one, two] = await page.evaluate(() => { pass(1); const kept = document.querySelector('canvas').toDataURL(); return [kept, picture()] })
-    check('a picture without a tick is the last one', one === two)
-    check('nothing went wrong', page.said.length === 0, page.said.join('\n'))
-    await page.close()
-  }
-
-  const says = async (what, before, words) => {
-    const page = await open(before), text = await trouble(page)
-    check(what, words.every(w => text.includes(w)), text)
-    await page.close()
-  }
-
-  await Promise.all([
-    plays(), letsGo(),
-    says('a browser without WebGPU is told so', page => page.addInitScript(() => Object.defineProperty(Navigator.prototype, 'gpu', { get: () => undefined })), ['no WebGPU']),
-    says('a file that is missing is named', page => page.route('**/scenes/main.json', route => route.fulfill({ status: 404 })), ['scenes/main.json', '404']),
-    says('a scene with a mistake is named', page => page.route('**/scenes/main.json', route => route.fulfill({ body: '{ "entities": [{ "id": "a", "colour": 1 }] }' })), ['`version` is required', 'no field `colour`']),
-  ])
+  const parts = { coins, trouble: troubled, exported: twice, courtyard }
+  const wanted = process.argv.length > 2 ? process.argv.slice(2) : Object.keys(parts)
+  // In twos, because each one builds its game first.
+  const next = async () => { for (let name; (name = wanted.shift());) await parts[name]().catch(e => { wrong++; console.log(`WRONG: ${name} stopped:`, e) }) }
+  await Promise.all([next(), next()])
   await browser.close()
 }
 

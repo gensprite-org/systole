@@ -1,77 +1,113 @@
-// Runs a game that `systole export --web` has built: brings it its files, tells it about keys, and lets it play and draw for every
-// picture that the browser shows.
-import { gpuImports, openGpu } from './gpu.js'
-import { keyName } from './keys.js'
-import { openProgram, toBytes, toText } from './program.js'
+// Runs a game that `systole export --web` has built: brings it its files, tells it what the player does, and lets it play and draw for
+// every picture that the browser shows.
+import { openGpu } from './gpu.js'
+import { Kept } from './kept.js'
+import { toBytes, toText } from './program.js'
+import { openScreen } from './screen.js'
 
-const canvas = document.querySelector('canvas')
-let stopped = false
+const at = id => document.querySelector(id)
+let over = false, screen
 
-// Ends the game and says why.
-function stop(why) {
-  if (stopped) return
-  stopped = true
-  console.error(why)
-  const box = document.querySelector('#trouble')
-  box.textContent = why instanceof Error ? why.message : String(why)
-  box.hidden = false
+// Ends the game, and says why.
+function finish(words) {
+  if (over) return
+  over = true
+  screen?.end()
+  at('#loading').hidden = true
+  at('#trouble').textContent = words
+  at('#trouble').hidden = false
 }
 
-async function fetched(path) {
+function stop(why) {
+  if (!over) console.error(why)
+  finish(why instanceof Error ? why.message : String(why))
+}
+
+// Brings a file, and says after each part of it how much that was.
+async function fetched(path, came = () => {}) {
   const answer = await fetch(path)
   if (!answer.ok) throw new Error(`${path} could not be loaded (${answer.status}).`)
-  return new Uint8Array(await answer.arrayBuffer())
+  const parts = []
+  let size = 0
+  for (const reader = answer.body.getReader(); ;) {
+    const { done, value } = await reader.read()
+    if (done) break
+    parts.push(value)
+    size += value.length
+    came(value.length)
+  }
+  const all = new Uint8Array(size)
+  size = 0
+  for (const part of parts) { all.set(part, size); size += part.length }
+  return all
+}
+
+// Everything that belongs to the game, as `game.json` lists it. It is all here before the game begins, so that it never has to wait.
+async function gathered() {
+  const said = await fetched('game.json'), about = JSON.parse(toText(said))
+  const whole = about.files.reduce((sum, f) => sum + f.bytes, about.program)
+  let here = 0
+  const came = n => { here += n; at('#loading').value = here / whole }
+  const files = new Map(), left = [...about.files]
+  // A browser has only so many ways to a site, and hundreds of questions at once make it lose some.
+  const some = async () => { for (let f; (f = left.shift());) files.set(f.path, await fetched(`files/${f.path.split('/').map(encodeURIComponent).join('/')}`, came)) }
+  const [program] = await Promise.all([fetched('game.wasm', came), ...Array.from({ length: 8 }, some)])
+  return { said, about, files, module: await WebAssembly.compile(program) }
 }
 
 async function run() {
-  const [gpu, code, list] = await Promise.all([openGpu(), fetched('game.wasm'), fetched('files.json')])
-  const paths = JSON.parse(toText(list))
-  const files = await Promise.all(paths.map(path => fetched(`files/${path.split('/').map(encodeURIComponent).join('/')}`)))
+  const [gpu, { said, about, files, module }] = await Promise.all([openGpu(), gathered()])
   gpu.device.addEventListener('uncapturederror', e => stop(e.error))
   gpu.device.lost.then(why => { if (why.reason !== 'destroyed') stop(`The browser lost the graphics card. Load the page again to play. (${why.message})`) })
 
-  const game = await openProgram(await WebAssembly.compile(code), {
-    ...gpuImports(gpu, canvas.getContext('webgpu'), () => game.memory),
-    systole_say: (at, n) => stop(game.text(at, n)),
+  // Pictures and models go to the program when it needs them, and sounds to the worker that reads them.
+  const assets = new Map(), sounds = new Map()
+  for (const [path, data] of files) if (path.startsWith('assets/')) (/\.(wav|ogg)$/.test(path) ? sounds : assets).set(path.slice(7), data)
+  const kept = new Kept(about.name, about.build), text = (from, n) => screen.program.text(from, n)
+  let answer, wish = ''
+  screen = await openScreen({
+    gpu, module, sounds, canvas: at('canvas'), hint: at('#hint'),
+    // Without a use for it in the game, this key is the browser's own way to fill the screen.
+    left: about.actions.some(a => a.keys.includes('f11')) ? [] : ['f11'],
+    imports: {
+      systole_say: (from, n) => stop(text(from, n)),
+      systole_log: (from, n) => console.log(text(from, n)),
+      systole_wish: (from, n) => { wish = text(from, n) },
+      systole_find(from, n) {
+        const name = text(from, n), own = kept.get(name)
+        answer = own === undefined ? files.get(name.replace(/^files\//, '')) : toBytes(own)
+        return answer?.length ?? -1
+      },
+      systole_keep: (name, n, from, m) => kept.set(text(name, n), text(from, m)),
+      systole_have_checked(from, n) { screen.program.call('systole_check', undefined, [screen.program.bytes(from, n).slice()]); return answer.length },
+      systole_checked(from, n) { answer = screen.program.bytes(from, n).slice() },
+      systole_take_answer: (to, n) => screen.program.bytes(to, n).set(answer),
+    },
   })
-  const page = game.exports.systole_open()
-  paths.forEach((path, i) => game.call('systole_file', page, [toBytes(path), files[i]]))
-  if (!game.exports.systole_start(page)) return
+  const { program, viewer } = screen
+  const page = program.exports.systole_open()
+  const guarded = what => { try { return what() } catch (e) { stop(program.explained(e)); return undefined } }
+  if (!guarded(() => program.call('systole_start', page, [said]))) return
 
-  const project = JSON.parse(toText(files[paths.indexOf('project.json')]))
-  const used = new Set(Object.values(project.actions ?? {}).flat())
-  const down = new Map()
-  const turn = (name, pressed) => game.call('systole_key', page, [toBytes(name)], pressed ? 1 : 0)
-  addEventListener('keydown', e => {
-    const name = keyName(e)
-    // With these two, keys are for the browser.
-    if (stopped || !used.has(name) || e.metaKey || (e.ctrlKey && name !== 'control')) return
-    e.preventDefault()
-    if (e.repeat || down.has(e.code)) return
-    down.set(e.code, name)
-    turn(name, true)
-  })
-  addEventListener('keyup', e => {
-    const name = down.get(e.code)
-    if (stopped || !name) return
-    down.delete(e.code)
-    if (![...down.values()].includes(name)) turn(name, false)
-  })
-  // Nobody tells the page when a key goes up in another window.
-  addEventListener('blur', () => { down.clear(); if (!stopped) game.exports.systole_let_go(page) })
-
-  const most = gpu.device.limits.maxTextureDimension2D
   let before
-  const beat = now => {
-    if (stopped) return
-    const [width, height] = [canvas.clientWidth, canvas.clientHeight].map(n => Math.min(Math.max(Math.round(n * devicePixelRatio), 1), most))
-    if (canvas.width !== width) canvas.width = width
-    if (canvas.height !== height) canvas.height = height
-    try { game.exports.systole_beat(page, (now - (before ?? now)) / 1000, width, height) } catch (e) { stop(game.explained(e)); return }
+  const frame = now => {
+    if (over) return
+    guarded(() => {
+      screen.fit()
+      if (program.call('systole_play', page, [toBytes(JSON.stringify(screen.beat()))], viewer, (now - (before ?? now)) / 1000)) {
+        screen.turn(true)
+        for (let names; (names = screen.missing()).length > 0;) for (const name of names) screen.bring(name, assets.get(name))
+      }
+      if (!over) screen.paint()
+    })
+    at('#loading').hidden = true
     before = now
-    requestAnimationFrame(beat)
+    if (wish === 'full-screen') screen.fullScreen()
+    if (wish === 'close') finish('The game is over. Load the page again to play.')
+    wish = ''
+    if (!over) requestAnimationFrame(frame)
   }
-  requestAnimationFrame(beat)
+  requestAnimationFrame(frame)
 }
 
 run().catch(stop)

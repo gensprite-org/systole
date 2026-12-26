@@ -52,21 +52,8 @@ fn typed_by(name: str, shift: bool) -> str {
     }
 }
 
-/// The mouse in pixels of the project, from where it is in a window of this size.
-fn Project.mouse_at(p: Project, m: Moved, width: f64, height: f64) -> Moved {
-    let (left, top, w, h) = systole_view.fit(p.width.to_f64(), p.height.to_f64(), width, height)
-    if w <= 0.0 || h <= 0.0 { return m }
-    let to_pixels = p.width.to_f64() / w
-    let out = m
-    out.x = (m.x - left) * to_pixels
-    out.y = (m.y - top) * p.height.to_f64() / h
-    out.dx = m.dx * to_pixels
-    out.dy = m.dy * to_pixels
-    out
-}
-
 /// Collects what happens in the window until it is sent.
-struct Gathered { pressed: Vec<str> = [], released: Vec<str> = [], typed: Vec<str> = [], down: Vec<str> = [], point: Moved, moved: bool = false, resized: bool = false }
+struct Gathered { pressed: Vec<str> = [], released: Vec<str> = [], typed: Vec<str> = [], down: Vec<str> = [], point: systole.Moved, moved: bool = false, resized: bool = false }
 
 fn Gathered.key(mut g: Gathered, key: bgpu_window.Key, pressed: bool) {
     let name = key_name(key)
@@ -82,8 +69,8 @@ fn Gathered.key(mut g: Gathered, key: bgpu_window.Key, pressed: bool) {
     }
 }
 
-fn Gathered.take(mut g: Gathered, seen: u64, known: Vec<str>) -> Beat {
-    let b = Beat { seen, known: known.clone(), pressed: g.pressed.clone(), released: g.released.clone(), point: if g.moved { .Some(g.point) } else { .None }, typed: g.typed.clone() }
+fn Gathered.take(mut g: Gathered, seen: u64, known: Vec<str>) -> systole.Beat {
+    let b = systole.Beat { seen, known: known.clone(), pressed: g.pressed.clone(), released: g.released.clone(), point: if g.moved { .Some(g.point) } else { .None }, typed: g.typed.clone() }
     g.pressed = []
     g.released = []
     g.typed = []
@@ -106,7 +93,7 @@ fn Behind.ask(mut b: Behind, ask: Ask) -> Option<str> needs { Wire, Hosting } {
     if b.here.len() > 0 { .Some(b.here[0].reply(ask)) } else { (try call(b.sessions, b.name, std.json.encode(ask))).ok() }
 }
 
-fn send_beat(mut to: Behind, move b: Beat, width: u64, height: u64) -> Option<Answered> needs { Wire, Hosting } {
+fn send_beat(mut to: Behind, move b: systole.Beat, width: u64, height: u64) -> Option<Answered> needs { Wire, Hosting } {
     let line = to.ask(.Beat { beat: b })
     let .Some(text) = line else { return .None }
     let r = read_reply(text)
@@ -239,7 +226,7 @@ fn show_pictures(mut behind: Behind, project: Project, proof: str, deck: std.syn
     surface.configure(d, config)
 
     let painter = systole_view.Painter.new(d, format)
-    let g = Gathered { point: Moved { x: 0.0, y: 0.0, press: false, release: false, right: false, scroll: 0.0 } }
+    let g = Gathered { point: systole.Moved { x: 0.0, y: 0.0, press: false, release: false, right: false, scroll: 0.0 } }
     let scene: Option<systole.Scenery> = .None
     let (seen, code, said_ready, was_playing) = (0u64, 0u64, false, false)
     while window.is_open() {
@@ -248,13 +235,13 @@ fn show_pictures(mut behind: Behind, project: Project, proof: str, deck: std.syn
                 .Resized { width: w, height: h } => { if w > 0 && h > 0 { config.width = w; config.height = h; surface.configure(d, config); g.resized = true } }
                 .Key { key, pressed } => g.key(key, pressed)
                 .MouseMoved { x, y } => {
-                    let at = project.mouse_at(Moved { x: x.to_f64(), y: y.to_f64(), press: false, release: false, right: false, scroll: 0.0 }, config.width.to_f64(), config.height.to_f64())
+                    let at = systole_view.mouse_at(systole.Moved { x: x.to_f64(), y: y.to_f64(), press: false, release: false, right: false, scroll: 0.0 }, project.width, project.height, (config.width.to_f64(), config.height.to_f64()))
                     g.point.x = at.x
                     g.point.y = at.y
                     g.moved = true
                 }
                 .MouseTurned { x, y } => {
-                    let by = project.mouse_at(Moved { x: 0.0, y: 0.0, press: false, release: false, right: false, scroll: 0.0, dx: x.to_f64(), dy: y.to_f64() }, config.width.to_f64(), config.height.to_f64())
+                    let by = systole_view.mouse_at(systole.Moved { x: 0.0, y: 0.0, press: false, release: false, right: false, scroll: 0.0, dx: x.to_f64(), dy: y.to_f64() }, project.width, project.height, (config.width.to_f64(), config.height.to_f64()))
                     g.point.dx += by.dx
                     g.point.dy += by.dy
                     g.moved = true

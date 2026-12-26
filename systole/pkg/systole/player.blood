@@ -1,0 +1,151 @@
+/// What a player does, and how a game that plays keeps up with that and with the clock. This is the same in a window, in the tab of a
+/// session and in an exported page.
+namespace systole
+
+/// Something that the player can do, and the keys for it.
+@derive(std.Json) pub struct Action { name: str, keys: Vec<str> }
+
+/// What the player has done since the last beat. `seen` is the stamp of the picture that is shown, `known` are the shapes that are
+/// there already, and `gone` says that the window is being closed. An exported page needs none of these three.
+@derive(std.Json) pub struct Beat { seen: u64 = 0, known: Vec<str> = [], pressed: Vec<str> = [], released: Vec<str> = [], point: Option<Moved> = .None, typed: Vec<str> = [], gone: bool = false }
+
+/// The mouse, in pixels of the project. `dx` and `dy` are how far it moved while the game holds it.
+@derive(Copy, std.Json) pub struct Moved { x: f64, y: f64, press: bool, release: bool, right: bool, scroll: f64, dx: f64 = 0.0, dy: f64 = 0.0 }
+
+/// How long a tick takes, in nanoseconds.
+const TICK_TIME: i64 = 1000000000 / 60
+/// The most ticks that one picture may be behind. A computer that is too slow for more plays slower.
+const MOST_DUE: i64 = 4
+/// How long an action stays down if nobody lets go of it, in ticks.
+const FOR_LONG: u64 = 1000000
+
+/// The keys that are down, and the time that hasn't been turned into ticks.
+pub struct Hands {
+    keys: Vec<str> = []
+    /// Actions that no tick has seen yet, and those among them that were already let go of.
+    fresh: Vec<str> = []
+    late: Vec<str> = []
+    /// In nanoseconds. It is a little less than nothing after a tick that came a moment early.
+    owed: i64 = 0
+}
+
+/// Takes what the player did. Answers what the game has to be asked for that before the ticks that are due.
+pub fn Hands.before(mut h: Hands, actions: Vec<Action>, b: Beat) -> Vec<Request> {
+    let out: Vec<Request> = []
+    for key in b.pressed {
+        for a in actions {
+            if !a.keys.contains(key) { continue }
+            out.push(.Input { action: a.name.clone(), ticks: FOR_LONG })
+            h.fresh.push(a.name.clone())
+            h.late.retain { x => x != a.name }
+        }
+        if !h.keys.contains(key) { h.keys.push(key.clone()) }
+    }
+    for key in b.released {
+        h.keys.retain { k => k != key }
+        for a in actions {
+            if !a.keys.contains(key) || h.holds(a) { continue }
+            // An action that is let go of before a tick has seen it stays down until one has.
+            if h.fresh.contains(a.name) { h.late.push(a.name.clone()) } else { out.push(.Input { action: a.name.clone(), ticks: 0 }) }
+        }
+    }
+    if b.point is .Some(p) { out.push(.Point { x: p.x, y: p.y, press: p.press, release: p.release, right: p.right, scroll: p.scroll, dx: p.dx, dy: p.dy }) }
+    if b.typed.len() > 0 { out.push(.Type { keys: b.typed.clone() }) }
+    out
+}
+
+fn Hands.holds(h: Hands, a: Action) -> bool {
+    for k in a.keys { if h.keys.contains(k) { return true } }
+    false
+}
+
+/// How many ticks are due when so many nanoseconds have `passed`.
+pub fn Hands.due(mut h: Hands, passed: u64) -> u64 {
+    h.owed = std.num.min(h.owed + std.num.min(passed, (MOST_DUE * TICK_TIME).to_u64()).to_i64(), MOST_DUE * TICK_TIME)
+    // Clocks aren't exact, and a screen with 60 pictures a second should get a tick for each.
+    let due = std.num.max(h.owed + TICK_TIME / 100, 0) / TICK_TIME
+    h.owed -= due * TICK_TIME
+    due.to_u64()
+}
+
+/// What the game has to be asked when it has seen these ticks.
+pub fn Hands.after(mut h: Hands) -> Vec<Request> {
+    h.fresh = []
+    [.Input { action: a.clone(), ticks: 0 } for a in std.mem.take(mut h.late)]
+}
+
+/// Lets go of everything, and answers what the game has to be asked for that.
+pub fn Hands.let_go(mut h: Hands, actions: Vec<Action>) -> Vec<Request> {
+    let out: Vec<Request> = []
+    for a in actions { if h.holds(a) || h.late.contains(a.name) { out.push(.Input { action: a.name.clone(), ticks: 0 }) } }
+    h.drop()
+    out
+}
+
+/// Forgets what is down, because the game that knew of it is gone.
+pub fn Hands.drop(mut h: Hands) { h.keys = []; h.fresh = []; h.late = [] }
+
+fn some_actions() -> Vec<Action> { [Action { name: "right", keys: ["right", "d"] }, Action { name: "jump", keys: ["space"] }] }
+
+/// What becomes of keys that go down and then up in one beat, as words.
+fn pressed_and_released(mut h: Hands, down: Vec<str>, up: Vec<str>) -> Vec<str> { told(h.before(some_actions(), Beat { pressed: down.clone(), released: up.clone() })) }
+
+fn told(all: Vec<Request>) -> Vec<str> {
+    let out: Vec<str> = []
+    for r in all { if r is .Input { action, ticks } { out.push("$action ${if ticks == 0 { "up" } else { "down" }}") } else { out.push("?") } }
+    out
+}
+
+test "a key holds its action until it is let go of" {
+    let h = Hands {}
+    assert pressed_and_released(mut h, ["right"], []) == ["right down"]
+    assert told(h.after()).len() == 0
+    assert pressed_and_released(mut h, [], ["right"]) == ["right up"]
+    assert pressed_and_released(mut h, ["x"], ["x"]).len() == 0
+}
+
+test "a short press lasts until a tick has seen it" {
+    let h = Hands {}
+    assert pressed_and_released(mut h, ["space"], ["space"]) == ["jump down"]
+    assert told(h.after()) == ["jump up"]
+    assert told(h.after()).len() == 0
+}
+
+test "an action with two keys stays down while one of them is" {
+    let h = Hands {}
+    let _ = pressed_and_released(mut h, ["right"], [])
+    let _ = h.after()
+    assert pressed_and_released(mut h, ["d"], ["right"]) == ["right down"]
+    assert pressed_and_released(mut h, [], ["d"]).len() == 0
+    assert told(h.after()) == ["right up"]
+}
+
+test "pressing again before a tick keeps the action down" {
+    let h = Hands {}
+    let _ = pressed_and_released(mut h, ["space"], ["space"])
+    let _ = pressed_and_released(mut h, ["space"], [])
+    assert told(h.after()).len() == 0
+    assert told(h.let_go(some_actions())) == ["jump up"] && h.keys.len() == 0
+}
+
+test "the mouse and letters are passed on" {
+    let h = Hands {}
+    let all = h.before([], Beat { point: .Some(Moved { x: 1.0, y: 2.0, press: true, release: false, right: false, scroll: 0.0, dx: 3.0 }), typed: ["a"] })
+    assert all.len() == 2 && all[1] is .Type { .. }
+    let .Point { x, press, dx, .. } = all[0] else { assert false; return }
+    assert x == 1.0 && press && dx == 3.0
+}
+
+test "ticks keep up with the clock, but not after a long pause" {
+    let h = Hands {}
+    assert h.due(1000000) == 0
+    // Pictures come a little early or late.
+    let n: u64 = 0
+    for i in 0..600u64 { let d = h.due(if i % 2 == 0 { 16600000 } else { 16733333 }); assert d == 1; n += d }
+    assert n == 600
+    assert h.due(9000000000) == 4 && h.due(0) == 0
+    // A faster screen has pictures without a tick.
+    let fast: u64 = 0
+    for _i in 0..1440u64 { fast += h.due(6944444) }
+    assert fast >= 599 && fast <= 601
+}

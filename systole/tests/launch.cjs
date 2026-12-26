@@ -1,4 +1,4 @@
-// Starts a browser for the tests that need one. Needs Playwright with its Chromium.
+// Starts a browser for the tests that need one, and what they do in its pages. Needs Playwright with its Chromium.
 const { chromium } = require('playwright')
 
 // Computers of tests have no graphics card, so the browser has to do its work with SwiftShader, or with WARP on Windows. Which
@@ -79,4 +79,35 @@ exports.holdsMouse = async browser => {
   }
   await page.close()
   return answer
+}
+
+// Writes down in `heard` what the page plays, left and right. It runs before the page's own code.
+exports.record = () => {
+  const code = `registerProcessor('record', class extends AudioWorkletProcessor {
+    process([sides]) { if (sides.length > 0) this.port.postMessage(sides.map(side => Array.from(side))); return true }
+  })`
+  window.heard = [[], []]
+  const connect = AudioNode.prototype.connect
+  AudioNode.prototype.connect = function (to, ...others) {
+    if (to instanceof AudioDestinationNode) this.context.audioWorklet.addModule(URL.createObjectURL(new Blob([code], { type: 'text/javascript' }))).then(() => {
+      const recorder = new AudioWorkletNode(this.context, 'record', { numberOfOutputs: 0 })
+      recorder.port.onmessage = ({ data }) => data.forEach((side, i) => window.heard[i].push(...side))
+      connect.call(this, recorder)
+    })
+    return connect.call(this, to, ...others)
+  }
+}
+
+// How many pixels differ by more than 8 in any color.
+exports.differences = async ([a, b]) => {
+  const pixels = async url => {
+    const image = new Image(); image.src = url; await image.decode()
+    const flat = new OffscreenCanvas(image.width, image.height).getContext('2d'); flat.drawImage(image, 0, 0)
+    return flat.getImageData(0, 0, image.width, image.height)
+  }
+  const [x, y] = [await pixels(a), await pixels(b)]
+  if (x.width !== y.width || x.height !== y.height) return Infinity
+  let n = 0
+  for (let i = 0; i < x.data.length; i += 4) if ([0, 1, 2].some(c => Math.abs(x.data[i + c] - y.data[i + c]) > 8)) n++
+  return n
 }

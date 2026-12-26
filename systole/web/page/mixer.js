@@ -27,7 +27,7 @@ let ready
 onmessage = async ({ data }) => {
   if (data.module) {
     speaker = data.speaker
-    reader.postMessage(data.module)
+    reader.postMessage({ module: data.module, files: data.files })
     ready = begin(data.module)
   }
   await ready

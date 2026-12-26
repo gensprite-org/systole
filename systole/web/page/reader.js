@@ -1,13 +1,17 @@
 // Reads sound files for the mixer, in a worker of its own. See mixer.js.
 import { openProgram } from './program.js'
 
-let ready
+let ready, files
 onmessage = async ({ data }) => {
-  if (data instanceof WebAssembly.Module) { ready = open(data); return }
+  if (data.module) { ready = open(data.module); files = data.files; return }
   const { name, turn } = data, read = await ready
-  const file = await fetch(`assets/${name.split('/').map(encodeURIComponent).join('/')}`)
-  const sound = read(new Uint8Array(file.ok ? await file.arrayBuffer() : 0))
+  const sound = read(files ? files.get(name) ?? new Uint8Array() : await fetched(name))
   postMessage({ name, turn, ...sound }, [sound.samples.buffer])
+}
+
+async function fetched(name) {
+  const file = await fetch(`assets/${name.split('/').map(encodeURIComponent).join('/')}`)
+  return new Uint8Array(file.ok ? await file.arrayBuffer() : 0)
 }
 
 async function open(module) {
