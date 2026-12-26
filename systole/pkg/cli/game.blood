@@ -153,5 +153,6 @@ pub fn Game.check(mut g: Game, scene: str, project: Project) -> str needs { std.
     let c = std.json.decode<Checked>(text) ?? Checked { entities: 0, warnings: [], pictures: [] }
     let problems = project.missing_pictures(c.pictures)
     if problems.len() > 0 { fail systole.Refusal.of_all("bad_scene", "the scene", problems) }
+    for x in project.missing_light(c.pictures) { c.warnings.push(x.clone()) }
     std.json.encode(CheckedShort { entities: c.entities, warnings: c.warnings.clone() })
 }

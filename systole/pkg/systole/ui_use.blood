@@ -171,6 +171,8 @@ fn World.use_interface<G: std.Json + Part>(mut w: World<G>, width: f64, height: 
     u.acts = []
     let flat = w.interface(width, height)
     let p = w.pointer ?? Pointer {}
+    // A mouse that the game holds is nowhere.
+    if p.held is .Some(_) { p.x = -1000.0; p.y = -1000.0 }
     let sight = (try w.sight(width.to_u64(), height.to_u64())).ok()
     let hit = touched(flat, p.x, p.y)
     used.on_ui = hit is .Some(_) || u.open != ""

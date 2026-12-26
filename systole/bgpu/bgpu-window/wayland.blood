@@ -50,6 +50,15 @@ pub extern service Memory {
     has_new_size: bool = false
     /// Added for Systole: whether the compositor said last that the window fills the screen.
     is_full_screen: bool = false
+    /// Added for Systole, for a mouse that is held: what gives its moves, what keeps it in its place, and what chooses how it
+    /// looks, first what makes them and then those of this window. `entered` is the number of the event with which it came in.
+    relatives: u64 = 0
+    relative: u64 = 0
+    constraints: u64 = 0
+    lock: u64 = 0
+    shapes: u64 = 0
+    shape: u64 = 0
+    entered: u32 = 0
 }
 
 /// The log starts with where its events are, how many there are, and how many there is room for. An event has the object
@@ -130,6 +139,12 @@ priv const SHELL_SURFACE: u64 = 1
 priv const SHELL_TOPLEVEL: u64 = 2
 priv const DECORATIONS: u64 = 3
 priv const DECORATION: u64 = 4
+priv const RELATIVES: u64 = 5
+priv const RELATIVE: u64 = 6
+priv const CONSTRAINTS: u64 = 7
+priv const LOCK: u64 = 8
+priv const SHAPES: u64 = 9
+priv const SHAPE: u64 = 10
 
 priv fn shell_interfaces() -> Vec<Interface> {
     [
@@ -138,6 +153,12 @@ priv fn shell_interfaces() -> Vec<Interface> {
         Interface { name: c"xdg_toplevel", requests: [c"", c"?o", c"s", c"s", c"ouii", c"ou", c"ouu", c"ii", c"ii", c"", c"", c"?o", c"", c""], events: [c"iia", c""] },
         Interface { name: c"zxdg_decoration_manager_v1", requests: [c"", c"no"] },
         Interface { name: c"zxdg_toplevel_decoration_v1", requests: [c"", c"u", c""], events: [c"u"] },
+        Interface { name: c"zwp_relative_pointer_manager_v1", requests: [c"", c"no"] },
+        Interface { name: c"zwp_relative_pointer_v1", requests: [c""], events: [c"uuffff"] },
+        Interface { name: c"zwp_pointer_constraints_v1", requests: [c"", c"noo?ou", c"noo?ou"] },
+        Interface { name: c"zwp_locked_pointer_v1", requests: [c"", c"ff", c"?o"], events: [c"", c""] },
+        Interface { name: c"wp_cursor_shape_manager_v1", requests: [c"", c"no", c"no"] },
+        Interface { name: c"wp_cursor_shape_device_v1", requests: [c"", c"uu"] },
     ]
 }
 
@@ -315,6 +336,9 @@ priv fn Wayland.found(mut w: Wayland, e: Raw) needs { Unix, Dispatcher } {
         "wl_seat" => if w.seat == 0 { w.seat = w.bind(name, c"wl_seat", symbol(w.library, c"wl_seat_interface")) },
         "xdg_wm_base" => w.base = w.bind(name, c"xdg_wm_base", w.shell_interface(SHELL_BASE)),
         "zxdg_decoration_manager_v1" => w.decorations = w.bind(name, c"zxdg_decoration_manager_v1", w.shell_interface(DECORATIONS)),
+        "zwp_relative_pointer_manager_v1" => w.relatives = w.bind(name, c"zwp_relative_pointer_manager_v1", w.shell_interface(RELATIVES)),
+        "zwp_pointer_constraints_v1" => w.constraints = w.bind(name, c"zwp_pointer_constraints_v1", w.shell_interface(CONSTRAINTS)),
+        "wp_cursor_shape_manager_v1" => w.shapes = w.bind(name, c"wp_cursor_shape_manager_v1", w.shell_interface(SHAPES)),
         _ => (),
     }
 }
@@ -370,11 +394,21 @@ priv fn Wayland.event_of(mut w: Wayland, e: Raw, width: u32, height: u32) -> Opt
         if new_width != width || new_height != height { return .Some(.Resized { width: new_width, height: new_height }) }
     } else if object == w.seat && opcode == 0 {
         let has = e.arg(0)
+        // Added for Systole: what was pulled out is let go of, and the next one is taken.
+        if has & 1 == 0 && w.pointer != 0 {
+            for object in [w.lock, w.relative, w.shape] { if object != 0 { w.drop(object) } }
+            w.discard(w.pointer)
+            w.lock = 0; w.relative = 0; w.shape = 0; w.pointer = 0
+            w.has_pointer = false
+        }
+        if has & 2 == 0 && w.keyboard != 0 { w.discard(w.keyboard); w.keyboard = 0 }
         if has & 1 != 0 && w.pointer == 0 { w.pointer = w.make(w.seat, 0, [0], symbol(w.library, c"wl_pointer_interface"), 1) }
         if has & 2 != 0 && w.keyboard == 0 { w.keyboard = w.make(w.seat, 1, [0], symbol(w.library, c"wl_keyboard_interface"), 1) }
     } else if object == w.pointer && w.pointer != 0 {
         if opcode < 2 { w.has_pointer = opcode == 0 && e.words[3] == w.surface }
         if !w.has_pointer { return .None }
+        if opcode == 0 { w.entered = e.arg(0); if w.lock != 0 { w.hide() } }
+        if w.lock != 0 && (opcode == 0 || opcode == 2) { return .None }
         return match opcode {
             0 => .Some(.MouseMoved { x: e.fixed(2), y: e.fixed(3) }),
             2 => .Some(.MouseMoved { x: e.fixed(1), y: e.fixed(2) }),
@@ -389,6 +423,9 @@ priv fn Wayland.event_of(mut w: Wayland, e: Raw, width: u32, height: u32) -> Opt
             4 => if e.arg(1) == 0 { .Some(.Scrolled(-e.fixed(2) / 10.0)) } else { .None },
             _ => .None,
         }
+    } else if object == w.relative && w.relative != 0 {
+        // When, in two halves, and then how far, first with the speed that the person has chosen for the mouse.
+        if w.lock != 0 { return .Some(.MouseTurned { x: e.fixed(2), y: e.fixed(3) }) }
     } else if object == w.keyboard && w.keyboard != 0 {
         if opcode == 0 { w.read_keymap(e.arg(0), e.arg(1).to_i32(), e.arg(2).to_u64()) }
         if opcode == 1 || opcode == 2 { w.has_keys = opcode == 1 && e.words[3] == w.surface }
@@ -444,10 +481,35 @@ fn Wayland.resize(mut w: Wayland, width: u32, height: u32) {
 /// Added for Systole. The compositor answers with a new size. Which screen it is, is for it to choose.
 fn Wayland.toggle_full_screen(w: Wayland) needs { Unix } { if w.is_full_screen { w.request(w.toplevel, 12, []) } else { w.request(w.toplevel, 11, [0]) } }
 
+/// Added for Systole. The compositor keeps the lock while another window is in front, but it only counts in this one. Without
+/// what this needs, the mouse stays as it is.
+fn Wayland.hold(mut w: Wayland, on: bool) needs { Unix, Dispatcher } {
+    if on == (w.lock != 0) || w.pointer == 0 || w.relatives == 0 || w.constraints == 0 { return }
+    if on {
+        if w.relative == 0 { w.relative = w.make(w.relatives, 1, [0, w.pointer], w.shell_interface(RELATIVE), 1) }
+        // In all of the surface, and `ZWP_POINTER_CONSTRAINTS_V1_LIFETIME_PERSISTENT`.
+        w.lock = w.make(w.constraints, 1, [0, w.surface, w.pointer, 0, 2], w.shell_interface(LOCK), 1)
+        w.hide()
+    } else {
+        w.drop(w.lock)
+        w.lock = 0
+        if w.shapes != 0 && w.shape == 0 { w.shape = w.make(w.shapes, 1, [0, w.pointer], w.shell_interface(SHAPE), 1) }
+        // The ordinary arrow. Without this protocol it comes back when the mouse enters a window again.
+        if w.shape != 0 { w.request(w.shape, 1, [w.entered.to_u64(), 1]) }
+    }
+}
+
+/// Added for Systole: ends an object here and at the compositor, where that is the first request.
+priv fn Wayland.drop(w: Wayland, object: u64) needs { Unix } { w.request(object, 0, []); w.discard(object) }
+priv fn Wayland.discard(w: Wayland, object: u64) needs { Unix } { let _ = Unix.call(symbol(w.library, c"wl_proxy_destroy"), object) }
+
+/// Gives the mouse no picture.
+priv fn Wayland.hide(w: Wayland) needs { Unix } { w.request(w.pointer, 0, [w.entered.to_u64(), 0, 0, 0]) }
+
 fn Wayland.close(w: Wayland) needs { Unix, Memory } {
     let destroy = symbol(w.library, c"wl_proxy_destroy")
     // Those with a request to destroy them, in the order that `xdg-shell` asks for, and those without.
-    for object in [w.decoration, w.toplevel, w.shell_surface, w.surface, w.decorations, w.base] {
+    for object in [w.lock, w.relative, w.relatives, w.constraints, w.shape, w.shapes, w.decoration, w.toplevel, w.shell_surface, w.surface, w.decorations, w.base] {
         if object == 0 { continue }
         w.request(object, 0, [])
         let _ = Unix.call(destroy, object)

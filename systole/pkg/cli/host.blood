@@ -25,8 +25,8 @@ pub enum Ask {
 /// What happened in the window since the last beat. `seen` is the stamp of the picture it shows, `known` are the shapes it
 /// has, and `gone` says that it is being closed.
 @derive(std.Json) pub struct Beat { seen: u64, known: Vec<str>, pressed: Vec<str>, released: Vec<str>, point: Option<Moved>, typed: Vec<str>, gone: bool = false }
-/// The mouse, in pixels of the project.
-@derive(Copy, std.Json) pub struct Moved { x: f64, y: f64, press: bool, release: bool, right: bool, scroll: f64 }
+/// The mouse, in pixels of the project. `dx` and `dy` are how far it moved while the game holds it.
+@derive(Copy, std.Json) pub struct Moved { x: f64, y: f64, press: bool, release: bool, right: bool, scroll: f64, dx: f64 = 0.0, dy: f64 = 0.0 }
 /// `picture` is null if the window has it already. `wish` is what the game wants of the window, see `Commands`. `code` changes when shapes and pictures have to be loaded again.
 @derive(std.Json) struct BeatData { playing: bool, code: u64, stamp: u64, @std.Json(raw) picture: str, wish: str }
 
@@ -244,7 +244,7 @@ fn Host.use_keys(mut h: Host, b: Beat) needs { std.sys.Fs, std.sys.Process, std.
             if h.live.fresh.contains(a.name) { h.live.late.push(a.name.clone()) } else { h.quick(.Input { action: a.name.clone(), ticks: 0 })? }
         }
     }
-    if b.point is .Some(p) { h.quick(.Point { x: p.x, y: p.y, press: p.press, release: p.release, right: p.right, scroll: p.scroll })? }
+    if b.point is .Some(p) { h.quick(.Point { x: p.x, y: p.y, press: p.press, release: p.release, right: p.right, scroll: p.scroll, dx: p.dx, dy: p.dy })? }
     if b.typed.len() > 0 { h.quick(.Type { keys: b.typed.clone() })? }
 }
 
@@ -333,6 +333,7 @@ fn Host.load(mut h: Host, path: str) -> str needs { std.sys.Fs, std.sys.Process,
     h.data(.Load { scene: text })?
     h.scene = path.clone()
     h.begin_history()?
+    for x in h.project.missing_light(seen.pictures) { seen.warnings.push(x.clone()) }
     std.json.encode(CheckedShort { entities: seen.entities, warnings: seen.warnings.clone() })
 }
 

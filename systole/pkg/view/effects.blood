@@ -64,6 +64,9 @@ fn bloom_steps(x: Effects, e: systole.Effect, mut out: Vec<Step>) {
     out.push(Step { fragment: "bloom_add", from: x.halves[0], onto: .None, numbers: [from_, reach, strength, 0.0, x.world.width.to_f32(), x.world.height.to_f32(), 0.0, 0.0] })
 }
 
+/// The other effects need the `camera` curve, see camera.blood.
+fn has_bloom(effects: Vec<systole.Effect>) -> bool { for i in 0..std.num.min(effects.len(), MAX_EFFECTS) { if effects[i].kind is .Bloom { return true } }; false }
+
 /// Draws the effects on the picture of the world, which is in `p.samples` and in the texture for it. `target` gets the result,
 /// unless an interface still has to be drawn on it.
 fn Painter.draw_effects(mut p: Painter, d: bgpu.Device, mut encoder: bgpu.CommandEncoder, effects: Vec<systole.Effect>, frame: (f64, f64, f64, f64), target: Option<bgpu.TextureView>) needs { Gpu } {
@@ -71,7 +74,7 @@ fn Painter.draw_effects(mut p: Painter, d: bgpu.Device, mut encoder: bgpu.Comman
     let steps: Vec<Step> = []
     let count = std.num.min(effects.len(), MAX_EFFECTS)
     let ends: Vec<u64> = []
-    for i in 0..count { match effects[i].kind { .Bloom => bloom_steps(x, effects[i], mut steps) }; ends.push(steps.len()) }
+    for i in 0..count { match effects[i].kind { .Bloom => bloom_steps(x, effects[i], mut steps), _ => {} }; ends.push(steps.len()) }
     let data: Vec<u8> = Vec.with_capacity(steps.len() * 256)
     for s in steps { for n in s.numbers { data.push_u32_le(n.to_bits()) }; while data.len() % 256 != 0 { data.push(0) } }
     d.write_buffer(x.steps, 0, data)

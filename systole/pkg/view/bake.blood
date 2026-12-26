@@ -1,0 +1,399 @@
+/// Light that bounces from surface to surface. `systole bake` follows it through a scene once, and keeps what gets to many places in
+/// a file: a box of dots, `step` meters apart, each of which knows how much light comes from which side.
+namespace systole_view
+
+/// Two triangles are next to each other in the tree if they are near each other. No more than so many are in one leaf.
+const LEAF: u64 = 4
+/// In how many parts a group of triangles is thought to be cut, to find the best place.
+const CUTS: u64 = 12
+/// So many places are done in one go, or the GPU would seem to be stuck.
+const PLACES_AT_ONCE: u64 = 4096
+/// A file begins with these letters, then come how many dots there are each way, the first one's place and the step.
+const LIGHT_MAGIC: str = "SYSLIGHT2"
+const LIGHT_HEAD: u64 = 48
+/// How many dots the picture in a mirror has each way, and about how many meters there are between two mirrors.
+const MIRROR_SIDE: u64 = 128
+const MIRROR_STEP: f64 = 24.0
+
+/// Triangles in the world: their corners, and how much light they give back and give off, as the shader reads them.
+struct Soup { corners: Vec<f32>, colors: Vec<u32>, glows: Vec<u32> }
+
+/// Bounced light in a box, as it is in a file.
+/// `mirrors` says how many mirrors there are along x and z, and `mirror` has their pictures, four bytes for each dot.
+pub struct LightBox { count: (u64, u64, u64), low: systole.Vec3, step: f64, data: Vec<u8>, mirrors: (u64, u64), mirror: Vec<u8> }
+
+fn root_byte(x: f64) -> u32 { std.f64.round(std.f64.sqrt(std.f64.clamp(x, 0.0, 1.0)) * 255.0).to_u32() }
+fn packed_color(r: f64, g: f64, b: f64) -> u32 { root_byte(r) | (root_byte(g) << 8) | (root_byte(b) << 16) }
+
+/// The mean color of a picture as light.
+fn mean_of(i: Image) -> [f64; 3] {
+    let sum: [f64; 3] = [0.0, 0.0, 0.0]
+    let n = i.pixels.len() / 4
+    if n == 0 { return [1.0, 1.0, 1.0] }
+    let step = std.num.max(n / 40000, 1)
+    let (at, count) = (0u64, 0u64)
+    while at < n {
+        for k in 0..3u64 { let c = i.pixels[at * 4 + k].to_f64() / 255.0; sum[k] += if c <= 0.04045 { c / 12.92 } else { std.f64.pow((c + 0.055) / 1.055, 2.4) } }
+        count += 1
+        at += step
+    }
+    [sum[0] / count.to_f64(), sum[1] / count.to_f64(), sum[2] / count.to_f64()]
+}
+
+/// Adds triangles that stand at `place`. `tint` is what their colors are multiplied by.
+fn Soup.add(mut s: Soup, corners: [u8], order: Vec<u8>, count: u64, place: Vec<f64>, tint: [f64; 3], glow: [f64; 3]) {
+    for t in 0..count / 3 {
+        let color: [f64; 3] = [0.0, 0.0, 0.0]
+        for k in 0..3u64 {
+            let n = if order.len() > 0 { std.bytes.load_u32_le(order, (t * 3 + k) * 4).to_u64() } else { t * 3 + k }
+            let at = n * CORNER_SIZE
+            let (x, y, z) = (number_at(corners, at), number_at(corners, at + 4), number_at(corners, at + 8))
+            for row in 0..3u64 { s.corners.push((place[row * 4] * x + place[row * 4 + 1] * y + place[row * 4 + 2] * z + place[row * 4 + 3]).to_f32()) }
+            for c in 0..3u64 { color[c] += number_at(corners, at + 32 + c * 4) / 3.0 }
+        }
+        s.colors.push(packed_color(color[0] * tint[0], color[1] * tint[1], color[2] * tint[2]))
+        // Up to 16 times as bright as a white surface.
+        s.glows.push(packed_color(glow[0] / 16.0, glow[1] / 16.0, glow[2] / 16.0))
+    }
+}
+
+/// Everything in a picture that stands still and light falls on. Files named in `without` are left out, and what moves by itself.
+fn soup_of(s: systole.Scenery, assets: Vec<str>, without: Vec<str>) -> Soup needs { std.sys.Fs, std.tasks.Tasks } {
+    let out = Soup { corners: [], colors: [], glows: [] }
+    let names: Vec<str> = []
+    for m in s.shown { if !names.contains(m.file) && !without.contains(m.file) { names.push(m.file.clone()) } }
+    for name in names {
+        let m = model_file(assets, name)
+        if m.joints.len() > 0 { continue }
+        let means = [mean_of(i) for i in m.images]
+        for x in s.shown {
+            if x.file != name || x.held || x.glows || x.place.len() != 12 || x.color[3] < 1.0 { continue }
+            for part in m.parts {
+                if x.hide.contains(m.materials[part.material].name) || m.materials[part.material].clear { continue }
+                let surface = m.materials[part.material].surface
+                let glow = m.materials[part.material].glow
+                let dull = (1.0 - surface[0].to_f64() * 0.7) * (1.0 - surface[3].to_f64())
+                let tint: [f64; 3] = [x.color[0].to_f64() * dull, x.color[1].to_f64() * dull, x.color[2].to_f64() * dull]
+                if m.materials[part.material].picture is .Some(n) { let c = means[m.pictures[n].image]; for k in 0..3u64 { tint[k] *= c[k] } }
+                out.add(part.corners, part.order, part.count, x.place, tint, [glow[0].to_f64(), glow[1].to_f64(), glow[2].to_f64()])
+            }
+        }
+    }
+    let none: Vec<u8> = []
+    for g in s.groups {
+        if !(g.layer is .Solid) || !g.look.lit || g.look.glows { continue }
+        let shape: Vec<u8> = if is_built_in(g.look.shape) { [b for b in bgpu.bytes_of(corners_of(g.look.shape))] } else { [] }
+        for m in s.models { if m.key == g.look.shape { shape = unpacked(m.data) } }
+        if shape.len() < CORNER_SIZE * 3 { continue }
+        let c = if g.look.picture == "" { [1.0f64, 1.0, 1.0] } else { mean_of(picture_file(assets, g.look.picture)) }
+        let rows = unpacked(g.data)
+        for i in 0..rows.len() / THING_SIZE {
+            let at = i * THING_SIZE
+            let place = [number_at(rows, at + k * 4) for k in 0..12u64]
+            out.add(shape, none, shape.len() / CORNER_SIZE, place, [number_at(rows, at + 48) * c[0], number_at(rows, at + 52) * c[1], number_at(rows, at + 56) * c[2]], [0.0, 0.0, 0.0])
+        }
+    }
+    out
+}
+
+/// A box that starts out empty and grows.
+@derive(Copy) struct Grown { a0: f32, a1: f32, a2: f32, b0: f32, b1: f32, b2: f32 }
+const EMPTY: Grown = Grown { a0: 1000000000.0, a1: 1000000000.0, a2: 1000000000.0, b0: -1000000000.0, b1: -1000000000.0, b2: -1000000000.0 }
+@inline fn Grown.with(g: Grown, o: Grown) -> Grown { Grown { a0: std.f32.min(g.a0, o.a0), a1: std.f32.min(g.a1, o.a1), a2: std.f32.min(g.a2, o.a2), b0: std.f32.max(g.b0, o.b0), b1: std.f32.max(g.b1, o.b1), b2: std.f32.max(g.b2, o.b2) } }
+@inline fn Grown.side(g: Grown) -> f32 { let (x, y, z) = (g.b0 - g.a0, g.b1 - g.a1, g.b2 - g.a2); if x < 0.0 { 0.0 } else { x * y + y * z + z * x } }
+
+/// A tree of boxes around triangles, and the order in which it wants them. Each box has 32 bytes: the lower corner, the number of its
+/// first child or its first triangle, the upper corner, and how many triangles it has, or 0 if it has two children instead.
+fn tree_of(s: Soup) -> (Vec<u8>, Vec<u32>) {
+    let n = s.corners.len() / 9
+    let boxes: Vec<Grown> = Vec.with_capacity(n)
+    for t in 0..n {
+        let g = EMPTY
+        for k in 0..3u64 { let (x, y, z) = (s.corners[t * 9 + k * 3], s.corners[t * 9 + k * 3 + 1], s.corners[t * 9 + k * 3 + 2]); g = g.with(Grown { a0: x, a1: y, a2: z, b0: x, b1: y, b2: z }) }
+        boxes.push(g)
+    }
+    let order: Vec<u32> = [i.to_u32() for i in 0..n]
+    let nodes: Vec<Grown> = [EMPTY]
+    let links: Vec<(u32, u32)> = [(0, 0)]
+    let todo: Vec<(u64, u64, u64)> = [(0, 0, n)]
+    while todo.len() > 0 {
+        let (at, first, count) = todo[todo.len() - 1]
+        todo.truncate(todo.len() - 1)
+        let (all, middles) = (EMPTY, EMPTY)
+        for i in first..first + count {
+            let b = boxes[order[i].to_u64()]
+            all = all.with(b)
+            let (x, y, z) = ((b.a0 + b.b0) * 0.5, (b.a1 + b.b1) * 0.5, (b.a2 + b.b2) * 0.5)
+            middles = middles.with(Grown { a0: x, a1: y, a2: z, b0: x, b1: y, b2: z })
+        }
+        nodes[at] = all
+        links[at] = (first.to_u32(), count.to_u32())
+        if count <= LEAF { continue }
+        // The longest way across, and the cut there after which rays have to look at the least.
+        let long: [f32; 3] = [middles.b0 - middles.a0, middles.b1 - middles.a1, middles.b2 - middles.a2]
+        let axis: u64 = if long[0] >= long[1] && long[0] >= long[2] { 0 } else if long[1] >= long[2] { 1 } else { 2 }
+        let from = [middles.a0, middles.a1, middles.a2][axis]
+        let middle = first + count / 2
+        if long[axis] > 0.00001 {
+            let by = CUTS.to_f32() * 0.9999 / long[axis]
+            let bins: Vec<Grown> = [EMPTY for _ in 0..CUTS]
+            let counts: Vec<u64> = [0 for _ in 0..CUTS]
+            for i in first..first + count {
+                let b = boxes[order[i].to_u64()]
+                let m = match axis { 0 => (b.a0 + b.b0) * 0.5, 1 => (b.a1 + b.b1) * 0.5, _ => (b.a2 + b.b2) * 0.5 }
+                let k = std.num.min(((m - from) * by).to_u64(), CUTS - 1)
+                bins[k] = bins[k].with(b)
+                counts[k] += 1
+            }
+            let right: Vec<f32> = [0.0 for _ in 0..CUTS]
+            let (g, c) = (EMPTY, 0u64)
+            for j in 1..CUTS { let k = CUTS - j; g = g.with(bins[k]); c += counts[k]; right[k] = g.side() * c.to_f32() }
+            let (best, cut) = (1000000000000000000.0f32, 0u64)
+            g = EMPTY
+            c = 0
+            for k in 1..CUTS {
+                g = g.with(bins[k - 1])
+                c += counts[k - 1]
+                if c == 0 || c == count { continue }
+                let cost = g.side() * c.to_f32() + right[k]
+                if cost < best { best = cost; cut = k }
+            }
+            if cut > 0 {
+                let (i, j) = (first, first + count)
+                while i < j {
+                    let b = boxes[order[i].to_u64()]
+                    let m = match axis { 0 => (b.a0 + b.b0) * 0.5, 1 => (b.a1 + b.b1) * 0.5, _ => (b.a2 + b.b2) * 0.5 }
+                    if std.num.min(((m - from) * by).to_u64(), CUTS - 1) < cut { i += 1 } else { j -= 1; let x = order[i]; order[i] = order[j]; order[j] = x }
+                }
+                middle = i
+            }
+        }
+        let child = nodes.len()
+        nodes.push(EMPTY)
+        nodes.push(EMPTY)
+        links.push((0, 0))
+        links.push((0, 0))
+        links[at] = (child.to_u32(), 0)
+        todo.push((child, first, middle - first))
+        todo.push((child + 1, middle, first + count - middle))
+    }
+    let out: Vec<u8> = Vec.with_capacity(nodes.len() * 32)
+    for i in 0..nodes.len() {
+        let g = nodes[i]
+        for x in [g.a0, g.a1, g.a2] { out.push_u32_le(x.to_bits()) }
+        out.push_u32_le(links[i].0)
+        for x in [g.b0, g.b1, g.b2] { out.push_u32_le(x.to_bits()) }
+        out.push_u32_le(links[i].1)
+    }
+    (out, order)
+}
+
+/// A number with half as many bits, as textures have them.
+fn half(x: f32) -> u16 {
+    let bits = x.to_bits()
+    let sign = (bits >> 16) & 0x8000
+    let power = ((bits >> 23) & 255).to_i64() - 112
+    if power <= 0 { return sign.to_u16() }
+    if power >= 31 { return (sign | 0x7bff).to_u16() }
+    (sign | (power.to_u32() << 10) | ((bits >> 13) & 1023)).to_u16()
+}
+
+/// Follows light through the scene of a picture that has a place for it, `rays` ways from each dot. The files in `without` are left out.
+pub fn bake(s: systole.Scenery, assets: Vec<str>, rays: u64, without: Vec<str>) -> LightBox needs { Painting } fails { Trouble } {
+    try { follow_light(s, assets, rays, without)? } catch { bgpu.Error { message, .. } => fail Trouble { message: message.clone() } }
+}
+
+fn follow_light(s: systole.Scenery, assets: Vec<str>, rays: u64, without: Vec<str>) -> LightBox needs { Painting } fails { bgpu.Error } {
+    let .Some(want) = s.bounced else { fail bgpu.Error { kind: .Validation, message: "the scene has no `bounced` light" } }
+    let soup = soup_of(s, assets, without)
+    let (nodes, order) = tree_of(soup)
+    let triangles: Vec<u8> = Vec.with_capacity(order.len() * 48)
+    for o in order {
+        let t = o.to_u64()
+        for k in 0..3u64 {
+            for c in 0..3u64 { triangles.push_u32_le((if k == 0 { soup.corners[t * 9 + c] } else { soup.corners[t * 9 + k * 3 + c] - soup.corners[t * 9 + c] }).to_bits()) }
+            triangles.push_u32_le(match k { 0 => soup.colors[t], 1 => soup.glows[t], _ => 0 })
+        }
+    }
+
+    let instance = bgpu.Instance.from_env()
+    defer instance.close()
+    let adapter = instance.request_adapter()?
+    defer adapter.close()
+    let d = adapter.request_device(required_limits: bgpu_types.Limits.downlevel_defaults().using_resolution(adapter.limits()))?
+    defer d.close()
+    // One picture without any things in it draws the sky, and tells the shader about sun and sky.
+    let format = bgpu_types.TextureFormat.Rgba8UnormSrgb
+    let p = Painter.new(d, format)
+    let bare = s.clone()
+    bare.shown = []
+    bare.groups = []
+    bare.models = []
+    bare.effects = []
+    let target = d.create_texture(size: .{ width: 64, height: 36 }, format: format, usage: bgpu_types.TextureUsages.RENDER_ATTACHMENT, view_formats: [format.remove_srgb_suffix()])
+    p.paint(d, bare, d.create_view(target), d.create_view(target, format: .Some(format.remove_srgb_suffix())), 64, 36)
+    let sky = if p.lasting is .Some(x) { x.sky } else { p.white }
+
+    let compute = bgpu_types.ShaderStages.COMPUTE
+    let read: bgpu_types.BindingType = .Buffer { ty: .Storage { read_only: true }, has_dynamic_offset: false, min_binding_size: .None }
+    let about = d.create_bind_group_layout(entries: [
+        uniform(0, compute, SCENE_SIZE, false), .{ binding: 13, visibility: compute, ty: .Sampler(.Filtering) }
+        .{ binding: 14, visibility: compute, ty: .Texture { sample_type: .Float { filterable: true }, view_dimension: .D2, multisampled: false } }
+    ])
+    let layout = d.create_bind_group_layout(entries: [
+        uniform(10, compute, 48, false), .{ binding: 11, visibility: compute, ty: read }, .{ binding: 12, visibility: compute, ty: read }
+        .{ binding: 13, visibility: compute, ty: .Buffer { ty: .Storage { read_only: false }, has_dynamic_offset: false, min_binding_size: .None } }
+    ])
+    let all = "$SHADER$FULL_SHADER$BAKE_SHADER"
+    let module = d.create_shader_module(source: .Wgsl(all))
+    let pipeline = d.create_compute_pipeline(label: "follow_light", layout: .Some(d.create_pipeline_layout(bind_group_layouts: [.Some(about), .Some(layout)])), module: module, entry_point: "follow_light")
+    let storage = bgpu_types.BufferUsages.STORAGE
+    let (tree, stuff) = (d.create_buffer_init(contents: nodes, usage: storage), d.create_buffer_init(contents: triangles, usage: storage))
+
+    let (nx, ny, nz) = (want.count[0], want.count[1], want.count[2])
+    let number = nx * ny * nz
+    let result = d.create_buffer(size: PLACES_AT_ONCE * 64, usage: storage | bgpu_types.BufferUsages.COPY_SRC)
+    let copy = d.create_buffer(size: PLACES_AT_ONCE * 64, usage: bgpu_types.BufferUsages.COPY_DST | bgpu_types.BufferUsages.MAP_READ)
+    let numbers = d.create_buffer(size: 48, usage: bgpu_types.BufferUsages.UNIFORM | bgpu_types.BufferUsages.COPY_DST)
+    let of_scene = d.create_bind_group(layout: about, entries: [.{ binding: 0, resource: p.scene.as_entire_binding() }, .{ binding: 13, resource: .Sampler(p.soft) }, .{ binding: 14, resource: .TextureView(sky) }])
+    let group = d.create_bind_group(layout: layout, entries: [
+        .{ binding: 10, resource: numbers.as_entire_binding() }, .{ binding: 11, resource: tree.as_entire_binding() }, .{ binding: 12, resource: stuff.as_entire_binding() }, .{ binding: 13, resource: result.as_entire_binding() }
+    ])
+    let found: Vec<f32> = Vec.with_capacity(number * 16)
+    let first: u64 = 0
+    while first < number {
+        let now = std.num.min(number - first, PLACES_AT_ONCE)
+        let head: Vec<u8> = []
+        for x in [want.low.x, want.low.y, want.low.z, want.step] { head.push_u32_le(x.to_f32().to_bits()) }
+        for x in [nx, ny, nz, first, rays, now, 0, 0] { head.push_u32_le(x.to_u32()) }
+        d.write_buffer(numbers, 0, head)
+        let encoder = d.create_command_encoder()
+        let pass = encoder.begin_compute_pass()
+        pass.set_pipeline(pipeline)
+        pass.set_bind_group(0, of_scene)
+        pass.set_bind_group(1, group)
+        pass.dispatch_workgroups(((now + 63) / 64).to_u32())
+        pass.end(mut encoder)
+        encoder.copy_buffer_to_buffer(result, 0, copy, 0, .Some(PLACES_AT_ONCE * 64))
+        let _ = d.submit([encoder.finish()])
+        let bytes = d.read_buffer(copy)?
+        for i in 0..now * 16 { found.push(std.f32.from_bits(std.bytes.load_u32_le(bytes, i * 4))) }
+        first += now
+    }
+    // Mirrors stand where there is room, not much above the ground.
+    let mirrors = (std.num.max(((nx - 1).to_f64() * want.step / MIRROR_STEP).to_u64(), 1), std.num.max(((nz - 1).to_f64() * want.step / MIRROR_STEP).to_u64(), 1))
+    let places: Vec<systole.Vec3> = []
+    for j in 0..mirrors.1 { for i in 0..mirrors.0 {
+        let (x, z) = ((i * 2 + 1) * (nx - 1) / (mirrors.0 * 2), (j * 2 + 1) * (nz - 1) / (mirrors.1 * 2))
+        let y = ny - 1
+        let run: u64 = 0
+        for k in 0..ny { if found[(x + nx * (k + ny * z)) * 16 + 12] < 0.02 { run += 1 } else { run = 0 }; if run == 3 { y = k - 1; break } }
+        places.push(want.low.add(systole.vec3(x.to_f64(), y.to_f64(), z.to_f64()).times(want.step)))
+    } }
+    let light = LightBox { count: (nx, ny, nz), low: want.low, step: want.step, data: filled(found, (nx, ny, nz)), mirrors: (0, 0), mirror: [] }
+    let file = want.file.clone()
+    p.add_light(d, file, .Some(light.clone()))
+    p.paint(d, bare, d.create_view(target), d.create_view(target, format: .Some(format.remove_srgb_suffix())), 64, 36)
+    let boxes = p.bounced_boxes()
+    let known = d.create_bind_group_layout(entries: [
+        uniform(0, compute, SCENE_SIZE, false), .{ binding: 13, visibility: compute, ty: .Sampler(.Filtering) }
+        .{ binding: 14, visibility: compute, ty: .Texture { sample_type: .Float { filterable: true }, view_dimension: .D2, multisampled: false } }
+        .{ binding: 21, visibility: compute, ty: BOX_TYPE }, .{ binding: 22, visibility: compute, ty: BOX_TYPE }, .{ binding: 23, visibility: compute, ty: BOX_TYPE }
+    ])
+    let last = d.create_bind_group_layout(entries: [
+        uniform(10, compute, 48, false), .{ binding: 11, visibility: compute, ty: read }, .{ binding: 12, visibility: compute, ty: read }
+        .{ binding: 14, visibility: compute, ty: .Buffer { ty: .Storage { read_only: false }, has_dynamic_offset: false, min_binding_size: .None } }
+    ])
+    let look = d.create_compute_pipeline(label: "look_into", layout: .Some(d.create_pipeline_layout(bind_group_layouts: [.Some(known), .Some(last)])), module: module, entry_point: "look_into")
+    let with_light = d.create_bind_group(layout: known, entries: [
+        .{ binding: 0, resource: p.scene.as_entire_binding() }, .{ binding: 13, resource: .Sampler(p.soft) }, .{ binding: 14, resource: .TextureView(sky) }
+        .{ binding: 21, resource: .TextureView(boxes[0]) }, .{ binding: 22, resource: .TextureView(boxes[1]) }, .{ binding: 23, resource: .TextureView(boxes[2]) }
+    ])
+    let onto = d.create_bind_group(layout: last, entries: [
+        .{ binding: 10, resource: numbers.as_entire_binding() }, .{ binding: 11, resource: tree.as_entire_binding() }, .{ binding: 12, resource: stuff.as_entire_binding() }, .{ binding: 14, resource: result.as_entire_binding() }
+    ])
+    let size = MIRROR_SIDE * MIRROR_SIDE * 4
+    for at in places {
+        let head: Vec<u8> = []
+        for x in [at.x, at.y, at.z, want.step] { head.push_u32_le(x.to_f32().to_bits()) }
+        for x in [MIRROR_SIDE, 0u64, 0, 0, 0, 0, 0, 0] { head.push_u32_le(x.to_u32()) }
+        d.write_buffer(numbers, 0, head)
+        let encoder = d.create_command_encoder()
+        let pass = encoder.begin_compute_pass()
+        pass.set_pipeline(look)
+        pass.set_bind_group(0, with_light)
+        pass.set_bind_group(1, onto)
+        pass.dispatch_workgroups((MIRROR_SIDE / 8).to_u32(), (MIRROR_SIDE / 8).to_u32())
+        pass.end(mut encoder)
+        encoder.copy_buffer_to_buffer(result, 0, copy, 0, .Some(size))
+        let _ = d.submit([encoder.finish()])
+        let bytes = d.read_buffer(copy)?
+        for b in bytes[0..size] { light.mirror.push(b) }
+    }
+    light.mirrors = mirrors
+    light
+}
+
+/// Dots inside of walls know nothing. They get what those next to them know, and a minus in front of it, so that they count less.
+fn filled(move found: Vec<f32>, count: (u64, u64, u64)) -> Vec<u8> {
+    let (nx, ny, nz) = count
+    let number = nx * ny * nz
+    let known: Vec<bool> = [found[i * 16 + 12] < 0.2 for i in 0..number]
+    let sure = known.clone()
+    for _ in 0..6u64 {
+        let next = known.clone()
+        for z in 0..nz { for y in 0..ny { for x in 0..nx {
+            let i = x + nx * (y + ny * z)
+            if known[i] { continue }
+            let sum: Vec<f32> = [0.0 for _ in 0..12u64]
+            let share: f32 = 0.0
+            for (ok, j) in [(x > 0, i - (if x > 0 { 1 } else { 0 })), (x + 1 < nx, i + 1), (y > 0, i - (if y > 0 { nx } else { 0 })), (y + 1 < ny, i + nx), (z > 0, i - (if z > 0 { nx * ny } else { 0 })), (z + 1 < nz, i + nx * ny)] {
+                if !ok { continue }
+                if !known[j] { continue }
+                for k in 0..12u64 { sum[k] += found[j * 16 + k] }
+                share += 1.0
+            }
+            if share > 0.0 { for k in 0..12u64 { found[i * 16 + k] = sum[k] / share }; next[i] = true }
+        } } }
+        known = next
+    }
+    // One box for each color: the mean light, and where more of it comes from.
+    let out: Vec<u8> = Vec.with_capacity(number * 24)
+    for c in 0..3u64 { for i in 0..number { for k in 0..4u64 {
+        let v = found[i * 16 + c * 4 + k]
+        out.push_u16_le(half(if k == 0 && !sure[i] { 0.0 - std.f32.max(v, 0.0001) } else { v }))
+    } } }
+    out
+}
+
+/// The box as a file.
+pub fn LightBox.to_file(b: LightBox) -> Vec<u8> {
+    let out: Vec<u8> = [b for b in std.bytes.of_str(LIGHT_MAGIC)]
+    while out.len() < 16 { out.push(0) }
+    for x in [b.count.0, b.count.1, b.count.2] { out.push_u32_le(x.to_u32()) }
+    for x in [b.low.x, b.low.y, b.low.z, b.step] { out.push_u32_le(x.to_f32().to_bits()) }
+    for x in [b.mirrors.0, b.mirrors.1] { out.push_u16_le(x.to_u16()) }
+    while out.len() < LIGHT_HEAD { out.push(0) }
+    for x in b.data { out.push(x) }
+    for x in b.mirror { out.push(x) }
+    out
+}
+
+/// Reads such a file from the first folder that has it.
+pub fn light_file(folders: Vec<str>, name: str) -> Option<LightBox> needs { std.sys.Fs } {
+    for folder in folders {
+        let bytes: Vec<u8> = std.sys.Fs.read(std.path.join(folder, name)) ?? []
+        if light_of(bytes) is .Some(b) { return .Some(b.clone()) }
+    }
+    .None
+}
+fn light_of(bytes: Vec<u8>) -> Option<LightBox> {
+    if bytes.len() < LIGHT_HEAD { return .None }
+    if std.text.from_utf8_lossy(bytes[0..LIGHT_MAGIC.len()]) != LIGHT_MAGIC { return .None }
+    let n = [std.bytes.load_u32_le(bytes, 16 + k * 4).to_u64() for k in 0..3u64]
+    let mirrors = (std.bytes.load_u32_le(bytes, 44).to_u64() & 0xffff, std.bytes.load_u32_le(bytes, 44).to_u64() >> 16)
+    for x in n { if x == 0 || x > 256 { return .None } }
+    let end = LIGHT_HEAD + n[0] * n[1] * n[2] * 24
+    if end + mirrors.0 * mirrors.1 * MIRROR_SIDE * MIRROR_SIDE * 4 != bytes.len() { return .None }
+    .Some(LightBox { count: (n[0], n[1], n[2]), low: systole.vec3(number_at(bytes, 28), number_at(bytes, 32), number_at(bytes, 36)), step: number_at(bytes, 40), data: [b for b in bytes[LIGHT_HEAD..end]], mirrors, mirror: [b for b in bytes[end..bytes.len()]] })
+}

@@ -172,3 +172,31 @@ test "a scene only has the effects that it adds" {
     assert x.look[3] == 1.0f32 && x.surroundings[0] == v.surroundings[0] * 2.0f32 && x.surroundings[5] == v.surroundings[5] * 2.0f32
     assert fingerprint(load<TParts>(save(w)?)?) == fingerprint(w)
 }
+
+/// Holds the mouse from the first tick on, moves its entity as the mouse goes, and lets go of it at tick 3.
+fn look_around(mut w: World<TParts>, input: Input, mut cmd: Commands) {
+    if w.tick == 0 { cmd.hold_mouse(true) }
+    if w.tick == 3 { cmd.hold_mouse(false) }
+    if input.pointer.held is .Some(by) { w.entities[0].set_pos(w.entities[0].pos().add(vec3(by.x, by.y, 0.0))) }
+}
+
+fn draw_nothing(_w: World<TParts>, mut _d: Draw) {}
+
+test "a mouse that the game holds only tells how far it moved, once for each tick" {
+    let w = load<TParts>(scene("{\"id\":\"a\",\"transform\":{},\"camera\":{}}"))?
+    let log: Vec<LogLine> = []
+    w.point(100.0, 50.0, false, false, false, 0.0, Vec2 { x: 7.0, y: 7.0 })
+    provide { Outside.None } {
+        // Not held yet: it goes where it is told, and how far that was doesn't count.
+        advance(mut w, mut log, 1280, 720, look_around)?
+        assert w.scenery(1280, 720, [], draw_nothing)?.holds_mouse
+        w.point(0.0, 0.0, true, false, false, 0.0, Vec2 { x: 3.0, y: -1.0 })
+        w.point(0.0, 0.0, false, false, false, 0.0, Vec2 { x: 2.0, y: -1.0 })
+        advance(mut w, mut log, 1280, 720, look_around)?
+        advance(mut w, mut log, 1280, 720, look_around)?
+        advance(mut w, mut log, 1280, 720, look_around)?
+    }
+    assert near_to(w.entities[0].pos(), vec3(5.0, -2.0, 0.0))
+    let .Some(p) = w.pointer else { fail Refusal { code: "test", message: "there is no pointer" } }
+    assert p.held is .None && p.x == 100.0 && p.y == 50.0 && p.down
+}

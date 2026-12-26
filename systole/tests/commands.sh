@@ -22,9 +22,11 @@ close_enough() {
   set -- $(printf %s "$1" | sed -n 's/.*"different":\([0-9]*\),"pixels":\([0-9]*\),"new":"\([^"]*\)".*/\1 \2 \3/p')
   [ $# = 3 ] && [ $(($1 * 100)) -le "$2" ] && rm -f "$3"
 }
+# A command that hangs is stopped after five minutes, so that the test says which one it was. macOS has no `timeout`.
+LIMIT=""; if command -v timeout >/dev/null 2>&1; then LIMIT="timeout -k 5 ${SYSTOLE_LIMIT:-300}"; fi
 # want EXIT TEXT ARGUMENTS...: the command must exit with EXIT and its reply must contain TEXT.
 want() {
-  code=$1; text=$2; shift 2; n=$((n+1)); out=$("$S" "$@" 2>&1); got=$?
+  code=$1; text=$2; shift 2; n=$((n+1)); out=$($LIMIT "$S" "$@" 2>&1); got=$?; [ $got != 124 ] || out="it was stopped because it took too long. $out"
   case "$out" in *"$text"*) found=yes;; *) found=no;; esac
   if [ "$text" = '"met":true' ] && [ $got = 1 ] && close_enough "$out"; then return; fi
   if [ $got != "$code" ] || [ $found = no ]; then
@@ -246,6 +248,19 @@ want 0 '' input right --ticks 120
 want 0 '"tick":113' step 113
 want 0 '"met":true' shot demos/coins/checks/three-coins.png --compare
 want 0 '' stop
+# The camera curve, and light that bounces. Its pictures are the same every time too.
+want 0 '"entities":15' start tests/looks
+want 2 'no entity has `bounced` light' bake
+want 0 '' patch ball '{"tones":{"curve":"camera","adapts":0.5},"haze":{},"sky":{"real":true},"bounced":{"file":"baked-by-a-test.light","size":{"x":12,"y":8,"z":12},"step":1}}'
+want 0 '' patch camera '{"effects":[{"kind":"steady"},{"kind":"grain"},{"kind":"bloom"}]}'
+want 0 '' shot "$T/dark.png"
+want 0 '"places":1152' bake --rays 64
+want 1 '"met":false' shot "$T/dark.png" --compare
+want 0 '' shot "$T/c.png"
+want 0 '"different":0' shot "$T/c.png" --compare
+want 2 "can't hold light" patch ball '{"bounced":{"file":"../../API.md"}}'
+want 0 '' stop
+rm -f tests/looks/assets/baked-by-a-test.light
 }
 
 meteors() {

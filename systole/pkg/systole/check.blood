@@ -126,9 +126,16 @@ pub fn bad_id(id: str) -> Option<str> {
     .None
 }
 
+/// Whether light that `systole bake` followed can be kept in a file with this name, which is in `assets/` and nothing else's.
+pub fn is_light_name(file: str) -> bool { file.ends_with(".light") && !file.contains("..") && !file.starts_with("/") && !file.contains("\\") && !file.contains(":") }
+
 /// Checks the colors in one entity or prefab.
 fn check_colors(entity: std.json.Value, at: str, mut out: Vec<Problem>) {
-    for (part, name) in [("mesh", "color"), ("model", "color"), ("sprite", "color"), ("text", "color"), ("light", "color"), ("camera", "background"), ("surroundings", "top"), ("surroundings", "bottom"), ("sky", "top"), ("sky", "horizon"), ("sky", "ground"), ("fog", "color")] {
+    if field(entity, "bounced") is .Some(b) {
+        let file = text_field(b, "file")
+        if file != "" && !is_light_name(file) { out.push(problem("wrong_value", "$at.bounced.file", "`$file` can't hold light", "use a name in `assets/` that ends with `.light`")) }
+    }
+    for (part, name) in [("mesh", "color"), ("model", "color"), ("sprite", "color"), ("text", "color"), ("light", "color"), ("camera", "background"), ("surroundings", "top"), ("surroundings", "bottom"), ("sky", "top"), ("sky", "horizon"), ("sky", "ground"), ("fog", "color"), ("haze", "color")] {
         if field(entity, part) is .Some(v) {
             if field(v, name) is .Some(.Str { value }) {
                 // The surroundings can take theirs from the sky.

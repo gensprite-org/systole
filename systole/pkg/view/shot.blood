@@ -46,8 +46,10 @@ fn draw_off_screen(s: systole.Scenery, assets: Vec<str>) -> Image needs { Painti
     for name in p.wanted(s) { p.add_picture(d, name, picture_file(assets, name)) }
     for name in p.wanted_fonts(s) { p.add_font(name, font_file(assets, name)) }
     for name in p.wanted_models(s) { p.add_model(d, name, model_file(assets, name)) }
+    if p.wanted_light(s) is .Some(name) { p.add_light(d, name, light_file(assets, name)) }
     let target = d.create_texture(size: .{ width: width, height: height }, format: format, usage: bgpu_types.TextureUsages.RENDER_ATTACHMENT | bgpu_types.TextureUsages.COPY_SRC, view_formats: [format.remove_srgb_suffix()])
-    p.paint(d, s, d.create_view(target), d.create_view(target, format: .Some(format.remove_srgb_suffix())), width, height)
+    let (on, flat) = (d.create_view(target), d.create_view(target, format: .Some(format.remove_srgb_suffix())))
+    for i in 0..turns(s) { if i > 0 { p.repeat() }; p.paint(d, s, on, flat, width, height) }
 
     read_back(d, target, width.to_u64(), height.to_u64())?
 }

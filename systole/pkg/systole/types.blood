@@ -36,9 +36,10 @@ pub fn Vec3.is_finite(a: Vec3) -> bool { std.f64.is_finite(a.x) && std.f64.is_fi
 @derive(Copy, Eq, std.Json, Part) @std.Json(rename_all: "snake_case") pub enum LightKind { Sun, Point, Spot }
 /// What is used of a material: only its colors (`simple`), or its bumps, roughness, metal and glass too (`full`).
 @derive(Copy, Eq, std.Json, Part) @std.Json(rename_all: "snake_case") pub enum Surface { Simple, Full }
-/// What happens to light that is brighter than a screen can show: it fades to white, as on film, or it is cut off.
-@derive(Copy, Eq, std.Json, Part) @std.Json(rename_all: "snake_case") pub enum Curve { Film, None }
-@derive(Copy, Eq, std.Json, Part) @std.Json(rename_all: "snake_case") pub enum EffectKind { Bloom }
+/// What happens to light that is brighter than a screen can show: it fades to white, as on film, or it is cut off. With `camera`
+/// brightness has no limit until the very end of the picture, and everything is finished as a camera does it.
+@derive(Copy, Eq, std.Json, Part) @std.Json(rename_all: "snake_case") pub enum Curve { Film, None, Camera }
+@derive(Copy, Eq, std.Json, Part) @std.Json(rename_all: "snake_case") pub enum EffectKind { Bloom, Steady, MotionBlur, Vignette, Grain }
 /// What something has to do with shadows: it throws them and gets them (`full`), does one of the two, or neither (`off`).
 @derive(Copy, Eq, std.Json, Part) @std.Json(rename_all: "snake_case") pub enum Shadows { Full, Cast, Receive, Off }
 
@@ -86,9 +87,10 @@ pub struct Camera { kind: CameraKind = .Perspective, fov: f64 = 60.0, height: f6
 /// cone that is `angle` degrees wide, of which the part `edge` (0 to 1) is soft. Point and spot reach `range` meters. With
 /// `falloff` 0 they fade evenly on the way; 1 to 2 weakens them with the distance, as real lamps do. Each kind can
 /// throw `shadows`. If `only_on` is a tag, it shines only on what has this tag. It leaves out what has the tag `not_on`.
-/// A scene can use up to 15 such tags.
+/// A scene can use up to 15 such tags. A sun with a `size`, in degrees, throws shadows that get softer the farther away what
+/// throws them is. The real sun is half a degree wide.
 @derive(std.Json, Part) @std.Json(deny_unknown_fields)
-pub struct Light { kind: LightKind = .Sun, color: str = "white", strength: f64 = 1.0, range: f64 = 10.0, falloff: f64 = 0.0, angle: f64 = 60.0, edge: f64 = 0.2, shadows: bool = false, @std.Json(omit_empty) only_on: str = "", @std.Json(omit_empty) not_on: str = "" }
+pub struct Light { kind: LightKind = .Sun, color: str = "white", strength: f64 = 1.0, range: f64 = 10.0, falloff: f64 = 0.0, angle: f64 = 60.0, edge: f64 = 0.2, shadows: bool = false, @std.Json(omit_empty) only_on: str = "", @std.Json(omit_empty) not_on: str = "", @std.Json(omit_empty) size: Option<f64> = .None }
 /// The light that comes from everywhere, one color from `top` and one from `bottom`. A color that is left out comes from the
 /// scene's `sky`, or is a gray if there is none. With `sky_shadows` there is less of this light under a roof, and where nothing
 /// of the sky can be seen, the part `inside` (0 to 1) is left. One entity has it for the whole scene.
@@ -100,21 +102,44 @@ pub struct Corners { strength: f64 = 1.0, reach: f64 = 0.6 }
 /// How bright the light on things looks in the picture. `exposure` makes all of it brighter or darker, as on a real camera. With
 /// the `film` curve, very bright places fade to white, and what is `white` times as bright as a white page is as bright as the
 /// picture gets. It changes no sprites, text, interfaces or anything `unlit`. One entity has it for the whole scene.
+///
+/// With the `camera` curve the whole world, but not the interface, is drawn as bright as it is, and only the finished picture
+/// is brought to what a screen can show, as a real camera does it. Then the exposure `adapts`: 0 leaves it alone, and with 1 dark
+/// places look as bright as sunny ones. `contrast` and `saturation` are 1 for no change, and `warmth` goes from -1 to 1.
 @derive(std.Json, Part) @std.Json(deny_unknown_fields)
-pub struct Tones { exposure: f64 = 1.0, curve: Curve = .Film, white: f64 = 16.0 }
+pub struct Tones { exposure: f64 = 1.0, curve: Curve = .Film, white: f64 = 16.0, adapts: f64 = 0.0, contrast: f64 = 1.0, saturation: f64 = 1.0, warmth: f64 = 0.0 }
 /// A sky behind everything, instead of the camera's `background`. It shows in shiny things. Without `surroundings` it also gives
-/// the light from everywhere, `strength` times as much as its colors. With `sun`, every sun can be seen in it.
+/// the light from everywhere, `strength` times as much as its colors. With `sun`, every sun can be seen in it. A `real` one shows
+/// what the air makes of the first sun's light, with `clouds` on that part of it (0 to 1), instead of the colors `top` and
+/// `horizon`. That needs the `camera` curve of `tones`.
 @derive(std.Json, Part) @std.Json(deny_unknown_fields)
-pub struct Sky { top: str = "#4f86bf", horizon: str = "#c9d8e4", ground: str = "#6b665e", strength: f64 = 1.0, sun: bool = true }
+pub struct Sky { top: str = "#4f86bf", horizon: str = "#c9d8e4", ground: str = "#6b665e", strength: f64 = 1.0, sun: bool = true, real: bool = false, clouds: f64 = 0.3 }
 /// Something that a camera does to its finished picture, before the interface is drawn on it. `bloom` lets bright things shine
 /// over what is around them, `strength` times as bright as they are. It takes what is brighter than `from` (0 to 1), and the
 /// more `reach` (0 to 1) it has, the farther it spreads. An entity with a `camera` has a list of `effects`, done in this order.
+///
+/// The others need the `camera` curve of `tones`, and come in an order of their own. `steady` puts several pictures together, so
+/// that edges are smooth and small things don't flicker. `motion_blur` smears what moves past the camera, as if its shutter were
+/// open for the part `strength` of the time between two pictures. `vignette` darkens the edges of the picture, and `grain`
+/// makes it a little uneven, like film.
 @derive(Copy, Eq, std.Json, Part) @std.Json(deny_unknown_fields)
 pub struct Effect { kind: EffectKind, strength: f64 = 0.5, from: f64 = 0.8, reach: f64 = 0.6 }
 /// Fog: nothing nearer than `near` meters is in it, and nothing can be seen beyond `far`. One entity has it for the whole
 /// scene.
 @derive(std.Json, Part) @std.Json(deny_unknown_fields)
 pub struct Fog { color: str = "#a9c1d6", near: f64 = 10.0, far: f64 = 50.0 }
+/// Air that isn't quite clear. It takes the part `amount` (0 to 1) of the light away over 100 meters, and shines in the light of the
+/// first sun, so that beams can be seen where something throws shadows. It is thickest at the height `ground`, and a third of that
+/// `height` meters farther up. The higher `glow` is (0 to 0.95), the more it shines toward the sun. It needs the `camera` curve of
+/// `tones`. One entity has it for the whole scene.
+@derive(std.Json, Part) @std.Json(deny_unknown_fields)
+pub struct Haze { color: str = "#ffffff", amount: f64 = 0.2, ground: f64 = 0.0, height: f64 = 40.0, glow: f64 = 0.7 }
+/// Light that bounces from surface to surface, so that a red wall makes what is next to it a little red. `systole bake` follows it
+/// once, for everything that stands still, and keeps it in `file` in `assets/`. In a box of `size` meters around this entity it
+/// takes the place of the light from `surroundings`. It is known at places `step` meters apart. It needs the `camera` curve of
+/// `tones`. One entity has it for the whole scene.
+@derive(std.Json, Part) @std.Json(deny_unknown_fields)
+pub struct Bounced { file: str, size: Vec3 = Vec3 { x: 40.0, y: 16.0, z: 40.0 }, step: f64 = 2.0 }
 /// A sound from `assets/`: a WAV or an Ogg Vorbis file. It plays from `time`, in seconds, and stops at its end unless it
 /// `loops`. `pitch` 2 is twice as fast and as high. Of what vibrates faster than `low_pass` times a second little is left,
 /// as if it came through a wall; 0 leaves everything. With `once`, the whole entity goes when the sound is over.
@@ -154,6 +179,8 @@ pub struct Entity<G> {
     corners: Option<Corners> = .None
     tones: Option<Tones> = .None
     fog: Option<Fog> = .None
+    haze: Option<Haze> = .None
+    bounced: Option<Bounced> = .None
     sound: Option<Sound> = .None
     collider: Option<Collider> = .None
     body: Option<Body> = .None
@@ -165,9 +192,10 @@ pub struct Entity<G> {
 pub struct Hold { action: str, ticks: u64, fresh: bool = false }
 
 /// The mouse, in pixels of the project's width and height, from the top left. `down` is the left button and `right` the right
-/// one. `pressed`, `released` and `scroll` are about the coming tick only.
+/// one. `pressed`, `released` and `scroll` are about the coming tick only. While the game holds the mouse, there is a `held`: how
+/// far it moved for the coming tick, to the right and down. `x` and `y` stand still then.
 @derive(Copy, Eq, std.Json, Part) @std.Json(deny_unknown_fields)
-pub struct Pointer { x: f64 = 0.0, y: f64 = 0.0, down: bool = false, pressed: bool = false, released: bool = false, right: bool = false, scroll: f64 = 0.0 }
+pub struct Pointer { x: f64 = 0.0, y: f64 = 0.0, down: bool = false, pressed: bool = false, released: bool = false, right: bool = false, scroll: f64 = 0.0, @std.Json(omit_empty) held: Option<Vec2> = .None }
 
 /// How two things press on each other, which the next tick's physics starts from. Physics writes these; without them piles
 /// would wobble after loading.
@@ -275,6 +303,8 @@ pub fn Entity.has<G: Part>(e: Entity<G>, component: str) -> bool {
         "corners" => e.corners is .Some(_)
         "tones" => e.tones is .Some(_)
         "fog" => e.fog is .Some(_)
+        "haze" => e.haze is .Some(_)
+        "bounced" => e.bounced is .Some(_)
         "sound" => e.sound is .Some(_)
         "collider" => e.collider is .Some(_)
         "body" => e.body is .Some(_)

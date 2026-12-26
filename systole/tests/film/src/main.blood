@@ -1,0 +1,75 @@
+/// Draws the pictures 0.json, 1.json and so on of a folder, and writes their dots to standard output, for a program that makes a film. With `STILLS` in the environment
+/// they needn't follow each other. With `TIMES` it writes no dots, but says how long the pictures took. With `SOUND` it
+/// writes what is heard meanwhile: 48000 times a second a left and a right number of 32 bits.
+namespace film
+
+fn draw_all(folder: str, assets: Vec<str>, width: u32, height: u32, stills: bool, only_times: bool) needs { systole_view.Painting, std.sys.Stdio } fails { bgpu.Error, std.json.Bad, std.sys.IoError } {
+    let instance = bgpu.Instance.from_env()
+    defer instance.close()
+    let adapter = instance.request_adapter()?
+    defer adapter.close()
+    let d = adapter.request_device(required_limits: bgpu_types.Limits.downlevel_defaults().using_resolution(adapter.limits()))?
+    defer d.close()
+    let format = bgpu_types.TextureFormat.Rgba8UnormSrgb
+    let p = systole_view.Painter.new(d, format)
+    let target = d.create_texture(size: .{ width: width, height: height }, format: format, usage: bgpu_types.TextureUsages.RENDER_ATTACHMENT | bgpu_types.TextureUsages.COPY_SRC, view_formats: [format.remove_srgb_suffix()])
+    let view = d.create_view(target)
+    let flat = d.create_view(target, format: .Some(format.remove_srgb_suffix()))
+    let n: u64 = 0
+    let times: Vec<u64> = []
+    while (try std.sys.Fs.read("$folder/$n.json")).ok() is .Some(file) {
+        let s = std.json.decode<systole.Scenery>(std.text.from_utf8_lossy(file))?
+        for name in p.wanted(s) { p.add_picture(d, name, systole_view.picture_file(assets, name)) }
+        for name in p.wanted_fonts(s) { p.add_font(name, systole_view.font_file(assets, name)) }
+        for name in p.wanted_models(s) { p.add_model(d, name, systole_view.model_file(assets, name)) }
+        if p.wanted_light(s) is .Some(name) { p.add_light(d, name, systole_view.light_file(assets, name)) }
+        let begin = std.perf.now_ns()
+        p.paint(d, s, view, flat, width, height)
+        if only_times { let _ = try d.poll(); times.push(std.perf.now_ns() - begin); n += 1; continue }
+        // Pictures that don't follow each other have to be as good as `systole shot` makes them.
+        if stills { for _ in 1..systole_view.turns(s) { p.repeat(); p.paint(d, s, view, flat, width, height) } }
+        let image = systole_view.read_back(d, target, width.to_u64(), height.to_u64())?
+        std.sys.Stdio.write_out(image.pixels.view_of())?
+        n += 1
+    }
+    std.sys.Stdio.eprintln("$n pictures")
+    if times.len() < 200 { return }
+    // The first ones still make what the later ones use.
+    let late = times[20..times.len()].to_vec()
+    let long = [i for i in 20..times.len() if times[i] > 15500000]
+    for i in long[0..std.num.min(long.len(), 40)] { std.sys.Stdio.eprintln("picture $i: ${times[i] / 1000} microseconds") }
+    late.sort()
+    let ms = [late[late.len() / 2], late[late.len() * 99 / 100], late[late.len() - 1]]
+    std.sys.Stdio.eprintln("usually ${ms[0] / 1000} microseconds, slowest hundredth ${ms[1] / 1000}, longest ${ms[2] / 1000}")
+}
+
+/// The sound of a film with a picture for every tick, from the same mixer that a window has.
+fn mix_all(folder: str, assets: str) needs { std.sys.Fs, std.sys.Stdio } fails { std.json.Bad, std.sys.IoError } {
+    let mixer = systole_sound.Mixer.new()
+    let n: u64 = 0
+    while (try std.sys.Fs.read("$folder/$n.json")).ok() is .Some(file) {
+        let s = std.json.decode<systole.Scenery>(std.text.from_utf8_lossy(file))?
+        let all = [systole_sound.Playing { id: x.id.clone(), file: x.file.clone(), volume: x.volume, pitch: x.pitch, loops: x.loops, time: x.time, low_pass: x.low_pass } for x in s.sounds]
+        mixer.hear(all)
+        for name in mixer.wanted() {
+            let data: Vec<u8> = std.sys.Fs.read(std.path.join(assets, name))?
+            if (try systole_sound.read_sound(data)).ok() is .Some(sound) { mixer.add(name, sound) } else { std.sys.Stdio.eprintln("can't read $name"); return }
+        }
+        let bytes: Vec<u8> = []
+        for x in mixer.next(800) { let b = x.to_bits(); for k in 0..4u32 { bytes.push((b >> (k * 8) & 255).to_u8()) } }
+        std.sys.Stdio.write_out(bytes.view_of())?
+        n += 1
+    }
+}
+
+pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Clock } {
+    provide { std.Unsafe } { provide { bgpu.Gpu, std.Log.Null, std.tasks.PoolTasks } { start() } }
+}
+
+fn start() -> u8 needs { systole_view.Painting, std.sys.Stdio, std.sys.Env } {
+    let args = std.os.args()
+    let n = args.len()
+    let (width, height) = (std.num.parse_u32(args[n - 2]) ?? 1280, std.num.parse_u32(args[n - 1]) ?? 720)
+    if std.sys.Env.var("SOUND") is .Some(_) { return try { mix_all(args[n - 4], args[n - 3])?; 0 } catch { _ => { std.sys.Stdio.eprintln("can't mix"); 1 } } }
+    try { draw_all(args[n - 4], [args[n - 3].clone()], width, height, std.sys.Env.var("STILLS") is .Some(_), std.sys.Env.var("TIMES") is .Some(_))?; 0 } catch { _ => { std.sys.Stdio.eprintln("can't draw"); 1 } }
+}
