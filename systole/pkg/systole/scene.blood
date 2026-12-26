@@ -136,7 +136,7 @@ pub fn expand<G: Part>(text: str) -> Expanded {
                         if picture != "" { pictures.push(Picture { at: "$at.model.$list.$i.picture", file: picture }) }
                     }
                 } } }
-                for part in ["mesh.texture", "sprite.image", "model.file", "sound.file"] {
+                for part in ["mesh.texture", "sprite.image", "model.file", "sound.file", "bounced.file"] {
                     let names = part.split_once(".") ?? std.text.Pair { before: "", after: "" }
                     if field(whole, names.before) is .Some(v) {
                         let file = text_field(v, names.after)
@@ -168,6 +168,8 @@ pub fn expand<G: Part>(text: str) -> Expanded {
         if field(e, "camera") is .Some(_) { if !(field(e, "visible") is .Some(.Bool { value: false })) { cameras += 1 } }
     }
     if cameras == 0 && !has_ui { warnings.push(problem("no_camera", "entities", "nothing has a visible `camera`, so there is nothing to look through", "add { \"id\": \"camera\", \"transform\": { \"pos\": { \"z\": 10 } }, \"camera\": {} }")) }
+
+    warn_without_camera_curve(made, ids, mut warnings)
 
     let world = doc
     world = with_field(world, "prefabs", prefabs)
@@ -276,3 +278,17 @@ fn keep_known(o: Outline, v: std.json.Value, at: str, mut dropped: Vec<str>) -> 
 }
 
 pub fn load<G: std.Json + Part>(text: str) -> World<G> fails { Refusal } { build<G>(expand<G>(text))? }
+
+/// Says so if a scene has parts that only show with the `camera` curve, and doesn't have that.
+fn warn_without_camera_curve(entities: Vec<std.json.Value>, ids: Vec<str>, mut warnings: Vec<Problem>) {
+    let lone: Vec<(str, str)> = []
+    for i in 0..entities.len() {
+        if field(entities[i], "tones") is .Some(v) { if text_field(v, "curve") == "camera" { return } }
+        for part in ["haze", "bounced"] { if field(entities[i], part) is .Some(_) { lone.push(("${ids[i]}.$part", part.clone())) } }
+        if field(entities[i], "sky") is .Some(v) { if field(v, "real") is .Some(.Bool { value: true }) { lone.push(("${ids[i]}.sky.real", "a real sky")) } }
+        if field(entities[i], "effects") is .Some(.List { items }) {
+            for k in 0..items.len() { let kind = text_field(items[k], "kind"); if kind == "steady" || kind == "motion_blur" || kind == "vignette" || kind == "grain" { lone.push(("${ids[i]}.effects[$k]", kind)) } }
+        }
+    }
+    for (at, what) in lone { warnings.push(problem("no_effect", at, "`$what` can't be seen without the `camera` curve", "add \"tones\": { \"curve\": \"camera\" } to an entity")) }
+}

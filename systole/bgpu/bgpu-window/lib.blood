@@ -48,6 +48,8 @@ pub fn Error.text(e: Error) -> str { e.message.clone() }
     Resized { width: u32, height: u32 },
     Key { key: Key, pressed: bool },
     MouseMoved { x: f32, y: f32 },
+    /// Added for Systole. How far the mouse moved while the window holds it, in pixels to the right and down.
+    MouseTurned { x: f32, y: f32 },
     MouseButton { button: MouseButton, pressed: bool },
     /// Lines, up or away from the person if positive.
     Scrolled(f32),
@@ -77,6 +79,8 @@ pub linear struct Window {
     priv height: u32
     priv asked_to_close: bool = false
     priv own: Own = Own {}
+    /// Added for Systole: see [[Window.hold_mouse]].
+    priv holds_mouse: bool = false
 }
 @derive(Copy) priv enum Kind { Win32, X11, Wayland, AppKit }
 /// The connection that goes with a window, if it has one of its own.
@@ -175,6 +179,7 @@ pub fn Window.open(options: WindowOptions) -> Window needs { System } fails { Er
 
 /// Close the surface that is on it first.
 pub fn Window.close(move w: Window) needs { System } {
+    w.hold_mouse(false)
     let Window { kind, id, instance, display, x11, wayland, own, .. } = move w
     match kind {
         .Win32 => close_win32(id),
@@ -194,10 +199,10 @@ pub fn Window.size(w: Window) -> (u32, u32) { (w.width, w.height) }
 /// What happened, one thing at a time, or `.None` if nothing else did. It does not wait.
 pub fn Window.next_event(mut w: Window) -> Option<Event> needs { System } {
     let e = match w.kind {
-        .Win32 => next_win32_event(w.id),
+        .Win32 => next_win32_event(w.id, w.holds_mouse),
         .X11 => w.x11.next_event(w.display, w.id, w.width, w.height),
         .Wayland => w.wayland.next_event(w.width, w.height),
-        .AppKit => next_appkit_event(w.instance, w.id, w.width, w.height),
+        .AppKit => next_appkit_event(w.instance, w.id, w.width, w.height, w.holds_mouse),
     }
     match e {
         .Some(.CloseRequested) => w.asked_to_close = true,
@@ -237,4 +242,16 @@ pub fn Window.scale(w: Window) -> f64 needs { System } { if w.kind is .AppKit { 
 /// Added for Systole: fills the whole screen, or goes back to a window. Not possible on X11 so far.
 pub fn Window.toggle_full_screen(w: Window) needs { System } {
     match w.kind { .AppKit => full_screen_appkit(w.instance, w.id), .Wayland => w.wayland.toggle_full_screen(), .Win32 => full_screen_win32(w.id), .X11 => () }
+}
+
+/// Added for Systole: hides the mouse and keeps it where it is, so that it can be moved without an end, or lets go of it. While
+/// it is held there are no `MouseMoved`, but `MouseTurned`. Asking again for what is so already does nothing, and should be done
+/// again and again: the system only gives the mouse to a window that is in front, and takes it when another one comes.
+pub fn Window.hold_mouse(mut w: Window, on: bool) needs { System } {
+    match w.kind {
+        .Win32 => w.holds_mouse = hold_win32(w.id, on, w.holds_mouse),
+        .X11 => w.x11.hold(w.display, w.id, on, w.width, w.height),
+        .Wayland => w.wayland.hold(on),
+        .AppKit => w.holds_mouse = hold_appkit(w.instance, w.id, on, w.holds_mouse),
+    }
 }

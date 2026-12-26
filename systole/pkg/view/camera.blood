@@ -1,0 +1,346 @@
+/// What a camera does that keeps the brightness of everything until its picture is finished: haze, a real sky, putting pictures
+/// together, blur, glare, exposure and film. Scenes with the `camera` curve have it.
+namespace systole_view
+
+/// How many dots the box of haze has, and how many meters away from the camera it ends.
+const HAZE_WIDE: u32 = 160
+const HAZE_HIGH: u32 = 90
+const HAZE_DEEP: u32 = 64
+const HAZE_REACH: f64 = 220.0
+/// The picture of a real sky has so many dots each way. The shader knows it too.
+const SKY_PICTURE: u32 = 3072
+const SKY_STRIPS: u32 = 16
+/// How many pictures have to be put together until edges are as smooth as they get.
+const STEADY_TURNS: u64 = 16
+/// If the camera is so many meters away from where it was, it is a new place, and pictures from before are of no use.
+const JUMP: f64 = 8.0
+/// How far apart the maps of a sun with a size are: each shows what the camera sees up to there.
+const SUN_REACHES: [f64; 4] = [13.0, 42.0, 130.0, 420.0]
+
+const FULL_FORMAT: bgpu_types.TextureFormat = .Rgba16Float
+/// Boxes of light are only looked at dot by dot.
+const BOX_TYPE: bgpu_types.BindingType = .Texture { sample_type: .Float { filterable: false }, view_dimension: .D3, multisampled: false }
+
+/// Light that bounces, on the GPU: a box for each color.
+struct Boxes { file: str, count: (u64, u64, u64), low: systole.Vec3, step: f64, colors: Vec<bgpu.TextureView>, mirrors: (u64, u64), mirror: bgpu.TextureView }
+
+/// The textures of such a camera, and what each of its steps looks at.
+struct Full {
+    size: (u32, u32)
+    samples: bgpu.TextureView
+    world: bgpu.TextureView
+    /// All pictures so far put together, and room for the next one. They take turns.
+    past: Vec<bgpu.TextureView>
+    smeared: bgpu.TextureView
+    halves: Vec<bgpu.TextureView>
+    exposed: bgpu.TextureView
+    gather: bgpu.BindGroup
+    /// One for each of the two that take turns.
+    steady: Vec<bgpu.BindGroup>
+    measure: Vec<bgpu.BindGroup>
+    smear: Vec<bgpu.BindGroup>
+    first: bgpu.BindGroup
+    /// The light of each half goes into the next one, and back.
+    down: Vec<bgpu.BindGroup>
+    up: Vec<bgpu.BindGroup>
+    develop: bgpu.BindGroup
+}
+
+/// What lasts from picture to picture, whatever their size is.
+struct Lasting {
+    haze: bgpu.TextureView
+    haze_group: bgpu.BindGroup
+    sky: bgpu.TextureView
+    /// The sun and the clouds that the picture of the sky shows.
+    sky_key: Vec<f32>
+}
+
+/// What this painter knows about the pictures before.
+struct Before {
+    /// How many pictures it has painted, and how many of them are in the last one.
+    turn: u64
+    count: u64
+    /// Which of the two textures has them.
+    which: u64
+    /// Whether the next picture is the last one again, of the same moment.
+    again: bool
+    /// The eye of the last picture, and the one that the camera had before it moved there.
+    was: Vec<f32>
+    came: Vec<f32>
+}
+
+fn target_view(d: bgpu.Device, width: u32, height: u32) -> bgpu.TextureView needs { Gpu } {
+    d.create_view(d.create_texture(size: .{ width: width, height: height }, format: FULL_FORMAT, usage: bgpu_types.TextureUsages.RENDER_ATTACHMENT | bgpu_types.TextureUsages.TEXTURE_BINDING))
+}
+
+fn full_layout(d: bgpu.Device) -> bgpu.BindGroupLayout needs { Gpu } {
+    let fragment = bgpu_types.ShaderStages.FRAGMENT
+    let picture: bgpu_types.BindingType = .Texture { sample_type: .Float { filterable: true }, view_dimension: .D2, multisampled: false }
+    d.create_bind_group_layout(entries: [
+        uniform(0, fragment, SCENE_SIZE, false)
+        .{ binding: 7, visibility: fragment, ty: .Texture { sample_type: .Depth, view_dimension: .D2, multisampled: true } }
+        .{ binding: 10, visibility: fragment, ty: .Sampler(.Filtering) }
+        .{ binding: 15, visibility: fragment, ty: .Texture { sample_type: .Float { filterable: false }, view_dimension: .D2, multisampled: true } }
+        .{ binding: 16, visibility: fragment, ty: picture }
+        .{ binding: 17, visibility: fragment, ty: picture }
+        .{ binding: 18, visibility: fragment, ty: picture }
+        .{ binding: 19, visibility: fragment, ty: picture }
+    ])
+}
+
+fn haze_layout(d: bgpu.Device) -> bgpu.BindGroupLayout needs { Gpu } {
+    let compute = bgpu_types.ShaderStages.COMPUTE
+    d.create_bind_group_layout(entries: [
+        uniform(0, compute, SCENE_SIZE, false)
+        .{ binding: 1, visibility: compute, ty: .Texture { sample_type: .Depth, view_dimension: .D2Array, multisampled: false } }
+        .{ binding: 2, visibility: compute, ty: .Sampler(.Comparison) }
+        .{ binding: 20, visibility: compute, ty: .StorageTexture { access: .WriteOnly, format: FULL_FORMAT, view_dimension: .D3 } }
+        .{ binding: 21, visibility: compute, ty: BOX_TYPE }, .{ binding: 22, visibility: compute, ty: BOX_TYPE }, .{ binding: 23, visibility: compute, ty: BOX_TYPE }
+    ])
+}
+
+/// A box of dots with this format.
+fn box_texture(d: bgpu.Device, width: u32, height: u32, deep_: u32, usage: u32) -> bgpu.TextureView needs { Gpu } {
+    d.create_view(d.create_texture(size: .{ width: width, height: height, depth_or_array_layers: deep_ }, dimension: .D3, format: FULL_FORMAT, usage: usage | bgpu_types.TextureUsages.TEXTURE_BINDING))
+}
+
+fn Painter.full_group(p: Painter, d: bgpu.Device, many: bgpu.TextureView, now: bgpu.TextureView, past: bgpu.TextureView, exposed: bgpu.TextureView, light: bgpu.TextureView) -> bgpu.BindGroup needs { Gpu } {
+    d.create_bind_group(layout: p.full_layout, entries: [
+        .{ binding: 0, resource: p.scene.as_entire_binding() }, .{ binding: 7, resource: .TextureView(p.depth) }, .{ binding: 10, resource: .Sampler(p.soft) }, .{ binding: 15, resource: .TextureView(many) }
+        .{ binding: 16, resource: .TextureView(now) }, .{ binding: 17, resource: .TextureView(past) }, .{ binding: 18, resource: .TextureView(exposed) }, .{ binding: 19, resource: .TextureView(light) }
+    ])
+}
+
+/// Makes the textures for pictures of this size.
+fn Painter.make_full(p: Painter, d: bgpu.Device, width: u32, height: u32) -> Full needs { Gpu } {
+    let usage = bgpu_types.TextureUsages.RENDER_ATTACHMENT | bgpu_types.TextureUsages.TEXTURE_BINDING
+    let samples = d.create_view(d.create_texture(size: .{ width: width, height: height }, format: FULL_FORMAT, usage: usage, sample_count: SAMPLES))
+    let world = target_view(d, width, height)
+    let past: Vec<bgpu.TextureView> = [target_view(d, width, height), target_view(d, width, height)]
+    let smeared = target_view(d, width, height)
+    let halves: Vec<bgpu.TextureView> = []
+    let (w, h) = (width, height)
+    while halves.len() < MAX_HALVES && (halves.len() == 0 || std.num.min(w, h) >= 8) { w = std.num.max(w / 2, 1); h = std.num.max(h / 2, 1); halves.push(target_view(d, w, h)) }
+    // The first picture is drawn as if nothing had to be done about its brightness.
+    let one = d.create_texture(size: .{ width: 1, height: 1 }, format: FULL_FORMAT, usage: usage | bgpu_types.TextureUsages.COPY_DST)
+    d.write_texture(.{ texture: one }, [0u8, 60, 0, 60, 0, 60, 0, 60], .{ bytes_per_row: .Some(8) }, .{ width: 1, height: 1 })
+    let exposed = d.create_view(one)
+    let none = p.white
+    Full {
+        size: (width, height), samples, world, past, smeared, halves, exposed
+        gather: p.full_group(d, samples, none, none, exposed, none)
+        steady: [p.full_group(d, samples, world, past[1 - i], exposed, none) for i in 0..2u64]
+        measure: [p.full_group(d, samples, past[i], none, none, none) for i in 0..2u64]
+        smear: [p.full_group(d, samples, past[i], none, exposed, none) for i in 0..2u64]
+        first: p.full_group(d, samples, smeared, none, exposed, none)
+        down: [p.full_group(d, samples, halves[i], none, exposed, none) for i in 0..halves.len() - 1]
+        up: [p.full_group(d, samples, halves[i + 1], none, exposed, none) for i in 0..halves.len() - 1]
+        develop: p.full_group(d, samples, smeared, none, exposed, halves[0])
+    }
+}
+
+fn Full.release(f: Full, d: bgpu.Device) needs { Gpu } {
+    d.drop(f.samples)
+    d.drop(f.world)
+    d.drop(f.smeared)
+    d.drop(f.exposed)
+    for v in f.past { d.drop(v) }
+    for v in f.halves { d.drop(v) }
+}
+
+/// Makes what lasts when it is first needed, and binds the shadow maps that there are now for the haze.
+fn Painter.join_lasting(mut p: Painter, d: bgpu.Device) needs { Gpu } {
+    if p.full is .None && p.lasting is .None { return }
+    let layout = haze_layout(d)
+    let module = p.full_module ?? p.module
+    if p.fill_haze is .None { p.fill_haze = .Some(d.create_compute_pipeline(label: "fill_haze", layout: .Some(d.create_pipeline_layout(bind_group_layouts: [.Some(layout)])), module: module, entry_point: "fill_haze")) }
+    let key: Vec<f32> = if p.lasting is .Some(x) { x.sky_key.clone() } else { [] }
+    let (haze, sky) = if p.lasting is .Some(x) { (x.haze, x.sky) } else { (box_texture(d, HAZE_WIDE, HAZE_HIGH, HAZE_DEEP, bgpu_types.TextureUsages.STORAGE_BINDING), target_view(d, SKY_PICTURE, SKY_PICTURE)) }
+    let boxes = p.bounced_boxes()
+    let group = d.create_bind_group(layout: layout, entries: [
+        .{ binding: 0, resource: p.scene.as_entire_binding() }, .{ binding: 1, resource: .TextureView(p.maps.all) }, .{ binding: 2, resource: .Sampler(p.shadow_sampler) }, .{ binding: 20, resource: .TextureView(haze) }
+        .{ binding: 21, resource: .TextureView(boxes[0]) }, .{ binding: 22, resource: .TextureView(boxes[1]) }, .{ binding: 23, resource: .TextureView(boxes[2]) }
+    ])
+    p.lasting = .Some(Lasting { haze, haze_group: group, sky, sky_key: key })
+}
+
+/// The files with light that a picture needs and that aren't here yet.
+pub fn Painter.wanted_light(p: Painter, s: systole.Scenery) -> Option<str> {
+    let .Some(b) = s.bounced else { return .None }
+    if p.boxes is .Some(old) { if old.file == b.file { return .None } }
+    .Some(b.file.clone())
+}
+
+/// Adds light that was followed through a scene, or remembers that there is no such file.
+pub fn Painter.add_light(mut p: Painter, d: bgpu.Device, file: str, light: Option<LightBox>) needs { Gpu } {
+    let colors: Vec<bgpu.TextureView> = []
+    let (count, low, step) = if light is .Some(b) { (b.count, b.low, b.step) } else { ((0u64, 0u64, 0u64), systole.Vec3 {}, 1.0f64) }
+    if light is .Some(b) {
+        let size: bgpu_types.Extent3d = .{ width: count.0.to_u32(), height: count.1.to_u32(), depth_or_array_layers: count.2.to_u32() }
+        let one = count.0 * count.1 * count.2 * 8
+        for i in 0..3u64 {
+            let texture = d.create_texture(size: size, dimension: .D3, format: FULL_FORMAT, usage: bgpu_types.TextureUsages.TEXTURE_BINDING | bgpu_types.TextureUsages.COPY_DST)
+            d.write_texture(.{ texture: texture }, b.data[i * one..(i + 1) * one], .{ bytes_per_row: .Some(size.width * 8), rows_per_image: .Some(size.height) }, size)
+            colors.push(d.create_view(texture))
+        }
+    }
+    let (mirrors, mirror) = if light is .Some(b) { if b.mirrors.0 > 0 { (b.mirrors, mirror_texture(d, b)) } else { ((0u64, 0u64), p.no_mirror) } } else { ((0u64, 0u64), p.no_mirror) }
+    p.boxes = .Some(Boxes { file: file.clone(), count, low, step, colors, mirrors, mirror })
+    p.join(d)
+}
+/// Pictures of what can be seen from places in the scene, one layer for each.
+fn mirror_texture(d: bgpu.Device, b: LightBox) -> bgpu.TextureView needs { Gpu } {
+    let size: bgpu_types.Extent3d = .{ width: MIRROR_SIDE.to_u32(), height: MIRROR_SIDE.to_u32(), depth_or_array_layers: (b.mirrors.0 * b.mirrors.1).to_u32() }
+    let texture = d.create_texture(size: size, format: .Rgb9e5Ufloat, usage: bgpu_types.TextureUsages.TEXTURE_BINDING | bgpu_types.TextureUsages.COPY_DST)
+    d.write_texture(.{ texture: texture }, b.mirror, .{ bytes_per_row: .Some(size.width * 4), rows_per_image: .Some(size.height) }, size)
+    d.create_view(texture, dimension: .Some(.D2Array))
+}
+fn Painter.bounced_boxes(p: Painter) -> Vec<bgpu.TextureView> {
+    if p.boxes is .Some(b) { if b.colors.len() == 3 { return b.colors.clone() } }
+    [p.empty_box, p.empty_box, p.empty_box]
+}
+fn Painter.has_bounced(p: Painter, s: systole.Scenery) -> bool {
+    if !is_full(s) || s.bounced is .None { return false }
+    if p.boxes is .Some(b) { b.colors.len() == 3 } else { false }
+}
+
+/// Whether a scene wants its pictures finished like this.
+fn is_full(s: systole.Scenery) -> bool { s.full.len() == 14 && s.look.len() == 16 && s.surroundings.len() == 12 }
+fn has_haze(s: systole.Scenery) -> bool { is_full(s) && s.full[6] > 0.0 }
+
+/// The strength of an effect of the camera, or 0 if it has none of this kind.
+fn strength_of(s: systole.Scenery, kind: systole.EffectKind) -> f32 {
+    for e in s.effects { if e.kind == kind { return std.f64.max(e.strength, 0.0).to_f32() } }
+    0.0
+}
+fn is_steady(s: systole.Scenery) -> bool { for e in s.effects { if e.kind is .Steady { return is_full(s) } }; false }
+
+/// How often a single picture has to be painted until it is as good as it gets. For all but the first time, say [[Painter.repeat]].
+pub fn turns(s: systole.Scenery) -> u64 { if is_steady(s) { STEADY_TURNS } else { 1 } }
+
+/// The next picture shows the same moment as the last one.
+pub fn Painter.repeat(mut p: Painter) { p.before.again = true }
+
+/// Numbers from 0 to 1 that fill the space between them evenly, however many there are.
+fn even_part(n: u64, base: u64) -> f64 {
+    let (sum, part): (f64, f64) = (0.0, 1.0)
+    let left = n
+    while left > 0 { part /= base.to_f64(); sum += part * (left % base).to_f64(); left /= base }
+    sum
+}
+
+/// Looks at where the camera was, and says how far this picture is shifted, in parts of a pixel.
+fn Painter.look_back(mut p: Painter, s: systole.Scenery) -> (f64, f64) {
+    if p.before.was.len() != 20 { p.before.was = s.eye.clone(); p.before.came = s.eye.clone(); p.before.count = 0 }
+    let far = systole.vec3((p.before.was[16] - s.eye[16]).to_f64(), (p.before.was[17] - s.eye[17]).to_f64(), (p.before.was[18] - s.eye[18]).to_f64()).length()
+    if far > JUMP { p.before.was = s.eye.clone(); p.before.count = 0 }
+    if !p.before.again { p.before.came = p.before.was.clone() }
+    p.before.turn += 1
+    if !is_steady(s) { p.before.count = 0; return (0.0, 0.0) }
+    let n = p.before.turn % STEADY_TURNS + 1
+    (even_part(n, 2) - 0.5, even_part(n, 3) - 0.5)
+}
+
+/// The rows of an eye that sees everything shifted by parts of a pixel.
+fn shifted(eye: Vec<f32>, by: (f64, f64), size: (f64, f64)) -> Vec<f32> {
+    let out = eye.clone()
+    if out.len() < 16 { return out }
+    for i in 0..4u64 {
+        out[i] += eye[12 + i] * (by.0 * 2.0 / size.0).to_f32()
+        out[4 + i] += eye[12 + i] * (by.1 * 2.0 / size.1).to_f32()
+    }
+    out
+}
+
+/// The numbers at the end of the shader's `Scene`.
+fn Painter.full_numbers(p: Painter, s: systole.Scenery, shift: (f64, f64), mut out: Vec<f32>) {
+    let f = s.full
+    for i in 0..16u64 { out.push(p.before.was[i]) }
+    for i in 0..16u64 { out.push(p.before.came[i]) }
+    for i in 0..16u64 { out.push(s.eye[i]) }
+    for x in [(p.before.turn % 1024).to_f32(), shift.0.to_f32(), shift.1.to_f32(), std.num.min(p.before.count, 1000).to_f32()] { out.push(x) }
+    // A part of all light is lost over 100 meters. Each meter of them takes the same part of what is left.
+    let loss = (0.0 - std.f64.ln(1.0 - f[6].to_f64())) / 100.0
+    for x in [loss.to_f32(), 1.0 / f[7], f[8], f[9], f[10], f[11], f[12], HAZE_REACH.to_f32()] { out.push(x) }
+    let sun = first_sun(s)
+    for x in sun { out.push(x) }
+    out.push(f[4])
+    for x in [s.look[0], f[0], f[1], f[2], f[3], strength_of(s, .Vignette), strength_of(s, .Grain), strength_of(s, .MotionBlur)] { out.push(x) }
+    let (glare, from, reach) = (0.0f32, 1.0f32, 0.6f32)
+    for e in s.effects { if e.kind is .Bloom { glare = std.f64.max(e.strength, 0.0).to_f32(); from = std.f64.max(e.from, 0.0).to_f32(); reach = std.f64.clamp(e.reach, 0.0, 1.0).to_f32(); break } }
+    for x in [glare, from, reach, f[5]] { out.push(x) }
+    if p.has_bounced(s) { if p.boxes is .Some(b) {
+        for x in [b.low.x, b.low.y, b.low.z, 1.0 / b.step, b.count.0.to_f64(), b.count.1.to_f64(), b.count.2.to_f64(), 1.0, b.mirrors.0.to_f64(), b.mirrors.1.to_f64(), 0.0, 0.0] { out.push(x.to_f32()) }
+    } }
+}
+
+/// The way to the first sun, its place among the lights or -1, and its light as the shader counts it.
+fn first_sun(s: systole.Scenery) -> Vec<f32> {
+    for i in 0..std.num.min(s.lights.len() / LIGHT_NUMBERS, MAX_LIGHTS) {
+        let at = i * LIGHT_NUMBERS
+        if s.lights[at + 3].to_u32() % 4 == 0 { return [s.lights[at], s.lights[at + 1], s.lights[at + 2], i.to_f32(), s.lights[at + 4] * 0.75, s.lights[at + 5] * 0.75, s.lights[at + 6] * 0.75] }
+    }
+    [0.0, 1.0, 0.0, -1.0, 0.0, 0.0, 0.0]
+}
+
+/// Draws all of the picture of `onto` with one step, or only the part `frame`. With `keeps` the rest stays as it is.
+fn Painter.step(mut p: Painter, d: bgpu.Device, mut encoder: bgpu.CommandEncoder, name: str, group: bgpu.BindGroup, onto: bgpu.TextureView, mix: Mix, frame: Option<(f64, f64, f64, f64)>, keeps: bool = false) needs { Gpu } {
+    let pass = encoder.begin_render_pass(color_attachments: [.Some(.{ view: onto, ops: .{ load: if mix is .Solid && !keeps { .Clear(.{ r: 0.0, g: 0.0, b: 0.0, a: 1.0 }) } else { .Load } } })])
+    if frame is .Some(f) { pass.set_scissor_rect(f.0.to_u32(), f.1.to_u32(), f.2.to_u32(), f.3.to_u32()) }
+    pass.set_pipeline(p.pipeline(d, Kind { vertex: "whole_uv", fragment: name.clone(), mix, full: true }))
+    pass.set_bind_group(0, group)
+    pass.draw(0..3)
+    pass.end(mut encoder)
+}
+
+/// Draws the sky and fills the box with haze, before the world is drawn.
+fn Painter.prepare_full(mut p: Painter, d: bgpu.Device, mut encoder: bgpu.CommandEncoder, s: systole.Scenery) needs { Gpu } {
+    let (sky, haze_group, old) = if p.lasting is .Some(x) { (x.sky, x.haze_group, x.sky_key.clone()) } else { return }
+    let gather = if p.full is .Some(f) { f.gather } else { return }
+    if s.full[4] > 0.5 {
+        // Not where the sun is in the list, which changes when a lamp goes on.
+        let f = first_sun(s)
+        let key: Vec<f32> = [f[0], f[1], f[2], f[4], f[5], f[6], s.full[5]]
+        if key != old {
+            p.lasting = if p.lasting is .Some(x) { .Some(Lasting { haze: x.haze, haze_group, sky, sky_key: key }) } else { .None }
+            // In strips, each of them work of its own for the GPU, so that a slow one doesn't seem to be stuck.
+            let high = SKY_PICTURE.to_f64() / SKY_STRIPS.to_f64()
+            for i in 0..SKY_STRIPS {
+                let part = d.create_command_encoder()
+                p.step(d, mut part, "draw_sky", gather, sky, .Solid, .Some((0.0, high * i.to_f64(), SKY_PICTURE.to_f64(), high)), i > 0)
+                let _ = d.submit([part.finish()])
+            }
+        }
+    }
+    if !has_haze(s) { return }
+    let .Some(fill) = p.fill_haze else { return }
+    let pass = encoder.begin_compute_pass()
+    pass.set_pipeline(fill)
+    pass.set_bind_group(0, haze_group)
+    pass.dispatch_workgroups((HAZE_WIDE + 7) / 8, (HAZE_HIGH + 7) / 8, 1)
+    pass.end(mut encoder)
+}
+
+/// Everything from the samples of the world to a picture that a screen can show, which goes to `p.samples` like those of other scenes.
+fn Painter.finish_full(mut p: Painter, d: bgpu.Device, mut encoder: bgpu.CommandEncoder, s: systole.Scenery, frame: (f64, f64, f64, f64), background: Vec<f32>, target: Option<bgpu.TextureView>) needs { Gpu } {
+    let .Some(f) = p.full else { return }
+    let n = 1 - p.before.which
+    p.step(d, mut encoder, "gather", f.gather, f.world, .Solid, .Some(frame))
+    p.step(d, mut encoder, "steady", f.steady[n], f.past[n], .Solid, .Some(frame))
+    p.step(d, mut encoder, "measure", f.measure[n], f.exposed, .Through, .None)
+    p.step(d, mut encoder, "smear", f.smear[n], f.smeared, .Solid, .Some(frame))
+    if strength_of(s, .Bloom) > 0.0 {
+        p.step(d, mut encoder, "glare_first", f.first, f.halves[0], .Solid, .None)
+        for i in 0..f.down.len() { p.step(d, mut encoder, "glare_down", f.down[i], f.halves[i + 1], .Solid, .None) }
+        for k in 0..f.up.len() { let i = f.up.len() - 1 - k; p.step(d, mut encoder, "glare_up", f.up[i], f.halves[i], .Through, .None) }
+    }
+    let b = background
+    let pass = encoder.begin_render_pass(color_attachments: [.Some(.{ view: p.samples, resolve_target: target, ops: .{ load: .Clear(.{ r: b[0].to_f64(), g: b[1].to_f64(), b: b[2].to_f64(), a: 1.0 }), store: if target is .Some(_) { .Discard } else { .Store } } })])
+    pass.set_scissor_rect(frame.0.to_u32(), frame.1.to_u32(), frame.2.to_u32(), frame.3.to_u32())
+    pass.set_pipeline(p.pipeline(d, Kind { vertex: "whole_uv", fragment: "develop", mix: .Solid, full: true }))
+    pass.set_bind_group(0, f.develop)
+    pass.draw(0..3)
+    pass.end(mut encoder)
+    p.before.which = n
+    p.before.count += 1
+}

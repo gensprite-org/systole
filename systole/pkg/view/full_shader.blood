@@ -1,0 +1,486 @@
+/// The part of the shader that only scenes with the `camera` curve need: a real sky, haze, and what a camera does to its picture.
+/// It comes after the other part, and uses what is declared there.
+namespace systole_view
+
+const FULL_SHADER: str = "
+// Everything that the steps of the camera look at. What a step doesn't need, or draws on, is a white dot instead.
+// The world as it was drawn, with several samples for each pixel.
+@group(0) @binding(15) var many: texture_multisampled_2d<f32>;
+// What the step before has made, and all pictures before this one put together.
+@group(0) @binding(16) var now: texture_2d<f32>;
+@group(0) @binding(17) var past: texture_2d<f32>;
+// One dot: by how much the picture has to be made brighter.
+@group(0) @binding(18) var exposed: texture_2d<f32>;
+// Bright light that has spread.
+@group(0) @binding(19) var spread_light: texture_2d<f32>;
+@group(0) @binding(20) var haze_out: texture_storage_3d<rgba16float, write>;
+
+struct Spot { @builtin(position) position: vec4<f32>, @location(0) uv: vec2<f32> };
+@vertex
+fn whole_uv(@builtin(vertex_index) n: u32) -> Spot {
+    let at = vec2<f32>(select(-1.0, 3.0, n == 1u), select(-1.0, 3.0, n == 2u));
+    return Spot(vec4<f32>(at, 1.0, 1.0), vec2<f32>(at.x * 0.5 + 0.5, 0.5 - at.y * 0.5));
+}
+
+fn brightness(c: vec3<f32>) -> f32 { return dot(c, vec3<f32>(0.2126, 0.7152, 0.0722)); }
+fn is_held(mark: f32) -> bool { return mark < 0.75; }
+
+// ---- Haze ----
+
+// The light of the first sun that gets to a place in the air. Nothing there faces anywhere, and one look at a map is enough.
+fn sun_in_air(world: vec3<f32>, turned: f32) -> f32 {
+    if (scene.sun.w < 0.0) { return 0.0; }
+    let more = scene.lights[u32(scene.sun.w) * 4u + 3u];
+    if (more.z < 0.5) { return 1.0; }
+    let count = max(u32(more.x), 1u);
+    let p = vec4<f32>(world, 1.0);
+    for (var k = 0u; k < count; k += 1u) {
+        let map = u32(more.z) - 1u + k;
+        let at = vec3<f32>(dot(scene.maps[map * 4u], p), dot(scene.maps[map * 4u + 1u], p), dot(scene.maps[map * 4u + 2u], p));
+        if (max(abs(at.x), abs(at.y)) > 0.98 - turned * 0.05) { continue; }
+        if (at.z >= 1.0) { return 1.0; }
+        return textureSampleCompareLevel(shadow_maps, shadow_sampler, vec2<f32>(at.x * 0.5 + 0.5, 0.5 - at.y * 0.5), map, at.z);
+    }
+    return 1.0;
+}
+
+// Fills the box with haze, from the camera away, one slice after the other.
+@compute @workgroup_size(8, 8, 1)
+fn fill_haze(@builtin(global_invocation_id) id: vec3<u32>) {
+    let size = textureDimensions(haze_out);
+    if (id.x >= size.x || id.y >= size.y) { return; }
+    let pixel = scene.frame.xy + (vec2<f32>(id.xy) + 0.5) / vec2<f32>(size.xy) * scene.frame.zw;
+    let ray = world_of(pixel, 1.0) - scene.camera.xyz;
+    let long = length(ray);
+    let way = ray / long;
+    let turned = speckle(vec2<f32>(id.xy));
+    let sun_shine = haze_shine(1.0, way) - haze_shine(0.0, way);
+    let sky_shine = haze_shine(0.0, way);
+    let has_bounced = scene.bounced_count.w > 0.5;
+    var light = vec3<f32>(0.0);
+    var left = 1.0;
+    var start = 0.0;
+    for (var k = 0u; k < size.z; k += 1u) {
+        let part = f32(k + 1u) / f32(size.z);
+        let end = part * part * scene.haze_color.w;
+        var sun = 0.0;
+        for (var i = 0u; i < 3u; i += 1u) { sun += sun_in_air(scene.camera.xyz + ray * mix(start, end, (f32(i) + turned) / 3.0), turned); }
+        let place = scene.camera.xyz + ray * start;
+        let clear = exp(-haze_between(place, way, (end - start) * long));
+        var from_all = sky_shine;
+        if (has_bounced) {
+            // In dark streets haze is dark too.
+            let around = bounced_at(scene.camera.xyz + ray * mix(start, end, turned), vec3<f32>(0.0));
+            from_all = mix(sky_shine, vec3<f32>(around.red.x, around.green.x, around.blue.x) * scene.haze_color.rgb, around.share);
+        }
+        light += left * (1.0 - clear) * (sun_shine * sun / 3.0 + from_all);
+        left *= clear;
+        textureStore(haze_out, vec3<i32>(vec3<u32>(id.xy, k)), vec4<f32>(light, left));
+        start = end;
+    }
+}
+
+// ---- A real sky ----
+
+fn mixed_up(p: vec3<i32>) -> f32 {
+    var x = vec3<u32>(p) * vec3<u32>(1664525u, 22695477u, 214013u) + vec3<u32>(1013904223u, 1u, 2531011u);
+    var h = x.x ^ (x.y >> 7u) ^ (x.z << 3u);
+    h = (h ^ (h >> 16u)) * 2246822519u;
+    h = (h ^ (h >> 13u)) * 3266489917u;
+    h = h ^ (h >> 16u);
+    return f32(h & 16777215u) / 16777215.0;
+}
+// Smooth hills and valleys from 0 to 1, about one in each unit.
+fn hills(p: vec3<f32>) -> f32 {
+    let i = vec3<i32>(floor(p));
+    let f = fract(p);
+    let u = f * f * f * (f * (f * 6.0 - 15.0) + 10.0);
+    let a = mix(mix(mixed_up(i), mixed_up(i + vec3<i32>(1, 0, 0)), u.x), mix(mixed_up(i + vec3<i32>(0, 1, 0)), mixed_up(i + vec3<i32>(1, 1, 0)), u.x), u.y);
+    let b = mix(mix(mixed_up(i + vec3<i32>(0, 0, 1)), mixed_up(i + vec3<i32>(1, 0, 1)), u.x), mix(mixed_up(i + vec3<i32>(0, 1, 1)), mixed_up(i + vec3<i32>(1, 1, 1)), u.x), u.y);
+    return mix(a, b, u.z);
+}
+fn rough_hills(p: vec3<f32>, times: u32) -> f32 {
+    var sum = 0.0;
+    var high = 0.5;
+    var at = p;
+    var all = 0.0;
+    for (var i = 0u; i < times; i += 1u) {
+        sum += hills(at) * high;
+        all += high;
+        high *= 0.5;
+        // Turned a little each time, so that no lines can be seen.
+        at = vec3<f32>(at.x * 1.62 + at.z * 1.18, at.y * 2.03, at.z * 1.62 - at.x * 1.18) + vec3<f32>(17.3, 5.1, 31.7);
+    }
+    return sum / all;
+}
+
+const EARTH: f32 = 6360.0;
+const AIR_TOP: f32 = 6440.0;
+// What air scatters of red, green and blue over a kilometer, what dust scatters, and what ozone swallows.
+const AIR: vec3<f32> = vec3<f32>(0.0058, 0.0135, 0.0331);
+const DUST: f32 = 0.0032;
+const OZONE: vec3<f32> = vec3<f32>(0.00065, 0.00188, 0.00008);
+
+// How far it is to a round shell around the earth, from a place inside of it.
+fn to_shell(from_: vec3<f32>, way: vec3<f32>, radius: f32) -> f32 {
+    let b = dot(from_, way);
+    return -b + sqrt(max(b * b - dot(from_, from_) + radius * radius, 0.0));
+}
+// How much air, dust and ozone there is at a height, compared to the ground.
+fn air_at(high: f32) -> vec3<f32> { return vec3<f32>(exp(-high / 8.0), exp(-high / 1.2), max(0.0, 1.0 - abs(high - 25.0) / 15.0)); }
+fn lost(air: vec3<f32>) -> vec3<f32> { return AIR * air.x + DUST * 1.1 * air.y + OZONE * air.z; }
+// What is left of the sun's light at a place.
+fn sun_left(at: vec3<f32>) -> vec3<f32> {
+    let step = to_shell(at, scene.sun.xyz, AIR_TOP) / 8.0;
+    var air = vec3<f32>(0.0);
+    for (var i = 0u; i < 8u; i += 1u) { air += air_at(length(at + scene.sun.xyz * step * (f32(i) + 0.5)) - EARTH) * step; }
+    return exp(-lost(air));
+}
+
+const SKY_TURNS: u32 = 4u;
+const CLOUD_LOW: f32 = 1.1;
+const CLOUD_TOP: f32 = 2.5;
+// Round heaps next to each other from 0 to 1, like the outside of a cloud.
+fn heaps(p: vec3<f32>, times: u32) -> f32 {
+    var sum = 0.0;
+    var high = 0.5;
+    var at = p;
+    var all = 0.0;
+    for (var i = 0u; i < times; i += 1u) {
+        let h = abs(hills(at) * 2.0 - 1.0);
+        sum += (1.0 - h * h) * high;
+        all += high;
+        high *= 0.58;
+        at = vec3<f32>(at.x * 1.62 + at.z * 1.18, at.y * 2.03, at.z * 1.62 - at.x * 1.18) + vec3<f32>(17.3, 5.1, 31.7);
+    }
+    return sum / all;
+}
+// How thick clouds are at a place, in kilometers, from 0 to 1. `fine` is how much detail they get.
+fn cloud_at(p: vec3<f32>, fine: u32) -> f32 {
+    let part = (p.y - CLOUD_LOW) / (CLOUD_TOP - CLOUD_LOW);
+    if (part <= 0.0 || part >= 1.0) { return 0.0; }
+    // Where there are any, and how high they stand there.
+    let ground = vec3<f32>(p.x + 3.1, 4.7, p.z + 8.3);
+    let wide = rough_hills(ground * vec3<f32>(0.22, 1.0, 0.22), 2u);
+    let single = rough_hills(ground * vec3<f32>(0.85, 1.0, 0.85), 3u);
+    let there = single * 0.62 + wide * 0.38 - (0.72 - scene.glare.w * 0.42);
+    if (there <= 0.0) { return 0.0; }
+    // Flat below, and round above: the middle of each one is the highest.
+    let tall = clamp(there * 4.2, 0.0, 1.0);
+    let body = smoothstep(0.0, 0.07, part) * (1.0 - smoothstep(tall * 0.35, tall, part)) * smoothstep(0.0, 0.16, there);
+    if (body <= 0.0) { return 0.0; }
+    let puffs = heaps(p * vec3<f32>(4.6, 5.2, 4.6), fine);
+    // The heaps take away most where there is little.
+    let worn = (1.0 - puffs) * mix(1.0, 0.8, body);
+    return clamp((body - worn) / (1.0 - worn), 0.0, 1.0);
+}
+
+// Everything that can be seen of the sky, once. It stays until the sun or the clouds change.
+@fragment
+fn draw_sky(@builtin(position) at: vec4<f32>) -> @location(0) vec4<f32> {
+    let v = (at.xy / 3072.0 - 0.5) / 0.4995;
+    let q = vec2<f32>(v.x + v.y, v.x - v.y) * 0.5;
+    let way = normalize(vec3<f32>(q.x, max(1.0 - abs(q.x) - abs(q.y), 0.0), q.y));
+    let sun = scene.sun.xyz;
+    let near = dot(way, sun);
+    let here = vec3<f32>(0.0, EARTH + 0.05, 0.0);
+    // All the light that falls on a surface outside of the air, so that what is left on the ground is that of the scene's sun.
+    let all_light = scene.sun_light.rgb * 3.14159265 / max(sun_left(here), vec3<f32>(0.05));
+
+    let far = to_shell(here, way, AIR_TOP);
+    let by_air = 0.0596831 * (1.0 + near * near);
+    let g = 0.78;
+    let by_dust = 0.1193662 * (1.0 - g * g) * (1.0 + near * near) / ((2.0 + g * g) * pow(1.0 + g * g - 2.0 * g * near, 1.5));
+    var air = vec3<f32>(0.0);
+    var sky = vec3<f32>(0.0);
+    var start = 0.0;
+    for (var i = 0u; i < 32u; i += 1u) {
+        let part = f32(i + 1u) / 32.0;
+        let end = far * part * part;
+        let step = end - start;
+        let p = here + way * (start + step * 0.5);
+        let high = length(p) - EARTH;
+        let there = air_at(high);
+        air += there * step * 0.5;
+        // Light that was scattered more than once comes from everywhere and is weaker.
+        let once = AIR * there.x * by_air + DUST * there.y * by_dust;
+        let often = (AIR * there.x + DUST * there.y) * 0.0795775 * 0.32;
+        sky += exp(-lost(air)) * (once * sun_left(p) + often * (0.35 + 0.65 * max(sun.y, 0.0))) * step;
+        air += there * step * 0.5;
+        start = end;
+    }
+    var color = sky * all_light;
+
+    if (scene.glare.w > 0.0 && way.y > 0.005) {
+        let light = scene.sun_light.rgb * 3.14159265;
+        // Light goes on in clouds nearly the way it came, and a little of it comes back.
+        let ahead = 0.0795775 * (1.0 - 0.64) / pow(1.64 - 1.6 * near, 1.5);
+        let back = 0.0795775 * (1.0 - 0.09) / pow(1.09 + 0.6 * near, 1.5);
+        let shine = ahead * 0.6 + back * 0.4;
+        let above = sky_over(all_light);
+        // The ground bends away, so clouds at the horizon are not endlessly far.
+        let first = to_shell(here, way, EARTH + CLOUD_LOW);
+        let last = to_shell(here, way, EARTH + CLOUD_TOP);
+        let steps = 64u;
+        let step = min((last - first) / f32(steps), 0.16);
+        // Several times, each time between the places of the others. What is left of the steps is noise without a pattern.
+        let luck = fract(sin(dot(at.xy, vec2<f32>(12.9898, 78.233))) * 43758.547);
+        var all_left = 0.0;
+        var all_cloud = vec3<f32>(0.0);
+        for (var turn = 0u; turn < SKY_TURNS; turn += 1u) {
+        let turned = (f32(turn) + luck) / f32(SKY_TURNS);
+        var left = 1.0;
+        var cloud = vec3<f32>(0.0);
+        for (var i = 0u; i < steps; i += 1u) {
+            let away = first + step * (f32(i) + turned);
+            var p = here + way * away;
+            p.y = length(p) - EARTH;
+            let thick = cloud_at(p, 8u);
+            if (thick <= 0.0) { continue; }
+            var before_ = 0.0;
+            for (var k = 0u; k < 6u; k += 1u) { let s = 0.018 * f32(1u << k); before_ += cloud_at(p + sun * s * 0.75, 8u - k) * s * 0.75; }
+            let dense = thick * 60.0;
+            let through = exp(-before_ * 30.0);
+            // Light finds its way around in thick clouds, so they are never quite dark inside.
+            let soft_ = exp(-before_ * 6.0) * 0.45;
+            let glow = light * (through * shine + soft_ * 0.0795775 * 1.35) * (1.0 - exp(-thick * 12.0) * 0.4);
+            let high = clamp((p.y - CLOUD_LOW) / (CLOUD_TOP - CLOUD_LOW), 0.0, 1.0);
+            let clear = exp(-dense * step);
+            cloud += left * (1.0 - clear) * (glow * 3.1 + above * mix(0.8, 1.3, high));
+            left *= clear;
+            if (left < 0.01) { left = 0.0; break; }
+        }
+        all_left += left / f32(SKY_TURNS);
+        all_cloud += cloud / f32(SKY_TURNS);
+        }
+        // Far clouds disappear in the air before them.
+        let fade = exp(-first * 0.022);
+        color = mix(color, color * all_left + all_cloud, fade);
+    }
+    return vec4<f32>(min(color, vec3<f32>(6000.0)), 1.0);
+}
+// About how bright the sky above is, for the shade of clouds.
+fn sky_over(all_light: vec3<f32>) -> vec3<f32> { return all_light * (AIR * 8.0 * 0.0795775 * 0.9 + DUST * 1.2 * 0.0795775); }
+
+// ---- The camera ----
+
+// One color from the samples of a pixel. Bright ones count less, or edges in front of the sky would have steps again.
+@fragment
+fn gather(p: Spot) -> @location(0) vec4<f32> {
+    let pixel = vec2<i32>(p.position.xy);
+    let by = textureLoad(exposed, vec2<i32>(0, 0), 0).r * scene.develop.x;
+    var sum = vec3<f32>(0.0);
+    var share = 0.0;
+    var mark = 1.0;
+    for (var i = 0; i < 4; i += 1) {
+        let c = textureLoad(many, pixel, i);
+        let color = clamp(c.rgb, vec3<f32>(0.0), vec3<f32>(30000.0));
+        let w = 1.0 / (1.0 + max(color.r, max(color.g, color.b)) * by);
+        sum += color * w;
+        share += w;
+        mark = min(mark, c.a);
+    }
+    return vec4<f32>(sum / share, mark);
+}
+
+// Where what is now at a pixel was in an earlier picture, as a part of the target.
+fn earlier(pixel: vec2<f32>, away: f32, a: vec4<f32>, b: vec4<f32>, d: vec4<f32>) -> vec2<f32> {
+    let p = vec4<f32>(world_of(pixel, away), 1.0);
+    let w = dot(d, p);
+    if (w <= 0.0001) { return vec2<f32>(-9.0); }
+    let at = vec2<f32>(dot(a, p), dot(b, p)) / w;
+    return (scene.frame.xy + vec2<f32>(at.x * 0.5 + 0.5, 0.5 - at.y * 0.5) * scene.frame.zw) / vec2<f32>(textureDimensions(now));
+}
+
+// Brightness and two differences of color, squeezed so that nothing is much brighter than anything else.
+fn squeezed(c: vec3<f32>, by: f32) -> vec3<f32> {
+    let s = c * by / (1.0 + max(c.r, max(c.g, c.b)) * by);
+    return vec3<f32>(dot(s, vec3<f32>(0.25, 0.5, 0.25)), s.r - s.b, s.g - (s.r + s.b) * 0.5);
+}
+fn unsqueezed(y: vec3<f32>, by: f32) -> vec3<f32> {
+    let low = y.x - y.z * 0.5;
+    let s = max(vec3<f32>(low + y.y * 0.5, y.x + y.z * 0.5, low - y.y * 0.5), vec3<f32>(0.0));
+    return s / max(1.0 - max(s.r, max(s.g, s.b)), 0.0005) / by;
+}
+
+// The earlier pictures at a place between their dots, looked up so that they don't get softer each time.
+fn past_at(uv: vec2<f32>) -> vec3<f32> {
+    let size = vec2<f32>(textureDimensions(past));
+    let at = uv * size;
+    let middle = floor(at - 0.5) + 0.5;
+    let f = at - middle;
+    let w0 = f * (-0.5 + f * (1.0 - 0.5 * f));
+    let w1 = 1.0 + f * f * (-2.5 + 1.5 * f);
+    let w2 = f * (0.5 + f * (2.0 - 1.5 * f));
+    let w3 = f * f * (-0.5 + 0.5 * f);
+    let w12 = w1 + w2;
+    let p0 = (middle - 1.0) / size;
+    let p3 = (middle + 2.0) / size;
+    let p12 = (middle + w2 / w12) / size;
+    var sum = textureSampleLevel(past, soft, p12, 0.0).rgb * w12.x * w12.y;
+    sum += textureSampleLevel(past, soft, vec2<f32>(p12.x, p0.y), 0.0).rgb * w12.x * w0.y;
+    sum += textureSampleLevel(past, soft, vec2<f32>(p0.x, p12.y), 0.0).rgb * w0.x * w12.y;
+    sum += textureSampleLevel(past, soft, vec2<f32>(p3.x, p12.y), 0.0).rgb * w3.x * w12.y;
+    sum += textureSampleLevel(past, soft, vec2<f32>(p12.x, p3.y), 0.0).rgb * w12.x * w3.y;
+    let all = w12.x * w12.y + w12.x * w0.y + w0.x * w12.y + w3.x * w12.y + w12.x * w3.y;
+    return max(sum / all, vec3<f32>(0.0));
+}
+
+// Puts this picture together with those before it, each of which was shifted by another part of a pixel.
+@fragment
+fn steady(p: Spot) -> @location(0) vec4<f32> {
+    let pixel = vec2<i32>(p.position.xy);
+    var here = textureLoad(now, pixel, 0);
+    if (scene.turn.w < 0.5) { return here; }
+    let by = textureLoad(exposed, vec2<i32>(0, 0), 0).r * scene.develop.x;
+    let low = vec2<i32>(scene.frame.xy);
+    let top = low + vec2<i32>(scene.frame.zw) - 1;
+    var sum = vec3<f32>(0.0);
+    var squares = vec3<f32>(0.0);
+    var least = vec3<f32>(1000.0);
+    var most_ = vec3<f32>(0.0);
+    // What is in front moves the edge, so its place counts.
+    var away = 1000000.0;
+    for (var y = -1; y <= 1; y += 1) { for (var x = -1; x <= 1; x += 1) {
+        let at = clamp(pixel + vec2<i32>(x, y), low, top);
+        let c = squeezed(textureLoad(now, at, 0).rgb, by);
+        sum += c;
+        squares += c * c;
+        if (x != 0 || y != 0) { least = min(least, c); most_ = max(most_, c); }
+        away = min(away, away_at(at));
+    } }
+    var was = p.uv;
+    // What the camera holds is close and hardly ever still, so noise has no time to go away. There no dot may differ from all around it.
+    if (is_held(here.a)) { here = vec4<f32>(unsqueezed(clamp(squeezed(here.rgb, by), least, most_), by), here.a); }
+    else { was = earlier(p.position.xy, away, scene.was[0], scene.was[1], scene.was[3]); }
+    let spot = was * vec2<f32>(textureDimensions(now));
+    if (any(spot < scene.frame.xy) || any(spot > scene.frame.xy + scene.frame.zw)) { return here; }
+    let mean = sum / 9.0;
+    let spread_ = sqrt(max(squares / 9.0 - mean * mean, vec3<f32>(0.0))) * 1.35 + 0.002;
+    var before_ = squeezed(past_at(was), by);
+    // Nothing that is far from all colors around here can still be true.
+    let off = (before_ - mean) / spread_;
+    let most = max(abs(off.x), max(abs(off.y), abs(off.z)));
+    if (most > 1.0) { before_ = mean + (before_ - mean) / most; }
+    let share = max(1.0 / (scene.turn.w + 1.0), 0.07);
+    return vec4<f32>(unsqueezed(mix(before_, squeezed(here.rgb, by), share), by), here.a);
+}
+
+// How bright the picture is as a whole, and what has to be done about it. The middle counts more, as in real cameras.
+@fragment
+fn measure() -> @location(0) vec4<f32> {
+    let size = vec2<f32>(textureDimensions(now));
+    var sum = 0.0;
+    var share = 0.0;
+    for (var y = 0; y < 27; y += 1) { for (var x = 0; x < 48; x += 1) {
+        let part = (vec2<f32>(f32(x), f32(y)) + 0.5) / vec2<f32>(48.0, 27.0);
+        let c = textureSampleLevel(now, soft, (scene.frame.xy + part * scene.frame.zw) / size, 0.0);
+        let w = select(1.0 - 0.6 * length(part - 0.5), 0.0, is_held(c.a));
+        sum += log2(clamp(brightness(c.rgb), 0.002, 40.0)) * w;
+        share += w;
+    } }
+    let by = exp2((log2(0.2) - sum / max(share, 0.001)) * scene.develop.y);
+    // Eyes and cameras need a moment to get used to another light.
+    return vec4<f32>(vec3<f32>(clamp(by, 0.1, 10.0)), select(0.045, 1.0, scene.turn.w < 0.5));
+}
+
+// What moves past the camera while its shutter is open leaves a trace.
+@fragment
+fn smear(p: Spot) -> @location(0) vec4<f32> {
+    let pixel = vec2<i32>(p.position.xy);
+    let here = textureLoad(now, pixel, 0);
+    if (scene.finish.w <= 0.0 || is_held(here.a)) { return here; }
+    let was = earlier(p.position.xy, away_at(pixel), scene.came[0], scene.came[1], scene.came[3]);
+    if (was.x < -8.0) { return here; }
+    var moved = (p.uv - was) * scene.finish.w;
+    let size = vec2<f32>(textureDimensions(now));
+    let long = length(moved * size);
+    if (long < 0.75) { return here; }
+    moved *= min(1.0, size.x * 0.05 / long);
+    let turned = speckle(p.position.xy);
+    var sum = here.rgb;
+    var count = 1.0;
+    let low = (scene.frame.xy + 0.5) / size;
+    let top = (scene.frame.xy + scene.frame.zw - 0.5) / size;
+    for (var i = 0u; i < 14u; i += 1u) {
+        let c = textureSampleLevel(now, soft, clamp(p.uv + moved * ((f32(i) + turned) / 14.0 - 0.5), low, top), 0.0);
+        if (c.a < 0.98) { continue; }
+        sum += c.rgb;
+        count += 1.0;
+    }
+    return vec4<f32>(sum / count, here.a);
+}
+
+// The same mean of 36 dots as for bloom in other scenes.
+fn halved(uv: vec2<f32>) -> vec3<f32> {
+    let d = 1.0 / vec2<f32>(textureDimensions(now));
+    var sum = vec3<f32>(0.0);
+    for (var y = -1; y <= 1; y += 1) { for (var x = -1; x <= 1; x += 1) {
+        sum += textureSampleLevel(now, soft, uv + vec2<f32>(f32(x), f32(y)) * 2.0 * d, 0.0).rgb * f32((2 - abs(x)) * (2 - abs(y))) * 0.03125;
+    } }
+    for (var y = -1; y <= 1; y += 2) { for (var x = -1; x <= 1; x += 2) { sum += textureSampleLevel(now, soft, uv + vec2<f32>(f32(x), f32(y)) * d, 0.0).rgb * 0.125; } }
+    return sum;
+}
+// What is brighter than the picture can show, as much as it is.
+@fragment
+fn glare_first(p: Spot) -> @location(0) vec4<f32> {
+    let c = halved(p.uv) * textureLoad(exposed, vec2<i32>(0, 0), 0).r * scene.develop.x;
+    let peak = max(c.r, max(c.g, c.b));
+    let from_ = scene.glare.y;
+    let knee = from_ * 0.5 + 0.0001;
+    let start = clamp(peak - from_ + knee, 0.0, 2.0 * knee);
+    let over = max(start * start / (4.0 * knee), peak - from_);
+    // The sun itself must not cover everything.
+    return vec4<f32>(c * min(over, 60.0) / max(peak, 0.0001), 1.0);
+}
+@fragment
+fn glare_down(p: Spot) -> @location(0) vec4<f32> { return vec4<f32>(halved(p.uv), 1.0); }
+fn widened(from_: texture_2d<f32>, uv: vec2<f32>) -> vec3<f32> {
+    let d = 1.0 / vec2<f32>(textureDimensions(from_));
+    var sum = vec3<f32>(0.0);
+    for (var y = -1; y <= 1; y += 1) { for (var x = -1; x <= 1; x += 1) { sum += textureSampleLevel(from_, soft, uv + vec2<f32>(f32(x), f32(y)) * d, 0.0).rgb * f32((2 - abs(x)) * (2 - abs(y))) * 0.0625; } }
+    return sum;
+}
+@fragment
+fn glare_up(p: Spot) -> @location(0) vec4<f32> { return vec4<f32>(widened(now, p.uv), scene.glare.z); }
+
+// From light to what a screen can show, as film does it: soft in the shade, long in the bright parts, and what is very bright
+// loses its color. These are the numbers that Stephen Hill fitted to the reference of the film academy.
+fn film(c: vec3<f32>) -> vec3<f32> {
+    let a = vec3<f32>(dot(c, vec3<f32>(0.59719, 0.35458, 0.04823)), dot(c, vec3<f32>(0.076, 0.90834, 0.01566)), dot(c, vec3<f32>(0.0284, 0.13383, 0.83777)));
+    let b = (a * (a + 0.0245786) - 0.000090537) / (a * (0.983729 * a + 0.432951) + 0.238081);
+    return clamp(vec3<f32>(dot(b, vec3<f32>(1.60475, -0.53108, -0.07367)), dot(b, vec3<f32>(-0.10208, 1.10813, -0.00605)), dot(b, vec3<f32>(-0.00327, -0.07276, 1.07602))), vec3<f32>(0.0), vec3<f32>(1.0));
+}
+
+@fragment
+fn develop(p: Spot) -> @location(0) vec4<f32> {
+    let pixel = vec2<i32>(p.position.xy);
+    let low = vec2<i32>(scene.frame.xy);
+    let top = low + vec2<i32>(scene.frame.zw) - 1;
+    let by = textureLoad(exposed, vec2<i32>(0, 0), 0).r * scene.develop.x;
+    var c = textureLoad(now, pixel, 0).rgb * by;
+    // Many pictures put together are a little soft. This gives small things their edges back, but makes none brighter than what is
+    // next to them.
+    let l = textureLoad(now, max(pixel - vec2<i32>(1, 0), low), 0).rgb * by;
+    let r = textureLoad(now, min(pixel + vec2<i32>(1, 0), top), 0).rgb * by;
+    let u = textureLoad(now, max(pixel - vec2<i32>(0, 1), low), 0).rgb * by;
+    let d = textureLoad(now, min(pixel + vec2<i32>(0, 1), top), 0).rgb * by;
+    if (scene.turn.w >= 0.5) { c = clamp(c + (c - (l + r + u + d) * 0.25) * 0.55, min(c, min(min(l, r), min(u, d))), max(c, max(max(l, r), max(u, d)))); }
+    if (scene.glare.x > 0.0) { c += widened(spread_light, p.uv) * scene.glare.x; }
+
+    let at = (p.position.xy - scene.frame.xy) / scene.frame.zw * 2.0 - 1.0;
+    let round_ = dot(at, at) * 0.5;
+    c *= 1.0 - scene.finish.y * smoothstep(0.15, 1.15, round_) * 0.6;
+    let warm = scene.finish.x;
+    c *= vec3<f32>(1.0 + warm * 0.16, 1.0 + warm * 0.02, 1.0 - warm * 0.2);
+    c = max(mix(vec3<f32>(brightness(c)), c, scene.develop.w), vec3<f32>(0.0));
+    c = 0.18 * pow(c / 0.18 + 0.000001, vec3<f32>(scene.develop.z));
+    var out = as_stored(film(c));
+    // Grain is strongest where the picture is neither dark nor bright.
+    let noise = speckle(p.position.xy + 31.7) + speckle(p.position.yx + 7.3) - 1.0;
+    let gray = brightness(out);
+    out += noise * (scene.finish.z * 0.09 * (0.25 + 3.0 * gray * (1.0 - gray)) + 0.004);
+    out = clamp(out, vec3<f32>(0.0), vec3<f32>(1.0));
+    return vec4<f32>(select(pow((out + 0.055) / 1.055, vec3<f32>(2.4)), out / 12.92, out <= vec3<f32>(0.04045)), 1.0);
+}
+"

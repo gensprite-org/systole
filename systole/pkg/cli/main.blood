@@ -19,13 +19,14 @@ fn verbs() -> Vec<Verb> {
         Verb { name: "step", usage: "step [N]", about: "Runs N ticks, or 1. There are 60 ticks in a second.", example: "systole step 60", min: 0, max: 1 }
         Verb { name: "until", usage: "until CONDITION --max N", about: "Runs ticks until the condition is true. Exits with 1 if it isn't after N ticks. A condition is PATH, then ==, !=, <, <=, > or >=, then a value; or `exists ID`; or `missing ID`.", example: "systole until \"match.score.points >= 1\" --max 300", min: 1, max: 1, options: ["max"] }
         Verb { name: "input", usage: "input ACTION [--ticks N]", about: "Presses an action of project.json and holds it for the next N ticks, or 1. Follow it with step or until. --ticks 0 lets go of it.", example: "systole input right --ticks 60", min: 1, max: 1, options: ["ticks"] }
-        Verb { name: "point", usage: "point X,Y [--press] [--release] [--click] [--right] [--scroll N]", about: "Moves the mouse to a pixel of the picture, as `systole frame` gives them, for the next tick. --press and --release are for the left button, --click is both within one tick, and --right holds the right button down.", example: "systole point 640,360 --click", min: 1, max: 1, options: ["scroll"], flags: ["press", "release", "click", "right"] }
+        Verb { name: "point", usage: "point X,Y [--press] [--release] [--click] [--right] [--scroll N] [--by X,Y]", about: "Moves the mouse to a pixel of the picture, as `systole frame` gives them, for the next tick. In a game that holds the mouse, only --by moves it, by so many pixels to the right and down. --press and --release are for the left button, --click is both within one tick, and --right holds the right button down.", example: "systole point 640,360 --click", min: 1, max: 1, options: ["scroll", "by"], flags: ["press", "release", "click", "right"] }
         Verb { name: "type", usage: "type TEXT [--key KEY]", about: "Types letters, or a key such as enter, backspace, left or tab, for the next tick.", example: "systole type hello --key enter", min: 0, max: 1, options: ["key"] }
         Verb { name: "act", usage: "act CONTROL [VALUE]", about: "Uses a control of the interface, as if by hand: presses a button, moves a slider, picks an option. `systole frame` lists the controls. The next tick hears of it.", example: "systole act volume 0.5", min: 1, max: 2 }
         Verb { name: "get", usage: "get PATH", about: "Shows one entity, component or value.", example: "systole get player.transform.pos.x", min: 1, max: 1 }
         Verb { name: "list", usage: "list [--has PART] [--tag TAG] [--near ID DISTANCE] [--where CONDITION] [--fields A,B] [--limit N]", about: "Lists the entities that match every option: at most 50 unless told otherwise, and always the full count. Paths start at a component: a flat game has `transform_2d.pos`, and the game's own components have no `game` in front.", example: "systole list --tag coin --where \"transform.pos.x > 3\" --fields transform.pos,spin", min: 0, max: 0, options: ["has", "tag", "near", "where", "fields", "limit"] }
         Verb { name: "frame", usage: "frame [--limit N]", about: "Shows what the camera sees as text: each thing, its color, its distance and its box in pixels, nearest first. It can't tell whether something is hidden behind something else, and what the game's `draw` function adds is only in `systole shot`.", example: "systole frame", min: 0, max: 0, options: ["limit"] }
         Verb { name: "shot", usage: "shot FILE [--compare]", about: "Draws what the camera sees into a PNG file. --compare compares it with the file instead, and exits with 1 if more than one pixel in a thousand is different.", example: "systole shot now.png", min: 1, max: 1, flags: ["compare"] }
+        Verb { name: "bake", usage: "bake [--rays N] [--without FILE,FILE]", about: "Follows light through the scene as it is now, from surface to surface, and saves it in the file that its `bounced` light names. --rays says how many ways from each place, usually 512. --without leaves out models that move.", example: "systole bake --without robot.glb", min: 0, max: 0, options: ["rays", "without"] }
         Verb { name: "log", usage: "log", about: "Shows the game's messages since the last time.", example: "systole log", min: 0, max: 0 }
         Verb { name: "schema", usage: "schema", about: "Lists every component and field, the game's own included, with what they accept and their defaults.", example: "systole schema", min: 0, max: 0 }
         Verb { name: "patch", usage: "patch ID JSON", about: "Merges a change into an entity. null removes a component. Only the running game changes, not the scene file.", example: "systole patch player '{\"transform\": {\"pos\": {\"x\": 3}}}'", min: 2, max: 2 }
@@ -147,10 +148,13 @@ fn ask_for(v: Verb, a: Args) -> Ask needs { std.sys.Fs } fails { systole.Refusal
         "point" => {
             let parts = first.split(",")
             if parts.len() != 2 { fail bad_use(v, "this needs two numbers with a comma between them, like 640,360") }
+            let by = (a.last("by") ?? "0,0").split(",")
+            if by.len() != 2 { fail bad_use(v, "`--by` needs two numbers with a comma between them, like 30,-5") }
             let click = a.last("click") is .Some(_)
             .Game { request: .Point {
                 x: decimal(v, parts[0], "x")?, y: decimal(v, parts[1], "y")?, press: click || a.last("press") is .Some(_), release: click || a.last("release") is .Some(_)
                 right: a.last("right") is .Some(_), scroll: decimal(v, a.last("scroll") ?? "0", "`--scroll`")?
+                dx: decimal(v, by[0], "`--by`")?, dy: decimal(v, by[1], "`--by`")?
             } }
         }
         "type" => {
@@ -369,6 +373,10 @@ fn carry_out(name: str, given: Vec<str>) -> str needs { systole_view.Painting, s
     let session = pick_session(sessions, a.last("session") ?? "")?
     if name == "play" || name == "window" { return watch(sessions, session, name == "play")? }
     if name == "shot" { return shot(sessions, session, full_path(a.words[0]), a.last("compare") is .Some(_))? }
+    if name == "bake" {
+        let rays = if a.last("rays") is .Some(n) { std.num.clamp(whole_number(v, n, "`--rays`")?, 16, 8192) } else { 512 }
+        return bake(sessions, session, rays, if a.last("without") is .Some(w) { [x.clone() for x in w.split(",")] } else { [] })?
+    }
     let line = std.json.encode(ask_for(v, a)?)
     let reply = call(sessions, session, line)?
     if v.name == "stop" { wait_for_end(sessions, session) }

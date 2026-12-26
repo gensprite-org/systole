@@ -3,6 +3,7 @@ namespace bgpu_window
 
 @derive(Copy) @repr(C) struct Message { hwnd: u64 = 0, message: u32 = 0, w: u64 = 0, l: u64 = 0, time: u32 = 0, x: i32 = 0, y: i32 = 0, more: u32 = 0 }
 @derive(Copy) @repr(C) struct WindowRect { left: i32 = 0, top: i32 = 0, right: i32 = 0, bottom: i32 = 0 }
+@derive(Copy) @repr(C) struct WindowPoint { x: i32 = 0, y: i32 = 0 }
 @derive(Copy) @repr(C) struct WindowClass {
     size: u32
     style: u32 = 0
@@ -35,6 +36,12 @@ pub extern service User32 {
     @target(os: "windows") fn default_procedure(hwnd: u64, message: u32, w: u64, l: u64) -> i64 = "DefWindowProcA"
     @target(os: "windows") fn window_style(hwnd: u64, which: i32) -> i64 = "GetWindowLongPtrA"
     @target(os: "windows") fn set_window_style(hwnd: u64, which: i32, style: i64) -> i64 = "SetWindowLongPtrA"
+    // For a mouse that is held.
+    @target(os: "windows") fn front_window() -> u64 = "GetForegroundWindow"
+    @target(os: "windows") fn show_cursor(on: i32) -> i32 = "ShowCursor"
+    @target(os: "windows") fn cursor_place(mut p: WindowPoint) -> i32 = "GetCursorPos"
+    @target(os: "windows") fn set_cursor_place(x: i32, y: i32) -> i32 = "SetCursorPos"
+    @target(os: "windows") fn to_screen(hwnd: u64, mut p: WindowPoint) -> i32 = "ClientToScreen"
     @c_symbol("bgpu_window_procedure") fn procedure() -> std.ffi.CFn<fn(u64, u32, u64, u64) -> i64>
 }
 
@@ -116,10 +123,49 @@ fn full_screen_win32(id: u64) needs { User32 } {
     }
 }
 
-fn next_win32_event(id: u64) -> Option<Event> needs { User32 } {
+/// Added for Systole: where the middle of the window is on the screen.
+priv fn middle_win32(id: u64) -> WindowPoint needs { User32 } {
+    let p = WindowPoint {}
     if std.os.target() is std.os.Os.Windows {
+        let r = WindowRect {}
+        let _ = User32.client_rect(id, mut r)
+        p = WindowPoint { x: (r.right - r.left) / 2, y: (r.bottom - r.top) / 2 }
+        let _ = User32.to_screen(id, mut p)
+    }
+    p
+}
+
+/// Added for Systole. The mouse is hidden and always goes back to the middle. It answers whether the window holds it now.
+fn hold_win32(id: u64, on: bool, was: bool) -> bool needs { User32 } {
+    if std.os.target() is std.os.Os.Windows {
+        let now = on && User32.front_window() == id
+        if now == was { return was }
+        // Windows counts how often it was hidden and shown.
+        let _ = User32.show_cursor(if now { 0 } else { 1 })
+        if now { let p = middle_win32(id); let _ = User32.set_cursor_place(p.x, p.y) }
+        return now
+    }
+    false
+}
+
+/// Added for Systole: how far the mouse is from the middle, where it goes back to.
+priv fn turned_win32(id: u64) -> Option<Event> needs { User32 } {
+    if std.os.target() is std.os.Os.Windows {
+        let (p, m) = (WindowPoint {}, middle_win32(id))
+        let _ = User32.cursor_place(mut p)
+        if p.x == m.x && p.y == m.y { return .None }
+        let _ = User32.set_cursor_place(m.x, m.y)
+        return .Some(.MouseTurned { x: (p.x - m.x).to_f32(), y: (p.y - m.y).to_f32() })
+    }
+    .None
+}
+
+fn next_win32_event(id: u64, holds_mouse: bool) -> Option<Event> needs { User32 } {
+    if std.os.target() is std.os.Os.Windows {
+        if holds_mouse && User32.front_window() == id { if turned_win32(id) is .Some(e) { return .Some(e) } }
         let m = Message {}
         while User32.peek_message(mut m, id, 0, 0, 1) != 0 {
+            if holds_mouse && m.message == 0x200 { let _ = User32.dispatch_message(m); continue }
             if event_of(m) is .Some(e) {
                 // Windows does with the rest what it does with every window.
                 if m.message < CLOSE_ASKED { let _ = User32.dispatch_message(m) }

@@ -217,6 +217,8 @@ pub fn Project.missing_pictures(p: Project, pictures: Vec<systole.Picture>) -> V
             else if picture.clip == "" && picture.part == "" { problems.push(systole.Problem { code: "no_model", at: picture.at.clone(), message: "there is no model `assets/${picture.file}`", hint: "" }) }
             continue
         }
+        // It is only made by `systole bake`, so [[Project.missing_light]] looks for it.
+        if picture.at.ends_with(".bounced.file") { continue }
         if picture.at.ends_with(".sound.file") {
             if !is_there { problems.push(systole.Problem { code: "no_sound", at: picture.at.clone(), message: "there is no sound `assets/${picture.file}`", hint: systole.hint_for(picture.file, [f.clone() for f in p.assets() if is_sound(f)]) }) }
             else if (try sound_length(path)) is .Err(why) { problems.push(systole.Problem { code: "bad_sound", at: picture.at.clone(), message: "can't use the sound `assets/${picture.file}`: ${why.message}", hint: "sounds are `.wav` or `.ogg` files" }) }
@@ -227,6 +229,17 @@ pub fn Project.missing_pictures(p: Project, pictures: Vec<systole.Picture>) -> V
         }
     }
     problems
+}
+
+/// A warning for light that nobody has followed through the scene yet.
+pub fn Project.missing_light(p: Project, pictures: Vec<systole.Picture>) -> Vec<systole.Problem> needs { std.sys.Fs } {
+    let out: Vec<systole.Problem> = []
+    for x in pictures {
+        if !x.at.ends_with(".bounced.file") { continue }
+        let path = (try p.file("assets/${x.file}")).ok() ?? ""
+        if path == "" || !(std.sys.Fs.exists(path) ?? false) { out.push(systole.Problem { code: "no_light", at: x.at.clone(), message: "there is no light in `assets/${x.file}` yet", hint: "start the game and run `systole bake`, which makes it" }) }
+    }
+    out
 }
 
 pub fn command_in(dir: str, program: str, args: Vec<str>) -> std.sys.Command {

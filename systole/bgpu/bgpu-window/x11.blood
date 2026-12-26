@@ -16,6 +16,11 @@ pub extern service Unix {
     @indirect fn next(f: u64, display: u64, window: u64, mask: i64, @ptr mut event: [u32]) -> i32
     @indirect fn next_typed(f: u64, display: u64, window: u64, kind: i32, @ptr mut event: [u32]) -> i32
     @indirect fn keysym(f: u64, @ptr mut event: [u32], index: i32) -> u64
+    // For a mouse that is held.
+    @indirect fn grab(f: u64, display: u64, window: u64, own_events: i32, mask: u32, pointer_mode: i32, keyboard_mode: i32, within: u64, cursor: u64, time: u64) -> i32
+    @indirect fn warp(f: u64, display: u64, from_: u64, to: u64, from_x: i32, from_y: i32, w: u32, h: u32, x: i32, y: i32) -> i32
+    @indirect fn bitmap(f: u64, display: u64, window: u64, @ptr bits: [u8], w: u32, h: u32) -> u64
+    @indirect fn cursor(f: u64, display: u64, picture: u64, mask: u64, @ptr mut front: [u64], @ptr mut back: [u64], x: u32, y: u32) -> u64
     // For Wayland.
     @indirect fn status(f: u64, display: u64) -> i32
     @indirect fn marshal(f: u64, object: u64, opcode: u32, @ptr args: [u64]) -> u64
@@ -26,15 +31,19 @@ pub extern service Unix {
 }
 
 /// The functions that are called again and again.
-@derive(Copy) struct X11 { library: u64 = 0, next: u64 = 0, next_typed: u64 = 0, keysym: u64 = 0, delete_atom: u64 = 0 }
+@derive(Copy) struct X11 { library: u64 = 0, next: u64 = 0, next_typed: u64 = 0, keysym: u64 = 0, delete_atom: u64 = 0
+    /// Added for Systole, for a mouse that is held: whether it is, where it was last, whether it was just sent back to the
+    /// middle, and a cursor without a picture.
+    holds: bool = false, last: [i32; 2] = [0; 2], middle: [i32; 2] = [0; 2], is_sent_back: bool = false, has_focus: bool = true, nothing: u64 = 0
+}
 
 fn symbol(library: u64, name: std.ffi.CStr) -> u64 needs { Unix } {
     if std.os.target() is std.os.Os.Linux { return Unix.dlsym(library, name) }
     0
 }
 
-/// Keys, buttons and moves of the mouse, and changes of the window.
-priv const X11_EVENTS: i64 = 0x2004F
+/// Keys, buttons and moves of the mouse, changes of the window, and whether it has the keyboard.
+priv const X11_EVENTS: i64 = 0x22004F
 
 fn connect_x11() -> Display needs { Unix } fails { Error } {
     let library: u64 = 0
@@ -73,7 +82,7 @@ fn X11.resize(x: X11, display: u64, id: u64, width: u32, height: u32) needs { Un
 
 /// `width` and `height` are the last ones known, for X11 also tells when the window only moves. What came for other windows of
 /// the connection is left for them.
-fn X11.next_event(x: X11, display: u64, id: u64, width: u32, height: u32) -> Option<Event> needs { Unix } {
+fn X11.next_event(mut x: X11, display: u64, id: u64, width: u32, height: u32) -> Option<Event> needs { Unix } {
     // `XEvent`, by its places in words on 64 bits.
     let e: [u32; 48] = [0; 48]
     // Messages, such as that of who closes it, are of no group of events: `ClientMessage`.
@@ -89,7 +98,8 @@ fn X11.next_event(x: X11, display: u64, id: u64, width: u32, height: u32) -> Opt
                 5 => if e[0] == 4 { .Some(.Scrolled(-1.0)) } else { .None },
                 _ => .None,
             },
-            6 => .Some(.MouseMoved { x: e[16].to_i32().to_f32(), y: e[17].to_i32().to_f32() }),
+            6 => if x.holds { x.turned(display, id, [e[16].to_i32(), e[17].to_i32()]) } else { .Some(.MouseMoved { x: e[16].to_i32().to_f32(), y: e[17].to_i32().to_f32() }) },
+            9 | 10 => { x.has_focus = e[0] == 9; .None }
             22 => if e[14] != width || e[15] != height { .Some(.Resized { width: e[14], height: e[15] }) } else { .None },
             33 => if e[14].to_u64() == x.delete_atom { .Some(.CloseRequested) } else { .None },
             _ => .None,
@@ -97,6 +107,43 @@ fn X11.next_event(x: X11, display: u64, id: u64, width: u32, height: u32) -> Opt
         if found is .Some { return found }
     }
     .None
+}
+
+/// Added for Systole. X11 can't keep the mouse in one place, so it is sent back to the middle whenever it gets far from there.
+fn X11.hold(mut x: X11, display: u64, id: u64, on: bool, width: u32, height: u32) needs { Unix } {
+    let wanted = on && x.has_focus
+    if wanted == x.holds { return }
+    if wanted {
+        if x.nothing == 0 {
+            let empty = Unix.bitmap(symbol(x.library, c"XCreateBitmapFromData"), display, id, [0u8], 1, 1)
+            let (front, back) = ([0u64; 2], [0u64; 2])
+            x.nothing = Unix.cursor(symbol(x.library, c"XCreatePixmapCursor"), display, empty, empty, mut front, mut back, 0, 0)
+        }
+        // Buttons and moves, `GrabModeAsync`, and `CurrentTime`. Anything but `GrabSuccess` means that it has to wait.
+        if Unix.grab(symbol(x.library, c"XGrabPointer"), display, id, 1, 0x4C, 1, 1, id, x.nothing, 0) != 0 { return }
+        x.holds = true
+        x.middle = [(width / 2).to_i32(), (height / 2).to_i32()]
+        x.send_back(display, id)
+    } else {
+        x.holds = false
+        let _ = Unix.call2(symbol(x.library, c"XUngrabPointer"), display, 0)
+    }
+    let _ = Unix.call(symbol(x.library, c"XFlush"), display)
+}
+
+priv fn X11.send_back(mut x: X11, display: u64, id: u64) needs { Unix } {
+    x.is_sent_back = true
+    let _ = Unix.warp(symbol(x.library, c"XWarpPointer"), display, 0, id, 0, 0, 0, 0, x.middle[0], x.middle[1])
+}
+
+/// How far the mouse has moved since it was last seen. That it was sent back is no move.
+priv fn X11.turned(mut x: X11, display: u64, id: u64, at: [i32; 2]) -> Option<Event> needs { Unix } {
+    let by = [at[0] - x.last[0], at[1] - x.last[1]]
+    x.last = at
+    if x.is_sent_back && at[0] == x.middle[0] && at[1] == x.middle[1] { x.is_sent_back = false; return .None }
+    let (far_x, far_y) = (at[0] - x.middle[0], at[1] - x.middle[1])
+    if !x.is_sent_back && far_x * far_x + far_y * far_y > 100 * 100 { x.send_back(display, id) }
+    .Some(.MouseTurned { x: by[0].to_f32(), y: by[1].to_f32() })
 }
 
 fn x11_key(sym: u32) -> Key {

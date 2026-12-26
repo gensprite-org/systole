@@ -27,6 +27,9 @@ pub extern service AppKit {
     @indirect fn set_size(f: u64, to: u64, selector: u64, width: f64, height: f64)
     @indirect fn new_text(f: u64, to: u64, selector: u64, @ptr text: [u8]) -> u64
     @indirect fn new_window(f: u64, to: u64, selector: u64, x: f64, y: f64, width: f64, height: f64, style: u64, backing: u64, later: bool) -> u64
+    // For a mouse that is held.
+    @indirect fn tie_mouse(f: u64, tied: i32) -> i32
+    @indirect fn put_mouse(f: u64, x: f64, y: f64) -> i32
     @indirect fn next(f: u64, to: u64, selector: u64, mask: u64, until: u64, mode: u64, remove: bool) -> u64
 }
 
@@ -185,6 +188,29 @@ fn full_screen_appkit(library: u64, view_: u64) needs { AppKit } {
     s.close_pool(pool)
 }
 
+/// Added for Systole. The mouse is hidden and no longer moves the cursor, which waits in the middle of the window. It answers
+/// whether the window holds the mouse now.
+fn hold_appkit(library: u64, view_: u64, on: bool, was: bool) -> bool needs { AppKit } {
+    let s = Sender.new(library)
+    let pool = s.open_pool()
+    let window = s.get(view_, c"window")
+    let now = on && s.is(window, c"isKeyWindow")
+    if now != was {
+        let graphics: u64 = 0
+        if std.os.target() is std.os.Os.MacOs { graphics = AppKit.open_library(c"/System/Library/Frameworks/CoreGraphics.framework/CoreGraphics", 2) }
+        let _ = s.get(s.class_of(c"NSCursor"), if now { c"hide" } else { c"unhide" })
+        if now {
+            // AppKit counts from the bottom of the first screen, and this from its top.
+            let first = AppKit.get_at(s.send, s.get(s.class_of(c"NSScreen"), c"screens"), s.selector(c"objectAtIndex:"), 0)
+            let (screen, r) = (AppKit.get_rect(s.send, first, s.selector(c"frame")), AppKit.get_rect(s.send, window, s.selector(c"frame")))
+            let _ = AppKit.put_mouse(mac_symbol(graphics, c"CGWarpMouseCursorPosition"), r.x + r.width / 2.0, screen.height - r.y - r.height / 2.0)
+        }
+        let _ = AppKit.tie_mouse(mac_symbol(graphics, c"CGAssociateMouseAndMouseCursorPosition"), if now { 0 } else { 1 })
+    }
+    s.close_pool(pool)
+    now
+}
+
 priv fn Sender.resize(s: Sender, window: u64, width: u32, height: u32) needs { AppKit } {
     let scale = s.get_f64(window, c"backingScaleFactor")
     AppKit.set_size(s.send, window, s.selector(c"setContentSize:"), width.to_f64() / scale, height.to_f64() / scale)
@@ -215,7 +241,7 @@ priv fn Sender.sort_events(s: Sender) needs { AppKit } {
 }
 
 /// `width` and `height` are the last ones known.
-fn next_appkit_event(library: u64, view_: u64, width: u32, height: u32) -> Option<Event> needs { AppKit } {
+fn next_appkit_event(library: u64, view_: u64, width: u32, height: u32, holds_mouse: bool) -> Option<Event> needs { AppKit } {
     let s = Sender.new(library)
     let pool = s.open_pool()
     s.sort_events()
@@ -224,7 +250,7 @@ fn next_appkit_event(library: u64, view_: u64, width: u32, height: u32) -> Optio
     let found: Option<Event> = .None
     while found is .None && s.get(events, c"count") != 0 {
         let first = AppKit.get_at(s.send, events, s.selector(c"objectAtIndex:"), 0)
-        found = if first == s.get(window, c"delegate") { .Some(.CloseRequested) } else { s.event_of(window, first) }
+        found = if first == s.get(window, c"delegate") { .Some(.CloseRequested) } else { s.event_of(window, first, holds_mouse) }
         // The array is what keeps it.
         s.set(events, c"removeObjectAtIndex:", 0)
     }
@@ -240,7 +266,13 @@ fn next_appkit_event(library: u64, view_: u64, width: u32, height: u32) -> Optio
 priv const KEY_DOWN: u64 = 10
 priv const KEY_UP: u64 = 11
 
-priv fn Sender.event_of(s: Sender, window: u64, event: u64) -> Option<Event> needs { AppKit } {
+priv fn Sender.event_of(s: Sender, window: u64, event: u64, holds_mouse: bool) -> Option<Event> needs { AppKit } {
+    let kind = s.get(event, c"type")
+    // Moves, also with a button down.
+    if holds_mouse && (kind == 5 || kind == 6 || kind == 7 || kind == 27) {
+        let scale = s.get_f64(window, c"backingScaleFactor")
+        return .Some(.MouseTurned { x: (s.get_f64(event, c"deltaX") * scale).to_f32(), y: (s.get_f64(event, c"deltaY") * scale).to_f32() })
+    }
     match s.get(event, c"type") {
         1 | 3 | 25 => {
             // The title and its buttons are AppKit's.

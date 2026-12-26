@@ -246,6 +246,19 @@ want 0 '' input right --ticks 120
 want 0 '"tick":113' step 113
 want 0 '"met":true' shot demos/coins/checks/three-coins.png --compare
 want 0 '' stop
+# The camera curve, and light that bounces. Its pictures are the same every time too.
+want 0 '"entities":15' start tests/looks
+want 2 'no entity has `bounced` light' bake
+want 0 '' patch ball '{"tones":{"curve":"camera","adapts":0.5},"haze":{},"sky":{"real":true},"bounced":{"file":"baked-by-a-test.light","size":{"x":12,"y":8,"z":12},"step":1}}'
+want 0 '' patch camera '{"effects":[{"kind":"steady"},{"kind":"grain"},{"kind":"bloom"}]}'
+want 0 '' shot "$T/dark.png"
+want 0 '"places":1152' bake --rays 64
+want 1 '"met":false' shot "$T/dark.png" --compare
+want 0 '' shot "$T/c.png"
+want 0 '"different":0' shot "$T/c.png" --compare
+want 2 "can't hold light" patch ball '{"bounced":{"file":"../../API.md"}}'
+want 0 '' stop
+rm -f tests/looks/assets/baked-by-a-test.light
 }
 
 meteors() {
