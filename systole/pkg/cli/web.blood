@@ -435,8 +435,9 @@ fn Project.stage_and_compile(p: Project, engine: str, work: str, for_tab: bool, 
 
 fn Project.compile_page(p: Project, work: str, name: str, program: str, for_tab: bool) needs { std.sys.Fs, std.sys.Process, std.sys.Env } fails { systole.Refusal } {
     let words: Vec<str> = ["build", name.clone(), "--target", "wasm32-unknown-unknown", "--emit", "cdylib", "-o", program.clone()]
-    // These build in a moment, and physics is still fast enough.
-    if for_tab { for x in ["--dev", "--opt", "1"] { words.push(x.clone()) } }
+    // Tabs build in a moment, and physics is still fast enough. What others play is as fast as it gets, but knows where it crashed.
+    let options: Vec<str> = if for_tab { ["--dev", "--opt", "1"] } else { ["--symbols"] }
+    words.append_move(move options)
     let out = run_blood(work, words)?
     if out.status is .Code(0) { return }
     let said = "${out.stdout}\n${out.stderr}".trim()

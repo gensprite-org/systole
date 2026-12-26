@@ -2,13 +2,13 @@
 
 A small 2D and 3D game engine in [Blood](https://blood-lang.org), built for coding agents. Scenes are JSON, game code is ordinary Blood, and everything can be run and checked with commands.
 
-> **Experimental.** It runs on Macs with Apple silicon, and on Linux and Windows on x86-64. People have only played it on one Mac (M2 Pro) and one Linux PC (Hyprland, Radeon). On Windows only automatic tests have run, on a computer without a graphics card or speakers. In browsers there is only a first version, without mouse, sound and 3D models. Blood itself is pre-alpha, and scenes, commands and game code may change from one version of Systole to the next.
+> **Experimental.** It runs on Macs with Apple silicon, and on Linux and Windows on x86-64. People have only played it on one Mac (M2 Pro) and one Linux PC (Hyprland, Radeon). On Windows only automatic tests have run, on a computer without a graphics card or speakers. In browsers, too, only automatic tests have run, in Chromium. Blood itself is pre-alpha, and scenes, commands and game code may change from one version of Systole to the next.
 
 [API.md](API.md) lists the functions that games need. [DESIGN.md](DESIGN.md) explains how it all works, what is built and what comes next.
 
 | Folder | What is in it |
 |---|---|
-| `systole/pkg` | The engine: `systole` (scenes, ticks, interfaces), `box` and `bbox3d` (physics), `view` (pictures), `type` (fonts), `sound`, `cli` (the command) |
+| `systole/pkg` | The engine: `systole` (scenes, ticks, interfaces), `box` and `bbox3d` (physics), `view` (pictures), `type` (fonts), `sound`, `web` and `printed` (browsers), `cli` (the command) |
 | `systole/bgpu` | A fixed copy of [bgpu](https://github.com/Joseluk/bgpu), which draws |
 | `systole/web` | What makes a page for browsers out of a game |
 | `systole/demos` | The coin game, a flat game with meteors to shoot, a small level editor, a courtyard with every effect on to start from, and Intel's Sponza |
@@ -124,7 +124,7 @@ After an update of Systole, change the engine's `tag` in `package.blood` to the 
 
 ## In a browser
 
-This is a first version, and newer than the release 0.2.0. Until the next release it needs a `systole` that you [build yourself](#work-on-the-engine).
+This is newer than the release 0.2.0. Until the next release it needs a `systole` that you [build yourself](#work-on-the-engine).
 
 ```bash
 systole start my-game --web
@@ -143,15 +143,12 @@ This makes a page in `my-game/dist/my-game-web` that plays the game, without a c
 
 A Mac needs `brew install llvm lld` for both, because Apple's tools can't make WebAssembly.
 
-What works so far:
+A game can do the same in a browser as on a computer, and use other Blood packages, too. These things differ:
 
-| | With `start --web` | In an exported page |
-|---|---|---|
-| Sound, 3D model files and baked light | Yes | No |
-| Mouse, typing, data files and `remember` | Yes | No |
-| What `dbg` prints | No, but `cmd.log` works | No |
-
-Browsers play sound and give a game the mouse only after a click in the tab.
+- Browsers play sound and give a game the mouse only after a click in the page.
+- A page loads the whole game before it begins, so large `assets/` keep players waiting.
+- What an exported game saves with `cmd.remember` stays in the player's browser. If they delete the site's data, it is gone.
+- `cmd.log` writes to the browser's console, and so does `dbg` with `start --web`.
 
 It has only been tested in Chromium, on a computer without a graphics card.
 

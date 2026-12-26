@@ -19,7 +19,7 @@ function finish(words) {
 }
 
 function stop(why) {
-  if (!over) console.error(why)
+  if (!over) console.error(why instanceof Error && typeof why.cause === 'string' ? why.cause : why)
   finish(why instanceof Error ? why.message : String(why))
 }
 

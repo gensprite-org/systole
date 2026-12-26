@@ -206,7 +206,14 @@ async function main() {
     check('and nothing of it stays', await page.evaluate(() => Object.keys(localStorage).every(k => !k.includes('/files/'))))
 
     await tap('x')
-    check('a crash is told', await trouble(page) === 'The game crashed.', await trouble(page))
+    check('a crash is told', await trouble(page) === 'The game crashed in trouble.tick.', await trouble(page))
+    check('and the console says why', page.said.at(-1) === 'blood trap: bounds_check in trouble.tick', page.said)
+
+    // The engine stops this one itself, because the game asks for something that isn't there.
+    await go(page, address)
+    await pass(page, 1)
+    await tap('w')
+    check('what the engine has to say is told', (await trouble(page)).startsWith('The game stopped: `w.only("rnu")` found nothing'), await trouble(page))
     await player.close()
   }
 
@@ -235,7 +242,7 @@ async function main() {
     await pass(page, 40)
     check('the second visit remembers the first', (await saves())['systole/Salz & Übung: the test/saves/runs'] === '2', await saves())
     check('what the game logs is in the console', page.told.some(t => t.endsWith('this is run 2')), page.told)
-    check('a crash is told', await trouble(page) === 'The game crashed.', await trouble(page))
+    check('a crash is told', await trouble(page) === 'The game crashed in exported.tick.', await trouble(page))
     await player.close()
 
     // Some browsers keep nothing. The game goes on for as long as the page is open.

@@ -76,6 +76,6 @@ class Program {
   // The same for a player.
   explained(e) {
     const s = this.stop(e)
-    return s ? new Error(s.words ? `The game stopped: ${s.words.slice(STOPPED.length)}` : `The game crashed${s.where}.`) : e
+    return s ? new Error(s.words ? `The game stopped: ${s.words.slice(STOPPED.length)}` : `The game crashed${s.where}.`, { cause: this.reason(e) }) : e
   }
 }
