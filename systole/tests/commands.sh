@@ -577,6 +577,10 @@ editor() {
 mkdir -p "$T/w/pkg" "$T/a/pkg" "$T/b/pkg" "$T/w/demos/level-editor" && cp -R pkg/systole pkg/box pkg/bbox3d "$T/w/pkg/" && cp -R demos/level-editor/* "$T/w/demos/level-editor/" && cd "$T/w" || exit 1
 echo 'Workspace { members: ["pkg/*", "demos/*"] }' > workspace.blood
 for c in a b; do cp -R pkg/systole pkg/box pkg/bbox3d "$T/$c/pkg/"; mkdir -p "$T/$c/demos/coins"; cp -R "$HOME_DIR"/demos/coins/* "$T/$c/demos/coins/"; echo 'Workspace { members: ["pkg/*", "demos/*"] }' > "$T/$c/workspace.blood"; done
+# One game has models of its own. The editor has another one with the name of the second.
+mkdir -p "$T/b/demos/coins/assets" "$T/w/demos/level-editor/assets"
+MODELS="$HOME_DIR/tests/models/assets"; cp "$MODELS/post.glb" "$T/b/demos/coins/assets/post.glb"; cp "$MODELS/surfaces.glb" "$T/b/demos/coins/assets/both.glb"; cp "$MODELS/post.glb" "$T/w/demos/level-editor/assets/both.glb"
+echo '{"version":1,"entities":[{"id":"post","transform":{},"model":{"file":"post.glb"}},{"id":"both","transform":{"pos":{"x":7}},"model":{"file":"both.glb"}}]}' > "$T/b/demos/coins/scenes/models.json"
 FIRST="$HOME_DIR/demos/coins/scenes/main.json"; A="$T/a/demos/coins/scenes/main.json"; B="$T/b/demos/coins/scenes/main.json"
 "$S" start demos/level-editor --session mouse --edit "$T/a/demos/coins" > "$T/m" & "$S" start demos/level-editor --session words --edit "$T/b/demos/coins" > "$T/n" & wait
 if ! grep -q '"ok":true' "$T/m" || ! grep -q '"ok":true' "$T/n"; then cat "$T/m" "$T/n" | cut -c1-900; exit 1; fi
@@ -644,6 +648,16 @@ w 0 '' act file data/link.json; w 0 '' act open; w 0 '' step 2; w 0 "isn't insid
 w 0 '' act file data/moves.json; w 0 '' act open; w 0 '' step 2; w 0 '"walk":[1,2]' get editor.work.doc.value
 w 0 '' act save; w 0 '' step 2; w 0 '"Saved"' get editor.work.note
 
+# Models that only the edited game has can be clicked on, and an outline fits around them. Of two with the same name, the
+# editor's is drawn, so it is also the one to click on: the game's isn't this high.
+models_of_game() {
+  w 0 '' act file scenes/models.json; w 0 '' act open; w 0 '' step 2
+  w 0 '' point 466,345 --click; w 0 '' step 2; w 0 '"post"' get editor.work.selected
+  w 0 '' point 776,320 --click; w 0 '' step 2; w 0 '"both"' get editor.work.selected
+}
+models_of_game
+w 0 '"draws":"model post.glb","color":"white","distance":14.87,"box":{"x":441.0,"y":303.0,"width":38.0,"height":92.0}}' frame
+
 # A replay has no need of the files, and doesn't touch them.
 w 0 '' record "$T/editing.json"
 echo changed > "$B"
@@ -654,6 +668,7 @@ cp "$A" "$B"
 sed -i.bak 's/speed: f64/speed: f64, extra: f64 = 1.0/' "$T/b/demos/coins/src/game.blood"
 w 0 '' reload
 w 0 '' step
+models_of_game
 w 0 '' stop
 m 0 '' stop
 n=$((n+1)); left=$(ls demos/level-editor/.systole "$T/a/demos/coins/.systole" "$T/b/demos/coins/.systole" | grep '^edited\|^game'); if [ -n "$left" ]; then bad=$((bad+1)); echo "WRONG: programs were left behind: $left"; fi

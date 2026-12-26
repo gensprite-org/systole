@@ -143,12 +143,12 @@ fn is_model(file: str) -> bool { file.ends_with(".glb") || file.ends_with(".gltf
 
 fn is_sound(file: str) -> bool { file.ends_with(".wav") || file.ends_with(".ogg") }
 
-/// The names of all files in `assets/`, sorted.
-fn Project.assets(p: Project) -> Vec<str> needs { std.sys.Fs } {
+/// The names of all files in the `assets/` of a game's folder, sorted.
+fn assets_in(dir: str) -> Vec<str> needs { std.sys.Fs } {
     let out: Vec<str> = []
     let folders: Vec<str> = [""]
     while (try folders.pop()).ok() is .Some(folder) {
-        let entries: Vec<std.sys.DirEntry> = std.sys.Fs.list(std.path.join(std.path.join(p.dir, "assets"), folder)) ?? []
+        let entries: Vec<std.sys.DirEntry> = std.sys.Fs.list(std.path.join(std.path.join(dir, "assets"), folder)) ?? []
         for e in entries {
             let name = if folder == "" { e.name.clone() } else { "$folder/${e.name}" }
             if e.kind is .Dir { folders.push(name) } else { out.push(name) }
@@ -159,16 +159,23 @@ fn Project.assets(p: Project) -> Vec<str> needs { std.sys.Fs } {
 }
 
 /// What is in the model files of the game. Those that can't be read are left out; a scene that uses them gets told why.
+/// An editor also gets those of the game that it edits. If both have one with the same name, the editor's counts, because
+/// that is the one that is drawn: see `picture_folders`.
 pub fn Project.models(p: Project) -> Vec<systole.ModelInfo> needs { std.sys.Fs } {
+    let dirs: Vec<str> = [p.dir.clone()]
+    if p.edits is .Some(e) { if e.dir != p.dir { dirs.push(e.dir.clone()) } }
     let out: Vec<systole.ModelInfo> = []
-    for name in p.assets() { if is_model(name) { if (try systole_view.read_model(std.path.join(std.path.join(p.dir, "assets"), name), false)).ok() is .Some(m) { out.push(m.info(name)) } } }
+    for dir in dirs {
+        let before = [m.file.clone() for m in out]
+        for name in assets_in(dir) { if is_model(name) && !before.contains(name) { if (try systole_view.read_model(std.path.join(std.path.join(dir, "assets"), name), false)).ok() is .Some(m) { out.push(m.info(name)) } } }
+    }
     out
 }
 
-/// The same for sounds.
+/// The same for sounds, but only for the game's own.
 pub fn Project.sounds(p: Project) -> Vec<systole.SoundInfo> needs { std.sys.Fs } {
     let out: Vec<systole.SoundInfo> = []
-    for name in p.assets() { if is_sound(name) { if (try sound_length(std.path.join(std.path.join(p.dir, "assets"), name))).ok() is .Some(seconds) { out.push(systole.SoundInfo { file: name.clone(), seconds }) } } }
+    for name in assets_in(p.dir) { if is_sound(name) { if (try sound_length(std.path.join(std.path.join(p.dir, "assets"), name))).ok() is .Some(seconds) { out.push(systole.SoundInfo { file: name.clone(), seconds }) } } }
     out
 }
 
@@ -220,7 +227,7 @@ pub fn Project.missing_pictures(p: Project, pictures: Vec<systole.Picture>) -> V
         // It is only made by `systole bake`, so [[Project.missing_light]] looks for it.
         if picture.at.ends_with(".bounced.file") { continue }
         if picture.at.ends_with(".sound.file") {
-            if !is_there { problems.push(systole.Problem { code: "no_sound", at: picture.at.clone(), message: "there is no sound `assets/${picture.file}`", hint: systole.hint_for(picture.file, [f.clone() for f in p.assets() if is_sound(f)]) }) }
+            if !is_there { problems.push(systole.Problem { code: "no_sound", at: picture.at.clone(), message: "there is no sound `assets/${picture.file}`", hint: systole.hint_for(picture.file, [f.clone() for f in assets_in(p.dir) if is_sound(f)]) }) }
             else if (try sound_length(path)) is .Err(why) { problems.push(systole.Problem { code: "bad_sound", at: picture.at.clone(), message: "can't use the sound `assets/${picture.file}`: ${why.message}", hint: "sounds are `.wav` or `.ogg` files" }) }
             continue
         }
