@@ -6,7 +6,7 @@
 namespace systole_cli
 
 /// The parts of the engine that are in a page, as folders of its repository. tools/release.sh packs the same ones.
-const PAGE_PACKAGES: [str; 9] = ["pkg/systole", "pkg/box", "pkg/bbox3d", "pkg/type", "pkg/view", "pkg/web", "bgpu/bgpu-types", "bgpu/bnaga", "web/bgpu"]
+const PAGE_PACKAGES: [str; 10] = ["pkg/systole", "pkg/box", "pkg/bbox3d", "pkg/type", "pkg/sound", "pkg/view", "pkg/web", "bgpu/bgpu-types", "bgpu/bnaga", "web/bgpu"]
 
 /// Where the code of the engine is: beside the program in a release, and around it in the engine's own repository.
 fn engine_code(me: str) -> str needs { std.sys.Fs } fails { systole.Refusal } {
@@ -236,6 +236,7 @@ fn page_package(name: str) -> str {
     deps: [
         Dep { name: "systole", caps: [.Stdio] }
         Dep { name: "systole_web", allow_ffi: true, caps: [.Env, .Fs, .Clock, .Stdio, .Scheduler] }
+        Dep { name: "systole_sound", allow_ffi: true }
         Dep { name: "bgpu", allow_ffi: true, caps: [.Env] }
     ]
     ffi: Ffi { symbols: ["systole_*"], common: Link { ld_flags: ["--allow-undefined"] } }

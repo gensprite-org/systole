@@ -425,7 +425,7 @@ Limits: a `body` can't have a parent, piles stay steady up to about 15 boxes, an
 
 Effects need no entity of their own: `cmd.play_sound("sfx/door.wav", 0.8)` plays a file once. A name that doesn't exist fails with a hint.
 
-The game only knows which sounds play and how far they are, so it stays repeatable, and `systole frame` lists them. The window mixes them and plays them. Set `SYSTOLE_SOUND` before `systole start` to `off` for silence, or to the name of a WAV file to write down what would be heard instead of playing it.
+The game only knows which sounds play and how far they are, so it stays repeatable, and `systole frame` lists them. The window mixes them and plays them. Set `SYSTOLE_SOUND` before `systole start` to `off` for silence, or to the name of a WAV file to write down what would be heard instead of playing it. With `--web` there is only `off`.
 
 **`ui`: an interface on the screen**, described in the next section.
 
@@ -783,9 +783,10 @@ There are two ways into a browser. `systole start --web` is for whoever makes th
 - **The tab is the window.** The page sends what a window sends and draws what it gets back, with the painter that an exported page has too. While it isn't on the screen, browsers draw nothing, so the game stands still.
 - **A door for one browser.** The session answers a browser on `localhost`, and only at an address with a random key in it, so other pages and other users of the computer can't reach it. Browsers can't be called, so the page always has a question open: `next` for what to start and stop, and one for each game's next line. After 20 seconds without news it gets an empty answer and asks again.
 - **A game can wait, a page can't.** A game that opens a file in the middle of a tick needs the answer at once. A worker may wait for one, and that is why games don't run in the page itself. It is also why a game that hangs can be stopped: the page ends its worker.
+- **It sounds the same.** The game's own program mixes the sounds with the code that a window uses, in a worker, so that a slow picture can't make them stutter. Another worker reads the files. The browser fetches what is mixed 60 milliseconds ahead, as in a window.
 - **A tab can go at any time.** Then the game is gone, but not its world. When there is a tab again, the session starts the game there with the world that it kept last, and does again what came after it. Until then, commands are refused with the code `no_tab` and exit code 4. A page that is opened twice leaves the game to the newer one.
 - **Opening it.** `start`, `window` and `play` open the address in your browser. `SYSTOLE_BROWSER` names another program for that, or is `off` if you open it yourself. The address is printed on the error output, and `status` has it as `url`.
-- **What is different.** Blood prints nothing in WebAssembly, so `dbg` is silent, and a crash names the function but not the line. The mouse can only be held after a click, because browsers insist on that.
+- **What is different.** Blood prints nothing in WebAssembly, so `dbg` is silent, and a crash names the function but not the line. Browsers insist on a click before a game can be heard or hold the mouse, so the page asks for one when there is something to hear.
 
 **A page of its own.** `systole export --web` makes the folder `my-game-web` with a page that plays the game. It is a first version: what it can't do yet is in step 14 of section 12. The reply lists the models and sounds of the game that won't be in it under `warnings`, and a game that uses other packages than the engine is refused.
 
@@ -843,7 +844,7 @@ Without `bounced`, light doesn't bounce: `inside` is one number for the whole sc
 | macOS | bgpu, Metal | Built and tested |
 | Linux | bgpu, Vulkan | Built and tested, and played on one PC |
 | Windows | bgpu, Direct3D 12 or Vulkan | Built, and tested by programs only; Blood on Windows is experimental |
-| Browser | WebGPU, through our own `web/bgpu` | A first version: no sound and no 3D model files, and exported pages only have the keyboard. Tested by programs only, in Chromium |
+| Browser | WebGPU, through our own `web/bgpu` | A first version. `systole start --web` has all of it, but exported pages have no sound, no 3D model files and only the keyboard. Tested by programs only, in Chromium |
 
 bgpu handles windows, keyboard and mouse. It has no text drawing, gamepads or sound. Letters are drawn from TrueType files by our own `pkg/type`, once in each size that is needed. Sound files are read and mixed by our own `pkg/sound`, and go to the speakers through the sound queues of macOS, on Linux through ALSA, which PipeWire and PulseAudio answer too, and on Windows through `waveOut`. Nobody has listened to it on Windows yet.
 
@@ -966,7 +967,7 @@ Each step ends with something an agent can check.
 11. **Meshlets.** *Done when* a scene with many millions of triangles runs at 60 frames per second on an M2 Pro, and looks the same as without them.
 12. **Bounced light.** *Done when* a white wall next to a red one turns reddish, follows a light that moves, and `shot` gives the same picture twice.
 13. **Linux and Windows. Built.** *Done when* all tests pass on both. Still missing: full screen in X11 windows, and somebody who plays on Windows.
-14. **Browser. Partly built.** `systole start --web` works on a game in a tab with every command. Still missing there: sound and 3D model files. Exported pages draw and get the keyboard. Still missing there: also the mouse, typing, data files, and what a game remembers. Neither can use other packages yet. *Done when* `systole export --web` makes a page in which the coin game and the meteors play as in a window, and somebody has played them on a graphics card.
+14. **Browser. Partly built.** `systole start --web` works on a game in a tab with every command, and the tab does what a window does. Exported pages draw and get the keyboard. Still missing there: the mouse, typing, sound, 3D model files, baked light, data files, and what a game remembers. Neither can use other packages yet. *Done when* `systole export --web` makes a page in which the coin game and the meteors play as in a window, and somebody has played them on a graphics card.
 15. **The rest of the "later" list** in section 5, starting with whichever a real game needs first.
 
 Animation and generated shapes used to be a step here. They were taken out on 24 December 2026, because they were only examples of what the editor parts are for.
@@ -1001,7 +1002,7 @@ With Blood 0.0.22 on an M2 Pro:
 - `systole/tests/window.ps1` opens a window on Windows, presses keys in it, and fills the screen and goes back with F11.
 - `systole/tests/exporting.py` exports a game, moves it to another folder and plays it there with an empty home folder and without Blood, in 22 checks: that it has all files and licenses, goes to another scene, remembers something for the next run, closes itself, and leaves a reason when it crashes.
 - `systole/tests/pages.py` exports a game as a page, in 24 checks: that it has all files and licenses and names what it can't use, and that `--serve` gives a browser those files and no others.
-- `systole/tests/tab.cjs` does in Chromium what a player does with the tab of `systole start --web`, in 34 checks: keys, typing, the mouse and holding it, a game that hangs, loading the page again, and closing the tab while the game plays.
+- `systole/tests/tab.cjs` does in Chromium what a player does with the tab of `systole start --web`, in 50 checks: keys, typing, the mouse and holding it, a game that hangs, loading the page again, and closing the tab while the game plays. It also compares pictures with models and baked light with those of `systole shot`, and listens to what the page plays.
 - `systole/tests/in-tabs.cjs` runs another test with its games in tabs. All parts of `tests/commands.sh` pass that way, but for the lines that `dbg` prints, and so does `tests/busy.sh`.
 - `systole/tests/hearing.py` opens a window for three seconds and listens to a recording of what it plays: a loop, a different tone on each side, and a short beep. Reading Ogg Vorbis was compared with ffmpeg on 12 pieces of music, and no number was off by more than 2 of 32,768. `hum.ogg` was made with `oggenc`: ffmpeg's own Vorbis encoder lets tones falter, and its fast decoder can differ from the format's description, which `-cpuflags 0` avoids.
 - The font of the tests is our own: `systole/tests/make-font.py` makes it.

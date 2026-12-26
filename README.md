@@ -143,13 +143,15 @@ This makes a page in `my-game/dist/my-game-web` that plays the game, without a c
 
 A Mac needs `brew install llvm lld` for both, because Apple's tools can't make WebAssembly.
 
-What doesn't work yet:
+What works so far:
 
 | | With `start --web` | In an exported page |
 |---|---|---|
-| Sound, and drawing 3D model files | No | No |
+| Sound, 3D model files and baked light | Yes | No |
 | Mouse, typing, data files and `remember` | Yes | No |
 | What `dbg` prints | No, but `cmd.log` works | No |
+
+Browsers play sound and give a game the mouse only after a click in the tab.
 
 It has only been tested in Chromium, on a computer without a graphics card.
 

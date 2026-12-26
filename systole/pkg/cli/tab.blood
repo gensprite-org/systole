@@ -35,6 +35,8 @@ pub linear struct Tab {
     dir: str
     assets: Vec<str>
     title: str
+    /// Whether nobody wants to hear the game.
+    is_quiet: bool
     /// The name that the page in the tab gave itself, or nothing if there is no tab.
     page: str = ""
     next: u64 = 0
@@ -74,7 +76,7 @@ fn Tab.open(project: Project, name: str) -> Tab needs { Hosting } fails { systol
     let _heard = try std.sys.Poll.register_fd(mut waiting, door.borrow(), std.sys.Token { raw: DOOR }, std.sys.Interest.of(.Readable))
     let assets: Vec<str> = [std.path.join(project.dir, "assets")]
     if project.edits is .Some(e) { if e.dir != project.dir { assets.push(std.path.join(e.dir, "assets")) } }
-    Tab { door: move door, waiting, callers: Vec.new_linear<Caller>(), key, url, engine: std.path.join(engine, "web/page"), dir: project.dir.clone(), assets, title: if project.title.trim() == "" { name.clone() } else { project.title.clone() } }
+    Tab { door: move door, waiting, callers: Vec.new_linear<Caller>(), key, url, engine: std.path.join(engine, "web/page"), dir: project.dir.clone(), assets, title: if project.title.trim() == "" { name.clone() } else { project.title.clone() }, is_quiet: (std.sys.Env.var("SYSTOLE_SOUND") ?? "") == "off" }
 }
 
 /// Tells the page that it is over, and closes everything.
@@ -285,9 +287,9 @@ fn Tab.feed(mut t: Tab, at: u64) needs { std.sys.Net, std.sys.Poll } {
 fn Tab.file(t: Tab, path: str) -> Option<Vec<u8>> needs { std.sys.Fs } {
     if path == "index.html" {
         let text = std.sys.Fs.read_text(std.path.join(t.engine, "session.html")) ?? ""
-        return .Some(std.bytes.of_str(text.replace("GAME_TITLE", xml_text(t.title))))
+        return .Some(std.bytes.of_str(text.replace("GAME_TITLE", xml_text(t.title)).replace("GAME_SOUND", if t.is_quiet { "off" } else { "on" })))
     }
-    if path is "session.js" | "worker.js" | "program.js" | "gpu.js" | "keys.js" { return (try std.sys.Fs.read(std.path.join(t.engine, path))).ok() }
+    if path is "session.js" | "worker.js" | "program.js" | "gpu.js" | "keys.js" | "sound.js" | "mixer.js" | "reader.js" | "speaker.js" { return (try std.sys.Fs.read(std.path.join(t.engine, path))).ok() }
     if path.starts_with("programs/") {
         let number = (path.strip_prefix("programs/") ?? "").strip_suffix(".wasm") ?? ""
         let .Some(at) = t.game_at(std.num.parse_u64(number) ?? 0) else { return .None }

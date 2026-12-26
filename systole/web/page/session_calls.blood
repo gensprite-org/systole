@@ -28,6 +28,12 @@ pub fn systole_viewer() -> u64 {
 extern service SystoleTab {
     /// Brings a list of names, as JSON.
     fn names(list: [u8]) = "systole_names"
+    /// Brings a list of sounds, as JSON.
+    fn sounds(list: [u8]) = "systole_sounds"
+    /// Brings the next moments for the speakers, left and right in turn.
+    fn mixed(samples: [f32]) = "systole_mixed"
+    /// Brings what is in a sound file.
+    fn sound(rate: u32, channels: u32, samples: [i16]) = "systole_sound"
 }
 
 /// Takes the next picture. Gives 1 if it holds the mouse.
@@ -52,7 +58,7 @@ pub fn systole_name(viewer: u64, files: u32) {
 @export("systole_add_file")
 pub fn systole_add_file(viewer: u64, name: [u8], data: [u8]) {
     let .Some(v) = std.hot.try_box_take<systole_web.Viewer>(viewer) else { return }
-    provide { std.Unsafe } { provide { bgpu.Gpu, std.Log.Null } {
+    provide { std.Unsafe } { provide { bgpu.Gpu, std.Log.Null, std.tasks.PoolTasks } {
         let d = bgpu.Device.of_page()
         v.add_file(d, (try std.text.from_utf8_slice(name)).ok() ?? "", data)
         d.close()
@@ -74,4 +80,58 @@ pub fn systole_paint(viewer: u64, width: u32, height: u32) {
     let .Some(v) = std.hot.try_box_take<systole_web.Viewer>(viewer) else { return }
     provide { std.Unsafe } { provide { bgpu.Gpu, std.Log.Null } { let d = bgpu.Device.of_page(); v.paint(d, (width, height), |d| d.canvas()); d.close() } }
     std.hot.box_put<systole_web.Viewer>(viewer, move v)
+}
+
+/// Names what can be heard in the picture.
+@export("systole_heard")
+pub fn systole_heard(viewer: u64) {
+    let .Some(v) = std.hot.try_box_take<systole_web.Viewer>(viewer) else { return }
+    provide { std.Unsafe } { provide { SystoleTab } { SystoleTab.sounds(std.bytes.of_str(std.json.encode(v.sounds()))) } }
+    std.hot.box_put<systole_web.Viewer>(viewer, move v)
+}
+
+/// Makes a mixer that has nothing to play. The functions below want the number that this gives.
+@export("systole_mixer")
+pub fn systole_mixer() -> u64 { std.hot.box_new<systole_sound.Mixer>(systole_sound.Mixer.new()) }
+
+/// Says what is to be heard from now on, as JSON, and names the files that this needs.
+@export("systole_hear")
+pub fn systole_hear(mixer: u64, sounds: [u8]) {
+    let .Some(m) = std.hot.try_box_take<systole_sound.Mixer>(mixer) else { return }
+    let all: Vec<systole_sound.Playing> = std.json.decode<Vec<systole_sound.Playing>>((try std.text.from_utf8_slice(sounds)).ok() ?? "") ?? []
+    m.hear(all)
+    provide { std.Unsafe } { provide { SystoleTab } { SystoleTab.names(std.bytes.of_str(std.json.encode(m.wanted()))) } }
+    std.hot.box_put<systole_sound.Mixer>(mixer, move m)
+}
+
+/// Mixes the next moments.
+@export("systole_mix")
+pub fn systole_mix(mixer: u64, frames: u32) {
+    let .Some(m) = std.hot.try_box_take<systole_sound.Mixer>(mixer) else { return }
+    let samples = m.next(frames.to_u64())
+    provide { std.Unsafe } { provide { SystoleTab } { SystoleTab.mixed(samples) } }
+    std.hot.box_put<systole_sound.Mixer>(mixer, move m)
+}
+
+/// Brings what [[systole_read_sound]] found in a file. It has no samples if the file can't be used.
+@export("systole_add_sound")
+pub fn systole_add_sound(mixer: u64, name: [u8], samples: [i16], rate: u32, channels: u32) {
+    let .Some(m) = std.hot.try_box_take<systole_sound.Mixer>(mixer) else { return }
+    m.add((try std.text.from_utf8_slice(name)).ok() ?? "", systole_sound.Sound { rate, channels: channels.to_u64(), samples: samples.to_vec() })
+    std.hot.box_put<systole_sound.Mixer>(mixer, move m)
+}
+
+/// Forgets all sound files.
+@export("systole_forget_sounds")
+pub fn systole_forget_sounds(mixer: u64) {
+    let .Some(m) = std.hot.try_box_take<systole_sound.Mixer>(mixer) else { return }
+    m.forget()
+    std.hot.box_put<systole_sound.Mixer>(mixer, move m)
+}
+
+/// Reads a sound file, which takes a moment.
+@export("systole_read_sound")
+pub fn systole_read_sound(data: [u8]) {
+    let s = (try systole_sound.read_sound(data)).ok() ?? systole_sound.Sound { rate: 48000, channels: 1, samples: [] }
+    provide { std.Unsafe } { provide { SystoleTab } { SystoleTab.sound(s.rate, s.channels.to_u32(), s.samples) } }
 }

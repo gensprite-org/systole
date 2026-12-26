@@ -36,15 +36,16 @@ class Program {
   bytes(at, n) { return new Uint8Array(this.memory.buffer, at >>> 0, n >>> 0) }
   text(at, n) { return toText(this.bytes(at, n)) }
 
-  // Calls one of its functions with a `thing` that it has made and pieces of data, which it only has for as long as the call takes.
+  // Calls one of its functions with a `thing` that it has made, if it wants one, and pieces of data, which it only has for as long as
+  // the call takes.
   call(name, thing, pieces = [], ...others) {
     const places = pieces.map(data => {
-      const at = this.exports.blood_alloc(data.length, 16) >>> 0
-      this.bytes(at, data.length).set(data)
+      const at = this.exports.blood_alloc(data.byteLength, 16) >>> 0
+      this.bytes(at, data.byteLength).set(new Uint8Array(data.buffer, data.byteOffset, data.byteLength))
       return [at, data.length]
     })
-    const answer = this.exports[name](thing, ...places.flat(), ...others)
-    for (const [at, n] of places) this.exports.blood_free(at, n)
+    const answer = this.exports[name](...(thing === undefined ? [] : [thing]), ...places.flat(), ...others)
+    places.forEach(([at], i) => this.exports.blood_free(at, pieces[i].byteLength))
     return answer
   }
 

@@ -3,11 +3,12 @@
 import { gpuImports, openGpu } from './gpu.js'
 import { keyName } from './keys.js'
 import { openProgram, toBytes, toText } from './program.js'
+import { Sound } from './sound.js'
 
 const canvas = document.querySelector('canvas'), box = document.querySelector('#trouble')
 const me = crypto.randomUUID()
 const workers = new Map()
-let over = false
+let over = false, sound
 
 function tell(words) { box.textContent = words; box.hidden = !words }
 
@@ -18,6 +19,7 @@ function finish(words) {
   tell(words)
   for (const worker of workers.values()) worker.terminate()
   workers.clear()
+  sound?.end()
   document.exitPointerLock?.()
 }
 
@@ -104,7 +106,8 @@ function listen() {
   let isLeft = false
   const isHeld = () => document.pointerLockElement === canvas
   const at = e => {
-    if (isHeld()) { point.dx += e.movementX; point.dy += e.movementY } else { point.x = e.clientX; point.y = e.clientY }
+    // Only moves say how far the mouse went.
+    if (isHeld()) { if (e.type === 'pointermove') { point.dx += e.movementX; point.dy += e.movementY } } else { point.x = e.clientX; point.y = e.clientY }
     // While one button is held, the others only show up here.
     if (e.buttons & 1 && !isLeft) point.press = true
     if (!(e.buttons & 1) && isLeft) point.release = true
@@ -132,13 +135,15 @@ async function show() {
   const [gpu, module] = await Promise.all([openGpu(), firstProgram])
   gpu.device.addEventListener('uncapturederror', e => tell(e.error.message))
   gpu.device.lost.then(why => { if (why.reason !== 'destroyed') tell(`The browser lost the graphics card. Load the page again. (${why.message})`) })
-  let program, names
+  let program, names, sounds
   const imports = {
     ...gpuImports(gpu, canvas.getContext('webgpu'), () => program.memory),
     systole_names(at, n) { names = JSON.parse(program.text(at, n)) },
+    systole_sounds(at, n) { sounds = JSON.parse(program.text(at, n)) },
   }
   program = await openProgram(module, imports)
   const viewer = program.exports.systole_viewer()
+  sound = new Sound(module, document.querySelector('#hint'))
   // The shapes that it has, or the files that it needs.
   const named = files => { program.call('systole_name', viewer, [], files); return names }
   const bring = async name => {
@@ -157,20 +162,29 @@ async function show() {
     const [line, picture] = answer.split('\n')
     const a = JSON.parse(line)
     tell(a.trouble ?? '')
+    const isNews = a.playing !== playing || picture
     playing = a.playing
-    if (a.trouble) return
+    if (a.trouble) return sound.hear([])
     if (a.code !== code) {
       code = a.code
       program.call('systole_forget', viewer)
+      sound.forget()
       if (seen) { seen = 0; return }
     }
     seen = a.stamp
     if (picture) {
       isReady = false
       holds = program.call('systole_take_picture', viewer, [toBytes(picture)]) === 1
-      await Promise.all(named(1).map(bring))
+      program.call('systole_heard', viewer)
+      // A model may turn out to need more files. None is worth a second try.
+      const tried = new Set()
+      for (let files; (files = named(1).filter(name => !tried.has(name))).length > 0;) {
+        files.forEach(name => tried.add(name))
+        await Promise.all(files.map(bring))
+      }
       isReady = true
     }
+    if (isNews) sound.hear(playing && canvas.dataset.sound !== 'off' ? sounds ?? [] : [])
     // A game that stands still needs no mouse, and nobody should have to look for theirs.
     wantsMouse = playing && holds
     if (!wantsMouse && document.pointerLockElement) document.exitPointerLock()
@@ -178,6 +192,7 @@ async function show() {
     if (a.wish !== 'close') return
     isClosed = true
     await ask(true)
+    sound.end()
     tell('The game has closed its window. Load the page again to see it.')
   }
 
