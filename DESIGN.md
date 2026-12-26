@@ -324,7 +324,7 @@ The first visible camera in the list is used.
 | `angle` | 60 | How wide the cone of a `spot` is, in degrees |
 | `edge` | 0.2 | How much of the cone is its soft edge, 0 to 1 |
 | `size` | none | For a `sun`, in degrees: its shadows are sharp near what throws them, and get softer farther away. The real sun is half a degree wide. |
-| `shadows` | false | Throws shadows. At most 4 of the kinds `sun` and `spot` at once, and 24 of the kind `point`. |
+| `shadows` | false | Throws shadows. At most 4 of the kinds `sun` and `spot` at once, and 24 of the kind `point`. The others shine without. |
 | `only_on` | none | A tag. The light shines only on entities that have it, like a lamp that only the actors on a stage need. |
 | `not_on` | none | A tag. The light leaves out entities that have it. A scene can use 15 tags for this and for `only_on`. |
 
@@ -816,6 +816,8 @@ A light with shadows first draws what it sees into a map of 2,048 by 2,048 dots.
   "tones": { "exposure": 1.2, "curve": "film" } }
 ```
 
+**Many lights.** A scene can have 256 lights; the first ones in it are used if there are more. What the camera sees is cut into 16 by 9 by 24 blocks, and before each picture it is worked out which lights may get to which block. Each pixel looks only at those of its own block, so a lamp costs time only where it shines. This is called clustered forward rendering, or Forward+. Few lights with a short `range` in the same place are fast; many large ones that overlap are not. Lamps don't light up `haze`, which only shines in the first sun.
+
 There is one shader for light. What a scene doesn't use is left out of it when it is made ready for the GPU, and steps that nothing needs aren't drawn, so an effect that is off costs no time in a picture. `corners` and `sky_shadows` share a step that first draws how deep everything is. A model's pictures of bumps and roughness are loaded even if its `surface` is `simple`, because the same model can be in a scene in both ways.
 
 `demos/courtyard` is a small scene with everything on, to start your own from. Its keys 1 to 7 turn each effect off and on.
@@ -1031,6 +1033,13 @@ What each effect costs there, in milliseconds for a picture of 1920 by 1080. Cor
 | all of them | 9.3 | 14.8 |
 
 With all of them, 2560 by 1440 took 13.0 by day and 22.1 by night. Before the effects were separate, the simple look took between 3.8 and 4.2 by day, measured at the same time.
+
+Many lamps were measured in a hall of columns with full surfaces and lamps of 4.5 to 7 meters without shadows, on Linux with a Radeon RX 7700 XT or 7800 XT, also at 1920 by 1080, in milliseconds:
+
+| Lamps | Each pixel looks at all | Only at those of its block |
+|---|---|---|
+| 32 | 1.0 | 0.6 |
+| 240 | 4.9 | 1.4 |
 
 `bloom` was measured with `demos/courtyard`, also at 1920 by 1080: 5.1 milliseconds without it, and 6.4 with it.
 

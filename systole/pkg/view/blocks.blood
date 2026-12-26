@@ -1,0 +1,100 @@
+/// Which lights reach which part of what the camera sees, so that each pixel only looks at those near it.
+namespace systole_view
+
+/// What the camera sees is cut into so many blocks: from left to right, from top to bottom and away from it. The shader knows
+/// these numbers too, see `block_of`.
+const BLOCKS_WIDE: u64 = 16
+const BLOCKS_HIGH: u64 = 9
+const BLOCKS_DEEP: u64 = 24
+const BLOCKS: u64 = BLOCKS_WIDE * BLOCKS_HIGH * BLOCKS_DEEP
+/// The first layer of blocks ends so many meters away and the last one begins there. Those between them get deeper and deeper.
+const BLOCKS_NEAR: f64 = 0.5
+const BLOCKS_FAR: f64 = 500.0
+
+/// How many numbers of 32 bits a block needs to have one bit for each light.
+fn words_for(count: u64) -> u64 { std.num.max((count + 31) / 32, 1) }
+
+/// Where a layer begins. The GPU may count a little differently, so that all are made one percent larger where this is used.
+fn layer_start(i: u64) -> f64 {
+    if i == 0 { return 0.0 }
+    BLOCKS_NEAR * std.f64.pow(BLOCKS_FAR / BLOCKS_NEAR, (i - 1).to_f64() / (BLOCKS_DEEP - 2).to_f64())
+}
+
+/// The ball around everything that a lamp or a spot shines on.
+fn ball_of_light(own: [f32]) -> Ball {
+    let at = systole.vec3(own[0].to_f64(), own[1].to_f64(), own[2].to_f64())
+    let reach = std.f64.max(own[7].to_f64(), 0.0001)
+    if own[3].to_u32() % 4 != 2 { return Ball { at, radius: reach } }
+    let way = systole.vec3(own[8].to_f64(), own[9].to_f64(), own[10].to_f64())
+    let c = std.f64.clamp(own[11].to_f64(), 0.0, 1.0)
+    // Up to a right angle the ball goes through the tip of the cone, and beyond that around its open end.
+    if c > 0.70710678 { return Ball { at: at.add(way.times(reach * 0.5 / c)), radius: reach * 0.5 / c } }
+    Ball { at: at.add(way.times(reach * c)), radius: reach * std.f64.sqrt(1.0 - c * c) }
+}
+
+/// The first and the last of `many` equal parts of the picture that lie between two places in it, which go from -1 to 1. There are
+/// none if both are on the same side of the picture.
+fn parts_between(low: f64, high: f64, many: u64) -> Option<(u64, u64)> {
+    let (a, b) = (low - 0.004, high + 0.004)
+    if b < -1.0 || a > 1.0 { return .None }
+    .Some((part_at(a, many), part_at(b, many)))
+}
+fn part_at(x: f64, many: u64) -> u64 { std.num.min(((std.f64.clamp(x, -1.0, 1.0) * 0.5 + 0.5) * many.to_f64()).to_u64(), many - 1) }
+
+/// Where something is seen at most to one side and to the other, whose middle is `mid` away from where the camera looks and which
+/// is somewhere between `near` and `far` away from it. What is close looks larger.
+fn edges(mid: f64, half: f64, near: f64, far: f64, moved: f64) -> (f64, f64) {
+    let (low, high) = (mid - half, mid + half)
+    (low / (if low < 0.0 { near } else { far }) + moved, high / (if high > 0.0 { near } else { far }) + moved)
+}
+
+/// A bit for each light in each block that some of its light may get to: block after block, `words_for(count)` numbers for each.
+/// Suns shine everywhere. `eye` has the rows of the camera and its place.
+fn lights_in_blocks(eye: [f32], lights: [f32], count: u64) -> Vec<u32> {
+    let words = words_for(count)
+    let suns: Vec<u32> = [0u32 for _ in 0..words]
+    for i in 0..count { if lights[i * LIGHT_NUMBERS + 3].to_u32() % 4 == 0 { suns[i / 32] |= 1u32 << (i % 32).to_u32() } }
+    let out: Vec<u32> = Vec.with_capacity(BLOCKS * words)
+    for _ in 0..BLOCKS { for w in suns { out.push(w) } }
+    let e = [x.to_f64() for x in eye]
+    let (x, y, z, last) = (systole.vec3(e[0], e[1], e[2]), systole.vec3(e[4], e[5], e[6]), systole.vec3(e[8], e[9], e[10]), systole.vec3(e[12], e[13], e[14]))
+    let (camera, forward) = (systole.vec3(e[16], e[17], e[18]), z.unit())
+    let is_flat = last.length() < 0.000001
+    // How wide things look one meter away, and how far that is moved by what makes edges smooth.
+    let by = if is_flat { 1.0 } else { last.dot(forward) }
+    let (move_x, move_y) = (x.dot(forward) / by, y.dot(forward) / by)
+    let (side_x, side_y) = (x.sub(forward.times(x.dot(forward))), y.sub(forward.times(y.dot(forward))))
+    let starts = [layer_start(i) for i in 0..BLOCKS_DEEP]
+    for i in 0..count {
+        let own = lights[i * LIGHT_NUMBERS..(i + 1) * LIGHT_NUMBERS]
+        if own[3].to_u32() % 4 == 0 { continue }
+        let ball = ball_of_light(own)
+        let r = ball.radius * 1.001
+        let to = ball.at.sub(camera)
+        let deep_ = to.dot(forward)
+        let (word, bit) = (i / 32, 1u32 << (i % 32).to_u32())
+        for layer in 0..BLOCKS_DEEP {
+            let across: Option<((u64, u64), (u64, u64))> = .None
+            if is_flat {
+                // Without perspective all layers are alike.
+                let (mid_x, mid_y) = (x.dot(ball.at) + e[3], y.dot(ball.at) + e[7])
+                if parts_between(mid_x - r * x.length(), mid_x + r * x.length(), BLOCKS_WIDE) is .Some(a) { if parts_between(0.0 - mid_y - r * y.length(), 0.0 - mid_y + r * y.length(), BLOCKS_HIGH) is .Some(b) { across = .Some((a, b)) } }
+            } else {
+                let start = std.f64.max(starts[layer] * 0.99, deep_ - r)
+                let end = if layer + 1 == BLOCKS_DEEP { deep_ + r } else { std.f64.min(starts[layer + 1] * 1.01, deep_ + r) }
+                if start > end { continue }
+                // The ball is widest in the layer where that is nearest to its middle.
+                let off = deep_ - std.f64.clamp(deep_, start, end)
+                let half = std.f64.sqrt(std.f64.max(r * r - off * off, 0.0))
+                let from = std.f64.max(start, 0.0001)
+                let to_end = std.f64.max(end, from)
+                let a = edges(side_x.dot(to) / by, half * side_x.length() / by, from, to_end, move_x)
+                let b = edges(side_y.dot(to) / by, half * side_y.length() / by, from, to_end, move_y)
+                if parts_between(a.0, a.1, BLOCKS_WIDE) is .Some(wide) { if parts_between(0.0 - b.1, 0.0 - b.0, BLOCKS_HIGH) is .Some(high) { across = .Some((wide, high)) } }
+            }
+            let .Some((wide, high)) = across else { continue }
+            for row in high.0..high.1 + 1 { for column in wide.0..wide.1 + 1 { out[((layer * BLOCKS_HIGH + row) * BLOCKS_WIDE + column) * words + word] |= bit } }
+        }
+    }
+    out
+}
