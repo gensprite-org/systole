@@ -109,6 +109,14 @@ systole shot moved.png
 systole stop
 ```
 
+To give the game to others, export it:
+
+```bash
+systole export my-game
+```
+
+This makes a folder in `my-game/dist` that people can play without installing anything. It works on computers like yours: export on Windows for Windows, on a Mac for Macs, and on Linux for Linux. There is no export for browsers yet. The end of section 9 of the [design](DESIGN.md) says what is in the folder and what players need.
+
 After an update of Systole, change the engine's `tag` in `package.blood` to the version that `systole --version` shows, and run `blood pkg lock` in the game's folder.
 
 `systole schema` lists every component and field. The [API](API.md) lists the functions, and sections 4 to 6 of the [design](DESIGN.md) explain scenes, components and game code. Two slightly larger games to copy from are `systole/demos/coins`, in 3D with physics, and `systole/demos/meteors`, which is flat and uses the mouse.

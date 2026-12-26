@@ -301,7 +301,7 @@ if input.act("recalled") is .Some(a) && systole.field(a, "value") is .Some(v) &&
 
 `input.act` answers only the last of several acts with the same ID. To recall more than one value, keep them together under one name, ask in different ticks, or go through `input.acts`, where each has an `id` and a `value`.
 
-Names have letters, digits, `-` and `_`, 64 at most. Any other name undoes the whole tick. Each session keeps its own values, in `.systole/saves/SESSION/` in the game's folder. Replaying a recording changes none of them.
+Names have letters, digits, `-` and `_`, 64 at most. Any other name undoes the whole tick. Each session keeps its own values, in `.systole/saves/SESSION/` in the game's folder. An exported game keeps them in the player's own folder, see section 9 of the [design](DESIGN.md). Replaying a recording changes none of them.
 
 ## The window
 
@@ -310,7 +310,7 @@ pub fn Commands.close_window(mut c: Commands)
 pub fn Commands.toggle_full_screen(mut c: Commands)
 ```
 
-`cmd.close_window()` closes it and pauses the game, for a Quit button, for example. `cmd.toggle_full_screen()` fills the screen or goes back, everywhere but in X11 windows on Linux. Without a window, both only leave a message in the log.
+`cmd.close_window()` closes it and pauses the game, for a Quit button, for example. In an exported game, closing the window ends the game. `cmd.toggle_full_screen()` fills the screen or goes back, everywhere but in X11 windows on Linux. Without a window, both only leave a message in the log.
 
 ## Messages
 

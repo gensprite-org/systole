@@ -38,6 +38,7 @@ fn verbs() -> Vec<Verb> {
         Verb { name: "hash", usage: "hash", about: "Shows a fingerprint of the world. Two worlds with the same one are the same.", example: "systole hash", min: 0, max: 0 }
         Verb { name: "record", usage: "record FILE", about: "Saves everything that was done since the scene was loaded or the code was reloaded, checks included.", example: "systole record checks/three-coins.json", min: 1, max: 1 }
         Verb { name: "replay", usage: "replay FILE", about: "Repeats a recording in a separate copy of the game and compares fingerprints. Exits with 1 and the first difference if something changed.", example: "systole replay checks/three-coins.json", min: 1, max: 1 }
+        Verb { name: "export", usage: "export [DIR] [--to FOLDER]", about: "Packs the game in DIR, or in this folder, so that others can play it without Systole and without Blood. It checks every scene first. The result works on computers like this one: a game for Windows is exported on Windows. It goes into `dist/` in the game's folder, or into FOLDER.", example: "systole export my-game", min: 0, max: 1, options: ["to"] }
         Verb { name: "help", usage: "help [COMMAND]", about: "Shows the commands, or one of them with an example.", example: "systole help until", min: 0, max: 1 }
     ]
 }
@@ -362,6 +363,7 @@ fn carry_out(name: str, given: Vec<str>) -> str needs { systole_view.Painting, s
     if name == "new" { return new_game(a)? }
     if name == "start" { return start(v, a)? }
     if name == "check" { return check(a)? }
+    if name == "export" { return export_game(a)? }
     let sessions = sessions_dir()?
     if name == "reload" { return reload(sessions, pick_session(sessions, a.last("session") ?? "")?, a)? }
     let session = pick_session(sessions, a.last("session") ?? "")?
@@ -381,6 +383,8 @@ fn command() -> u8 needs { Showing, std.sys.Process } {
     let given: Vec<str> = []
     let i: u64 = 0
     while std.sys.Env.arg(i) is .Some(word) { given.push(word.clone()); i += 1 }
+    // An exported game takes no commands. `--proof FILE` is for testing.
+    if packed_here() is .Some(p) { return play_packed(p, if given.len() == 2 && given[0] == "--proof" { full_path(given[1]) } else { "" }) }
     let name = if given.len() > 0 { given[0].clone() } else { "help" }
     let rest: Vec<str> = []
     for k in 1..given.len() { rest.push(given[k].clone()) }

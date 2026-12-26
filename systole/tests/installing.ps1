@@ -25,6 +25,7 @@ try {
     [void](& $systole input right --ticks 60 --session new); [void](& $systole step 60 --session new)
     $o = & $systole expect 'player.transform.pos.x > 4.9' --session new | ConvertFrom-Json; Check 'the game works' $o.data.met ($o | ConvertTo-Json -Compress)
     [void](& $systole stop --session new)
+    $o = & $systole export "$t\my-game" | ConvertFrom-Json; Check 'it exports the game' ($o.ok -and (Test-Path $o.data.start) -and (Test-Path "$($o.data.folder)\game.data\licenses\blood-LICENSE")) ($o | ConvertTo-Json -Compress)
     # With the PATH, twice, which is put back afterwards.
     [void](Install -Archive $zip -Checksums $sums); [void](Install -Archive $zip -Checksums $sums)
     $n = @([Environment]::GetEnvironmentVariable('Path', 'User') -split ';' -eq "$env:SYSTOLE_HOME\bin").Count; Check 'it is in the PATH once' ($n -eq 1) $n

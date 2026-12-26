@@ -62,9 +62,21 @@ fn engine() -> str needs { std.sys.Fs, std.sys.Process } fails { systole.Refusal
 
 /// A folder's name as a title: `my-game` becomes `My game`.
 fn title_of(dir: str) -> str {
-    let title = ""
-    for c in std.bytes.of_str(last_name(dir)) { title.push_byte(if c == '-' || c == '_' { ' ' } else if title.len() == 0 { std.text.ascii_upper(c) } else { c }) }
+    // Letters outside ASCII are several bytes, which only make sense together.
+    let bytes: Vec<u8> = []
+    for c in std.bytes.of_str(last_name(dir)) { bytes.push(if c == '-' || c == '_' { ' ' } else if bytes.len() == 0 { std.text.ascii_upper(c) } else { c }) }
+    let title = std.text.from_utf8_lossy(bytes)
     if title.trim() == "" { "Game" } else { title }
+}
+
+test "a folder's name becomes a title, whatever letters it has" {
+    assert title_of("games/my-game") == "My game"
+    assert title_of("my_other-game") == "My other game"
+    assert title_of("--") == "Game"
+    assert title_of("spiel-übung") == "Spiel übung"
+    // Only the letters of ASCII become large.
+    assert title_of("übung-1") == "übung 1"
+    assert title_of("ゲーム") == "ゲーム"
 }
 
 /// Writes the files of a new game and fetches the engine for it. It never replaces a file.
