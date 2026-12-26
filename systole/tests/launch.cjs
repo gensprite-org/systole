@@ -58,13 +58,25 @@ exports.launch = async (more = []) => {
   throw new Error(`this browser can't draw here:\n${failed.join('\n')}`)
 }
 
-// Whether a page can hold the mouse in this browser at all. Without a window, it can't on every system.
-exports.canHoldMouse = async browser => {
+// What this browser does for a page that wants to hold the mouse: nothing, or it tells how far the mouse moves, or it tells something
+// wrong. Without a window, that differs from system to system. The page here has none of the engine's code.
+exports.holdsMouse = async browser => {
   const page = await browser.newPage()
-  await page.setContent('<canvas width="100" height="100"></canvas>')
-  await page.evaluate(() => { const c = document.querySelector('canvas'); c.onpointerdown = () => c.requestPointerLock().catch(() => {}) })
-  await page.mouse.click(50, 50)
-  const can = await page.waitForFunction(() => document.pointerLockElement !== null, null, { timeout: 3000 }).then(() => true, () => false)
+  await page.setContent('<canvas width="300" height="300"></canvas>')
+  await page.evaluate(() => {
+    const canvas = document.querySelector('canvas')
+    window.moves = []
+    canvas.onpointerdown = () => canvas.requestPointerLock().catch(() => {})
+    canvas.onpointermove = e => { if (document.pointerLockElement) moves.push(e.movementX) }
+  })
+  await page.mouse.click(100, 100)
+  let answer = 'nothing'
+  if (await page.waitForFunction(() => document.pointerLockElement !== null, null, { timeout: 3000 }).then(() => true, () => false)) {
+    await page.mouse.move(130, 100); await page.mouse.move(150, 100)
+    await page.waitForTimeout(300)
+    const moves = await page.evaluate(() => moves)
+    answer = moves.reduce((a, b) => a + b, 0) === 50 ? 'moves' : `${JSON.stringify(moves)} instead of [30,20]`
+  }
   await page.close()
-  return can
+  return answer
 }

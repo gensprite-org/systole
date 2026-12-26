@@ -3,7 +3,7 @@
 // Needs bin/systole, `blood` on the PATH, and Playwright with its Chromium. Run from anywhere: node tests/tab.cjs
 // or only a part of it, which is `playing`, `looking` or `hearing`: node tests/tab.cjs looking
 // What commands do with a game in a tab is tested with `node tests/in-tabs.cjs tests/commands.sh coins`, and so on.
-const { launch, canHoldMouse } = require('./launch.cjs')
+const { launch, holdsMouse } = require('./launch.cjs')
 const { spawn } = require('child_process')
 const fs = require('fs'), os = require('os'), path = require('path')
 
@@ -32,7 +32,6 @@ const until = async (ask, good) => { let a; for (const end = Date.now() + 10000;
 async function main() {
   // Otherwise a browser without a window plays sounds at once, unlike those that people have.
   const browser = await launch(['--autoplay-policy=document-user-activation-required'])
-  const canHold = await canHoldMouse(browser)
   let page
   const open = async (url, before) => {
     const p = await browser.newPage({ viewport: { width: 320, height: 240 } }); p.said = []
@@ -106,20 +105,26 @@ async function main() {
     const scrolled = await until(run, r => r.scrolled !== 0)
     check('the wheel scrolls', scrolled.scrolled === 1, scrolled)
 
-    if (canHold) {
+    const holds = await holdsMouse(browser)
+    if (holds !== 'nothing') {
       await systole(['input', 'look'])
       // Browsers give the mouse to a page only when somebody clicks.
       const isHeld = () => page.evaluate(() => document.pointerLockElement !== null)
       await pause(200)
       await page.mouse.click(160, 120)
       check('a game can hold the mouse', await until(isHeld, x => x))
-      // A browser without a window sometimes adds a jump of its own to the corner, where it thinks that the mouse is.
-      let x = 160
-      const turned = await until(async () => { x += 30; await page.mouse.move(x, 120); return run() }, r => r.turned > 0)
-      check('then it learns how far the mouse moves', turned.turned > 0, turned)
+      const before = (await run()).turned
+      if (holds === 'moves') await page.mouse.move(190, 120)
+      else {
+        console.log(`This browser tells pages wrong movements: ${holds}. So the test tells the tab itself.`)
+        await page.evaluate(() => document.querySelector('canvas').dispatchEvent(new PointerEvent('pointermove', { movementX: 30, bubbles: true })))
+      }
+      // The game is 800 pixels wide, and the tab 320.
+      const turned = (await until(run, r => r.turned !== before)).turned - before
+      check('then it learns how far the mouse moves', turned === 75, turned)
       await systole(['pause'])
       check('a game that stands still lets go of it', !await until(isHeld, x => !x))
-    } else console.log('This browser never gives the mouse to a page, so that is not tested here.')
+    } else console.log('This browser never lets a page hold the mouse, so that is not tested here.')
 
     await systole(['play'])
     await page.keyboard.press('F11')
