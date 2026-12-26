@@ -1,0 +1,81 @@
+/// Pipelines.
+namespace bgpu
+
+/// How the vertices lie in one buffer.
+pub struct VertexBufferLayout { pub array_stride: u64, pub step_mode: bgpu_types.VertexStepMode = .Vertex, pub attributes: Vec<bgpu_types.VertexAttribute> }
+
+/// `buffers` goes by slot.
+pub struct VertexState { pub module: ShaderModule, pub entry_point: str = "", pub constants: Vec<bnaga.PipelineConstant> = [], pub buffers: Vec<Option<VertexBufferLayout>> = [] }
+
+/// `targets` goes by the location of the outputs.
+pub struct FragmentState { pub module: ShaderModule, pub entry_point: str = "", pub constants: Vec<bnaga.PipelineConstant> = [], pub targets: Vec<Option<bgpu_types.ColorTargetState>> }
+
+/// What [[Device.create_render_pipeline]] takes.
+pub struct RenderPipelineDescriptor {
+    pub label: str = ""
+    pub layout: Option<PipelineLayout> = .None
+    pub vertex: VertexState
+    pub fragment: Option<FragmentState> = .None
+    pub primitive: bgpu_types.PrimitiveState = bgpu_types.PrimitiveState {}
+    pub depth_stencil: Option<bgpu_types.DepthStencilState> = .None
+    pub multisample: bgpu_types.MultisampleState = bgpu_types.MultisampleState {}
+}
+
+/// What [[Device.create_compute_pipeline]] takes.
+pub struct ComputePipelineDescriptor {
+    pub label: str = ""
+    pub layout: Option<PipelineLayout> = .None
+    pub module: ShaderModule
+    pub entry_point: str = ""
+    pub constants: Vec<bnaga.PipelineConstant> = []
+}
+
+/// What a stage always has.
+fn stage(module: ShaderModule, entry_point: str, constants: [bnaga.PipelineConstant]) -> Vec<str> {
+    let out: Vec<str> = [named("module", "${module.id}"), named("constants", object([named(c.key, "${c.value}") for c in constants]))]
+    if entry_point != "" { out.push(named("entryPoint", quoted(entry_point))) }
+    out
+}
+
+fn layout_of(l: Option<PipelineLayout>) -> str { named("layout", if l is .Some(x) { "${x.id}" } else { "0" }) }
+
+/// Makes a pipeline that runs a compute shader.
+pub fn Device.create_compute_pipeline(_d: Device, desc: ComputePipelineDescriptor) -> ComputePipeline needs { Gpu } {
+    let what = object([layout_of(desc.layout), named("compute", object(stage(desc.module, desc.entry_point, desc.constants)))])
+    ComputePipeline { id: Page.create_compute_pipeline(std.bytes.of_str(what)) }
+}
+
+/// Makes a pipeline that draws.
+pub fn Device.create_render_pipeline(_d: Device, desc: RenderPipelineDescriptor) -> RenderPipeline needs { Gpu } {
+    let vertex = stage(desc.vertex.module, desc.vertex.entry_point, desc.vertex.constants)
+    vertex.push(named("buffers", list([if b is .Some(x) { vertex_buffer(x) } else { "null" } for b in desc.vertex.buffers])))
+    let shape: Vec<str> = [named("topology", quoted(match desc.primitive.topology { .PointList => "point-list", .LineList => "line-list", .LineStrip => "line-strip", .TriangleList => "triangle-list", .TriangleStrip => "triangle-strip" }))]
+    shape.push(named("frontFace", quoted(if desc.primitive.front_face is .Cw { "cw" } else { "ccw" })))
+    shape.push(named("cullMode", quoted(match desc.primitive.cull_mode { .None => "none", .Some(.Front) => "front", .Some(.Back) => "back" })))
+    let parts: Vec<str> = [layout_of(desc.layout), named("vertex", object(vertex)), named("primitive", object(shape)), named("multisample", object([named("count", "${desc.multisample.count}")]))]
+    if desc.fragment is .Some(f) {
+        let fragment = stage(f.module, f.entry_point, f.constants)
+        fragment.push(named("targets", list([if t is .Some(x) { target(x) } else { "null" } for t in f.targets])))
+        parts.push(named("fragment", object(fragment)))
+    }
+    if desc.depth_stencil is .Some(s) {
+        let depth: Vec<str> = [named("format", quoted(s.format.name())), named("depthBias", "${s.bias.constant}"), named("depthBiasSlopeScale", "${s.bias.slope_scale}"), named("depthBiasClamp", "${s.bias.clamp}")]
+        if s.depth_write_enabled is .Some(on) { depth.push(named("depthWriteEnabled", "$on")) }
+        if s.depth_compare is .Some(c) { depth.push(named("depthCompare", quoted(compare(c)))) }
+        parts.push(named("depthStencil", object(depth)))
+    }
+    RenderPipeline { id: Page.create_render_pipeline(std.bytes.of_str(object(parts))) }
+}
+
+fn vertex_buffer(b: VertexBufferLayout) -> str {
+    let attributes = [object([named("format", quoted(vertex_format(a.format))), named("offset", "${a.offset}"), named("shaderLocation", "${a.shader_location}")]) for a in b.attributes]
+    object([named("arrayStride", "${b.array_stride}"), named("stepMode", quoted(if b.step_mode is .Instance { "instance" } else { "vertex" })), named("attributes", list(attributes))])
+}
+
+fn target(t: bgpu_types.ColorTargetState) -> str {
+    let parts: Vec<str> = [named("format", quoted(t.format.name())), named("writeMask", "${t.write_mask}")]
+    if t.blend is .Some(b) { parts.push(named("blend", object([named("color", blend(b.color)), named("alpha", blend(b.alpha))]))) }
+    object(parts)
+}
+
+fn blend(b: bgpu_types.BlendComponent) -> str { object([named("operation", quoted(operation(b.operation))), named("srcFactor", quoted(factor(b.src_factor))), named("dstFactor", quoted(factor(b.dst_factor)))]) }

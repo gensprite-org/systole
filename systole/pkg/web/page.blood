@@ -1,0 +1,164 @@
+/// A game in a page: what the page has fetched for it, its world, and the picture of it.
+///
+/// `web/build.sh` writes the functions that the page calls into the game's own package, because they have to name its parts
+/// and its `tick`. They pass everything on to a [[Page]].
+namespace systole_web
+
+/// What a game's page is made of between two calls.
+pub struct Page<G> {
+    game: systole.Running<G>
+    /// The game's files, by their paths from its folder.
+    files: Map<str, Vec<u8>>
+    project: Project = Project {}
+    keys: Keys = Keys {}
+    painter: Option<systole_view.Painter> = .None
+    scene: Option<systole.Scenery> = .None
+    /// How large the last picture was.
+    size: (u32, u32)
+    /// Time that has passed and that no tick has covered yet, in seconds.
+    owed: f64 = 0.0
+}
+
+pub fn Page.new<G>() -> Page<G> { Page { game: systole.Running.new<G>(), files: Map.new(), size: (0, 0) } }
+
+/// Takes a file of the game that the page has fetched.
+pub fn Page.add_file<G>(mut p: Page<G>, path: str, data: [u8]) { p.files.insert(path.clone(), data.to_vec()) }
+
+/// What `project.json` says, as far as a page needs it. `systole start` checks the file, so what is wrong with it counts as
+/// not being there.
+@derive(std.Json) struct Project { title: str = "", width: u64 = 1280, height: u64 = 720, scene: str = "scenes/main.json", actions: std.json.Value = .Null, fonts: std.json.Value = .Null, theme: str = "" }
+
+/// The lists of texts in an object, by their names.
+fn lists_in(v: std.json.Value) -> Vec<(str, Vec<str>)> {
+    let out: Vec<(str, Vec<str>)> = []
+    let .Object { keys, values } = v else { return out }
+    for i in 0..keys.len() { out.push((keys[i].clone(), std.json.decode<Vec<str>>(std.json.encode(values[i])) ?? [])) }
+    out
+}
+
+/// How long a tick takes, in seconds.
+const TICK: f64 = 1.0 / 60.0
+/// The most ticks that one picture may be behind. A computer that is too slow for more plays slower.
+const MOST_DUE: f64 = 4.0
+
+/// Starts the game with the files that it has.
+pub fn Page.start<G: std.Json + systole.Part + std.Clone + std.Storable>(mut p: Page<G>, tick: (mut systole.World<G>, systole.Input, mut systole.Commands) -> (), draw: (systole.World<G>, mut systole.Draw) -> ()) fails { systole.Refusal } {
+    let text = p.text("project.json")?
+    p.project = match try std.json.decode<Project>(text) { .Ok(x) => x, .Err(b) => fail systole.Refusal { code: "bad_project", at: "project.json", message: b.format() } }
+    p.keys.actions = lists_in(p.project.actions)
+    let names = [a.0.clone() for a in p.keys.actions]
+    p.ask(.Open { actions: names, width: p.project.width, height: p.project.height }, tick, draw)?
+    let fonts = p.fonts()
+    p.ask(.Assets { models: [], fonts, sounds: [], theme: p.project.theme.clone() }, tick, draw)?
+    let scene = p.text(p.project.scene)?
+    p.ask(.Load { scene }, tick, draw)?
+}
+
+fn Page.text<G>(p: Page<G>, path: str) -> str fails { systole.Refusal } { text_of(p.files, path)? }
+
+fn text_of(files: Map<str, Vec<u8>>, path: str) -> str fails { systole.Refusal } {
+    let .Some(data) = files.get_view(path) else { fail systole.Refusal { code: "no_file", at: path.clone(), message: "the page didn't bring `$path`" } }
+    (try std.text.from_utf8_slice(data.view_of())).ok() ?? ""
+}
+
+/// How wide the letters of the project's fonts are.
+fn Page.fonts<G>(p: Page<G>) -> Vec<systole.FontInfo> {
+    let named = lists_in(p.project.fonts)
+    if named.len() == 0 { for (name, file) in systole.theme_named(p.project.theme).fonts() { named.push((name.clone(), [file.clone()])) } }
+    let out: Vec<systole.FontInfo> = []
+    for (name, files) in named {
+        let fonts: Vec<systole_type.Font> = []
+        for file in files { if (try systole_type.Font.open(p.font_file(file))) is .Ok(font) { fonts.push(move font) } }
+        if fonts.len() > 0 { out.push(systole_view.font_info(name, files, fonts)) }
+    }
+    out
+}
+
+/// The data of a font. It is empty if there is no such file. Those of a theme are in this program.
+fn Page.font_file<G>(p: Page<G>, name: str) -> Vec<u8> {
+    if systole_view.theme_font(name) is .Some(b) { return b }
+    p.files.get_cloned("assets/$name") ?? []
+}
+
+/// Gives the game what it asks for in the middle of a request.
+layer Outside.Fetched(files: view Map<str, Vec<u8>>): systole.Outside {
+    fn reached(_tick: u64) {}
+    fn read(path: str) -> str fails { systole.Refusal } { text_of(files, path)? }
+    fn open(path: str) -> str fails { systole.Refusal } { fail not_here("read data files") }
+    fn save(path: str, text: str) fails { systole.Refusal } { fail not_here("save data files") }
+    fn remember(name: str, text: str) fails { systole.Refusal } { fail not_here("remember anything") }
+    fn recall(name: str) -> str fails { systole.Refusal } { "null" }
+    fn wish(what: str) {}
+}
+
+fn not_here(what: str) -> systole.Refusal { systole.Refusal { code: "not_in_browsers", message: "a game can't $what in a browser yet" } }
+
+fn Page.ask<G: std.Json + systole.Part + std.Clone + std.Storable>(mut p: Page<G>, request: systole.Request, tick: (mut systole.World<G>, systole.Input, mut systole.Commands) -> (), draw: (systole.World<G>, mut systole.Draw) -> ()) fails { systole.Refusal } {
+    provide { Outside.Fetched(p.files) } { let _ = p.game.answer(request, tick, draw)? }
+}
+
+/// Why the game was refused, for people, with every mistake on a line of its own.
+pub fn explained(why: systole.Refusal) -> str {
+    let lines: Vec<str> = [line_of(why.at, why.message, why.hint)]
+    for x in why.problems { lines.push(line_of(x.at, x.message, x.hint)) }
+    std.text.join(lines, "\n")
+}
+
+fn line_of(at: str, message: str, hint: str) -> str {
+    let out = if at == "" { message.clone() } else { "$at: $message" }
+    if hint == "" { out } else { "$out ($hint)" }
+}
+
+test "all mistakes are told" {
+    let two: Vec<systole.Problem> = [systole.Problem { code: "a", at: "scenes/main.json", message: "it is empty" }, systole.Problem { code: "b", at: "", message: "it is late", hint: "try earlier" }]
+    assert explained(systole.Refusal.of_all("bad", "the scene", two)) == "the scene has 2 problems\nscenes/main.json: it is empty\nit is late (try earlier)"
+}
+
+/// Notes that a key went down or up. Its name is one that project.json has for it.
+pub fn Page.key<G>(mut p: Page<G>, name: str, pressed: bool) { p.keys.turn(name, pressed) }
+
+/// Lets go of all keys, because the page doesn't hear of them any more.
+pub fn Page.let_go<G>(mut p: Page<G>) { for name in p.keys.down.clone() { p.keys.turn(name, false) } }
+
+/// Plays for as long as has `passed` since the last time, in seconds, and draws if that changes the picture. Answers whether
+/// it did. `canvas` gives what to draw on, which has this size. It isn't asked for that when nothing changes: a browser goes on
+/// showing the last picture then, but one that it has given out and gets back empty is black.
+pub fn Page.beat<G: std.Json + systole.Part + std.Clone + std.Storable>(mut p: Page<G>, d: bgpu.Device, size: (u32, u32), passed: f64, canvas: (bgpu.Device) -> bgpu.Texture, tick: (mut systole.World<G>, systole.Input, mut systole.Commands) -> (), draw: (systole.World<G>, mut systole.Draw) -> ()) -> bool needs { systole_view.Gpu } fails { systole.Refusal } {
+    for (action, ticks) in p.keys.before() { p.ask(.Input { action: action.clone(), ticks }, tick, draw)? }
+    p.owed = std.f64.min(p.owed + std.f64.max(passed, 0.0), MOST_DUE * TICK)
+    // Clocks aren't exact, and a screen with 60 pictures a second should get a tick for each.
+    let due = ((p.owed + TICK * 0.01) / TICK).to_u64()
+    if due > 0 {
+        p.owed = std.f64.max(p.owed - due.to_f64() * TICK, 0.0)
+        p.ask(.Step { ticks: due }, tick, draw)?
+        for (action, ticks) in p.keys.after() { p.ask(.Input { action: action.clone(), ticks }, tick, draw)? }
+    }
+    let fresh = due > 0 || p.scene is .None
+    let settles = if p.painter is .Some(x) { x.is_settling() } else { false }
+    if !fresh && !settles && size == p.size { return false }
+    p.size = size
+    let target = canvas(d)
+    let format = target.format()
+    let painter = std.mem.take(mut p.painter) ?? systole_view.Painter.new(d, format.add_srgb_suffix())
+    if fresh { p.scene = .Some(p.game.picture(painter.known(), draw)?) } else { painter.repeat() }
+    if p.scene is .Some(s) {
+        p.bring(mut painter, d, s)
+        let on = d.create_view(target, format: .Some(format.add_srgb_suffix()))
+        let flat = d.create_view(target, format: .Some(format))
+        painter.paint(d, s, on, flat, size.0, size.1)
+        d.drop(on)
+        d.drop(flat)
+    }
+    d.drop(target)
+    p.painter = .Some(move painter)
+    true
+}
+
+/// Gives the painter the files that a picture needs.
+fn Page.bring<G>(p: Page<G>, mut painter: systole_view.Painter, d: bgpu.Device, s: systole.Scenery) needs { systole_view.Gpu } {
+    for name in painter.wanted(s) {
+        let file = p.files.get_cloned("assets/$name") ?? []
+        painter.add_picture(d, name, (try systole_view.read_png(file)).ok() ?? systole_view.missing_picture())
+    }
+    for name in painter.wanted_fonts(s) { painter.add_font(name, p.font_file(name)) }
+}

@@ -184,6 +184,12 @@ pub fn Running.answer<G: std.Json + Part + std.Clone + std.Storable>(mut r: Runn
     data
 }
 
+/// What the camera sees, for a viewer in the same program. [[Request.Picture]] is the same for one in another program.
+pub fn Running.picture<G: std.Json + Part + std.Clone + std.Storable>(r: Running<G>, known: Vec<str>, draw: (World<G>, mut Draw) -> ()) -> Scenery fails { Refusal } {
+    let .Some(w) = r.world else { fail nothing_loaded() }
+    w.scenery(r.width, r.height, known, draw)?
+}
+
 fn no_entity<G>(w: World<G>, id: str) -> Refusal {
     if id == "state" { return Refusal { code: "not_found", at: id.clone(), message: NO_STATE, hint: INSTEAD_OF_STATE } }
     Refusal { code: "not_found", at: id.clone(), message: "there is no entity `$id`", hint: hint_for(id, [e.id.clone() for e in w.entities]) }

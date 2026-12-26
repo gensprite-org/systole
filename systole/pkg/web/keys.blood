@@ -1,0 +1,92 @@
+/// Turning keys into actions, as the window of a computer does it.
+namespace systole_web
+
+/// How long an action stays down if nobody lets go of it, in ticks.
+const FOR_LONG: u64 = 1000000
+
+/// Which keys are down, and what the game has yet to hear.
+struct Keys {
+    /// What the player can do, and the keys for it.
+    actions: Vec<(str, Vec<str>)> = []
+    down: Vec<str> = []
+    /// Actions that went down or up, with the ticks that they are to stay down. 0 lets go.
+    changes: Vec<(str, u64)> = []
+    /// Those that went down since the last tick.
+    fresh: Vec<str> = []
+    /// Those that are let go of as soon as a tick has seen them.
+    late: Vec<str> = []
+}
+
+fn Keys.turn(mut k: Keys, name: str, pressed: bool) {
+    let was_down = k.down.contains(name)
+    // A key that is held down reports itself again and again.
+    if pressed == was_down { return }
+    if pressed { k.down.push(name.clone()) } else { k.down.retain { x => x != name } }
+    for (action, keys) in k.actions.clone() {
+        if !keys.contains(name) { continue }
+        if pressed {
+            k.changes.push((action.clone(), FOR_LONG))
+            k.fresh.push(action.clone())
+            k.late.retain { x => x != action }
+            continue
+        }
+        let held = false
+        for x in keys { if k.down.contains(x) { held = true } }
+        if held { continue }
+        // An action that is let go of before a tick has seen it stays down until one has.
+        if k.fresh.contains(action) { k.late.push(action.clone()) } else { k.changes.push((action.clone(), 0)) }
+    }
+}
+
+/// What the game hears before the ticks that are due.
+fn Keys.before(mut k: Keys) -> Vec<(str, u64)> { std.mem.take(mut k.changes) }
+
+/// What it hears after them.
+fn Keys.after(mut k: Keys) -> Vec<(str, u64)> {
+    k.fresh = []
+    [(a.clone(), 0u64) for a in std.mem.take(mut k.late)]
+}
+
+fn some_keys() -> Keys { Keys { actions: [("right", ["right", "d"]), ("jump", ["space"])] } }
+
+test "a key holds its action until it is let go of" {
+    let k = some_keys()
+    k.turn("right", true)
+    k.turn("right", true)
+    assert k.before() == [("right", FOR_LONG)]
+    assert k.after().len() == 0
+    k.turn("right", false)
+    assert k.before() == [("right", 0)]
+}
+
+test "a short press lasts until a tick has seen it" {
+    let k = some_keys()
+    k.turn("space", true)
+    k.turn("space", false)
+    assert k.before() == [("jump", FOR_LONG)]
+    assert k.after() == [("jump", 0)]
+    assert k.after().len() == 0
+}
+
+test "an action with two keys stays down while one of them is" {
+    let k = some_keys()
+    k.turn("right", true)
+    let _ = k.before()
+    let _ = k.after()
+    k.turn("d", true)
+    k.turn("right", false)
+    assert k.before() == [("right", FOR_LONG)]
+    k.turn("d", false)
+    let _ = k.after()
+    k.turn("x", true)
+    assert k.before().len() == 0
+}
+
+test "pressing again before a tick keeps the action down" {
+    let k = some_keys()
+    k.turn("space", true)
+    k.turn("space", false)
+    k.turn("space", true)
+    let _ = k.before()
+    assert k.after().len() == 0
+}

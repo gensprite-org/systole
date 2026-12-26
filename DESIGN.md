@@ -2,7 +2,7 @@
 
 Systole (SIS-tuh-lee) is a small 2D and 3D game engine in Blood, built so that coding agents can make, run and check games without a person at the screen.
 
-Status, 24 December 2026: steps 1 to 6 of section 12 are built and tested on a Mac: scenes, commands, code reloading, physics, pictures and a window, interfaces, parts for editors, and all data as components. It also runs on Linux and Windows. Next come better pictures (section 10) and the browser.
+Status, 24 December 2026: steps 1 to 6 of section 12 are built and tested on a Mac: scenes, commands, code reloading, physics, pictures and a window, interfaces, parts for editors, and all data as components. It also runs on Linux and Windows. Since 26 December 2026 there is a first version for browsers. Next come better pictures (section 10) and the rest of the browser.
 
 Systole is the part of a heartbeat that pushes blood forward. Here, every tick is one beat that moves the world on. The command is `systole`, always written in full, because a short form like `sys` could clash with other tools.
 
@@ -56,7 +56,7 @@ Splitting them has four benefits:
 
 The cost is sending a description each frame. It is JSON, which is easy to inspect. With 5,000 moving coins it still manages about 52 frames per second, so there is no binary form yet.
 
-Browser builds put both halves in one WebAssembly file.
+Browser builds put both halves in one WebAssembly file. The end of section 9 says how.
 
 ### Project layout
 
@@ -773,6 +773,18 @@ What people start is a copy of `systole` itself. When it finds a packed game bes
 
 Players need macOS 15 on Apple silicon, or a processor with AVX2, which is most since 2013. On Linux they also need glibc 2.38 and a graphics driver with Vulkan. The app for macOS is signed without a name, so people who download it have to allow it once in the system settings under Privacy & Security. Only an account with Apple changes that. Nothing has an icon of its own yet.
 
+### In a browser
+
+`web/build.py my-game OUT` makes a folder with a page that plays the game. It is a first version: what it can't do yet is in step 14 of section 12.
+
+- **One program.** The game and what draws it are one WebAssembly file, because a page can't start a second program and wait for it. Its world is a `systole.Running`, as in a session, but gets its requests as values and not as text. The page calls the program once for each picture that the browser shows, and in between the program keeps its state.
+- **The same painter.** `web/bgpu` is a package with the name of bgpu and the functions of it that `pkg/view` uses. The page carries them out with WebGPU, in `web/page/gpu.js`. What the GPU is to make goes there as JSON. What it is to draw goes there as one list of numbers for each command encoder, so a picture takes few calls.
+- **What a window does,** `pkg/web` does here: it turns keys into actions, and decides which ticks are due. Like a window it catches up on four ticks at most, so a slow computer plays slower.
+- **A workspace of copies.** Blood finds a package by its name, and only inside the workspace. So `web/build.py` copies the engine and the game into the game's `.systole/web`, where `bgpu` is the one for browsers. To the copy of the game it adds the functions that the page calls, because only they know its `Parts` and `tick`.
+- **Nothing waits.** A browser lets no program wait for the GPU, so the page opens it before the program starts, and nothing can be read back from it. Mistakes in what is drawn are reported a little later. The page then stops the game and shows them.
+
+The program of the coin game is 2.9 MB, and 1.0 MB as a server sends it with gzip. Most of that is the engine.
+
 ## 10. Rendering
 
 The viewer supports the components in section 5 and nothing more: light with shadows and fog, models with skeletons, textures, transparency sorted by distance, sprites and text. Shaders are written once in WGSL, and bgpu translates them for each system. Objects with the same shape and picture are drawn together, so "20 coins" is one draw. The same holds for copies of a model without a skeleton.
@@ -815,7 +827,7 @@ Without `bounced`, light doesn't bounce: `inside` is one number for the whole sc
 | macOS | bgpu, Metal | Built and tested |
 | Linux | bgpu, Vulkan | Built and tested, and played on one PC |
 | Windows | bgpu, Direct3D 12 or Vulkan | Built, and tested by programs only; Blood on Windows is experimental |
-| Browser | WebGPU | bgpu doesn't support it, so we write a small drawing layer for the browser |
+| Browser | WebGPU, through our own `web/bgpu` | A first version: it draws, and only has the keyboard. Tested by programs only, in Chromium |
 
 bgpu handles windows, keyboard and mouse. It has no text drawing, gamepads or sound. Letters are drawn from TrueType files by our own `pkg/type`, once in each size that is needed. Sound files are read and mixed by our own `pkg/sound`, and go to the speakers through the sound queues of macOS, on Linux through ALSA, which PipeWire and PulseAudio answer too, and on Windows through `waveOut`. Nobody has listened to it on Windows yet.
 
@@ -938,7 +950,7 @@ Each step ends with something an agent can check.
 11. **Meshlets.** *Done when* a scene with many millions of triangles runs at 60 frames per second on an M2 Pro, and looks the same as without them.
 12. **Bounced light.** *Done when* a white wall next to a red one turns reddish, follows a light that moves, and `shot` gives the same picture twice.
 13. **Linux and Windows. Built.** *Done when* all tests pass on both. Still missing: full screen in X11 windows, and somebody who plays on Windows.
-14. **Browser.**
+14. **Browser. Partly built.** Games draw and get the keyboard. Still missing: the mouse, typing, sound, 3D model files, data files, what a game remembers, and `systole export --web`. *Done when* `systole export --web` makes a page in which the coin game and the meteors play as in a window, and somebody has played them on a graphics card.
 15. **The rest of the "later" list** in section 5, starting with whichever a real game needs first.
 
 Animation and generated shapes used to be a step here. They were taken out on 24 December 2026, because they were only examples of what the editor parts are for.
@@ -1065,9 +1077,11 @@ Typical time for one tick with 1,000 bodies, in milliseconds. At 60 ticks per se
 | A heap, 10 by 10 | 4.6 | 4.1 | 9.2 | 59 |
 | A deep heap, 6 by 6 | 4.1 | 3.8 | 8.5 | 52 |
 
-Not tested: anything on the web, and Windows with a graphics card or speakers. The workflow `test` on GitHub runs all tests on macOS, Linux and Windows for every pull request. On Windows, `playing.py` hung once and `hearing.py` once got no recording from its window. Neither happened again in more than 100 repetitions each, and we don't know why they did. Both tests now say more if it happens again. The saved pictures of `models` were made on a Mac. On Linux, 1 pixel in 100 may differ from them instead of 1 in 1,000, because drivers there smooth textures a little differently.
+**In a browser**, `tests/browser.cjs` plays the coin game in Chromium without a graphics card, with a clock that it holds itself. At ticks 0 and 113 the picture differs from the saved one, made on a Mac, in 488 and 1,069 of its 921,600 pixels. The courtyard looks the same as its saved picture too, except for its three models, which a page doesn't get yet.
 
-To run the tests, with `blood` on the PATH and from the `systole/` folder: `tests/commands.sh`, then `blood test pkg/box pkg/bbox3d pkg/systole pkg/view pkg/type pkg/sound`, `python3 tests/playing.py`, `python3 tests/hearing.py`, `python3 tests/exporting.py`, `python3 tests/api.py` and `tests/installing.sh`. Together they take about two minutes, building included.
+Not tested: browsers with a graphics card, Firefox and Safari, and Windows with a graphics card or speakers. The workflow `test` on GitHub runs all tests on macOS, Linux and Windows for every pull request. On Windows, `playing.py` hung once and `hearing.py` once got no recording from its window. Neither happened again in more than 100 repetitions each, and we don't know why they did. Both tests now say more if it happens again. The saved pictures of `models` were made on a Mac. On Linux, 1 pixel in 100 may differ from them instead of 1 in 1,000, because drivers there smooth textures a little differently.
+
+To run the tests, with `blood` on the PATH and from the `systole/` folder: `tests/commands.sh`, then `blood test pkg/box pkg/bbox3d pkg/systole pkg/view pkg/type pkg/sound pkg/web`, `python3 tests/playing.py`, `python3 tests/hearing.py`, `python3 tests/exporting.py`, `python3 tests/api.py` and `tests/installing.sh`. Together they take about two minutes, building included. `node tests/browser.cjs` needs Playwright with its Chromium.
 
 **Making a release.** Set `VERSION` in `systole/pkg/cli/new.blood` and get that into `main`. Then start the workflow `release` on GitHub, under Actions. It runs `tools/release.sh` on macOS, Linux and Windows, which builds `systole` from that commit and packs it with all licenses. What comes out is collected in a draft under Releases, and nobody else sees it until you publish it there. `tools/release.sh` also works by hand, for the system that it runs on. The tag has to be `v` and the version, because `systole new` writes it into the `package.blood` of new games. A new version of Blood has to be set in `workspace.blood`, `new.blood`, `install.sh` and `install.ps1`; the script refuses if they differ.
 

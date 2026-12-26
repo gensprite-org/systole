@@ -2,7 +2,7 @@
 
 A small 2D and 3D game engine in [Blood](https://blood-lang.org), built for coding agents. Scenes are JSON, game code is ordinary Blood, and everything can be run and checked with commands.
 
-> **Experimental.** It runs on Macs with Apple silicon, and on Linux and Windows on x86-64. People have only played it on one Mac (M2 Pro) and one Linux PC (Hyprland, Radeon). On Windows only automatic tests have run, on a computer without a graphics card or speakers. Browsers don't work yet. Blood itself is pre-alpha, and scenes, commands and game code may change from one version of Systole to the next.
+> **Experimental.** It runs on Macs with Apple silicon, and on Linux and Windows on x86-64. People have only played it on one Mac (M2 Pro) and one Linux PC (Hyprland, Radeon). On Windows only automatic tests have run, on a computer without a graphics card or speakers. In browsers there is only a first version, without mouse, sound and 3D models. Blood itself is pre-alpha, and scenes, commands and game code may change from one version of Systole to the next.
 
 [API.md](API.md) lists the functions that games need. [DESIGN.md](DESIGN.md) explains how it all works, what is built and what comes next.
 
@@ -10,6 +10,7 @@ A small 2D and 3D game engine in [Blood](https://blood-lang.org), built for codi
 |---|---|
 | `systole/pkg` | The engine: `systole` (scenes, ticks, interfaces), `box` and `bbox3d` (physics), `view` (pictures), `type` (fonts), `sound`, `cli` (the command) |
 | `systole/bgpu` | A fixed copy of [bgpu](https://github.com/Joseluk/bgpu), which draws |
+| `systole/web` | What makes a page for browsers out of a game |
 | `systole/demos` | The coin game, a flat game with meteors to shoot, a small level editor, a courtyard with every effect on to start from, and Intel's Sponza |
 | `systole/tests` | Tests that use the real command, and `frames.py`, which measures how fast a game is drawn |
 
@@ -115,11 +116,23 @@ To give the game to others, export it:
 systole export my-game
 ```
 
-This makes a folder in `my-game/dist` that people can play without installing anything. It works on computers like yours: export on Windows for Windows, on a Mac for Macs, and on Linux for Linux. There is no export for browsers yet. The end of section 9 of the [design](DESIGN.md) says what is in the folder and what players need.
+This makes a folder in `my-game/dist` that people can play without installing anything. It works on computers like yours: export on Windows for Windows, on a Mac for Macs, and on Linux for Linux. `export` doesn't make pages for browsers yet, but [there is a first version](#in-a-browser). "Exported games" in section 9 of the [design](DESIGN.md) says what is in the folder and what players need.
 
 After an update of Systole, change the engine's `tag` in `package.blood` to the version that `systole --version` shows, and run `blood pkg lock` in the game's folder.
 
 `systole schema` lists every component and field. The [API](API.md) lists the functions, and sections 4 to 6 of the [design](DESIGN.md) explain scenes, components and game code. Two slightly larger games to copy from are `systole/demos/coins`, in 3D with physics, and `systole/demos/meteors`, which is flat and uses the mouse.
+
+## In a browser
+
+This is a first version. It needs a copy of this repository, Python 3 and Blood 0.0.23. A Mac also needs `brew install llvm lld`, because Apple's tools can't make WebAssembly, and Linux needs Clang 16 or newer and lld. From the top of the repository:
+
+```bash
+python3 systole/web/build.py systole/demos/coins my-page --serve
+```
+
+This makes a page with the coin game in the folder `my-page`, and plays it on <http://localhost:8000>. Any game's folder works in place of `systole/demos/coins`, and its code stays as it is. Any web server can serve `my-page`, but the browser needs WebGPU, which it only offers over https and on `localhost`.
+
+Games get the keyboard and draw as they do in a window. The mouse, typing, sound, 3D model files, data files and `remember` don't work there yet. It has only been tested in Chromium, on a computer without a graphics card.
 
 ## Work on the engine
 
