@@ -1,0 +1,41 @@
+/// What the worker with a session's game calls, and what only the tab needs of the viewer. `systole start --web` adds this file and
+/// viewer_calls.blood to its copy of a game, with the words in capitals replaced.
+namespace NAMESPACE
+
+/// Makes a game that has nothing yet. [[systole_answer]] wants the number that this gives.
+@export("systole_game")
+pub fn systole_game() -> u64 {
+    systole_printed.open()
+    std.hot.box_new<systole.Running<PARTS>>(systole.Running.new<PARTS>())
+}
+
+/// Hands on what `dbg` has printed since the last time. This also works after a crash.
+@export("systole_printed")
+pub fn systole_printed_lines() {
+    let text = systole_printed.take()
+    if text != "" { provide { std.Unsafe } { provide { systole_web.Worker } { systole_web.Worker.printed(std.bytes.of_str(text)) } } }
+}
+
+/// Answers a request of the session.
+@export("systole_answer")
+pub fn systole_answer(game: u64, line: [u8]) {
+    let .Some(g) = std.hot.try_box_take<systole.Running<PARTS>>(game) else { return }
+    provide { std.Unsafe } { provide { systole_web.Worker } { systole_web.answer_line(mut g, (try std.text.from_utf8_slice(line)).ok() ?? "", TICK, DRAW) } }
+    std.hot.box_put<systole.Running<PARTS>>(game, move g)
+}
+
+/// Takes the next picture.
+@export("systole_take_picture")
+pub fn systole_take_picture(viewer: u64, picture: [u8]) {
+    let .Some(v) = std.hot.try_box_take<systole_web.Viewer>(viewer) else { return }
+    v.take((try std.text.from_utf8_slice(picture)).ok() ?? "")
+    std.hot.box_put<systole_web.Viewer>(viewer, move v)
+}
+
+/// Forgets all files and shapes.
+@export("systole_forget")
+pub fn systole_forget(viewer: u64) {
+    let .Some(v) = std.hot.try_box_take<systole_web.Viewer>(viewer) else { return }
+    provide { std.Unsafe } { provide { bgpu.Gpu, std.Log.Null } { let d = bgpu.Device.of_page(); v.forget(d); d.close() } }
+    std.hot.box_put<systole_web.Viewer>(viewer, move v)
+}

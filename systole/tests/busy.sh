@@ -1,7 +1,7 @@
 #!/bin/sh
 # Many commands at once, callers that give up, and killed sessions. Needs bin/systole, which tests/commands.sh builds.
 cd "$(dirname "$0")/.." || exit 1
-S="$PWD/bin/systole"; T=$(mktemp -d); export TMPDIR="$T"; unset XDG_RUNTIME_DIR; bad=0
+S="${SYSTOLE_UNDER_TEST:-$PWD/bin/systole}"; T=$(mktemp -d); export TMPDIR="$T"; unset XDG_RUNTIME_DIR; bad=0
 trap '"$S" stop --session busy >/dev/null 2>&1; rm -rf "$T"' EXIT
 same() { if [ "$2" != "$3" ]; then bad=$((bad+1)); echo "WRONG: $1: wanted $2, got $3"; fi; }
 case "$(uname -s)" in
@@ -43,10 +43,16 @@ same "one of two starts wins" 1 "$(cat "$T/a" "$T/b" | grep -c '"ok":true')"
 [ $bad = 0 ] || cat "$T/a" "$T/b" | cut -c1-600
 
 # The session itself is killed: its game must end, and a new one can start under the same name.
-host=$(host_of busy); game=$(child_of "$host"); same "its programs are found" yes "$([ -n "$host" ] && [ -n "$game" ] && echo yes)"
+# In a browser the game is no process of its own.
+host=$(host_of busy); game=$(child_of "$host"); [ -z "$SYSTOLE_IN_TAB" ] || game=none
+same "its programs are found" yes "$([ -n "$host" ] && [ -n "$game" ] && echo yes)"
 end "$host"; sleep 0.5
 "$S" step --session busy >/dev/null; same "a killed session is reported as gone" 3 $?
-runs "$game"; same "its game ended too" 1 $?
+if [ "$game" != none ]; then
+  # Some systems take a moment to forget a program that has ended.
+  for i in $(seq 50); do runs "$game" || break; sleep 0.1; done
+  runs "$game"; same "its game ended too" 1 $?
+fi
 "$S" start demos/coins --session busy >/dev/null; same "the name can be used again" 0 $?
 "$S" stop --session busy >/dev/null; same "and stopped" 0 $?
 same "no sockets are left" 0 "$(ls "$T"/systole-*/ | grep -c '\.sock$')"

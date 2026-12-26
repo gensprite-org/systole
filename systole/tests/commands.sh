@@ -3,7 +3,7 @@
 # Needs `blood` on the PATH. Run from anywhere: tests/commands.sh
 # Its parts don't share anything, so they run at the same time. `tests/commands.sh coins` runs one.
 cd "$(dirname "$0")/.." || exit 1
-S="$PWD/bin/systole"; HOME_DIR="$PWD"
+S="${SYSTOLE_UNDER_TEST:-$PWD/bin/systole}"; HOME_DIR="$PWD"
 if [ -z "$1" ]; then
   mkdir -p bin && blood build systole_cli.main -o bin/systole || exit 1
   pids=""; for part in coins meteors pictures models trouble files reload parts menu graphite words sounds editor busy; do "$0" $part & pids="$pids $!"; done
@@ -378,7 +378,7 @@ t 0 '"tick":8' step 3
 HASH=$("$S" hash --session trouble)
 t 0 '' input crash
 t 4 'during tick 8: bounds_check in trouble' step 4
-t 4 'printed before that:' step 4
+t 4 'printed before that:\nsystole/tests/trouble/src/trouble.blood:22: about to crash"' step 4
 t 4 'the world is back at tick 8' step 4
 t 0 '"tick":8' status
 t 0 '' input crash --ticks 0
@@ -456,6 +456,9 @@ cp $G "$T/good"; sed -i.bak 's/points += 1/points += "one"/' $G
 want 5 '"tick":78,"error":{"code":"build_failed"' reload
 want 5 'the old code keeps running' reload
 want 0 '"tick":79' step
+# What it says is about the code as it was written.
+cp "$T/good" $G; sed -i.bak 's/points += 1/points += dbg("one")/' $G
+want 5 'points += dbg(' reload
 cp "$T/good" $G
 
 # Code that crashes: fix it and carry on.
@@ -464,7 +467,15 @@ want 0 '"tick":79' reload
 want 1 'the game crashed during tick 6' replay $B/checks/three-coins.json
 want 4 'the world is back at tick 79' step 60
 want 0 '"tick":79' status
-cp "$T/good" $G
+# The same in another package that the game uses, which prints something first.
+mkdir pkg/lucky; echo 'Package { name: "lucky", src: "code" }' > pkg/lucky/package.blood; mkdir pkg/lucky/code
+printf 'namespace lucky\npub fn number(n: u64) -> u64 {\n    dbg(n) / (n - n)\n}\n' > pkg/lucky/code/number.blood
+cp $B/package.blood "$T/package.good"; sed -i.bak 's/deps: \[/deps: [Dep { name: "lucky" }, /' $B/package.blood
+cp "$T/good" $G; sed -i.bak 's/points += 1/points += lucky.number(7)/' $G
+want 0 '"tick":79' reload
+want 4 'division_by_zero in ' step 60
+want 4 'printed before that:\npkg/lucky/code/number.blood:3: 7"' step 60
+cp "$T/good" $G; cp "$T/package.good" $B/package.blood
 want 0 '"tick":79' reload
 want 0 '"met":true' until 'match.score.points >= 3' --max 60
 
@@ -517,7 +528,8 @@ want 2 '"at":"prefabs.coin.spin"' load scenes/main.json
 sed -i.bak '/"spin"/d; s/"trigger": true },/"trigger": true }/' $B/scenes/main.json
 want 0 '"entities":9' load scenes/main.json
 want 0 '"tick":0' stop
-n=$((n+1)); left=$(ls $B/.systole); if [ -n "$left" ]; then bad=$((bad+1)); echo "WRONG: programs were left behind: $left"; fi
+# The code that a tab's game is built from stays, so that the next build is quick.
+n=$((n+1)); left=$(ls $B/.systole | grep -v '^tab$'); if [ -n "$left" ]; then bad=$((bad+1)); echo "WRONG: programs were left behind: $left"; fi
 }
 
 menu() {

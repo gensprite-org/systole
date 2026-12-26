@@ -2,7 +2,7 @@
 
 Systole (SIS-tuh-lee) is a small 2D and 3D game engine in Blood, built so that coding agents can make, run and check games without a person at the screen.
 
-Status, 24 December 2026: steps 1 to 6 of section 12 are built and tested on a Mac: scenes, commands, code reloading, physics, pictures and a window, interfaces, parts for editors, and all data as components. It also runs on Linux and Windows. Next come better pictures (section 10) and the browser.
+Status, 24 December 2026: steps 1 to 6 of section 12 are built and tested on a Mac: scenes, commands, code reloading, physics, pictures and a window, interfaces, parts for editors, and all data as components. It also runs on Linux and Windows. Since 26 December 2026 games also run in browsers. Next come better pictures (section 10).
 
 Systole is the part of a heartbeat that pushes blood forward. Here, every tick is one beat that moves the world on. The command is `systole`, always written in full, because a short form like `sys` could clash with other tools.
 
@@ -56,7 +56,7 @@ Splitting them has four benefits:
 
 The cost is sending a description each frame. It is JSON, which is easy to inspect. With 5,000 moving coins it still manages about 52 frames per second, so there is no binary form yet.
 
-Browser builds put both halves in one WebAssembly file.
+In a browser, the game runs in a worker of the page and the page draws, so the two halves stay apart. Only an exported page has both in one program. The end of section 9 says how.
 
 ### Project layout
 
@@ -425,7 +425,7 @@ Limits: a `body` can't have a parent, piles stay steady up to about 15 boxes, an
 
 Effects need no entity of their own: `cmd.play_sound("sfx/door.wav", 0.8)` plays a file once. A name that doesn't exist fails with a hint.
 
-The game only knows which sounds play and how far they are, so it stays repeatable, and `systole frame` lists them. The window mixes them and plays them. Set `SYSTOLE_SOUND` before `systole start` to `off` for silence, or to the name of a WAV file to write down what would be heard instead of playing it.
+The game only knows which sounds play and how far they are, so it stays repeatable, and `systole frame` lists them. The window mixes them and plays them. Set `SYSTOLE_SOUND` before `systole start` to `off` for silence, or to the name of a WAV file to write down what would be heard instead of playing it. With `--web` there is only `off`, and an exported page has no such setting.
 
 **`ui`: an interface on the screen**, described in the next section.
 
@@ -638,7 +638,7 @@ A game that doesn't answer for 60 seconds is stopped with the code `stuck`. The 
 | 1 | A check was false |
 | 2 | The request or file is wrong |
 | 3 | No such session |
-| 4 | The game crashed |
+| 4 | The game crashed, or somebody closed its tab |
 | 5 | The build failed |
 
 Use `--session NAME` when more than one game is running. `systole help COMMAND` prints a short description and an example.
@@ -647,8 +647,8 @@ Use `--session NAME` when more than one game is running. `systole help COMMAND` 
 
 | Command | Does |
 |---|---|
-| `systole start [DIR]` | Builds and starts a game, paused at tick 0. `--window` shows it in a window. `--edit GAME` lets an editor work on that game's files. |
-| `systole window` | Shows the session in a window, still paused |
+| `systole start [DIR]` | Builds and starts a game, paused at tick 0. `--window` shows it in a window. `--web` runs it in a tab of the browser, which is its window. `--edit GAME` lets an editor work on that game's files. |
+| `systole window` | Shows the session in a window, or in its tab, still paused |
 | `systole status` | Scene, tick, entity count, and whether it is running |
 | `systole stop` | Ends the session |
 | `systole load SCENE` | Replaces the world with a scene |
@@ -709,7 +709,7 @@ A condition that isn't met is a normal answer: `"met": false` with the actual va
 
 | Command | Does |
 |---|---|
-| `systole export [DIR] [--to FOLDER]` | Packs a game so that others can play it, into `dist/` or into FOLDER. The end of section 9 explains it. |
+| `systole export [DIR] [--to FOLDER] [--web] [--serve]` | Packs a game so that others can play it, into `dist/` or into FOLDER. `--web` makes a page for browsers, and `--serve` then shows it on this computer until you stop the command. The end of section 9 explains both. |
 
 ### A typical session
 
@@ -773,6 +773,38 @@ What people start is a copy of `systole` itself. When it finds a packed game bes
 
 Players need macOS 15 on Apple silicon, or a processor with AVX2, which is most since 2013. On Linux they also need glibc 2.38 and a graphics driver with Vulkan. The app for macOS is signed without a name, so people who download it have to allow it once in the system settings under Privacy & Security. Only an account with Apple changes that. Nothing has an icon of its own yet.
 
+### In a browser
+
+There are two ways into a browser. `systole start --web` is for whoever makes the game, and `systole export --web` for whoever plays it.
+
+**A session in a tab.** Working with a game in a browser is no different from working with one on the computer: `--web` is said once, at the start, and every other command stays as it is.
+
+- **The session stays on the computer.** Only the game moves: it is built as WebAssembly and runs in a worker of the page, and gets the same lines of JSON as a game that is a program of its own. So the history, snapshots, recordings, reloading and files work as always, and a recording made on the computer repeats in a tab with the same fingerprints.
+- **The tab is the window.** The page sends what a window sends and draws what it gets back, with the painter that an exported page has too. While it isn't on the screen, browsers draw nothing, so the game stands still.
+- **A door for one browser.** The session answers a browser on `localhost`, and only at an address with a random key in it, so other pages and other users of the computer can't reach it. Browsers can't be called, so the page always has a question open: `next` for what to start and stop, and one for each game's next line. After 20 seconds without news it gets an empty answer and asks again.
+- **A game can wait, a page can't.** A game that opens a file in the middle of a tick needs the answer at once. A worker may wait for one, and that is why games don't run in the page itself. It is also why a game that hangs can be stopped: the page ends its worker.
+- **It sounds the same.** The game's own program mixes the sounds with the code that a window uses, in a worker, so that a slow picture can't make them stutter. Another worker reads the files. The browser fetches what is mixed 60 milliseconds ahead, as in a window.
+- **A tab can go at any time.** Then the game is gone, but not its world. When there is a tab again, the session starts the game there with the world that it kept last, and does again what came after it. Until then, commands are refused with the code `no_tab` and exit code 4. A page that is opened twice leaves the game to the newer one.
+- **Opening it.** `start`, `window` and `play` open the address in your browser. `SYSTOLE_BROWSER` names another program for that, or is `off` if you open it yourself. The address is printed on the error output, and `status` has it as `url`.
+- **What a game prints.** `dbg` of Blood prints nothing in WebAssembly. So the copy of the game that is built for the tab calls `systole_printed.line` wherever the game says `dbg`, with the place in the code. Game code can't reach the page, so the lines wait in a box until the worker takes them after each answer. It puts them into the console of the browser, and the last ones into the reply to a crash. If that copy doesn't compile, the game is built once more as it was written, and the reply names the mistake in that.
+- **What is different.** A crash names the function but not the line. Browsers insist on a click before a game can be heard or hold the mouse, so the page asks for one when there is something to hear.
+
+**A page of its own.** `systole export --web` makes the folder `my-game-web` with a page that plays the game. The game has all in it that it has on a computer.
+
+- **One program.** The game and what draws it are one WebAssembly file, because a page can't start a second program and wait for it. Its world is a `systole.Running`, as in a session, but gets its requests as values and not as text. The page calls the program once for each picture that the browser shows, and in between the program keeps its state.
+- **The same painter.** `web/bgpu` is a package with the name of bgpu and the functions of it that `pkg/view` uses. The page carries them out with WebGPU, in `web/page/gpu.js`. What the GPU is to make goes there as JSON. What it is to draw goes there as one list of numbers for each command encoder, so a picture takes few calls.
+- **What a window does,** `pkg/web` does here. What turns keys into actions, and what decides which ticks are due, is the same code: `systole.Hands`. So here, too, a game catches up on four ticks at most, and a slow computer plays slower.
+- **All files come first.** `game.json` lists what belongs to the game: its size on the screen, its actions, and each file with its length. The page brings all of it before the game begins and shows how far it is, because a tick that opens a file can't wait for it. The program finds files by their names in the page.
+- **Mouse, sound and typing** go through the same scripts as in the tab of a session. The sounds are mixed by the game's own program there too, in a worker.
+- **What a game keeps** is in the `localStorage` of the browser, under the title of the game. What `cmd.save` writes belongs to one build of the game and hides the file that came with it. What `cmd.remember` keeps is for all builds. If a browser keeps nothing, in a private window for example, it is kept until the page is closed.
+- **If the game crashes,** the page says so and names the function. The reason is in the browser's console.
+- **A workspace of copies.** Blood finds a package by its name, and only inside the workspace. So `systole` copies the engine and the game into the game's `.systole/web`, where `bgpu` is the one for browsers. To the copy of the game it adds the functions that the page calls, because only they know its `Parts` and `tick`. It finds those in the `main` of the game, which has to call `systole.run` or `systole.run_drawn` with their names. Packages that the game uses are copied too, and what those use. `blood pkg info` says where each one is.
+- **The engine is the one of `systole`,** not the one that the game's `package.blood` names, because a page needs more of its code than a game gets. A release has that code beside the program, in `engine/`.
+- **Showing it.** A browser doesn't load a program from a file that was opened by itself. With `--serve`, `systole` answers browsers on the same computer, and gives them nothing but the files of the page.
+- **Nothing waits.** A browser lets no program wait for the GPU, so the page opens it before the program starts, and nothing can be read back from it. Mistakes in what is drawn are reported a little later. The page then stops the game and shows them.
+
+The program of the coin game is 2.6 MB, and 1.0 MB as a server sends it with gzip. Most of that is the engine.
+
 ## 10. Rendering
 
 The viewer supports the components in section 5 and nothing more: light with shadows and fog, models with skeletons, textures, transparency sorted by distance, sprites and text. Shaders are written once in WGSL, and bgpu translates them for each system. Objects with the same shape and picture are drawn together, so "20 coins" is one draw. The same holds for copies of a model without a skeleton.
@@ -817,7 +849,7 @@ Without `bounced`, light doesn't bounce: `inside` is one number for the whole sc
 | macOS | bgpu, Metal | Built and tested |
 | Linux | bgpu, Vulkan | Built and tested, and played on one PC |
 | Windows | bgpu, Direct3D 12 or Vulkan | Built, and tested by programs only; Blood on Windows is experimental |
-| Browser | WebGPU | bgpu doesn't support it, so we write a small drawing layer for the browser |
+| Browser | WebGPU, through our own `web/bgpu` | Everything that games have elsewhere. Tested by programs only, in Chromium |
 
 bgpu handles windows, keyboard and mouse. It has no text drawing, gamepads or sound. Letters are drawn from TrueType files by our own `pkg/type`, once in each size that is needed. Sound files are read and mixed by our own `pkg/sound`, and go to the speakers through the sound queues of macOS, on Linux through ALSA, which PipeWire and PulseAudio answer too, and on Windows through `waveOut`. Nobody has listened to it on Windows yet.
 
@@ -940,7 +972,7 @@ Each step ends with something an agent can check.
 11. **Meshlets.** *Done when* a scene with many millions of triangles runs at 60 frames per second on an M2 Pro, and looks the same as without them.
 12. **Bounced light.** *Done when* a white wall next to a red one turns reddish, follows a light that moves, and `shot` gives the same picture twice.
 13. **Linux and Windows. Built.** *Done when* all tests pass on both. Still missing: full screen in X11 windows, and somebody who plays on Windows.
-14. **Browser.**
+14. **Browser. Built, but nobody has played in it.** `systole start --web` works on a game in a tab with every command, and `systole export --web` makes a page that plays it. Both have all that a game has on a computer. *Done when* `systole export --web` makes a page in which the coin game and the meteors play as in a window, and somebody has played them on a graphics card.
 15. **The rest of the "later" list** in section 5, starting with whichever a real game needs first.
 
 Animation and generated shapes used to be a step here. They were taken out on 24 December 2026, because they were only examples of what the editor parts are for.
@@ -971,9 +1003,13 @@ With Blood 0.0.22 on an M2 Pro:
 - Two commands may build the same game at the same moment. The new program replaces the old one in a single step, so a game that starts just then always finds one.
 - `systole/tests/playing.py` makes 23 checks of playing in real time.
 - `systole/tests/api.py` compares every signature in `API.md`, and the game in `README.md`, with the engine's code.
-- `systole/tests/installing.sh` makes a release of a copy of this repository, installs it into an empty home folder and plays a new game with it, in 33 checks. Damaged downloads, installing twice, and an update while a game is running are among them. `installing.ps1` does the same on Windows, in 11 checks.
+- `systole/tests/installing.sh` makes a release of a copy of this repository, installs it into an empty home folder and plays a new game with it, in 35 checks. Damaged downloads, installing twice, and an update while a game is running are among them. `installing.ps1` does the same on Windows, in 12 checks.
 - `systole/tests/window.ps1` opens a window on Windows, presses keys in it, and fills the screen and goes back with F11.
 - `systole/tests/exporting.py` exports a game, moves it to another folder and plays it there with an empty home folder and without Blood, in 22 checks: that it has all files and licenses, goes to another scene, remembers something for the next run, closes itself, and leaves a reason when it crashes.
+- `systole/tests/pages.py` exports a game as a page, in 39 checks: that it has all files and licenses, and the code of other packages that the game uses, and that `--serve` gives a browser those files and no others.
+- `systole/tests/browser.cjs` plays exported pages in Chromium, in 49 checks: keys, the mouse and holding it, typing, sound, files that a game saves and opens, what it remembers for the next visit, full screen, models, a game that ends itself, and what the page says when something goes wrong.
+- `systole/tests/tab.cjs` does in Chromium what a player does with the tab of `systole start --web`, in 51 checks: keys, typing, the mouse and holding it, a game that hangs, loading the page again, and closing the tab while the game plays. It also compares pictures with models and baked light with those of `systole shot`, and listens to what the page plays.
+- `systole/tests/in-tabs.cjs` runs another test with its games in tabs. All parts of `tests/commands.sh` pass that way, and so does `tests/busy.sh`.
 - `systole/tests/hearing.py` opens a window for three seconds and listens to a recording of what it plays: a loop, a different tone on each side, and a short beep. Reading Ogg Vorbis was compared with ffmpeg on 12 pieces of music, and no number was off by more than 2 of 32,768. `hum.ogg` was made with `oggenc`: ffmpeg's own Vorbis encoder lets tones falter, and its fast decoder can differ from the format's description, which `-cpuflags 0` avoids.
 - The font of the tests is our own: `systole/tests/make-font.py` makes it.
 
@@ -1074,11 +1110,13 @@ Typical time for one tick with 1,000 bodies, in milliseconds. At 60 ticks per se
 | A heap, 10 by 10 | 4.6 | 4.1 | 9.2 | 59 |
 | A deep heap, 6 by 6 | 4.1 | 3.8 | 8.5 | 52 |
 
-Not tested: anything on the web, and Windows with a graphics card or speakers. The workflow `test` on GitHub runs all tests on macOS, Linux and Windows for every pull request. On Windows, `playing.py` hung once and `hearing.py` once got no recording from its window. Neither happened again in more than 100 repetitions each, and we don't know why they did. Both tests now say more if it happens again. The saved pictures of `models` were made on a Mac. On Linux, 1 pixel in 100 may differ from them instead of 1 in 1,000, because drivers there smooth textures a little differently.
+**In a browser**, `tests/browser.cjs` plays the coin game in Chromium without a graphics card, with a clock that it holds itself. At ticks 0 and 113 the picture differs from the saved one, made on a Mac, in 488 and 1,069 of its 921,600 pixels. The courtyard, with models and followed light, looks the same as its saved picture too.
 
-To run the tests, with `blood` on the PATH and from the `systole/` folder: `tests/commands.sh`, then `blood test pkg/box pkg/bbox3d pkg/systole pkg/view pkg/type pkg/sound`, `python3 tests/playing.py`, `python3 tests/hearing.py`, `python3 tests/exporting.py`, `python3 tests/api.py` and `tests/installing.sh`. Together they take about two minutes, building included.
+Not tested: browsers with a graphics card, Firefox and Safari, and Windows with a graphics card or speakers. The workflow `test` on GitHub runs all tests on macOS, Linux and Windows for every pull request. On Windows, `playing.py` hung once and `hearing.py` once got no recording from its window. Neither happened again in more than 100 repetitions each, and we don't know why they did. Both tests now say more if it happens again. The saved pictures of `models` were made on a Mac. On Linux, 1 pixel in 100 may differ from them instead of 1 in 1,000, because drivers there smooth textures a little differently.
 
-**Making a release.** Set `VERSION` in `systole/pkg/cli/new.blood` and get that into `main`. Then start the workflow `release` on GitHub, under Actions. It runs `tools/release.sh` on macOS, Linux and Windows, which builds `systole` from that commit and packs it with all licenses. What comes out is collected in a draft under Releases, and nobody else sees it until you publish it there. `tools/release.sh` also works by hand, for the system that it runs on. The tag has to be `v` and the version, because `systole new` writes it into the `package.blood` of new games. A new version of Blood has to be set in `workspace.blood`, `new.blood`, `install.sh` and `install.ps1`; the script refuses if they differ.
+To run the tests, with `blood` on the PATH and from the `systole/` folder: `tests/commands.sh`, then `blood test pkg/box pkg/bbox3d pkg/systole pkg/view pkg/type pkg/sound pkg/web pkg/printed`, `python3 tests/playing.py`, `python3 tests/hearing.py`, `python3 tests/exporting.py`, `python3 tests/pages.py`, `python3 tests/api.py` and `tests/installing.sh`. Together they take about two minutes, building included. `node tests/browser.cjs`, `node tests/tab.cjs` and `node tests/in-tabs.cjs tests/commands.sh coins` need Playwright with its Chromium.
+
+**Making a release.** Set `VERSION` in `systole/pkg/cli/new.blood` and get that into `main`. Then start the workflow `release` on GitHub, under Actions. It runs `tools/release.sh` on macOS, Linux and Windows, which builds `systole` from that commit and packs it with all licenses and with the code that pages are built from. What comes out is collected in a draft under Releases, and nobody else sees it until you publish it there. `tools/release.sh` also works by hand, for the system that it runs on. The tag has to be `v` and the version, because `systole new` writes it into the `package.blood` of new games. A new version of Blood has to be set in `workspace.blood`, `new.blood`, `install.sh` and `install.ps1`; the script refuses if they differ.
 
 ## 15. Open questions
 

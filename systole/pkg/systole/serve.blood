@@ -46,12 +46,15 @@ pub enum Request {
     @std.Json(omit_empty) problems: Vec<Problem> = []
 }
 
+/// A refusal as it is sent.
+pub fn Refusal.failure(r: Refusal) -> Failure { Failure { code: r.code.clone(), at: r.at.clone(), message: r.message.clone(), hint: r.hint.clone(), problems: r.problems.clone() } }
+
 @derive(std.Json) struct GoodReply { ok: bool, tick: u64, @std.Json(raw) data: str }
 @derive(std.Json) struct BadReply { ok: bool, tick: u64, error: Failure }
 
 pub fn good_reply(tick: u64, data: str) -> str { std.json.encode(GoodReply { ok: true, tick, data: data.clone() }) }
 pub fn bad_reply(tick: u64, r: Refusal) -> str {
-    std.json.encode(BadReply { ok: false, tick, error: Failure { code: r.code.clone(), at: r.at.clone(), message: r.message.clone(), hint: r.hint.clone(), problems: r.problems.clone() } })
+    std.json.encode(BadReply { ok: false, tick, error: r.failure() })
 }
 
 /// The most ticks that one command may run.
@@ -184,6 +187,12 @@ pub fn Running.answer<G: std.Json + Part + std.Clone + std.Storable>(mut r: Runn
     data
 }
 
+/// What the camera sees, for a viewer in the same program. [[Request.Picture]] is the same for one in another program.
+pub fn Running.picture<G: std.Json + Part + std.Clone + std.Storable>(r: Running<G>, known: Vec<str>, draw: (World<G>, mut Draw) -> ()) -> Scenery fails { Refusal } {
+    let .Some(w) = r.world else { fail nothing_loaded() }
+    w.scenery(r.width, r.height, known, draw)?
+}
+
 fn no_entity<G>(w: World<G>, id: str) -> Refusal {
     if id == "state" { return Refusal { code: "not_found", at: id.clone(), message: NO_STATE, hint: INSTEAD_OF_STATE } }
     Refusal { code: "not_found", at: id.clone(), message: "there is no entity `$id`", hint: hint_for(id, [e.id.clone() for e in w.entities]) }
@@ -263,23 +272,65 @@ fn write_line(text: str) needs { std.sys.Stdio } {
 @derive(Copy, std.Json) struct Reached { at: u64 }
 @derive(std.Json) pub struct Fetched { @std.Json(omit_empty) scene: Option<str> = .None, @std.Json(omit_empty) error: Option<Failure> = .None }
 
-fn ask_outside(w: Wanted) -> str needs { std.sys.Stdio } fails { Refusal } {
-    write_line(std.json.encode(w))
-    let got = std.json.decode<Fetched>(read_line() ?? "") ?? Fetched {}
+/// The text in the answer to a [[Wanted]].
+pub fn fetched_text(answer: str) -> str fails { Refusal } {
+    let got = std.json.decode<Fetched>(answer) ?? Fetched {}
     if got.scene is .Some(text) { return text.clone() }
     let f = got.error.clone() ?? Failure { code: "no_file", message: "`systole` didn't answer" }
     fail Refusal { code: f.code.clone(), at: f.at.clone(), message: f.message.clone(), hint: f.hint.clone(), problems: f.problems.clone() }
+}
+
+/// Refuses a path that isn't one of the files that [[Commands.open]] and [[Commands.save]] are for.
+pub fn check_data_path(path: str) fails { Refusal } {
+    if !(path.starts_with("scenes/") || path.starts_with("data/")) || !path.ends_with(".json") || path.split("/").contains("..") || path.contains("\\") {
+        fail Refusal { code: "bad_path", at: path.clone(), message: "an editor can't use `$path`", hint: "it may open and save .json files in `scenes/` and `data/` of the game it edits" }
+    }
+}
+
+/// Refuses a name that [[Commands.remember]] and [[Commands.recall]] can't use.
+pub fn check_save_name(name: str) fails { Refusal } {
+    let fine = name != "" && name.len() <= 64
+    for c in std.bytes.of_str(name) { if !(std.text.is_ascii_alnum(c) || c == '-' || c == '_') { fine = false } }
+    if !fine { fail Refusal { code: "bad_name", at: name.clone(), message: "nothing can be remembered as `$name`", hint: "names have letters, digits, `-` and `_`" } }
+}
+
+/// Refuses the text of a data file that isn't JSON.
+pub fn check_json(path: str, text: str) fails { Refusal } {
+    if (try std.json.decode<std.json.Value>(text)) is .Err(b) { fail Refusal { code: "not_json", at: path.clone(), message: "this isn't valid JSON: expected ${b.expected}" } }
+}
+
+/// What an exported page has to know of its game. `systole export --web` writes it to `game.json`, and the page reads it.
+@derive(std.Json) pub struct InPage {
+    /// The browser keeps what the game remembers under this name.
+    name: str
+    /// Another one means that the game's files have changed.
+    build: str
+    width: u64
+    height: u64
+    actions: Vec<Action>
+    /// What the game is asked before its first scene is loaded.
+    first: Vec<Request>
+    scene: str
+    /// How many bytes its program has, and its files, by their paths from the game's folder.
+    program: u64
+    files: Vec<PageFile>
+}
+
+@derive(std.Json) pub struct PageFile { path: str, bytes: u64 }
+
+/// Why there is no scene, from why there is no text.
+pub fn no_scene(path: str, why: Refusal) -> Refusal { Refusal { code: "no_file", at: path.clone(), message: why.message.clone(), hint: "scene paths start at the game's folder, like scenes/main.json" } }
+
+fn ask_outside(w: Wanted) -> str needs { std.sys.Stdio } fails { Refusal } {
+    write_line(std.json.encode(w))
+    fetched_text(read_line() ?? "")?
 }
 
 /// Talks to the `systole` program in the middle of a request.
 pub layer Outside.Pipe: Outside needs { std.sys.Stdio } {
     fn reached(tick: u64) { write_line(std.json.encode(Reached { at: tick })) }
     fn read(path: str) -> str fails { Refusal } {
-        let r = try ask_outside(Wanted { want: path.clone() })
-        match r {
-            .Ok(text) => text
-            .Err(why) => fail Refusal { code: "no_file", at: path.clone(), message: why.message.clone(), hint: "scene paths start at the game's folder, like scenes/main.json" }
-        }
+        match try ask_outside(Wanted { want: path.clone() }) { .Ok(text) => text, .Err(why) => fail no_scene(path, why) }
     }
     fn open(path: str) -> str fails { Refusal } { ask_outside(Wanted { want: "open", file: path.clone() })? }
     fn save(path: str, text: str) fails { Refusal } { let _done = ask_outside(Wanted { want: "save", file: path.clone(), text: text.clone() })? }
@@ -299,17 +350,21 @@ pub fn run_drawn<G: std.Json + Part + std.Clone + std.Storable>(tick: (mut World
     let r = Running.new<G>()
     provide { Outside.Pipe } {
         while read_line() is .Some(line) {
-            let reply = match try std.json.decode<Request>(line) {
-                .Ok(request) => match try r.answer(request, tick, draw) {
-                    .Ok(data) => good_reply(r.now(), data)
-                    .Err(refusal) => bad_reply(r.now(), refusal)
-                }
-                .Err(b) => bad_reply(r.now(), Refusal { code: "bad_request", message: "the game didn't understand: ${b.format()}" })
-            }
-            write_line(reply)
+            write_line(r.answer_line(line, tick, draw))
         }
     }
     0
+}
+
+/// Answers a line of JSON that asks for something with the line that is the reply.
+pub fn Running.answer_line<G: std.Json + Part + std.Clone + std.Storable>(mut r: Running<G>, line: str, tick: (mut World<G>, Input, mut Commands) -> (), draw: (World<G>, mut Draw) -> ()) -> str needs { Outside } {
+    match try std.json.decode<Request>(line) {
+        .Ok(request) => match try r.answer(request, tick, draw) {
+            .Ok(data) => good_reply(r.now(), data)
+            .Err(refusal) => bad_reply(r.now(), refusal)
+        }
+        .Err(b) => bad_reply(r.now(), Refusal { code: "bad_request", message: "the game didn't understand: ${b.format()}" })
+    }
 }
 
 fn Running.now<G>(r: Running<G>) -> u64 { if r.world is .Some(w) { w.tick } else { 0 } }

@@ -987,3 +987,22 @@ pub fn fit(width: f64, height: f64, into_width: f64, into_height: f64) -> (f64, 
     let (w, h) = (std.f64.max(std.f64.round(width * by), 1.0), std.f64.max(std.f64.round(height * by), 1.0))
     (std.f64.floor((into_width - w) * 0.5), std.f64.floor((into_height - h) * 0.5), w, h)
 }
+
+/// The mouse in pixels of a project of `width` by `height`, from where it is in a window.
+pub fn mouse_at(m: systole.Moved, width: u64, height: u64, window: (f64, f64)) -> systole.Moved {
+    let (left, top, w, h) = fit(width.to_f64(), height.to_f64(), window.0, window.1)
+    if w <= 0.0 || h <= 0.0 { return m }
+    let to_pixels = width.to_f64() / w
+    let out = m
+    out.x = (m.x - left) * to_pixels
+    out.y = (m.y - top) * height.to_f64() / h
+    out.dx = m.dx * to_pixels
+    out.dy = m.dy * to_pixels
+    out
+}
+
+test "the mouse is where the picture is, not the window" {
+    let m = systole.Moved { x: 500.0, y: 100.0, press: true, release: false, right: false, scroll: 0.0, dx: 10.0, dy: -5.0 }
+    let at = mouse_at(m, 1280, 720, (1000.0, 360.0))
+    assert at.x == 640.0 && at.y == 200.0 && at.dx == 20.0 && at.dy == -10.0 && at.press
+}

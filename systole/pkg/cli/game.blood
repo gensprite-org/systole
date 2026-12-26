@@ -8,39 +8,74 @@ pub fn patience() -> u64 needs { std.sys.Env } {
     if seconds == 0 || seconds > 86400 { 60000000000 } else { seconds * 1000000000 }
 }
 
-pub struct Game { child: std.sys.IoChild, unread: std.bytes.Bytes, errors: str, patience: u64, deadline: u64, at: Option<u64>, files: Vec<FileSeen>, script: Option<Vec<FileSeen>>, saves: str = "", wish: str = "" }
+/// What it takes to run games.
+pub bundle Hosting = { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Random }
 
-/// Starts the game's program. What it prints about crashes goes to the file `errors`.
-pub fn Game.start(program: str, project: Project, errors: str, patience: u64) -> Game needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env } fails { systole.Refusal } {
+/// Whether this is a program for browsers.
+fn is_for_tab(program: str) -> bool { program.ends_with(".wasm") }
+
+/// It runs as a program of its own, the only `child`, or in the session's tab, where it has a `number`.
+pub struct Game { child: Vec<std.sys.IoChild>, number: u64, unread: std.bytes.Bytes, errors: str, patience: u64, deadline: u64, at: Option<u64>, files: Vec<FileSeen>, script: Option<Vec<FileSeen>>, saves: str = "", wish: str = "" }
+
+/// Starts the game's program. What it prints about crashes goes to the file `errors`. A program for browsers needs a `tab`, which
+/// other sessions don't have.
+pub fn Game.start(mut tab: Vec<Tab>, program: str, project: Project, errors: str, patience: u64) -> Game needs { Hosting } fails { systole.Refusal } {
     let _cleared = try std.sys.write_text(errors, "")
-    let options = std.sys.SpawnOptions { stdin: .Pipe, stdout: .Capture, stderr: .File { path: errors.clone(), append: true }, own_group: false, reset_sigpipe: true }
-    let game = match try std.sys.spawn_io(command_in(project.dir, program, []), options) {
-        .Ok(child) => Game { child: move child, unread: std.bytes.Bytes.new(), errors: errors.clone(), patience, deadline: 0, at: .None, files: [], script: .None }
-        .Err(e) => fail refuse("crashed", program, "the game's program didn't start: ${io_words(e)}", "")
+    let game = Game { child: Vec.new_linear<std.sys.IoChild>(), number: 0, unread: std.bytes.Bytes.new(), errors: errors.clone(), patience, deadline: 0, at: .None, files: [], script: .None }
+    if (try game.open(mut tab, program, project)) is .Err(why) {
+        Game.end(move game, mut tab)
+        fail why.clone()
     }
-    let opened = try game.data(.Open { actions: project.action_names(), width: project.width, height: project.height }, project)
-    if opened is .Ok(_) { opened = try game.data(.Assets { models: project.models(), fonts: project.font_info(), sounds: project.sounds(), theme: project.theme.clone() }, project) }
+    let opened = try game.data(mut tab, .Open { actions: project.action_names(), width: project.width, height: project.height }, project)
+    if opened is .Ok(_) { opened = try game.data(mut tab, .Assets { models: project.models(), fonts: project.font_info(), sounds: project.sounds(), theme: project.theme.clone() }, project) }
     if opened is .Err(why) {
-        Game.end(move game)
+        Game.end(move game, mut tab)
         fail why.clone()
     }
     move game
 }
 
-pub fn Game.end(move g: Game) needs { std.sys.Process, std.sys.Fs } {
-    let Game { child, errors, .. } = move g
-    std.sys.IoChild.abort(move child)
+fn Game.open(mut g: Game, mut tab: Vec<Tab>, program: str, project: Project) needs { Hosting } fails { systole.Refusal } {
+    if is_for_tab(program) {
+        if tab.len() == 0 { fail refuse("crashed", program, "the game's program is one for browsers", "") }
+        g.number = tab[0].begin(program, g.errors)?
+        return
+    }
+    let options = std.sys.SpawnOptions { stdin: .Pipe, stdout: .Capture, stderr: .File { path: g.errors.clone(), append: true }, own_group: false, reset_sigpipe: true }
+    match try std.sys.spawn_io(command_in(project.dir, program, []), options) {
+        .Ok(child) => g.child.push_linear(move child)
+        .Err(e) => fail refuse("crashed", program, "the game's program didn't start: ${io_words(e)}", "")
+    }
+}
+
+pub fn Game.end(move g: Game, mut tab: Vec<Tab>) needs { Hosting } {
+    let Game { child, number, errors, .. } = move g
+    child.drain_with({ move c => std.sys.IoChild.abort(move c) })
+    if number > 0 && tab.len() > 0 { tab[0].end(number) }
     let _gone = try std.sys.Fs.remove(errors)
 }
 
-fn Game.write(mut g: Game, line: str) -> bool {
+/// For lists of games, of which there is at most one that was ended already.
+fn forget_game(move g: Game) needs { Hosting } {
+    let none: Vec<Tab> = Vec.new_linear<Tab>()
+    Game.end(move g, mut none)
+    close_tab(move none)
+}
+
+/// Whether a game in a tab is still there. A program is taken to be until it is asked something.
+fn Game.is_alive(g: Game, tab: Vec<Tab>) -> bool {
+    g.number == 0 || (tab.len() > 0 && tab[0].has(g.number))
+}
+
+fn Game.write(mut g: Game, mut tab: Vec<Tab>, line: str) -> bool needs { Hosting } {
+    if g.child.len() == 0 { return tab.len() > 0 && tab[0].tell(g.number, line) }
     let bytes = std.bytes.of_str(line)
     bytes.push('\n')
-    (try g.child.write_all(bytes)).is_ok()
+    (try g.child[0].write_all(bytes)).is_ok()
 }
 
 /// The next line from the game. Refused if it has crashed or doesn't answer.
-fn Game.read(mut g: Game) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env } fails { systole.Refusal } {
+fn Game.read(mut g: Game, mut tab: Vec<Tab>) -> str needs { Hosting } fails { systole.Refusal } {
     let looked: u64 = 0
     loop {
         let end: Option<u64> = .None
@@ -54,13 +89,18 @@ fn Game.read(mut g: Game) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Cl
         looked = g.unread.len()
         let now = std.sys.Clock.now()
         if now >= g.deadline { fail g.stuck() }
-        match try g.child.read_stdout_within(mut g.unread, g.deadline - now) {
+        if g.child.len() == 0 {
+            if tab.len() == 0 { fail g.crash() }
+            let heard = tab[0].hear(g.number, mut g.unread, g.deadline)
+            if heard is .Some(true) { continue }
+            g.at = tab[0].at(g.number)
+            if heard is .None { fail g.stuck() }
+            fail if tab[0].is_there() { g.crash() } else { no_tab(tab[0].url) }
+        }
+        match try g.child[0].read_stdout_within(mut g.unread, g.deadline - now) {
             .Ok(0) => fail g.crash()
             .Ok(_) => {}
-            .Err(e) => {
-                if e.kind is .TimedOut { fail g.stuck() }
-                fail g.crash()
-            }
+            .Err(e) => fail if e.kind is .TimedOut { g.stuck() } else { g.crash() }
         }
     }
 }
@@ -106,19 +146,19 @@ fn Game.crash(g: Game) -> systole.Refusal needs { std.sys.Fs } {
 @derive(Copy, std.Json) struct At { at: u64 }
 
 /// Sends one request and answers the game's whole reply. A scene file that the game asks for on the way is read for it.
-pub fn Game.ask(mut g: Game, request: systole.Request, project: Project) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env } fails { systole.Refusal } {
+pub fn Game.ask(mut g: Game, mut tab: Vec<Tab>, request: systole.Request, project: Project) -> str needs { Hosting } fails { systole.Refusal } {
     g.at = .None
     g.deadline = std.sys.Clock.now() + g.patience
-    if !g.write(std.json.encode(request)) { fail g.crash() }
+    if !g.write(mut tab, std.json.encode(request)) { fail g.crash() }
     loop {
-        let line = g.read()?
+        let line = g.read(mut tab)?
         if line.starts_with("{\"at\":") { g.at = .Some((std.json.decode<At>(line) ?? At { at: 0 }).at); continue }
         if !line.starts_with("{\"want\":") { return line }
         let wanted = std.json.decode<systole.Wanted>(line) ?? systole.Wanted { want: "" }
-        let answer = g.fetch(wanted, project)
+        let answer = g.fetch(mut tab, wanted, project)
         // Checking a file takes time that isn't the game's.
         g.deadline = std.sys.Clock.now() + g.patience
-        if !g.write(std.json.encode(answer)) { fail g.crash() }
+        if !g.write(mut tab, std.json.encode(answer)) { fail g.crash() }
     }
 }
 
@@ -137,8 +177,8 @@ pub fn read_reply(line: str) -> Reply {
 }
 
 /// Sends a request and answers its data, or refuses with the game's own reason.
-pub fn Game.data(mut g: Game, request: systole.Request, project: Project) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env } fails { systole.Refusal } {
-    let r = read_reply(g.ask(request, project)?)
+pub fn Game.data(mut g: Game, mut tab: Vec<Tab>, request: systole.Request, project: Project) -> str needs { Hosting } fails { systole.Refusal } {
+    let r = read_reply(g.ask(mut tab, request, project)?)
     if r.ok { return r.data }
     let f = std.json.decode<systole.Failure>(r.data) ?? systole.Failure { code: "bad_reply", message: r.data.clone() }
     fail systole.Refusal { code: f.code.clone(), at: f.at.clone(), message: f.message.clone(), hint: f.hint.clone(), problems: f.problems.clone() }
@@ -148,8 +188,8 @@ pub fn Game.data(mut g: Game, request: systole.Request, project: Project) -> str
 @derive(std.Json) struct CheckedShort { entities: u64, warnings: Vec<systole.Problem> }
 
 /// Checks a scene completely, picture files included. Answers what to tell the agent.
-pub fn Game.check(mut g: Game, scene: str, project: Project) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env } fails { systole.Refusal } {
-    let text = g.data(.Check { scene: scene.clone() }, project)?
+pub fn Game.check(mut g: Game, mut tab: Vec<Tab>, scene: str, project: Project) -> str needs { Hosting } fails { systole.Refusal } {
+    let text = g.data(mut tab, .Check { scene: scene.clone() }, project)?
     let c = std.json.decode<Checked>(text) ?? Checked { entities: 0, warnings: [], pictures: [] }
     let problems = project.missing_pictures(c.pictures)
     if problems.len() > 0 { fail systole.Refusal.of_all("bad_scene", "the scene", problems) }

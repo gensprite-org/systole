@@ -1,0 +1,104 @@
+/// What shows a game in a browser: in the tab of a session, and in an exported page.
+namespace systole_web
+
+/// The last picture of a game, and what draws it.
+pub struct Viewer {
+    painter: systole_view.Painter
+    scene: Option<systole.Scenery> = .None
+    /// Whether it has been drawn already.
+    is_old: bool = false
+    /// How large it was then.
+    size: (u32, u32)
+    /// Files of models that can't be read yet, because others belong to them. A file without data doesn't exist.
+    brought: Map<str, Vec<u8>> = Map.new()
+}
+
+/// A viewer for what `canvas` gives.
+pub fn Viewer.new(d: bgpu.Device, canvas: (bgpu.Device) -> bgpu.Texture) -> Viewer needs { systole_view.Gpu } {
+    let target = canvas(d)
+    let format = target.format()
+    d.drop(target)
+    Viewer { painter: systole_view.Painter.new(d, format.add_srgb_suffix()), size: (0, 0) }
+}
+
+/// Takes the next picture.
+pub fn Viewer.show(mut v: Viewer, move s: systole.Scenery) { v.scene = .Some(s); v.is_old = false }
+
+/// Takes it as JSON. One that makes no sense changes nothing.
+pub fn Viewer.take(mut v: Viewer, picture: str) { if (try std.json.decode<systole.Scenery>(picture)) is .Ok(s) { v.show(s) } }
+
+/// Whether the game holds the mouse in this picture.
+pub fn Viewer.holds_mouse(v: Viewer) -> bool { if v.scene is .Some(s) { s.holds_mouse } else { false } }
+
+/// The shapes that needn't be sent again.
+pub fn Viewer.known(v: Viewer) -> Vec<str> { v.painter.known() }
+
+/// What can be heard while the game plays. The names are those of [[systole_sound.Playing]].
+pub fn Viewer.sounds(v: Viewer) -> Vec<systole.SoundShown> { if v.scene is .Some(s) { s.sounds.clone() } else { [] } }
+
+/// The files in `assets/` that the picture needs and that nobody has brought yet.
+pub fn Viewer.wanted(v: Viewer) -> Vec<str> {
+    let out: Vec<str> = []
+    if v.scene is .Some(s) {
+        for name in v.painter.wanted(s) { out.push(name.clone()) }
+        for name in v.painter.wanted_fonts(s) { if systole_view.theme_font(name) is .None { out.push(name.clone()) } }
+        if v.painter.wanted_light(s) is .Some(name) { out.push(name.clone()) }
+        for name in v.painter.wanted_models(s) { for file in v.missing_for(name) { if !out.contains(file) { out.push(file.clone()) } } }
+    }
+    out
+}
+
+/// The files of a model that nobody has brought yet. Its own says which others there are.
+fn Viewer.missing_for(v: Viewer, model: str) -> Vec<str> {
+    let .Some(data) = v.brought.lookup(model) else { return [model.clone()] }
+    [f.clone() for f in systole_view.files_beside(model, data) if !v.brought.contains(f)]
+}
+
+/// Takes a file. It is empty if there is none.
+pub fn Viewer.add_file(mut v: Viewer, d: bgpu.Device, name: str, data: [u8]) needs { systole_view.Gpu, std.tasks.Tasks } {
+    let (is_picture, is_font, is_light) = if v.scene is .Some(s) { (v.painter.wanted(s).contains(name), v.painter.wanted_fonts(s).contains(name), if v.painter.wanted_light(s) is .Some(light) { light == name } else { false }) } else { (false, false, false) }
+    if is_picture { v.painter.add_picture(d, name, (try systole_view.read_png(data)).ok() ?? systole_view.missing_picture()) }
+    else if is_font { v.painter.add_font(name, data.to_vec()) }
+    else if is_light { v.painter.add_light(d, name, systole_view.light_of(data.to_vec())) }
+    else { v.brought.insert(name.clone(), data.to_vec()) }
+    let models: Vec<str> = if v.scene is .Some(s) { v.painter.wanted_models(s) } else { [] }
+    let left = false
+    for model in models {
+        if v.missing_for(model).len() > 0 { left = true; continue }
+        // The files are read as on a computer, but from a disk that is only in memory.
+        let built = provide { std.sys.MemFs() } {
+            let files = systole_view.files_beside(model, v.brought.lookup(model) ?? [])
+            files.push(model.clone())
+            for file in files {
+                let bytes = v.brought.lookup(file) ?? []
+                if bytes.len() == 0 { continue }
+                let _folder = try std.sys.Fs.make_dir_all(std.path.join("assets", std.path.parent(file) ?? ""))
+                let _kept = try std.sys.Fs.write(std.path.join("assets", file), bytes)
+            }
+            systole_view.model_file(["assets"], model)
+        }
+        v.painter.add_model(d, model, move built)
+    }
+    if !left { v.brought.clear() }
+}
+
+/// Forgets all files and shapes, because they may have changed.
+pub fn Viewer.forget(mut v: Viewer, d: bgpu.Device) needs { systole_view.Gpu } { v.painter.forget(d); v.brought.clear() }
+
+/// Draws, if that changes what is on the canvas. `canvas` gives what to draw on, which has this size.
+pub fn Viewer.paint(mut v: Viewer, d: bgpu.Device, size: (u32, u32), canvas: (bgpu.Device) -> bgpu.Texture) needs { systole_view.Gpu } {
+    let .Some(s) = v.scene else { return }
+    if v.is_old && !v.painter.is_settling() && size == v.size { return }
+    for name in v.painter.wanted_fonts(s) { if systole_view.theme_font(name) is .Some(data) { v.painter.add_font(name, data) } }
+    let target = canvas(d)
+    let format = target.format()
+    let on = d.create_view(target, format: .Some(format.add_srgb_suffix()))
+    let flat = d.create_view(target, format: .Some(format))
+    if v.is_old { v.painter.repeat() }
+    v.painter.paint(d, s, on, flat, size.0, size.1)
+    d.drop(on)
+    d.drop(flat)
+    d.drop(target)
+    v.is_old = true
+    v.size = size
+}

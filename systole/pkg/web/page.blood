@@ -1,0 +1,130 @@
+/// A game that `systole export --web` has packed: it is alone in its page, so the page has to do for it what the `systole` program does
+/// for games in windows.
+///
+/// The export adds the functions that the page calls to the game's own package, because they have to name its parts and its `tick`.
+/// They pass everything on to a [[Page]], and pictures of it to a [[Viewer]].
+namespace systole_web
+
+/// What the page does for the game in it. A text that it finds is brought by `take`, whose length it gives first, or -1 if there is none.
+pub extern service Keeper {
+    /// Finds what the browser keeps under a name. A file that the game has saved is there instead of the one that came with it.
+    fn find(name: [u8]) -> i32 = "systole_find"
+    fn keep(name: [u8], text: [u8]) = "systole_keep"
+    /// Has a scene checked, as [[checked]] does it. This game is in the middle of a tick, so it can't do that itself.
+    fn check(scene: [u8]) -> i32 = "systole_have_checked"
+    fn take(mut into: [u8]) = "systole_take_answer"
+    /// What the game wants of its window.
+    fn wish(what: [u8]) = "systole_wish"
+    /// A message of the game for whoever made it.
+    fn log(text: [u8]) = "systole_log"
+}
+
+/// What a game's page is made of between two calls.
+pub struct Page<G> {
+    game: systole.Running<G>
+    about: systole.InPage
+    hands: systole.Hands = systole.Hands {}
+}
+
+pub fn Page.new<G>() -> Page<G> { Page { game: systole.Running.new<G>(), about: systole.InPage { name: "", build: "", width: 1280, height: 720, actions: [], first: [], scene: "", program: 0, files: [] } } }
+
+/// Starts the game. `about` is what is in `game.json`.
+pub fn Page.start<G: std.Json + systole.Part + std.Clone + std.Storable>(mut p: Page<G>, about: str, tick: (mut systole.World<G>, systole.Input, mut systole.Commands) -> (), draw: (systole.World<G>, mut systole.Draw) -> ()) needs { Keeper } fails { systole.Refusal } {
+    p.about = match try std.json.decode<systole.InPage>(about) { .Ok(x) => x, .Err(b) => fail systole.Refusal { code: "bad_reply", at: "game.json", message: b.format() } }
+    for r in p.about.first.clone() { let _ = p.ask(r, tick, draw)? }
+    let scene = file(p.about.scene)?
+    let _ = p.ask(.Load { scene }, tick, draw)?
+}
+
+/// The text that the page has just found.
+fn taken(length: i32) -> Option<str> needs { Keeper } {
+    if length < 0 { return .None }
+    let data: Vec<u8> = Vec.filled(length.to_u64(), 0u8)
+    Keeper.take(mut data)
+    .Some(std.text.from_utf8_lossy(data))
+}
+
+/// The text of a scene or a data file, by its path from the game's folder.
+fn file(path: str) -> str needs { Keeper } fails { systole.Refusal } {
+    taken(Keeper.find(std.bytes.of_str("files/$path"))) ?? fail systole.Refusal { code: "no_file", at: path.clone(), message: "can't read `$path`: there is no such file" }
+}
+
+/// Checks a scene that a game wants to save. Answers with a [[systole.Fetched]].
+pub fn checked<G: std.Json + systole.Part + std.Clone + std.Storable>(scene: str) -> str needs { Keeper } {
+    let other = systole.Running.new<G>()
+    let result = provide { Outside.InPage } { try other.answer(.Check { scene: scene.clone() }, { _w, _i, _c => () }, { _w, _d => () }) }
+    std.json.encode(match result { .Ok(_) => systole.Fetched { scene: .Some("") }, .Err(why) => systole.Fetched { error: .Some(why.failure()) } })
+}
+
+/// Gives a game what it asks for in the middle of a request, by the same rules as pkg/cli/files.blood.
+layer Outside.InPage: systole.Outside needs { Keeper } {
+    fn reached(_tick: u64) {}
+    fn read(path: str) -> str fails { systole.Refusal } { match try file(path) { .Ok(text) => text, .Err(why) => fail systole.no_scene(path, why) } }
+    fn open(path: str) -> str fails { systole.Refusal } {
+        systole.check_data_path(path)?
+        let text = file(path)?
+        systole.check_json(path, text)?
+        text
+    }
+    fn save(path: str, text: str) fails { systole.Refusal } {
+        systole.check_data_path(path)?
+        if path.starts_with("scenes/") { let _good = systole.fetched_text(taken(Keeper.check(std.bytes.of_str(text))) ?? "")? }
+        Keeper.keep(std.bytes.of_str("files/$path"), std.bytes.of_str(text))
+    }
+    fn remember(name: str, text: str) fails { systole.Refusal } {
+        systole.check_save_name(name)?
+        Keeper.keep(std.bytes.of_str("saves/$name"), std.bytes.of_str(text))
+    }
+    fn recall(name: str) -> str fails { systole.Refusal } {
+        systole.check_save_name(name)?
+        taken(Keeper.find(std.bytes.of_str("saves/$name"))) ?? "null"
+    }
+    fn wish(what: str) { Keeper.wish(std.bytes.of_str(what)) }
+}
+
+fn Page.ask<G: std.Json + systole.Part + std.Clone + std.Storable>(mut p: Page<G>, request: systole.Request, tick: (mut systole.World<G>, systole.Input, mut systole.Commands) -> (), draw: (systole.World<G>, mut systole.Draw) -> ()) -> str needs { Keeper } fails { systole.Refusal } {
+    provide { Outside.InPage } { p.game.answer(request, tick, draw)? }
+}
+
+/// What the page tells for each picture that the browser shows: what the player did, and how large the page is. The page of a session
+/// sends the same.
+@derive(std.Json) struct PageBeat { beat: systole.Beat, width: f64, height: f64 }
+
+/// Plays for as long as has `passed` since the last time, in seconds. Answers whether `v` has a new picture to draw.
+pub fn Page.play<G: std.Json + systole.Part + std.Clone + std.Storable>(mut p: Page<G>, mut v: Viewer, did: str, passed: f64, tick: (mut systole.World<G>, systole.Input, mut systole.Commands) -> (), draw: (systole.World<G>, mut systole.Draw) -> ()) -> bool needs { Keeper } fails { systole.Refusal } {
+    if (try std.json.decode<PageBeat>(did)) is .Ok(b) {
+        if b.beat.point is .Some(m) { b.beat.point = .Some(systole_view.mouse_at(m, p.about.width, p.about.height, (b.width, b.height))) }
+        for r in p.hands.before(p.about.actions, b.beat) { let _ = p.ask(r, tick, draw)? }
+    }
+    let due = p.hands.due((std.f64.max(passed, 0.0) * 1e9).to_u64())
+    if due > 0 {
+        let result = try p.ask(.Step { ticks: due }, tick, draw)
+        // These may say why it failed.
+        if p.game.log.len() > 0 {
+            let said = std.json.decode<systole.LogData>(p.ask(.Log, tick, draw)?) ?? systole.LogData { messages: [], dropped: 0 }
+            for l in said.messages { Keeper.log(std.bytes.of_str("tick ${l.tick}: ${l.text}")) }
+        }
+        if result is .Err(why) { fail why.clone() }
+        for r in p.hands.after() { let _ = p.ask(r, tick, draw)? }
+    }
+    if due == 0 && v.scene is .Some(_) { return false }
+    v.show(p.game.picture(v.known(), draw)?)
+    true
+}
+
+/// Why the game was refused, for people, with every mistake on a line of its own.
+pub fn explained(why: systole.Refusal) -> str {
+    let lines: Vec<str> = [line_of(why.at, why.message, why.hint)]
+    for x in why.problems { lines.push(line_of(x.at, x.message, x.hint)) }
+    std.text.join(lines, "\n")
+}
+
+fn line_of(at: str, message: str, hint: str) -> str {
+    let out = if at == "" { message.clone() } else { "$at: $message" }
+    if hint == "" { out } else { "$out ($hint)" }
+}
+
+test "all mistakes are told" {
+    let two: Vec<systole.Problem> = [systole.Problem { code: "a", at: "scenes/main.json", message: "it is empty" }, systole.Problem { code: "b", at: "", message: "it is late", hint: "try earlier" }]
+    assert explained(systole.Refusal.of_all("bad", "the scene", two)) == "the scene has 2 problems\nscenes/main.json: it is empty\nit is late (try earlier)"
+}

@@ -1,0 +1,36 @@
+/// JSON for the page, and the names that WebGPU gives things.
+namespace bgpu
+
+fn named(name: str, value: str) -> str { "\"$name\":$value" }
+fn quoted(text: str) -> str { "\"$text\"" }
+fn object(parts: Vec<str>) -> str { "{${std.text.join(parts, ",")}}" }
+fn list(parts: Vec<str>) -> str { "[${std.text.join(parts, ",")}]" }
+fn extent(e: bgpu_types.Extent3d) -> str { list(["${e.width}", "${e.height}", "${e.depth_or_array_layers}"]) }
+
+/// Stands where a name should be if the painter wants something that nobody has added here yet. The browser refuses it, and
+/// quotes it when it says why.
+fn missing(what: str) -> str { "bgpu for browsers can't do $what yet" }
+
+fn view_dimension(d: bgpu_types.TextureViewDimension) -> str { match d { .D1 => "1d", .D2 => "2d", .D2Array => "2d-array", .Cube => "cube", .CubeArray => "cube-array", .D3 => "3d" } }
+
+/// Browsers have no border around a texture.
+fn address(m: bgpu_types.AddressMode) -> str { match m { .Repeat => "repeat", .MirrorRepeat => "mirror-repeat", _ => "clamp-to-edge" } }
+
+fn compare(f: bgpu_types.CompareFunction) -> str {
+    match f { .Never => "never", .Less => "less", .Equal => "equal", .LessEqual => "less-equal", .Greater => "greater", .NotEqual => "not-equal", .GreaterEqual => "greater-equal", .Always => "always" }
+}
+
+fn operation(o: bgpu_types.BlendOperation) -> str { match o { .Add => "add", .Subtract => "subtract", .ReverseSubtract => "reverse-subtract", .Min => "min", .Max => "max" } }
+
+fn factor(f: bgpu_types.BlendFactor) -> str {
+    match f {
+        .Zero => "zero", .One => "one", .Src => "src", .OneMinusSrc => "one-minus-src", .SrcAlpha => "src-alpha", .OneMinusSrcAlpha => "one-minus-src-alpha"
+        .Dst => "dst", .OneMinusDst => "one-minus-dst", .DstAlpha => "dst-alpha", .OneMinusDstAlpha => "one-minus-dst-alpha", .SrcAlphaSaturated => "src-alpha-saturated"
+        .Constant => "constant", .OneMinusConstant => "one-minus-constant", _ => missing("blending with a second source")
+    }
+}
+
+/// Those that the painter's vertices have.
+fn vertex_format(f: bgpu_types.VertexFormat) -> str {
+    match f { .Uint8x4 => "uint8x4", .Float32 => "float32", .Float32x2 => "float32x2", .Float32x3 => "float32x3", .Float32x4 => "float32x4", _ => missing("vertices with this format") }
+}

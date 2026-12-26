@@ -11,6 +11,7 @@ pub extern service WindowsSockets {
     @target(os: "windows") priv fn connect(socket: u64, @ptr address: [u8], bytes: i32) -> i32 = "connect"
     @target(os: "windows") priv fn send(socket: u64, @ptr bytes: [u8], count: i32, flags: i32) -> i32 = "send"
     @target(os: "windows") priv fn recv(socket: u64, @ptr mut bytes: [u8], count: i32, flags: i32) -> i32 = "recv"
+    @target(os: "windows") priv fn set(socket: u64, what: u32, @ptr mut value: [u32]) -> i32 = "ioctlsocket"
     @target(os: "windows") priv fn close(socket: u64) -> i32 = "closesocket"
 }
 
@@ -73,12 +74,24 @@ fn Link.accept(l: Link) -> Option<Link> needs { Wire } {
         .Windows(s) => {
             if std.os.target() is std.os.Os.Windows {
                 let next = WindowsSockets.accept(s, 0, 0)
-                if next != NO_SOCKET { return .Some(.Windows(next)) }
+                if next != NO_SOCKET { block(next, true); return .Some(.Windows(next)) }
             }
             .None
         }
     }
 }
+
+/// Whether whoever uses a socket of Windows waits for it. A connection takes after what it came in through.
+fn block(socket: u64, on: bool) needs { WindowsSockets } {
+    if std.os.target() is std.os.Os.Windows {
+        let value: [u32; 1] = [if on { 0 } else { 1 }]
+        // `FIONBIO`.
+        let _ = WindowsSockets.set(socket, 0x8004667E, mut value)
+    }
+}
+
+/// From now on, [[Link.accept]] answers nothing at once if there is no command. Elsewhere than on Windows one can ask before.
+fn Link.never_wait(l: Link) needs { Wire } { if l is .Windows(s) { block(s, false) } }
 
 fn Link.connect(path: str) -> Option<Link> needs { Wire } {
     if std.os.target() is std.os.Os.Windows {

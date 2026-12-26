@@ -1,0 +1,354 @@
+/// The tab of a browser in which a session of `systole start --web` runs its games.
+///
+/// On a computer a game is a program of its own, and a session talks to it through pipes. A tab can't be reached like that: it
+/// has to ask. So the session answers browsers on this computer, at an address that nobody else can guess, and lets some of
+/// their questions wait until there is something to say:
+///
+/// - `next` waits for what the tab is to do: start a game, end one, or give up. There is always one that waits, as long as the
+///   tab is there.
+/// - `game/N` brings a line that game N says, and waits for the next line for it. The game is in a worker, which asks for itself.
+///   Browsers don't wait for ever, so after a while these two get an empty answer and ask again.
+/// - `crashed/N` says why the game is gone, and `at/N` which tick it is in.
+/// - `beat` is what a window sends many times a second. The session answers it when it has nothing else to do.
+///
+/// Everything else is a file. While the session waits for a game, it goes on answering all of these but `beat`.
+namespace systole_cli
+
+/// A game in the tab. `told` are lines for it that it hasn't asked for yet, `said` is what it said and nobody has read, `turn` counts
+/// the lines that it got, and `caller` is the connection on which it waits for the next.
+struct TabGame { number: u64, program: str, errors: str, told: Vec<str> = [], turn: u64 = 0, said: std.bytes.Bytes, at: Option<u64> = .None, caller: u64 = 0, since: u64 = 0, is_over: bool = false }
+
+/// What the page in the tab is to do. `over` says why it is to give up.
+@derive(std.Json) struct Order { @std.Json(omit_empty) start: Option<u64> = .None, @std.Json(omit_empty) end: Option<u64> = .None, @std.Json(omit_empty) over: str = "" }
+
+/// Connections have numbers, and `next` and `beat` are those that wait for that, or 0.
+pub linear struct Tab {
+    door: std.os.Fd
+    waiting: std.sys.Poller
+    callers: Vec<Caller>
+    last: u64 = COMMANDS
+    /// The part of the address that nobody can guess.
+    key: str
+    url: str
+    /// The folder with the page, the one for the session's games, and those with their pictures.
+    engine: str
+    dir: str
+    assets: Vec<str>
+    title: str
+    /// Whether nobody wants to hear the game.
+    is_quiet: bool
+    /// The name that the page in the tab gave itself, or nothing if there is no tab.
+    page: str = ""
+    next: u64 = 0
+    since: u64 = 0
+    /// When a page that has got its orders must have asked again.
+    due: u64 = 0
+    orders: Vec<Order> = []
+    beat: u64 = 0
+    beat_said: str = ""
+    games: Vec<TabGame> = []
+    begun: u64 = 0
+    /// The session's socket while it is watched, and whether a command waits there.
+    commands: Option<i32> = .None
+    knocked: bool = false
+}
+
+/// The numbers of what isn't a browser's connection.
+const DOOR: u64 = 0
+const COMMANDS: u64 = 1
+/// The most that a browser may bring: pictures of large worlds are some megabytes of text.
+const MOST_BROUGHT: u64 = 1 << 28
+/// How long a page may take to ask for its next orders, in nanoseconds.
+const SLOWEST_PAGE: u64 = 30000000000
+/// How long a question waits before it gets an empty answer.
+const LONGEST_WAIT: u64 = 20000000000
+
+/// Opens a door for the tab of a session. `dir` is the game's folder.
+fn Tab.open(project: Project, name: str) -> Tab needs { Hosting } fails { systole.Refusal } {
+    let engine = engine_code(my_path()?)?
+    let key = ""
+    let dice: Vec<u8> = std.sys.Random.bytes(16) ?? []
+    if dice.len() != 16 { fail refuse("no_socket", "", "this computer gives no random numbers for the page's address", "") }
+    for b in dice { for x in [b / 16, b % 16] { key.push_byte(if x < 10 { '0' + x } else { 'a' + (x - 10) }) } }
+    let door = open_door()?
+    let url = "http://localhost:${std.sys.Net.local_port(door) ?? 0}/$key/"
+    let waiting = match try std.sys.Poll.open() { .Ok(w) => w, .Err(e) => { std.sys.Net.close_quiet(move door); fail refuse("no_socket", "", "can't wait for a browser: ${io_words(e)}", "") } }
+    let _heard = try std.sys.Poll.register_fd(mut waiting, door.borrow(), std.sys.Token { raw: DOOR }, std.sys.Interest.of(.Readable))
+    let assets: Vec<str> = [std.path.join(project.dir, "assets")]
+    if project.edits is .Some(e) { if e.dir != project.dir { assets.push(std.path.join(e.dir, "assets")) } }
+    Tab { door: move door, waiting, callers: Vec.new_linear<Caller>(), key, url, engine: std.path.join(engine, "web/page"), dir: project.dir.clone(), assets, title: if project.title.trim() == "" { name.clone() } else { project.title.clone() }, is_quiet: (std.sys.Env.var("SYSTOLE_SOUND") ?? "") == "off" }
+}
+
+/// Tells the page that it is over, and closes everything.
+fn Tab.close(move t: Tab) needs { Hosting } {
+    t.orders.push(Order { over: "The session has ended. `systole start --web` begins a new one." })
+    t.give_orders()
+    // Let the words get there.
+    for turn in 0..10u64 { t.wait(20000000) }
+    let Tab { door, waiting, callers, .. } = move t
+    let _closed = try std.sys.Poll.close(mut waiting)
+    callers.drain_with({ move c => hang_up(move c) })
+    std.sys.Net.close_quiet(move door)
+}
+
+fn close_tab(move all: Vec<Tab>) needs { Hosting } { all.drain_with({ move t => Tab.close(move t) }) }
+
+/// Also notices commands that come to the session's socket. Windows can't wait for both, see [[Host.attend]].
+fn Tab.watch(mut t: Tab, commands: Link) needs { std.sys.Poll } {
+    t.knocked = false
+    if t.commands is .Some(_) { return }
+    if commands is .Fd(fd) {
+        t.commands = .Some(fd.borrow().raw_fd())
+        let _heard = try std.sys.Poll.register_fd(mut t.waiting, fd.borrow(), std.sys.Token { raw: COMMANDS }, std.sys.Interest.of(.Readable))
+    }
+}
+
+fn Tab.is_there(t: Tab) -> bool { t.page != "" }
+
+/// Whether this game is in the tab and hasn't come to an end.
+fn Tab.has(t: Tab, number: u64) -> bool { if t.game_at(number) is .Some(i) { !t.games[i].is_over } else { false } }
+
+fn no_tab(url: str) -> systole.Refusal { refuse("no_tab", "", "the tab with the game was closed", "`systole window` opens it again, or open $url yourself. The world is as it was") }
+
+/// Waits for whatever comes next, for at most so many nanoseconds, and deals with it.
+fn Tab.wait(mut t: Tab, most: u64) needs { Hosting } {
+    let events: Vec<std.sys.PollEvent> = []
+    let _got = try std.sys.Poll.wait(mut t.waiting, mut events, .Some(most))
+    for e in events {
+        if e.token.raw == COMMANDS {
+            t.knocked = true
+            // It would say so again and again until somebody has the time to listen.
+            if t.commands is .Some(raw) { let _quiet = try std.sys.Poll.deregister(mut t.waiting, raw) }
+            t.commands = .None
+            continue
+        }
+        if e.token.raw == DOOR {
+            let .Ok(fd) = try std.sys.Net.accept_nonblocking(t.door) else { continue }
+            t.last += 1
+            let _heard = try std.sys.Poll.register_fd(mut t.waiting, fd.borrow(), std.sys.Token { raw: t.last }, std.sys.Interest.of(.Readable))
+            t.callers.push_linear(Caller { number: t.last, fd: move fd, said: std.bytes.Bytes.new(), answer: std.bytes.Bytes.new(), stays: true })
+            continue
+        }
+        let number = e.token.raw
+        let good = true
+        loop {
+            let .Some(at) = t.caller_at(number) else { break }
+            if t.callers[at].answer.len() > 0 { good = t.callers[at].go_on(mut t.waiting); if !good || t.callers[at].answer.len() > 0 { break } }
+            let heard = t.callers[at].hear(MOST_BROUGHT)
+            match heard {
+                .Gone => { good = false; break }
+                .Part => { break }
+                .All(q) => { t.receive(number, q) }
+            }
+        }
+        if !good { t.drop(number) }
+    }
+    let now = std.sys.Clock.now()
+    // The page was told something and never came back.
+    if t.page != "" && t.next == 0 && now > t.due { t.lose() }
+    if t.next != 0 && now > t.since + LONGEST_WAIT { t.answer_next([]) }
+    for i in 0..t.games.len() {
+        let number = t.games[i].caller
+        if number != 0 && now > t.games[i].since + LONGEST_WAIT { t.games[i].caller = 0; t.say_text(number, ""); break }
+    }
+}
+
+fn Tab.caller_at(t: Tab, number: u64) -> Option<u64> {
+    for i in 0..t.callers.len() { if t.callers[i].number == number { return .Some(i) } }
+    .None
+}
+
+fn Tab.game_at(t: Tab, number: u64) -> Option<u64> {
+    for i in 0..t.games.len() { if t.games[i].number == number { return .Some(i) } }
+    .None
+}
+
+/// Ends a connection. If it is the one on which the page waited for orders, the tab is gone.
+fn Tab.drop(mut t: Tab, number: u64) needs { std.sys.Net, std.sys.Poll } {
+    let .Some(at) = t.caller_at(number) else { return }
+    let _over = try std.sys.Poll.deregister_fd(mut t.waiting, t.callers[at].fd.borrow())
+    if (try t.callers.swap_remove(at)) is .Ok(c) { hang_up(move c) }
+    if number == t.beat { t.beat = 0 }
+    for i in 0..t.games.len() { if t.games[i].caller == number { t.games[i].caller = 0 } }
+    if number == t.next { t.lose() }
+}
+
+/// Notes that the page is gone, and all games with it.
+fn Tab.lose(mut t: Tab) {
+    t.page = ""
+    t.next = 0
+    t.beat = 0
+    t.orders = []
+    for i in 0..t.games.len() { t.games[i].is_over = true; t.games[i].caller = 0 }
+}
+
+/// Answers the connection with this number.
+fn Tab.say(mut t: Tab, number: u64, kind: str, data: [u8]) needs { std.sys.Net, std.sys.Poll } {
+    let .Some(at) = t.caller_at(number) else { return }
+    t.callers[at].give(kind, data)
+    if !t.callers[at].go_on(mut t.waiting) { t.drop(number) }
+}
+
+fn Tab.say_text(mut t: Tab, number: u64, text: str) needs { std.sys.Net, std.sys.Poll } { t.say(number, "text/plain; charset=utf-8", std.bytes.of_str(text)) }
+
+fn Tab.give_orders(mut t: Tab) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    if t.next == 0 || t.orders.len() == 0 { return }
+    let orders = t.orders.clone()
+    t.orders = []
+    t.answer_next(orders)
+}
+
+fn Tab.answer_next(mut t: Tab, orders: Vec<Order>) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let (number, text) = (t.next, std.json.encode(orders))
+    t.next = 0
+    t.due = std.sys.Clock.now() + SLOWEST_PAGE
+    t.say_text(number, text)
+}
+
+/// What a worker says about a game that is gone, and what a page says about one that is busy.
+@derive(std.Json) struct Gone { at: Option<u64>, why: str }
+@derive(Copy, std.Json) struct Busy { turn: u64, at: u64 }
+
+/// Deals with a question.
+fn Tab.receive(mut t: Tab, number: u64, q: Question) needs { Hosting } {
+    let words = q.line.split(" ")
+    let start = "/${t.key}/"
+    if words.len() != 3 || !words[1].starts_with(start) { t.not_found(number); return }
+    if words[0] != "POST" {
+        let path = asked_file("GET /${words[1].strip_prefix(start) ?? ""} HTTP/1.1") ?? ""
+        let found: Option<Vec<u8>> = if words[0] == "GET" { t.file(path) } else { .None }
+        match found { .Some(data) => t.say(number, kind_of(path), data), .None => t.not_found(number) }
+        return
+    }
+    let place = words[1].strip_prefix(start) ?? ""
+    let text = (try std.text.from_utf8(q.body)).ok() ?? ""
+    if place == "next" {
+        if t.page != text {
+            if t.next != 0 { t.orders = [Order { over: "The game is in another tab now." }]; t.give_orders() }
+            t.lose()
+            t.page = text
+        }
+        t.next = number
+        t.since = std.sys.Clock.now()
+        t.give_orders()
+        return
+    }
+    if place == "beat" { t.beat = number; t.beat_said = text; return }
+    let parts = place.split("/")
+    let found: Option<u64> = if parts.len() == 2 { t.game_at(std.num.parse_u64(parts[1]) ?? 0) } else { .None }
+    let .Some(at) = found else {
+        // What is said about a game may come after its end, but a worker has to hear that nobody wants its game any more.
+        if parts[0] == "game" { t.not_found(number) } else { t.say_text(number, "") }
+        return
+    }
+    match parts[0] {
+        "game" => {
+            // Its first question brings nothing.
+            if q.body.len() > 0 { t.games[at].said.push_bytes(q.body); t.games[at].said.push_byte('\n') }
+            t.games[at].caller = number
+            t.games[at].since = std.sys.Clock.now()
+            t.feed(at)
+        }
+        "at" => {
+            let b = std.json.decode<Busy>(text) ?? Busy { turn: 0, at: 0 }
+            // It may come late, when the game has long done that.
+            if b.turn == t.games[at].turn && b.turn > 0 { t.games[at].at = .Some(b.at) }
+            t.say_text(number, "")
+        }
+        "crashed" => {
+            let g = std.json.decode<Gone>(text) ?? Gone { at: .None, why: "" }
+            let _told = try std.sys.write_text(t.games[at].errors, g.why)
+            if g.at is .Some(_) { t.games[at].at = g.at }
+            t.games[at].is_over = true
+            t.say_text(number, "")
+        }
+        _ => t.not_found(number)
+    }
+}
+
+fn Tab.not_found(mut t: Tab, number: u64) needs { std.sys.Net, std.sys.Poll } {
+    let .Some(at) = t.caller_at(number) else { return }
+    t.callers[at].refuse()
+    if !t.callers[at].go_on(mut t.waiting) { t.drop(number) }
+}
+
+/// Gives a game its next line, if there is one and it waits for it.
+fn Tab.feed(mut t: Tab, at: u64) needs { std.sys.Net, std.sys.Poll } {
+    if t.games[at].caller == 0 || t.games[at].told.len() == 0 { return }
+    let (number, line) = (t.games[at].caller, t.games[at].told[0].clone())
+    let _taken = try t.games[at].told.remove(0)
+    t.games[at].caller = 0
+    t.games[at].turn += 1
+    t.games[at].at = .None
+    t.say_text(number, line)
+}
+
+/// A file for the page: of the engine, a game's program, or one of the pictures and fonts.
+fn Tab.file(t: Tab, path: str) -> Option<Vec<u8>> needs { std.sys.Fs } {
+    if path == "index.html" {
+        let text = std.sys.Fs.read_text(std.path.join(t.engine, "session.html")) ?? ""
+        return .Some(std.bytes.of_str(text.replace("GAME_TITLE", xml_text(t.title)).replace("GAME_SOUND", if t.is_quiet { "off" } else { "on" })))
+    }
+    if path is "session.js" | "screen.js" | "input.js" | "worker.js" | "program.js" | "gpu.js" | "keys.js" | "sound.js" | "mixer.js" | "reader.js" | "speaker.js" { return (try std.sys.Fs.read(std.path.join(t.engine, path))).ok() }
+    if path.starts_with("programs/") {
+        let number = (path.strip_prefix("programs/") ?? "").strip_suffix(".wasm") ?? ""
+        let .Some(at) = t.game_at(std.num.parse_u64(number) ?? 0) else { return .None }
+        return (try std.sys.Fs.read(t.games[at].program)).ok()
+    }
+    let .Ok(name) = try path.strip_prefix("assets/") else { return .None }
+    for folder in t.assets { if (try std.sys.Fs.read(std.path.join(folder, name))) is .Ok(data) { return .Some(data) } }
+    .None
+}
+
+/// Shows the page what a window would get. `text` is a line of JSON, and on the next one the picture if there is a new one.
+fn Tab.answer_beat(mut t: Tab, text: str) needs { std.sys.Net, std.sys.Poll } {
+    let number = t.beat
+    t.beat = 0
+    if number != 0 { t.say_text(number, text) }
+}
+
+// -- Games --
+
+/// Has the tab start a game with this program. What it says about crashes goes to the file `errors`. Answers its number.
+fn Tab.begin(mut t: Tab, program: str, errors: str) -> u64 needs { Hosting } fails { systole.Refusal } {
+    if t.page == "" { fail no_tab(t.url) }
+    t.begun += 1
+    t.games.push(TabGame { number: t.begun, program: program.clone(), errors: errors.clone(), said: std.bytes.Bytes.new() })
+    t.orders.push(Order { start: .Some(t.begun) })
+    t.give_orders()
+    t.begun
+}
+
+/// Has the tab end a game, whatever it is doing.
+fn Tab.end(mut t: Tab, number: u64) needs { Hosting } {
+    let .Some(at) = t.game_at(number) else { return }
+    let _gone = try t.games.remove(at)
+    if t.page != "" { t.orders.push(Order { end: .Some(number) }); t.give_orders() }
+}
+
+/// Says a line to a game.
+fn Tab.tell(mut t: Tab, number: u64, line: str) -> bool needs { Hosting } {
+    let .Some(at) = t.game_at(number) else { return false }
+    t.games[at].told.push(line.clone())
+    t.feed(at)
+    true
+}
+
+/// Waits until a game says something, and answers whether it did. Nothing comes back when it takes longer than `until`.
+fn Tab.hear(mut t: Tab, number: u64, mut into: std.bytes.Bytes, until: u64) -> Option<bool> needs { Hosting } {
+    loop {
+        let .Some(at) = t.game_at(number) else { return .Some(false) }
+        if t.games[at].said.len() > 0 {
+            into.push_bytes(t.games[at].said.view_of())
+            t.games[at].said.clear()
+            return .Some(true)
+        }
+        if t.games[at].is_over { return .Some(false) }
+        let now = std.sys.Clock.now()
+        if now >= until { return .None }
+        t.wait(std.num.min(until - now, 1000000000))
+    }
+}
+
+/// The tick that a game was in when it was last heard of.
+fn Tab.at(t: Tab, number: u64) -> Option<u64> { if t.game_at(number) is .Some(i) { t.games[i].at } else { .None } }

@@ -1,0 +1,72 @@
+/// Bind groups: what a shader finds at each binding.
+namespace bgpu
+
+/// Part of a buffer. Without a size it goes to the end.
+@derive(Copy) pub struct BufferBinding { pub buffer: Buffer, pub offset: u64 = 0, pub size: Option<u64> = .None }
+
+@derive(Copy) pub enum BindingResource { Buffer(BufferBinding), Sampler(Sampler), TextureView(TextureView) }
+
+/// All of a buffer.
+pub fn Buffer.as_entire_binding(b: Buffer) -> BindingResource { .Buffer(BufferBinding { buffer: b }) }
+
+/// What is at one binding of a group.
+@derive(Copy) pub struct BindGroupEntry { pub binding: u32, pub resource: BindingResource }
+
+/// `entries` has one for each binding of the layout, in any order.
+pub struct BindGroupDescriptor { pub label: str = "", pub layout: BindGroupLayout, pub entries: [BindGroupEntry] }
+
+/// `entries` has one for each binding, in any order.
+pub struct BindGroupLayoutDescriptor { pub label: str = "", pub entries: [bgpu_types.BindGroupLayoutEntry] }
+
+/// What [[Device.create_pipeline_layout]] takes. The layouts go by index.
+pub struct PipelineLayoutDescriptor { pub label: str = "", pub bind_group_layouts: [Option<BindGroupLayout>] }
+
+/// Says what each binding of a group is.
+pub fn Device.create_bind_group_layout(_d: Device, desc: BindGroupLayoutDescriptor) -> BindGroupLayout needs { Gpu } {
+    let entries = [object([named("binding", "${e.binding}"), named("visibility", "${e.visibility}"), binding_type(e.ty)]) for e in desc.entries]
+    BindGroupLayout { id: Page.create_bind_group_layout(std.bytes.of_str(object([named("entries", list(entries))]))) }
+}
+
+fn binding_type(t: bgpu_types.BindingType) -> str {
+    match t {
+        .Buffer { ty, has_dynamic_offset, min_binding_size } => named("buffer", object([
+            named("type", quoted(match ty { .Uniform => "uniform", .Storage { read_only } => if read_only { "read-only-storage" } else { "storage" } }))
+            named("hasDynamicOffset", "$has_dynamic_offset"), named("minBindingSize", "${min_binding_size ?? 0}")
+        ]))
+        .Sampler(kind) => named("sampler", object([named("type", quoted(match kind { .Filtering => "filtering", .NonFiltering => "non-filtering", .Comparison => "comparison" }))]))
+        .Texture { sample_type, view_dimension: seen, multisampled } => named("texture", object([
+            named("sampleType", quoted(match sample_type { .Float { filterable } => if filterable { "float" } else { "unfilterable-float" }, .Depth => "depth", .Sint => "sint", .Uint => "uint" }))
+            named("viewDimension", quoted(view_dimension(seen))), named("multisampled", "$multisampled")
+        ]))
+        .StorageTexture { access, format, view_dimension: seen } => named("storageTexture", object([
+            named("access", quoted(match access { .WriteOnly => "write-only", .ReadOnly => "read-only", _ => "read-write" }))
+            named("format", quoted(format.name())), named("viewDimension", quoted(view_dimension(seen)))
+        ]))
+        _ => named("buffer", object([named("type", quoted(missing("this kind of binding")))]))
+    }
+}
+
+/// Says which groups the pipelines that have it use.
+pub fn Device.create_pipeline_layout(_d: Device, desc: PipelineLayoutDescriptor) -> PipelineLayout needs { Gpu } {
+    let ids = [if l is .Some(x) { "${x.id}" } else { "0" } for l in desc.bind_group_layouts]
+    PipelineLayout { id: Page.create_pipeline_layout(std.bytes.of_str(list(ids))) }
+}
+
+/// Puts something at each binding of a layout.
+pub fn Device.create_bind_group(_d: Device, desc: BindGroupDescriptor) -> BindGroup needs { Gpu } {
+    let entries: Vec<str> = []
+    for e in desc.entries {
+        let parts: Vec<str> = [named("binding", "${e.binding}")]
+        match e.resource {
+            .Buffer(b) => {
+                parts.push(named("buffer", "${b.buffer.id}"))
+                parts.push(named("offset", "${b.offset}"))
+                if b.size is .Some(n) { parts.push(named("size", "$n")) }
+            }
+            .Sampler(s) => parts.push(named("resource", "${s.id}"))
+            .TextureView(v) => parts.push(named("resource", "${v.id}"))
+        }
+        entries.push(object(parts))
+    }
+    BindGroup { id: Page.create_bind_group(std.bytes.of_str(object([named("layout", "${desc.layout.id}"), named("entries", list(entries))]))) }
+}

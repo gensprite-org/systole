@@ -34,6 +34,12 @@ OUT="$WORK/out/systole"; mkdir -p "$OUT/bin" "$OUT/licenses"
 git ls-files | grep -E '(^|/)(LICENSE[^/]*|THIRD-PARTY-NOTICES\.md)$' | while read -r f; do cp "$f" "$OUT/licenses/$(printf %s "$f" | tr / -)"; done
 for f in LICENSE THIRD-PARTY-NOTICES.md UNICODE-LICENSE.txt; do cp "$(printf %s "$SHARE" | sed "s/@/$BLOOD/")/$f" "$OUT/licenses/blood-$f"; done
 
+# `systole export --web` builds a page from the code of the engine. These are the packages of pkg/cli/web.blood, and the page.
+for d in pkg/systole pkg/printed pkg/box pkg/bbox3d pkg/type pkg/sound pkg/view pkg/web bgpu/bgpu-types bgpu/bnaga web/bgpu web/page; do
+  mkdir -p "$OUT/engine/${d%/*}"; cp -R "$WORK/systole/$d" "$OUT/engine/$d"
+done
+find "$OUT/engine" -name '*_tests.blood' -exec rm {} +
+
 rm -rf dist; mkdir dist
 case "$NAME" in
   # The tar of Windows itself also makes ZIP files.

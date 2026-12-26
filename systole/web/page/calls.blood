@@ -1,0 +1,50 @@
+/// What an exported page calls to play its game. `systole export --web` adds this file and viewer_calls.blood to its copy of a game,
+/// with the words in capitals replaced.
+namespace NAMESPACE
+
+extern service SystolePage {
+    /// Shows the player why the game can't go on.
+    fn say(text: [u8]) = "systole_say"
+    /// Brings what [[systole_check]] has found.
+    fn checked(answer: [u8]) = "systole_checked"
+}
+
+fn systole_trouble(why: systole.Refusal) needs { SystolePage } { SystolePage.say(std.bytes.of_str(systole_web.explained(why))) }
+
+/// Makes a game that has nothing yet. The other functions want the number that this gives.
+@export("systole_open")
+pub fn systole_open() -> u64 { std.hot.box_new<systole_web.Page<PARTS>>(systole_web.Page.new<PARTS>()) }
+
+/// Checks a scene that the game wants to save.
+@export("systole_check")
+pub fn systole_check(scene: [u8]) {
+    provide { std.Unsafe } { provide { SystolePage, systole_web.Keeper } {
+        SystolePage.checked(std.bytes.of_str(systole_web.checked<PARTS>((try std.text.from_utf8_slice(scene)).ok() ?? "")))
+    } }
+}
+
+/// Starts the game, when all files are there. `about` is what is in `game.json`. Gives 0 if it can't.
+@export("systole_start")
+pub fn systole_start(page: u64, about: [u8]) -> u32 {
+    let .Some(p) = std.hot.try_box_take<systole_web.Page<PARTS>>(page) else { return 0 }
+    let good: u32 = 1
+    provide { std.Unsafe } { provide { SystolePage, systole_web.Keeper } {
+        try { p.start((try std.text.from_utf8_slice(about)).ok() ?? "", TICK, DRAW)? } catch { why => { systole_trouble(why); good = 0 } }
+    } }
+    std.hot.box_put<systole_web.Page<PARTS>>(page, move p)
+    good
+}
+
+/// Plays for as long as has passed since the last time, in seconds, after what the player did. Gives 1 if the viewer has a new picture.
+@export("systole_play")
+pub fn systole_play(page: u64, did: [u8], viewer: u64, passed: f64) -> u32 {
+    let .Some(p) = std.hot.try_box_take<systole_web.Page<PARTS>>(page) else { return 0 }
+    let .Some(v) = std.hot.try_box_take<systole_web.Viewer>(viewer) else { return 0 }
+    let fresh: u32 = 0
+    provide { std.Unsafe } { provide { SystolePage, systole_web.Keeper } {
+        try { if p.play(mut v, (try std.text.from_utf8_slice(did)).ok() ?? "", passed, TICK, DRAW)? { fresh = 1 } } catch { why => systole_trouble(why) }
+    } }
+    std.hot.box_put<systole_web.Viewer>(viewer, move v)
+    std.hot.box_put<systole_web.Page<PARTS>>(page, move p)
+    fresh
+}

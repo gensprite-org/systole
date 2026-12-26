@@ -62,6 +62,9 @@ want 0 '"width":1280' in_shell "$H/my-game" systole shot moved.png
 # An exported game has the licenses of the release with it.
 want 0 '"ok":true' in_shell "$H/my-game" systole export
 is "licenses in the exported game" "$(ls "$H/.systole/licenses" | wc -l)" "$(find "$H/my-game/dist" -path '*/licenses/*' | wc -l)"
+# A page is built from the code of the engine that the release has with it.
+want 0 '"system":"web"' in_shell "$H/my-game" systole export --web
+is "a program for browsers" 0061736d "$(head -c 4 "$H/my-game/dist/my-game-web/game.wasm" | od -An -tx1 | tr -d ' \n')"
 # An update while a session is running doesn't disturb it.
 want 0 'Installed systole' clean ./install.sh --archive "$A" --checksums "$C"
 want 0 '"tick":61' in_shell "$H/my-game" systole step
