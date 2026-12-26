@@ -1,14 +1,12 @@
 #!/usr/bin/env node
 // Plays the coin game in a real browser, and compares what it draws with the pictures of the native build at the same ticks.
 // Needs bin/systole, `blood` on the PATH, and Playwright with its Chromium. Run from anywhere: node tests/browser.cjs
-const { chromium } = require('playwright')
+const { launch } = require('./launch.cjs')
 const { spawn } = require('child_process')
 const fs = require('fs'), os = require('os'), path = require('path')
 
 const home = path.join(__dirname, '..')
 const temporary = fs.mkdtempSync(path.join(os.tmpdir(), 'systole-browser-'))
-// A computer without a graphics card draws with SwiftShader. Chromium only shows that on a canvas with all of these.
-const args = ['--enable-unsafe-webgpu', '--ignore-gpu-blocklist', '--use-webgpu-adapter=swiftshader', '--use-angle=swiftshader', '--enable-features=Vulkan', '--use-vulkan=swiftshader', '--disable-vulkan-surface']
 let checks = 0, wrong = 0
 const check = (what, good, seen) => { checks++; if (!good) { wrong++; console.log(`WRONG: ${what}${seen === undefined ? '' : `: ${seen}`}`) } }
 
@@ -50,7 +48,7 @@ async function main() {
   })
   const address = JSON.parse(line).data?.url
   if (!address) throw new Error(`systole export said: ${line}`)
-  const browser = await chromium.launch({ args })
+  const browser = await launch()
   const SMALL = { width: 320, height: 180 }, FULL = { width: 1280, height: 720 }
   const open = async before => {
     const page = await browser.newPage({ viewport: SMALL }); page.said = []

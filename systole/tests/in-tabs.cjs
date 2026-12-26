@@ -1,14 +1,12 @@
 #!/usr/bin/env node
 // Runs a test with its games in a real browser: `node tests/in-tabs.cjs tests/commands.sh coins` makes every `systole start` in there
 // one with `--web`, and opens its tab. Needs bin/systole, `blood` on the PATH, and Playwright with its Chromium. Not for Windows.
-const { chromium } = require('playwright')
+const { launch } = require('./launch.cjs')
 const { spawn } = require('child_process')
 const fs = require('fs'), os = require('os'), path = require('path')
 
 const home = path.join(__dirname, '..')
 const temporary = fs.mkdtempSync(path.join(os.tmpdir(), 'systole-tabs-'))
-// See tests/browser.cjs.
-const args = ['--enable-unsafe-webgpu', '--ignore-gpu-blocklist', '--use-webgpu-adapter=swiftshader', '--use-angle=swiftshader', '--enable-features=Vulkan', '--use-vulkan=swiftshader', '--disable-vulkan-surface']
 
 async function main() {
   const script = (name, text) => { const file = path.join(temporary, name); fs.writeFileSync(file, `#!/bin/sh\n${text}\n`, { mode: 0o755 }); return file }
@@ -20,7 +18,7 @@ async function main() {
     SYSTOLE_BROWSER: script('open', `echo "$1" >> '${addresses}'`),
     SYSTOLE_UNDER_TEST: script('systole', `if [ "$1" = start ]; then shift; set -- start --web "$@"; fi\nexec '${path.join(home, 'bin/systole')}' "$@"`),
   }
-  const browser = await chromium.launch({ args })
+  const browser = await launch()
   let read = 0
   const open = async url => {
     // Drawing without a graphics card is slow, so the pages are small.

@@ -3,16 +3,12 @@
 // Needs bin/systole, `blood` on the PATH, and Playwright with its Chromium. Run from anywhere: node tests/tab.cjs
 // or only a part of it, which is `playing`, `looking` or `hearing`: node tests/tab.cjs looking
 // What commands do with a game in a tab is tested with `node tests/in-tabs.cjs tests/commands.sh coins`, and so on.
-const { chromium } = require('playwright')
+const { launch, canHoldMouse } = require('./launch.cjs')
 const { spawn } = require('child_process')
 const fs = require('fs'), os = require('os'), path = require('path')
 
 const home = path.join(__dirname, '..')
 const temporary = fs.mkdtempSync(path.join(os.tmpdir(), 'systole-tab-'))
-// See tests/browser.cjs.
-const args = ['--enable-unsafe-webgpu', '--ignore-gpu-blocklist', '--use-webgpu-adapter=swiftshader', '--use-angle=swiftshader', '--enable-features=Vulkan', '--use-vulkan=swiftshader', '--disable-vulkan-surface',
-  // Otherwise a browser without a window plays sounds at once, unlike those that people have.
-  '--autoplay-policy=document-user-activation-required']
 let checks = 0, wrong = 0
 const check = (what, good, seen) => { checks++; if (!good) { wrong++; console.log(`WRONG: ${what}${seen === undefined ? '' : `: ${typeof seen === 'string' ? seen : JSON.stringify(seen)}`.slice(0, 600)}`) } }
 
@@ -34,7 +30,9 @@ const pause = ms => new Promise(done => setTimeout(done, ms))
 const until = async (ask, good) => { let a; for (const end = Date.now() + 10000; ;) { a = await ask(); if (good(a) || Date.now() > end) return a; await pause(50) } }
 
 async function main() {
-  const browser = await chromium.launch({ args })
+  // Otherwise a browser without a window plays sounds at once, unlike those that people have.
+  const browser = await launch(['--autoplay-policy=document-user-activation-required'])
+  const canHold = await canHoldMouse(browser)
   let page
   const open = async (url, before) => {
     const p = await browser.newPage({ viewport: { width: 320, height: 240 } }); p.said = []
@@ -108,18 +106,20 @@ async function main() {
     const scrolled = await until(run, r => r.scrolled !== 0)
     check('the wheel scrolls', scrolled.scrolled === 1, scrolled)
 
-    await systole(['input', 'look'])
-    // Browsers give the mouse to a page only when somebody clicks.
-    const isHeld = () => page.evaluate(() => document.pointerLockElement !== null)
-    await pause(200)
-    await page.mouse.click(160, 120)
-    check('a game can hold the mouse', await until(isHeld, x => x))
-    // A browser without a window sometimes adds a jump of its own to the corner, where it thinks that the mouse is.
-    let x = 160
-    const turned = await until(async () => { x += 30; await page.mouse.move(x, 120); return run() }, r => r.turned > 0)
-    check('then it learns how far the mouse moves', turned.turned > 0, turned)
-    await systole(['pause'])
-    check('a game that stands still lets go of it', !await until(isHeld, x => !x))
+    if (canHold) {
+      await systole(['input', 'look'])
+      // Browsers give the mouse to a page only when somebody clicks.
+      const isHeld = () => page.evaluate(() => document.pointerLockElement !== null)
+      await pause(200)
+      await page.mouse.click(160, 120)
+      check('a game can hold the mouse', await until(isHeld, x => x))
+      // A browser without a window sometimes adds a jump of its own to the corner, where it thinks that the mouse is.
+      let x = 160
+      const turned = await until(async () => { x += 30; await page.mouse.move(x, 120); return run() }, r => r.turned > 0)
+      check('then it learns how far the mouse moves', turned.turned > 0, turned)
+      await systole(['pause'])
+      check('a game that stands still lets go of it', !await until(isHeld, x => !x))
+    } else console.log('This browser never gives the mouse to a page, so that is not tested here.')
 
     await systole(['play'])
     await page.keyboard.press('F11')
