@@ -52,6 +52,19 @@ fn typed_by(name: str, shift: bool) -> str {
     }
 }
 
+/// The mouse in pixels of the project, from where it is in a window of this size.
+fn Project.mouse_at(p: Project, m: Moved, width: f64, height: f64) -> Moved {
+    let (left, top, w, h) = systole_view.fit(p.width.to_f64(), p.height.to_f64(), width, height)
+    if w <= 0.0 || h <= 0.0 { return m }
+    let to_pixels = p.width.to_f64() / w
+    let out = m
+    out.x = (m.x - left) * to_pixels
+    out.y = (m.y - top) * p.height.to_f64() / h
+    out.dx = m.dx * to_pixels
+    out.dy = m.dy * to_pixels
+    out
+}
+
 /// Collects what happens in the window until it is sent.
 struct Gathered { pressed: Vec<str> = [], released: Vec<str> = [], typed: Vec<str> = [], down: Vec<str> = [], point: Moved, moved: bool = false, resized: bool = false }
 
@@ -89,11 +102,11 @@ struct Answered { playing: bool, code: u64, stamp: u64, picture: Option<systole.
 struct Behind { sessions: str, name: str, here: Vec<Host> }
 
 /// Nothing comes back if the session is gone.
-fn Behind.ask(mut b: Behind, ask: Ask) -> Option<str> needs { Wire, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Env } {
+fn Behind.ask(mut b: Behind, ask: Ask) -> Option<str> needs { Wire, Hosting } {
     if b.here.len() > 0 { .Some(b.here[0].reply(ask)) } else { (try call(b.sessions, b.name, std.json.encode(ask))).ok() }
 }
 
-fn send_beat(mut to: Behind, move b: Beat, width: u64, height: u64) -> Option<Answered> needs { Wire, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Env } {
+fn send_beat(mut to: Behind, move b: Beat, width: u64, height: u64) -> Option<Answered> needs { Wire, Hosting } {
     let line = to.ask(.Beat { beat: b })
     let .Some(text) = line else { return .None }
     let r = read_reply(text)
@@ -109,7 +122,7 @@ fn send_beat(mut to: Behind, move b: Beat, width: u64, height: u64) -> Option<An
     } catch { std.json.Bad { .. } => .None }
 }
 
-pub bundle Showing = { systole_view.Painting, systole_sound.Speakers, std.tasks.Tasks, bgpu_window.System, Wire, std.sys.Stdio, std.sys.Process }
+pub bundle Showing = { systole_view.Painting, systole_sound.Speakers, std.tasks.Tasks, bgpu_window.System, Wire, Hosting, std.sys.Stdio }
 
 /// Shows a session in a window until either is closed. With `proof`, the first picture also goes to that PNG file, as the
 /// window got it, which is for testing.
@@ -123,7 +136,7 @@ fn show(name: str, dir: str, proof: str) needs { Showing } fails { systole.Refus
 }
 
 /// Ends the game if it was in this program.
-fn Behind.leave(move b: Behind) needs { std.sys.Fs, std.sys.Process } {
+fn Behind.leave(move b: Behind) needs { Hosting } {
     let Behind { here, .. } = move b
     here.drain_with { move h => Host.leave(move h) }
 }
@@ -235,15 +248,15 @@ fn show_pictures(mut behind: Behind, project: Project, proof: str, deck: std.syn
                 .Resized { width: w, height: h } => { if w > 0 && h > 0 { config.width = w; config.height = h; surface.configure(d, config); g.resized = true } }
                 .Key { key, pressed } => g.key(key, pressed)
                 .MouseMoved { x, y } => {
-                    let (left, top, w, h) = systole_view.fit(project.width.to_f64(), project.height.to_f64(), config.width.to_f64(), config.height.to_f64())
-                    g.point.x = (x.to_f64() - left) * project.width.to_f64() / w
-                    g.point.y = (y.to_f64() - top) * project.height.to_f64() / h
+                    let at = project.mouse_at(Moved { x: x.to_f64(), y: y.to_f64(), press: false, release: false, right: false, scroll: 0.0 }, config.width.to_f64(), config.height.to_f64())
+                    g.point.x = at.x
+                    g.point.y = at.y
                     g.moved = true
                 }
                 .MouseTurned { x, y } => {
-                    let (_, _, w, _) = systole_view.fit(project.width.to_f64(), project.height.to_f64(), config.width.to_f64(), config.height.to_f64())
-                    g.point.dx += x.to_f64() * project.width.to_f64() / w
-                    g.point.dy += y.to_f64() * project.width.to_f64() / w
+                    let by = project.mouse_at(Moved { x: 0.0, y: 0.0, press: false, release: false, right: false, scroll: 0.0, dx: x.to_f64(), dy: y.to_f64() }, config.width.to_f64(), config.height.to_f64())
+                    g.point.dx += by.dx
+                    g.point.dy += by.dy
                     g.moved = true
                 }
                 .MouseButton { button, pressed } => {
@@ -306,7 +319,7 @@ fn picture_folders(status: std.json.Value) -> Vec<str> {
 }
 
 /// Opens a window on a session in a process of its own, and waits until it shows something.
-fn open_window(sessions: str, name: str, dir: str) needs { std.sys.Fs, std.sys.Process, std.sys.Env } fails { systole.Refusal } {
+fn open_window(sessions: str, name: str, dir: str) needs { Hosting, std.sys.Stdio } fails { systole.Refusal } {
     let me = match try std.sys.Process.self_path() { .Ok(p) => p, .Err(e) => fail refuse("no_window", name, "can't find the systole program: ${io_words(e)}", "") }
     let line = launch(command_in(dir, me, ["--view", name.clone(), dir.clone()]), std.path.join(sessions, "$name.view"), "no_window", "the window closed before it was ready")?
     let r = read_reply(line)

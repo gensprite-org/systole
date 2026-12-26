@@ -43,7 +43,7 @@ try:
     check("it is in dist/", os.path.realpath(d["folder"]) == os.path.realpath(folder) and d["system"] == "web" and sorted(os.listdir(dist)) == [".gitignore", short + "-web"], d)
     check("sounds are named that nobody will hear", [(w["code"], w["at"]) for w in d["warnings"]] == [("not_in_browsers", "assets/beep.wav")], d["warnings"])
     has = below(folder); files = below(folder + "/files")
-    check("the page is whole", {"index.html", "page.js", "gpu.js", "game.wasm", "files.json", "licenses/systole-pkg-box-LICENSE-Box2D", "licenses/blood-LICENSE"} <= has, has)
+    check("the page is whole", {"index.html", "page.js", "program.js", "keys.js", "gpu.js", "game.wasm", "files.json", "licenses/systole-pkg-box-LICENSE-Box2D", "licenses/blood-LICENSE"} <= has, has)
     check("the game's files are in it, and no others", files == {"project.json", "scenes/main.json", "scenes/two.json", "data/words.json", "assets/ship.png", "assets/beep.wav", "assets/deep/er/Übung 1.txt"}, files)
     check("the page knows them", set(json.loads(read(folder + "/files.json"))) == files, read(folder + "/files.json"))
     check("it has the game's name", "<title>Salz &amp; Übung" in read(folder + "/index.html"), read(folder + "/index.html"))

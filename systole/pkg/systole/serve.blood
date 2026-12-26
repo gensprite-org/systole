@@ -269,23 +269,27 @@ fn write_line(text: str) needs { std.sys.Stdio } {
 @derive(Copy, std.Json) struct Reached { at: u64 }
 @derive(std.Json) pub struct Fetched { @std.Json(omit_empty) scene: Option<str> = .None, @std.Json(omit_empty) error: Option<Failure> = .None }
 
-fn ask_outside(w: Wanted) -> str needs { std.sys.Stdio } fails { Refusal } {
-    write_line(std.json.encode(w))
-    let got = std.json.decode<Fetched>(read_line() ?? "") ?? Fetched {}
+/// The text in the answer to a [[Wanted]].
+pub fn fetched_text(answer: str) -> str fails { Refusal } {
+    let got = std.json.decode<Fetched>(answer) ?? Fetched {}
     if got.scene is .Some(text) { return text.clone() }
     let f = got.error.clone() ?? Failure { code: "no_file", message: "`systole` didn't answer" }
     fail Refusal { code: f.code.clone(), at: f.at.clone(), message: f.message.clone(), hint: f.hint.clone(), problems: f.problems.clone() }
+}
+
+/// Why there is no scene, from why there is no text.
+pub fn no_scene(path: str, why: Refusal) -> Refusal { Refusal { code: "no_file", at: path.clone(), message: why.message.clone(), hint: "scene paths start at the game's folder, like scenes/main.json" } }
+
+fn ask_outside(w: Wanted) -> str needs { std.sys.Stdio } fails { Refusal } {
+    write_line(std.json.encode(w))
+    fetched_text(read_line() ?? "")?
 }
 
 /// Talks to the `systole` program in the middle of a request.
 pub layer Outside.Pipe: Outside needs { std.sys.Stdio } {
     fn reached(tick: u64) { write_line(std.json.encode(Reached { at: tick })) }
     fn read(path: str) -> str fails { Refusal } {
-        let r = try ask_outside(Wanted { want: path.clone() })
-        match r {
-            .Ok(text) => text
-            .Err(why) => fail Refusal { code: "no_file", at: path.clone(), message: why.message.clone(), hint: "scene paths start at the game's folder, like scenes/main.json" }
-        }
+        match try ask_outside(Wanted { want: path.clone() }) { .Ok(text) => text, .Err(why) => fail no_scene(path, why) }
     }
     fn open(path: str) -> str fails { Refusal } { ask_outside(Wanted { want: "open", file: path.clone() })? }
     fn save(path: str, text: str) fails { Refusal } { let _done = ask_outside(Wanted { want: "save", file: path.clone(), text: text.clone() })? }
@@ -305,17 +309,21 @@ pub fn run_drawn<G: std.Json + Part + std.Clone + std.Storable>(tick: (mut World
     let r = Running.new<G>()
     provide { Outside.Pipe } {
         while read_line() is .Some(line) {
-            let reply = match try std.json.decode<Request>(line) {
-                .Ok(request) => match try r.answer(request, tick, draw) {
-                    .Ok(data) => good_reply(r.now(), data)
-                    .Err(refusal) => bad_reply(r.now(), refusal)
-                }
-                .Err(b) => bad_reply(r.now(), Refusal { code: "bad_request", message: "the game didn't understand: ${b.format()}" })
-            }
-            write_line(reply)
+            write_line(r.answer_line(line, tick, draw))
         }
     }
     0
+}
+
+/// Answers a line of JSON that asks for something with the line that is the reply.
+pub fn Running.answer_line<G: std.Json + Part + std.Clone + std.Storable>(mut r: Running<G>, line: str, tick: (mut World<G>, Input, mut Commands) -> (), draw: (World<G>, mut Draw) -> ()) -> str needs { Outside } {
+    match try std.json.decode<Request>(line) {
+        .Ok(request) => match try r.answer(request, tick, draw) {
+            .Ok(data) => good_reply(r.now(), data)
+            .Err(refusal) => bad_reply(r.now(), refusal)
+        }
+        .Err(b) => bad_reply(r.now(), Refusal { code: "bad_request", message: "the game didn't understand: ${b.format()}" })
+    }
 }
 
 fn Running.now<G>(r: Running<G>) -> u64 { if r.world is .Some(w) { w.tick } else { 0 } }

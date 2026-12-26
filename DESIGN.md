@@ -56,7 +56,7 @@ Splitting them has four benefits:
 
 The cost is sending a description each frame. It is JSON, which is easy to inspect. With 5,000 moving coins it still manages about 52 frames per second, so there is no binary form yet.
 
-Browser builds put both halves in one WebAssembly file. The end of section 9 says how.
+In a browser, the game runs in a worker of the page and the page draws, so the two halves stay apart. Only an exported page has both in one program. The end of section 9 says how.
 
 ### Project layout
 
@@ -638,7 +638,7 @@ A game that doesn't answer for 60 seconds is stopped with the code `stuck`. The 
 | 1 | A check was false |
 | 2 | The request or file is wrong |
 | 3 | No such session |
-| 4 | The game crashed |
+| 4 | The game crashed, or somebody closed its tab |
 | 5 | The build failed |
 
 Use `--session NAME` when more than one game is running. `systole help COMMAND` prints a short description and an example.
@@ -647,8 +647,8 @@ Use `--session NAME` when more than one game is running. `systole help COMMAND` 
 
 | Command | Does |
 |---|---|
-| `systole start [DIR]` | Builds and starts a game, paused at tick 0. `--window` shows it in a window. `--edit GAME` lets an editor work on that game's files. |
-| `systole window` | Shows the session in a window, still paused |
+| `systole start [DIR]` | Builds and starts a game, paused at tick 0. `--window` shows it in a window. `--web` runs it in a tab of the browser, which is its window. `--edit GAME` lets an editor work on that game's files. |
+| `systole window` | Shows the session in a window, or in its tab, still paused |
 | `systole status` | Scene, tick, entity count, and whether it is running |
 | `systole stop` | Ends the session |
 | `systole load SCENE` | Replaces the world with a scene |
@@ -775,7 +775,19 @@ Players need macOS 15 on Apple silicon, or a processor with AVX2, which is most 
 
 ### In a browser
 
-`systole export --web` makes the folder `my-game-web` with a page that plays the game. It is a first version: what it can't do yet is in step 14 of section 12. The reply lists the models and sounds of the game that won't be in it under `warnings`, and a game that uses other packages than the engine is refused.
+There are two ways into a browser. `systole start --web` is for whoever makes the game, and `systole export --web` for whoever plays it.
+
+**A session in a tab.** Working with a game in a browser is no different from working with one on the computer: `--web` is said once, at the start, and every other command stays as it is.
+
+- **The session stays on the computer.** Only the game moves: it is built as WebAssembly and runs in a worker of the page, and gets the same lines of JSON as a game that is a program of its own. So the history, snapshots, recordings, reloading and files work as always, and a recording made on the computer repeats in a tab with the same fingerprints.
+- **The tab is the window.** The page sends what a window sends and draws what it gets back, with the painter that an exported page has too. While it isn't on the screen, browsers draw nothing, so the game stands still.
+- **A door for one browser.** The session answers a browser on `localhost`, and only at an address with a random key in it, so other pages and other users of the computer can't reach it. Browsers can't be called, so the page always has a question open: `next` for what to start and stop, and one for each game's next line. After 20 seconds without news it gets an empty answer and asks again.
+- **A game can wait, a page can't.** A game that opens a file in the middle of a tick needs the answer at once. A worker may wait for one, and that is why games don't run in the page itself. It is also why a game that hangs can be stopped: the page ends its worker.
+- **A tab can go at any time.** Then the game is gone, but not its world. When there is a tab again, the session starts the game there with the world that it kept last, and does again what came after it. Until then, commands are refused with the code `no_tab` and exit code 4. A page that is opened twice leaves the game to the newer one.
+- **Opening it.** `start`, `window` and `play` open the address in your browser. `SYSTOLE_BROWSER` names another program for that, or is `off` if you open it yourself. The address is printed on the error output, and `status` has it as `url`.
+- **What is different.** Blood prints nothing in WebAssembly, so `dbg` is silent, and a crash names the function but not the line. The mouse can only be held after a click, because browsers insist on that.
+
+**A page of its own.** `systole export --web` makes the folder `my-game-web` with a page that plays the game. It is a first version: what it can't do yet is in step 14 of section 12. The reply lists the models and sounds of the game that won't be in it under `warnings`, and a game that uses other packages than the engine is refused.
 
 - **One program.** The game and what draws it are one WebAssembly file, because a page can't start a second program and wait for it. Its world is a `systole.Running`, as in a session, but gets its requests as values and not as text. The page calls the program once for each picture that the browser shows, and in between the program keeps its state.
 - **The same painter.** `web/bgpu` is a package with the name of bgpu and the functions of it that `pkg/view` uses. The page carries them out with WebGPU, in `web/page/gpu.js`. What the GPU is to make goes there as JSON. What it is to draw goes there as one list of numbers for each command encoder, so a picture takes few calls.
@@ -831,7 +843,7 @@ Without `bounced`, light doesn't bounce: `inside` is one number for the whole sc
 | macOS | bgpu, Metal | Built and tested |
 | Linux | bgpu, Vulkan | Built and tested, and played on one PC |
 | Windows | bgpu, Direct3D 12 or Vulkan | Built, and tested by programs only; Blood on Windows is experimental |
-| Browser | WebGPU, through our own `web/bgpu` | A first version: it draws, and only has the keyboard. Tested by programs only, in Chromium |
+| Browser | WebGPU, through our own `web/bgpu` | A first version: no sound and no 3D model files, and exported pages only have the keyboard. Tested by programs only, in Chromium |
 
 bgpu handles windows, keyboard and mouse. It has no text drawing, gamepads or sound. Letters are drawn from TrueType files by our own `pkg/type`, once in each size that is needed. Sound files are read and mixed by our own `pkg/sound`, and go to the speakers through the sound queues of macOS, on Linux through ALSA, which PipeWire and PulseAudio answer too, and on Windows through `waveOut`. Nobody has listened to it on Windows yet.
 
@@ -954,7 +966,7 @@ Each step ends with something an agent can check.
 11. **Meshlets.** *Done when* a scene with many millions of triangles runs at 60 frames per second on an M2 Pro, and looks the same as without them.
 12. **Bounced light.** *Done when* a white wall next to a red one turns reddish, follows a light that moves, and `shot` gives the same picture twice.
 13. **Linux and Windows. Built.** *Done when* all tests pass on both. Still missing: full screen in X11 windows, and somebody who plays on Windows.
-14. **Browser. Partly built.** Games draw and get the keyboard. Still missing: the mouse, typing, sound, 3D model files, data files, what a game remembers, and other packages. *Done when* `systole export --web` makes a page in which the coin game and the meteors play as in a window, and somebody has played them on a graphics card.
+14. **Browser. Partly built.** `systole start --web` works on a game in a tab with every command. Still missing there: sound and 3D model files. Exported pages draw and get the keyboard. Still missing there: also the mouse, typing, data files, and what a game remembers. Neither can use other packages yet. *Done when* `systole export --web` makes a page in which the coin game and the meteors play as in a window, and somebody has played them on a graphics card.
 15. **The rest of the "later" list** in section 5, starting with whichever a real game needs first.
 
 Animation and generated shapes used to be a step here. They were taken out on 24 December 2026, because they were only examples of what the editor parts are for.
@@ -989,6 +1001,8 @@ With Blood 0.0.22 on an M2 Pro:
 - `systole/tests/window.ps1` opens a window on Windows, presses keys in it, and fills the screen and goes back with F11.
 - `systole/tests/exporting.py` exports a game, moves it to another folder and plays it there with an empty home folder and without Blood, in 22 checks: that it has all files and licenses, goes to another scene, remembers something for the next run, closes itself, and leaves a reason when it crashes.
 - `systole/tests/pages.py` exports a game as a page, in 24 checks: that it has all files and licenses and names what it can't use, and that `--serve` gives a browser those files and no others.
+- `systole/tests/tab.cjs` does in Chromium what a player does with the tab of `systole start --web`, in 34 checks: keys, typing, the mouse and holding it, a game that hangs, loading the page again, and closing the tab while the game plays.
+- `systole/tests/in-tabs.cjs` runs another test with its games in tabs. All parts of `tests/commands.sh` pass that way, but for the lines that `dbg` prints, and so does `tests/busy.sh`.
 - `systole/tests/hearing.py` opens a window for three seconds and listens to a recording of what it plays: a loop, a different tone on each side, and a short beep. Reading Ogg Vorbis was compared with ffmpeg on 12 pieces of music, and no number was off by more than 2 of 32,768. `hum.ogg` was made with `oggenc`: ffmpeg's own Vorbis encoder lets tones falter, and its fast decoder can differ from the format's description, which `-cpuflags 0` avoids.
 - The font of the tests is our own: `systole/tests/make-font.py` makes it.
 
@@ -1093,7 +1107,7 @@ Typical time for one tick with 1,000 bodies, in milliseconds. At 60 ticks per se
 
 Not tested: browsers with a graphics card, Firefox and Safari, and Windows with a graphics card or speakers. The workflow `test` on GitHub runs all tests on macOS, Linux and Windows for every pull request. On Windows, `playing.py` hung once and `hearing.py` once got no recording from its window. Neither happened again in more than 100 repetitions each, and we don't know why they did. Both tests now say more if it happens again. The saved pictures of `models` were made on a Mac. On Linux, 1 pixel in 100 may differ from them instead of 1 in 1,000, because drivers there smooth textures a little differently.
 
-To run the tests, with `blood` on the PATH and from the `systole/` folder: `tests/commands.sh`, then `blood test pkg/box pkg/bbox3d pkg/systole pkg/view pkg/type pkg/sound pkg/web`, `python3 tests/playing.py`, `python3 tests/hearing.py`, `python3 tests/exporting.py`, `python3 tests/pages.py`, `python3 tests/api.py` and `tests/installing.sh`. Together they take about two minutes, building included. `node tests/browser.cjs` needs Playwright with its Chromium.
+To run the tests, with `blood` on the PATH and from the `systole/` folder: `tests/commands.sh`, then `blood test pkg/box pkg/bbox3d pkg/systole pkg/view pkg/type pkg/sound pkg/web`, `python3 tests/playing.py`, `python3 tests/hearing.py`, `python3 tests/exporting.py`, `python3 tests/pages.py`, `python3 tests/api.py` and `tests/installing.sh`. Together they take about two minutes, building included. `node tests/browser.cjs`, `node tests/tab.cjs` and `node tests/in-tabs.cjs tests/commands.sh coins` need Playwright with its Chromium.
 
 **Making a release.** Set `VERSION` in `systole/pkg/cli/new.blood` and get that into `main`. Then start the workflow `release` on GitHub, under Actions. It runs `tools/release.sh` on macOS, Linux and Windows, which builds `systole` from that commit and packs it with all licenses and with the code that pages are built from. What comes out is collected in a draft under Releases, and nobody else sees it until you publish it there. `tools/release.sh` also works by hand, for the system that it runs on. The tag has to be `v` and the version, because `systole new` writes it into the `package.blood` of new games. A new version of Blood has to be set in `workspace.blood`, `new.blood`, `install.sh` and `install.ps1`; the script refuses if they differ.
 

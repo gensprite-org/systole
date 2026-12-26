@@ -3,7 +3,7 @@ namespace trouble
 
 @derive(Copy, std.Json, systole.Part) @std.Json(deny_unknown_fields) pub struct Timer { left: i64 }
 @derive(std.Json, systole.Part) @std.Json(deny_unknown_fields) pub struct Parts { @std.Json(omit_empty) timer: Option<Timer> = .None, @std.Json(omit_empty) run: Option<Run> = .None }
-@derive(std.Json, systole.Part) @std.Json(deny_unknown_fields) pub struct Run { level: u64 = 1, luck: f64 = 0.0, presses: u64 = 0, held: u64 = 0, clicks: u64 = 0, drag: f64 = 0.0, scrolled: f64 = 0.0, words: str = "" }
+@derive(std.Json, systole.Part) @std.Json(deny_unknown_fields) pub struct Run { level: u64 = 1, luck: f64 = 0.0, presses: u64 = 0, held: u64 = 0, clicks: u64 = 0, drag: f64 = 0.0, scrolled: f64 = 0.0, turned: f64 = 0.0, words: str = "" }
 
 pub fn tick(mut w: systole.World<Parts>, input: systole.Input, mut cmd: systole.Commands) {
     let at = w.only("run")
@@ -14,6 +14,7 @@ pub fn tick(mut w: systole.World<Parts>, input: systole.Input, mut cmd: systole.
     if input.pointer.pressed && input.pointer.released { run.clicks += 1 }
     if input.pointer.down { run.drag = input.pointer.x }
     run.scrolled += input.pointer.scroll
+    if input.pointer.held is .Some(by) { run.turned += by.x }
     for k in input.typed { run.words = "${run.words}$k" }
     if input.is_held("luck") { run.luck = w.random.unit() }
     if input.is_held("crash") {
@@ -34,6 +35,7 @@ pub fn tick(mut w: systole.World<Parts>, input: systole.Input, mut cmd: systole.
     if input.was_pressed("fetch") { cmd.recall("best") }
     if input.act("recalled") is .Some(a) { run.words = std.json.encode(a) }
     if input.was_pressed("wide") { cmd.toggle_full_screen() }
+    if input.was_pressed("look") { cmd.hold_mouse(true) }
     if input.was_pressed("quit") { cmd.close_window() }
     if input.is_held("orphan") { w.entities.retain { e => e.id != "arm" } }
     if input.is_held("two") { w.entities[1].game.run = .Some(Run {}) }

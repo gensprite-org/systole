@@ -30,14 +30,14 @@ fn open_data(p: Project, path: str) -> str needs { std.sys.Fs } fails { systole.
 fn nothing_to_edit(path: str) -> systole.Refusal { refuse("no_game", path, "there is no game to edit", "start the editor with `systole start EDITOR --edit GAME`") }
 
 /// Checks a file as `systole check` would, and only then replaces the old one.
-fn save_data(p: Project, path: str, text: str) needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env } fails { systole.Refusal } {
+fn save_data(mut tab: Vec<Tab>, p: Project, path: str, text: str) needs { Hosting } fails { systole.Refusal } {
     let .Some(e) = p.edits else { fail nothing_to_edit(path) }
     let full = data_file(e, path)?
     if path.starts_with("scenes/") {
         let game = Project.open(e.dir)?
-        let g = Game.start(e.program, game, "${e.program}.saving", patience())?
-        let result = try g.check(text, game)
-        Game.end(move g)
+        let g = Game.start(mut tab, e.program, game, "${e.program}.saving", patience())?
+        let result = try g.check(mut tab, text, game)
+        Game.end(move g, mut tab)
         if result is .Err(why) { fail why.clone() }
     }
     if (try std.sys.Fs.make_dir_all(folder_of(full))) is .Err(why) { fail refuse("no_file", path, "can't make a folder for `$path`: ${io_words(why)}", "") }
@@ -55,7 +55,7 @@ fn FileSeen.answer(f: FileSeen) -> systole.Fetched { systole.Fetched { scene: f.
 fn failure_of(r: systole.Refusal) -> systole.Failure { systole.Failure { code: r.code.clone(), at: r.at.clone(), message: r.message.clone(), hint: r.hint.clone(), problems: r.problems.clone() } }
 
 /// Answers a game's question about a file.
-fn Game.fetch(mut g: Game, w: systole.Wanted, project: Project) -> systole.Fetched needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env } {
+fn Game.fetch(mut g: Game, mut tab: Vec<Tab>, w: systole.Wanted, project: Project) -> systole.Fetched needs { Hosting } {
     if w.want == "window" { g.wish = w.file.clone(); return systole.Fetched { scene: .Some("") } }
     let about_files = w.want is "open" | "save" | "remember" | "recall"
     if !about_files {
@@ -71,7 +71,7 @@ fn Game.fetch(mut g: Game, w: systole.Wanted, project: Project) -> systole.Fetch
         } }
         return systole.Fetched { error: .Some(systole.Failure { code: "no_file", at: w.file.clone(), message: "the recording has no answer for this file" }) }
     }
-    let result: Result<str, systole.Refusal> = if w.want == "open" { try open_data(project, w.file) } else if w.want == "recall" { try recall(g.saves, w.file) } else { match (if w.want == "save" { try save_data(project, w.file, w.text) } else { try remember(g.saves, w.file, w.text) }) { .Ok(_) => .Ok(""), .Err(why) => .Err(why) } }
+    let result: Result<str, systole.Refusal> = if w.want == "open" { try open_data(project, w.file) } else if w.want == "recall" { try recall(g.saves, w.file) } else { match (if w.want == "save" { try save_data(mut tab, project, w.file, w.text) } else { try remember(g.saves, w.file, w.text) }) { .Ok(_) => .Ok(""), .Err(why) => .Err(why) } }
     let seen = match result { .Ok(text) => FileSeen { do: w.want.clone(), path: w.file.clone(), text: .Some(text) }, .Err(why) => FileSeen { do: w.want.clone(), path: w.file.clone(), refused: .Some(failure_of(why)) } }
     let answer = seen.answer()
     g.files.push(seen)

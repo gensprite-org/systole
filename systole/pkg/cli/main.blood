@@ -8,9 +8,9 @@ struct Verb { name: str, usage: str, about: str, example: str, min: u64, max: u6
 fn verbs() -> Vec<Verb> {
     [
         Verb { name: "new", usage: "new DIR", about: "Makes a small game in the folder DIR and fetches the engine for it. It never replaces a file.", example: "systole new my-game", min: 1, max: 1 }
-        Verb { name: "start", usage: "start [DIR] [--window] [--edit GAME]", about: "Builds the game in DIR, or in this folder, and starts it in the background, paused at tick 0. --window shows it in a window. --edit is for editors: it lets the program in DIR open and save the files in `scenes/` and `data/` of the game in GAME.", example: "systole start demos/coins", min: 0, max: 1, options: ["edit"], flags: ["window"] }
-        Verb { name: "window", usage: "window", about: "Shows the session in a window. It stays paused until `systole play`.", example: "systole window", min: 0, max: 0 }
-        Verb { name: "play", usage: "play", about: "Lets the game run in real time, with the keyboard and the mouse, in a window that is opened if there is none. Other commands keep working meanwhile.", example: "systole play", min: 0, max: 0 }
+        Verb { name: "start", usage: "start [DIR] [--window] [--web] [--edit GAME]", about: "Builds the game in DIR, or in this folder, and starts it in the background, paused at tick 0. --window shows it in a window. --web runs it in a tab of your browser instead, as `systole export --web` would: every other command works the same there. --edit is for editors: it lets the program in DIR open and save the files in `scenes/` and `data/` of the game in GAME.", example: "systole start demos/coins", min: 0, max: 1, options: ["edit"], flags: ["window", "web"] }
+        Verb { name: "window", usage: "window", about: "Shows the session in a window, or in its tab. It stays paused until `systole play`.", example: "systole window", min: 0, max: 0 }
+        Verb { name: "play", usage: "play", about: "Lets the game run in real time, with the keyboard and the mouse, in a window, or its tab, that is opened if there is none. Other commands keep working meanwhile.", example: "systole play", min: 0, max: 0 }
         Verb { name: "pause", usage: "pause", about: "Stops the clock again. Closing the window does the same.", example: "systole pause", min: 0, max: 0 }
         Verb { name: "status", usage: "status", about: "Shows the scene, the tick, how many entities there are and what is held down.", example: "systole status", min: 0, max: 0 }
         Verb { name: "stop", usage: "stop", about: "Ends the session. Its snapshots are gone afterwards; recordings stay.", example: "systole stop", min: 0, max: 0 }
@@ -205,7 +205,7 @@ fn name_for(dir: str) -> str {
 }
 
 /// Builds a game and starts its session. Answers the session's first reply.
-fn start(v: Verb, a: Args) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Env, Wire } fails { systole.Refusal } {
+fn start(v: Verb, a: Args) -> str needs { Hosting, Wire, std.sys.Stdio } fails { systole.Refusal } {
     let asked = if a.words.len() > 0 { a.words[0].clone() } else { "." }
     let dir = match try std.sys.Fs.resolve(asked) { .Ok(d) => d, .Err(e) => fail refuse("no_project", asked, "can't open the folder `$asked`: ${io_words(e)}", "") }
     let project = Project.open(dir)?
@@ -215,7 +215,8 @@ fn start(v: Verb, a: Args) -> str needs { std.sys.Fs, std.sys.Process, std.sys.E
     let sessions = sessions_dir()?
     if is_running(sessions, name) { fail refuse("already_running", name, "the session `$name` is already running", "use it, or end it with `systole stop --session $name`, or pick another name with --session") }
     project.tidy(name)
-    let program = project.build(name)?
+    let is_web = a.last("web") is .Some(_)
+    let program = if is_web { project.build_for_tab(name)? } else { project.build(name)? }
     let edits = Edited { dir: dir.clone(), program: program.clone() }
     if a.last("edit") is .Some(given) {
         let other = match try std.sys.Fs.resolve(given) { .Ok(d) => d, .Err(e) => fail refuse("no_project", given, "can't open the folder `$given`: ${io_words(e)}", "") }
@@ -224,13 +225,13 @@ fn start(v: Verb, a: Args) -> str needs { std.sys.Fs, std.sys.Process, std.sys.E
 
     let me = match try std.sys.Process.self_path() { .Ok(p) => p, .Err(e) => fail refuse("no_session", name, "can't find the systole program: ${io_words(e)}", "") }
     let line = launch(command_in(dir, me, ["--host", name.clone(), dir.clone(), program, edits.dir.clone(), edits.program.clone()]), std.path.join(sessions, "$name.host"), "no_session", "the session ended before it was ready")?
-    if a.last("window") is .Some(_) && read_reply(line).ok { open_window(sessions, name, dir)? }
+    if a.last("window") is .Some(_) && !is_web && read_reply(line).ok { open_window(sessions, name, dir)? }
     line
 }
 
 /// Starts a program that stays in the background, and answers the first line it prints. What else it prints goes to the
-/// file `trouble`.
-fn launch(command: std.sys.Command, trouble: str, code: str, early: str) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Env } fails { systole.Refusal } {
+/// file `trouble`. A session that needs a browser prints an address before that, which is opened.
+fn launch(command: std.sys.Command, trouble: str, code: str, early: str) -> str needs { Hosting, std.sys.Stdio } fails { systole.Refusal } {
     let _cleared = try std.sys.write_text(trouble, "")
     let options = std.sys.SpawnOptions { stdin: .Null, stdout: .Capture, stderr: .File { path: trouble.clone(), append: true }, own_group: false, reset_sigpipe: true, detached: true }
     match try std.sys.spawn_io(command, options) {
@@ -241,7 +242,9 @@ fn launch(command: std.sys.Command, trouble: str, code: str, early: str) -> str 
             while line is .None {
                 let n = child.read_stdout_within(mut got, patience() * 2) ?? 0
                 if n == 0 { break }
-                if got.view_of()[got.len() - 1] == '\n' { line = (try got.to_str_range(0, got.len() - 1)).ok() }
+                if got.view_of()[got.len() - 1] != '\n' { continue }
+                line = (try got.to_str_range(0, got.len() - 1)).ok()
+                if line is .Some(text) { if (try std.json.decode<OpenThis>(text)) is .Ok(o) { open_browser(o.open); line = .None; got.clear() } }
             }
             match line {
                 .Some(text) => {
@@ -268,29 +271,71 @@ fn wait_for_end(sessions: str, name: str) needs { std.sys.Fs, std.sys.Clock } {
 }
 
 /// Opens a window if there is none, and lets the game run if `play`.
-fn watch(sessions: str, name: str, play: bool) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Env, Wire, std.sys.Clock } fails { systole.Refusal } {
+fn watch(sessions: str, name: str, play: bool) -> str needs { Hosting, Wire, std.sys.Stdio } fails { systole.Refusal } {
     let status = read_reply(call(sessions, name, std.json.encode(Ask.Status))?)
     let v = std.json.decode<std.json.Value>(status.data) ?? .Null
-    if !(systole.field(v, "window") is .Some(.Bool { value: true })) { open_window(sessions, name, systole.text_field(v, "dir"))? }
+    let url = systole.text_field(v, "url")
+    if url != "" { show_tab(sessions, name, url, is_true(v, "tab"))? } else if !is_true(v, "window") { open_window(sessions, name, systole.text_field(v, "dir"))? }
     if play { return call(sessions, name, std.json.encode(Ask.Play))? }
     systole.good_reply(status.tick, "{\"window\":true}")
 }
 
+fn is_true(v: std.json.Value, name: str) -> bool { systole.field(v, name) is .Some(.Bool { value: true }) }
+
+/// Has the browser show a session's page. For tests, and for people who want another browser, SYSTOLE_BROWSER is the program that
+/// opens it, or `off` if they do so themselves.
+fn open_browser(url: str) needs { Hosting, std.sys.Stdio } {
+    std.sys.Stdio.eprintln("the game is at $url")
+    let program = std.sys.Env.var("SYSTOLE_BROWSER") ?? ""
+    if program == "off" { return }
+    let command = if program != "" { command_in(".", program, [url.clone()]) } else { match std.os.target() {
+        .Windows => command_in(".", "rundll32", ["url.dll,FileProtocolHandler", url.clone()])
+        .MacOs => command_in(".", "open", [url.clone()])
+        _ => command_in(".", "xdg-open", [url.clone()])
+    } }
+    let options = std.sys.SpawnOptions { stdin: .Null, stdout: .Null, stderr: .Null, own_group: false, reset_sigpipe: true, detached: true }
+    match try std.sys.spawn_io(command, options) {
+        .Ok(child) => match std.sys.IoChild.detach(move child) { .Ok(_) => {}, .Err(e) => { let std.sys.IoDetachError { child: c, .. } = move e; std.sys.IoChild.abort(move c) } }
+        .Err(_) => std.sys.Stdio.eprintln("no browser could be started, so please open it yourself")
+    }
+}
+
+/// Opens a session's tab, unless somebody sees it already.
+fn show_tab(sessions: str, name: str, url: str, is_open: bool) needs { Hosting, Wire, std.sys.Stdio } fails { systole.Refusal } {
+    // A page behind others hardly gets to do anything.
+    if is_open && is_shown(sessions, name, 1500000000)? { return }
+    open_browser(url)
+    if !is_shown(sessions, name, patience())? { fail refuse("no_tab", "", "no browser opened $url", "open it yourself, or set SYSTOLE_BROWSER to the program that should") }
+}
+
+/// Waits until a session is shown, for at most so many nanoseconds.
+fn is_shown(sessions: str, name: str, most: u64) -> bool needs { Hosting, Wire } fails { systole.Refusal } {
+    let until = std.sys.Clock.now() + most
+    loop {
+        let v = std.json.decode<std.json.Value>(read_reply(call(sessions, name, std.json.encode(Ask.Status))?).data) ?? .Null
+        if is_true(v, "window") { return true }
+        if std.sys.Clock.now() > until { return false }
+        std.sys.Clock.sleep(std.time.millis(30))
+    }
+}
+
 /// Checks a scene file with the game's own code, but without a session.
-fn check(a: Args) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } fails { systole.Refusal } {
+fn check(a: Args) -> str needs { Hosting } fails { systole.Refusal } {
     let path = full_path(a.words[0])
     let text = read_text(path, a.words[0])?
     let project = Project.open(project_above(path)?)?
     let name = "check-${std.sys.Process.pid()}"
     let program = project.build(name)?
-    let result: Result<str, systole.Refusal> = match try Game.start(program, project, "$program.err", patience()) {
+    let no_tab: Vec<Tab> = Vec.new_linear<Tab>()
+    let result: Result<str, systole.Refusal> = match try Game.start(mut no_tab, program, project, "$program.err", patience()) {
         .Ok(g) => {
-            let answer = try g.check(text, project)
-            Game.end(move g)
+            let answer = try g.check(mut no_tab, text, project)
+            Game.end(move g, mut no_tab)
             answer
         }
         .Err(why) => .Err(why.clone())
     }
+    close_tab(move no_tab)
     let _x = try std.sys.Fs.remove(program)
     match result { .Ok(data) => systole.good_reply(0, data), .Err(why) => fail why }
 }
@@ -300,9 +345,9 @@ fn reload(sessions: str, name: str, a: Args) -> str needs { std.sys.Fs, std.sys.
     let status = read_reply(call(sessions, name, std.json.encode(Ask.Status))?)
     let dir = systole.text_field(std.json.decode<std.json.Value>(status.data) ?? .Null, "dir")
     let other = systole.text_field(std.json.decode<std.json.Value>(status.data) ?? .Null, "edits")
-    let built: Result<(str, str), systole.Refusal> = match try build_again(dir, name) {
+    let built: Result<(str, str), systole.Refusal> = match try build_again(dir, name, systole.text_field(std.json.decode<std.json.Value>(status.data) ?? .Null, "url") != "") {
         .Err(why) => .Err(why)
-        .Ok(own) => if other == "" { .Ok((own, "")) } else { match try build_again(other, "edited-$name") { .Ok(edited) => .Ok((own, edited)), .Err(why) => .Err(why) } }
+        .Ok(own) => if other == "" { .Ok((own, "")) } else { match try build_again(other, "edited-$name", false) { .Ok(edited) => .Ok((own, edited)), .Err(why) => .Err(why) } }
     }
     let (program, edited) = match built {
         .Ok(both) => both
@@ -318,8 +363,9 @@ fn reload(sessions: str, name: str, a: Args) -> str needs { std.sys.Fs, std.sys.
     }
 }
 
-fn build_again(dir: str, name: str) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Env } fails { systole.Refusal } {
-    Project.open(dir)?.build("$name.${std.sys.Process.pid()}")?
+fn build_again(dir: str, name: str, for_tab: bool) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Env } fails { systole.Refusal } {
+    let (project, own) = (Project.open(dir)?, "$name.${std.sys.Process.pid()}")
+    if for_tab { project.build_for_tab(own)? } else { project.build(own)? }
 }
 
 fn help(a: Args) -> str fails { systole.Refusal } {
@@ -353,13 +399,13 @@ fn exit_code(line: str) -> u8 {
     }
     match systole.text_field(v, "code") {
         "no_session" => 3
-        "crashed" | "stuck" => 4
+        "crashed" | "stuck" | "no_tab" => 4
         "build_failed" => 5
         _ => 2
     }
 }
 
-fn carry_out(name: str, given: Vec<str>) -> str needs { systole_view.Painting, std.sys.Process, std.sys.Env, Wire, std.sys.Clock } fails { systole.Refusal } {
+fn carry_out(name: str, given: Vec<str>) -> str needs { systole_view.Painting, Hosting, Wire, std.sys.Stdio } fails { systole.Refusal } {
     let found: Option<Verb> = .None
     for v in verbs() { if v.name == name { found = .Some(v.clone()) } }
     let .Some(v) = found else { fail unknown_verb(name) }
@@ -383,7 +429,7 @@ fn carry_out(name: str, given: Vec<str>) -> str needs { systole_view.Painting, s
     reply
 }
 
-pub fn main() -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Stdio, std.sys.Clock } {
+pub fn main() -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Stdio, std.sys.Clock } {
     provide { std.Unsafe } { provide { bgpu.Gpu, bgpu_window.System, systole_sound.Speakers, WindowsSockets, std.Log.Null, std.tasks.PoolTasks } { command() } }
 }
 

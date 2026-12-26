@@ -184,8 +184,9 @@ fn is_export(folder: str) -> bool needs { std.sys.Fs } {
 }
 
 /// Checks every scene with the program that is going to load it: a player can't do anything about a mistake.
-fn check_scenes(project: Project, code: str) needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env } fails { systole.Refusal } {
-    let g = Game.start(code, project, "$code.err", patience())?
+fn check_scenes(project: Project, code: str) needs { Hosting } fails { systole.Refusal } {
+    let no_tab: Vec<Tab> = Vec.new_linear<Tab>()
+    let g = match try Game.start(mut no_tab, code, project, "$code.err", patience()) { .Ok(g) => move g, .Err(why) => { close_tab(move no_tab); fail why } }
     let scenes: Vec<str> = [project.scene.clone()]
     let folders: Vec<str> = ["scenes"]
     while (try folders.pop()).ok() is .Some(folder) {
@@ -198,10 +199,11 @@ fn check_scenes(project: Project, code: str) needs { std.sys.Fs, std.sys.Process
     }
     let wrong: Option<systole.Refusal> = .None
     for scene in scenes {
-        let result: Result<str, systole.Refusal> = match try project.scene_text(scene) { .Ok(text) => try g.check(text, project), .Err(why) => .Err(why) }
+        let result: Result<str, systole.Refusal> = match try project.scene_text(scene) { .Ok(text) => try g.check(mut no_tab, text, project), .Err(why) => .Err(why) }
         if result is .Err(why) { let told = why.clone(); told.message = "`$scene` can't be exported: ${why.message}"; wrong = .Some(told); break }
     }
-    Game.end(move g)
+    Game.end(move g, mut no_tab)
+    close_tab(move no_tab)
     if wrong is .Some(why) { fail why }
 }
 
@@ -211,7 +213,7 @@ fn my_path() -> str needs { std.sys.Fs, std.sys.Process } fails { systole.Refusa
 }
 
 /// Builds a game and packs it with everything that it takes to play it.
-fn export_game(a: Args) -> Exported needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env } fails { systole.Refusal } {
+fn export_game(a: Args) -> Exported needs { Hosting } fails { systole.Refusal } {
     let asked = if a.words.len() > 0 { a.words[0].clone() } else { "." }
     let dir = match try std.sys.Fs.resolve(asked) { .Ok(d) => d, .Err(e) => fail refuse("no_project", asked, "can't open the folder `$asked`: ${io_words(e)}", "") }
     let project = Project.open(dir)?
@@ -254,7 +256,7 @@ fn export_game(a: Args) -> Exported needs { std.sys.Fs, std.sys.Process, std.sys
 }
 
 /// Writes the exported game into the folder `root`. Answers what in it people start, and how much it is.
-fn pack(project: Project, short: str, code: str, root: str) -> (str, Packing) needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env } fails { systole.Refusal } {
+fn pack(project: Project, short: str, code: str, root: str) -> (str, Packing) needs { Hosting } fails { systole.Refusal } {
     check_scenes(project, code)?
     let name = file_name_for(project.title)
     if name == "" { name = short.clone() }
@@ -364,7 +366,9 @@ fn Host.sorry(mut h: Host) -> str needs { std.sys.Fs } {
 }
 
 /// Ends the game, whose program stays.
-fn Host.leave(move h: Host) needs { std.sys.Fs, std.sys.Process } {
-    let Host { game, .. } = move h
-    game.drain_with { move g => Game.end(move g) }
+fn Host.leave(move h: Host) needs { Hosting } {
+    h.end_game()
+    let Host { game, tab, .. } = move h
+    game.drain_with { move g => forget_game(move g) }
+    close_tab(move tab)
 }

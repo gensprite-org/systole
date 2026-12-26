@@ -197,23 +197,29 @@ fn Project.manifest(p: Project) -> Manifest needs { std.sys.Fs } fails { systole
     m
 }
 
-/// Makes the workspace of copies in the folder `work`. Answers the name of the game's package.
-fn Project.stage(p: Project, engine: str, work: str) -> str needs { std.sys.Fs } fails { systole.Refusal } {
+/// Makes the workspace of copies in the folder `work`, with functions for whoever calls the game: a page of its own, or the tab of a
+/// session. Answers the name of the game's package.
+fn Project.stage(p: Project, engine: str, work: str, for_tab: bool) -> str needs { std.sys.Fs } fails { systole.Refusal } {
     let m = p.manifest()?
-    // What an earlier build left could be in the way.
-    if std.sys.Fs.exists(work) ?? false { if (try std.sys.Fs.remove_tree(work)) is .Err(e) { fail cant_write(work, e) } }
+    // Files that are gone from the game must be gone from its copy. What the compiler keeps beside them makes the next build faster.
+    for part in ["engine", "game"] {
+        let old = std.path.join(work, part)
+        if std.sys.Fs.exists(old) ?? false { if (try std.sys.Fs.remove_tree(old)) is .Err(e) { fail cant_write(old, e) } }
+    }
     for part in PAGE_PACKAGES { copy_code(std.path.join(engine, part), std.path.join(work, "engine/$part"))? }
     let code = std.path.join(work, "game")
     copy_code(std.path.join(p.dir, m.src), code)?
 
-    let calls = read_text(std.path.join(engine, "web/page/calls.blood"), "web/page/calls.blood")?
+    let page = std.path.join(engine, "web/page")
+    let calls_file = if for_tab { "session_calls.blood" } else { "calls.blood" }
+    let calls = read_text(std.path.join(page, calls_file), calls_file)?
     let is_there = false
     for path in files_below(code) {
         if is_there || !path.ends_with(".blood") { continue }
         let .Some(s) = find_start(read_text(std.path.join(code, path), path)?) else { continue }
+        is_there = true
         for (word, value) in [("NAMESPACE", s.place), ("PARTS", s.parts), ("TICK", s.tick), ("DRAW", s.draw)] { calls = calls.replace(word, value) }
         write_file(std.path.join(folder_of(std.path.join(code, path)), "systole_page.blood"), calls)?
-        is_there = true
     }
     if !is_there { fail refuse("no_main", m.src, "can't find what the game starts with", "its `main` has to call `systole.run<Parts>(tick)` or `systole.run_drawn<Parts>(tick, draw)`") }
     write_file(std.path.join(code, "package.blood"), page_package(m.name))?
@@ -245,32 +251,51 @@ fn write_file(path: str, text: str) needs { std.sys.Fs } fails { systole.Refusal
     let _closed = try std.sys.Fs.close(move file)
 }
 
-/// Builds the game and what draws it as one program for browsers. Answers its path.
+/// Builds the game and what draws it as one program for the page of `systole export --web`. Answers its path.
 fn Project.build_page(p: Project, engine: str) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Env } fails { systole.Refusal } {
-    let folder = std.path.join(p.dir, ".systole")
-    let turn = take_turn(folder)?
-    let built = try p.build_page_now(engine, std.path.join(folder, "web"))
-    let _closed = try std.sys.Fs.close(move turn)
-    match built { .Ok(program) => program.clone(), .Err(why) => fail why.clone() }
+    let work = std.path.join(p.dir, ".systole/web")
+    p.build_in(engine, work, false, std.path.join(work, "game.wasm"))?
 }
 
-fn Project.build_page_now(p: Project, engine: str, work: str) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Env } fails { systole.Refusal } {
-    let name = p.stage(engine, work)?
-    let program = std.path.join(work, "game.wasm")
+/// Builds the game for the tab of a session, where `name` keeps it apart from others, as [[Project.build]] does. Answers the
+/// program's path.
+pub fn Project.build_for_tab(p: Project, name: str) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Env } fails { systole.Refusal } {
+    let work = std.path.join(p.dir, ".systole")
+    let program = p.build_in(engine_code(my_path()?)?, std.path.join(work, "tab"), true, std.path.join(work, "game-$name.wasm"))?
+    let _kept = try std.sys.write_text(std.path.join(work, ".gitignore"), "*\n")
+    program
+}
+
+/// Builds a page's program at the path `program`, from copies in the folder `work`.
+fn Project.build_in(p: Project, engine: str, work: str, for_tab: bool, program: str) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Env } fails { systole.Refusal } {
+    let turn = take_turn(std.path.join(p.dir, ".systole"))?
+    let staged = try p.stage(engine, work, for_tab)
+    let built: Result<(), systole.Refusal> = match staged { .Ok(name) => try p.compile_page(work, name, program, for_tab), .Err(why) => .Err(why) }
+    let _closed = try std.sys.Fs.close(move turn)
+    if built is .Err(why) { fail why.clone() }
+    program.clone()
+}
+
+fn Project.compile_page(p: Project, work: str, name: str, program: str, for_tab: bool) needs { std.sys.Fs, std.sys.Process, std.sys.Env } fails { systole.Refusal } {
     let compiler = std.sys.Env.var("SYSTOLE_BLOOD") ?? "blood"
-    match try std.sys.Process.run_status(command_in(work, compiler, ["build", name, "--target", "wasm32-unknown-unknown", "--emit", "cdylib", "-o", program.clone()])) {
+    let words: Vec<str> = ["build", name.clone(), "--target", "wasm32-unknown-unknown", "--emit", "cdylib", "-o", program.clone()]
+    // These build in a moment, and physics is still fast enough.
+    if for_tab { for x in ["--dev", "--opt", "1"] { words.push(x.clone()) } }
+    match try std.sys.Process.run_status(command_in(work, compiler, words)) {
         .Ok(out) => {
-            if out.status is .Code(0) { return program }
-            // The game has been built for this computer already, so what is wrong is seldom in its code.
-            let hint = if std.os.target() is std.os.Os.MacOs { "Apple's tools can't make WebAssembly. If you haven't yet, run `brew install llvm lld`" } else { "WebAssembly needs clang and lld" }
-            fail refuse("build_failed", work, "${out.stdout}\n${out.stderr}".trim(), hint)
+            if out.status is .Code(0) { return }
+            let said = "${out.stdout}\n${out.stderr}".trim()
+            if !said.contains("wasm-ld") && said.contains("game/") { fail refuse("build_failed", p.dir, said.replace(" game/", " ${p.manifest()?.src}/"), "fix the game's code and try again") }
+            // Without them the compiler names the program that it misses.
+            if !said.contains("wasm-ld") && !said.contains("clang") { fail refuse("build_failed", work, said, "") }
+            fail refuse("build_failed", work, said, if std.os.target() is std.os.Os.MacOs { "Apple's tools can't make WebAssembly. If you haven't yet, run `brew install llvm lld`" } else { "WebAssembly needs clang and lld" })
         }
         .Err(e) => fail refuse("build_failed", compiler, "can't run the Blood compiler `$compiler`: ${io_words(e)}", "put `blood` on your PATH, or set SYSTOLE_BLOOD to its full path")
     }
 }
 
 /// Writes the page and all it needs into the folder `root`. Answers what in it people open, and how much it is.
-fn pack_page(project: Project, short: str, code: str, root: str) -> (str, Packing) needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env } fails { systole.Refusal } {
+fn pack_page(project: Project, short: str, code: str, root: str) -> (str, Packing) needs { Hosting } fails { systole.Refusal } {
     let me = my_path()?
     let engine = engine_code(me)?
     check_scenes(project, code)?
@@ -279,7 +304,7 @@ fn pack_page(project: Project, short: str, code: str, root: str) -> (str, Packin
     make_folder(files)?
     let p = Packing {}
     p.add(program, std.path.join(root, "game.wasm"))?
-    for name in ["index.html", "page.js", "gpu.js"] { p.add(std.path.join(engine, "web/page/$name"), std.path.join(root, name))? }
+    for name in ["index.html", "page.js", "program.js", "keys.js", "gpu.js"] { p.add(std.path.join(engine, "web/page/$name"), std.path.join(root, name))? }
     let start = std.path.join(root, "index.html")
     let title = if project.title.trim() == "" { short.clone() } else { project.title.clone() }
     write_file(start, read_text(start, "index.html")?.replace("GAME_TITLE", xml_text(title)))?

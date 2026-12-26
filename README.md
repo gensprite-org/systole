@@ -127,14 +127,31 @@ After an update of Systole, change the engine's `tag` in `package.blood` to the 
 This is a first version, and newer than the release 0.2.0. Until the next release it needs a `systole` that you [build yourself](#work-on-the-engine).
 
 ```bash
+systole start my-game --web
+systole play
+```
+
+This starts the game in a tab of your browser instead of on your computer, and the tab is its window. You work with it as with any other game: `systole reload` puts new code into the running game, and `step`, `input`, `get`, `shot`, `record` and all other commands do the same as always. If you close the tab, `systole window` opens it again, and the game goes on where it was.
+
+To give the game to others, export it as a page:
+
+```bash
 systole export my-game --web --serve
 ```
 
 This makes a page in `my-game/dist/my-game-web` that plays the game, without a change to its code. `--serve` then shows it on <http://localhost:8000>, or at the address that the command prints, until you press Ctrl+C. To give the page to others, put the folder on any web server with https: browsers offer WebGPU, which the page draws with, only there and on `localhost`.
 
-A Mac needs `brew install llvm lld` for this, because Apple's tools can't make WebAssembly.
+A Mac needs `brew install llvm lld` for both, because Apple's tools can't make WebAssembly.
 
-Games get the keyboard and draw as they do in a window. The mouse, typing, sound, 3D model files, data files and `remember` don't work there yet. It has only been tested in Chromium, on a computer without a graphics card.
+What doesn't work yet:
+
+| | With `start --web` | In an exported page |
+|---|---|---|
+| Sound, and drawing 3D model files | No | No |
+| Mouse, typing, data files and `remember` | Yes | No |
+| What `dbg` prints | No, but `cmd.log` works | No |
+
+It has only been tested in Chromium, on a computer without a graphics card.
 
 ## Work on the engine
 

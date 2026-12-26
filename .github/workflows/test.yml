@@ -80,12 +80,26 @@ jobs:
           if [ "$RUNNER_OS" = macOS ]; then brew install --quiet llvm lld; fi
           python=$(command -v python3 || command -v python); PYTHONUTF8=1 $python tests/pages.py
       - name: In a browser
-        if: (success() || failure()) && runner.os == 'Linux'
+        if: success() || failure()
         timeout-minutes: 10
         run: |
           npm install --silent --no-save --prefix "$RUNNER_TEMP/browser" playwright@1.63.0
-          "$RUNNER_TEMP/browser/node_modules/.bin/playwright" install --with-deps --only-shell chromium
-          NODE_PATH="$RUNNER_TEMP/browser/node_modules" node tests/browser.cjs
+          more=""; if [ "$RUNNER_OS" = Linux ]; then more="--with-deps"; fi
+          "$RUNNER_TEMP/browser/node_modules/.bin/playwright" install $more --only-shell chromium
+          export NODE_PATH="$RUNNER_TEMP/browser/node_modules"; wrong=0
+          node tests/tab.cjs || wrong=1
+          if [ "$RUNNER_OS" = Linux ]; then node tests/browser.cjs || wrong=1; fi
+          exit $wrong
+      - name: The commands, with games in a browser
+        if: (success() || failure()) && runner.os == 'Linux'
+        timeout-minutes: 20
+        run: |
+          set +e; export OUT="$RUNNER_TEMP/tabs" NODE_PATH="$RUNNER_TEMP/browser/node_modules"; mkdir -p "$OUT"
+          printf '%s\n' coins trouble models editor meteors pictures files reload parts menu graphite words sounds |
+            xargs -P 2 -I{} sh -c 'node tests/in-tabs.cjs tests/commands.sh {} > "$OUT/{}.txt" 2>&1 || touch "$OUT/wrong"; tail -n 1 "$OUT/{}.txt"'
+          node tests/in-tabs.cjs tests/busy.sh > "$OUT/busy.txt" 2>&1 || touch "$OUT/wrong"
+          for f in "$OUT"/*.txt; do grep -q ' 0 wrong$' "$f" || { echo "=== $f"; head -n 60 "$f" | cut -c1-600; }; done
+          [ ! -e "$OUT/wrong" ]
       - name: A busy session
         if: success() || failure()
         run: tests/busy.sh

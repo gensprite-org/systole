@@ -55,6 +55,8 @@ struct Host {
     code: u64
     patience: u64
     game: Vec<Game>
+    /// Where the game runs, if that is a browser.
+    tab: Vec<Tab>
     crashed: Option<systole.Refusal>
     tick: u64
     now: str
@@ -78,7 +80,7 @@ struct Host {
 
 /// A host that has no game yet. [[Host.load]] starts it.
 fn new_host(name: str, project: Project, program: str, errors: str, saves: str, for_player: bool) -> Host needs { std.sys.Env } {
-    Host { name: name.clone(), project: project.clone(), program: program.clone(), errors: errors.clone(), saves: saves.clone(), for_player, starts: 0, code: 0, patience: patience(), game: [], crashed: .None, tick: 0, now: "", hash: "", log: [], dropped: 0, scene: "", start: "", history: [], snapshots: Map.new(), kept: 0, loose: 0, live: Live {} }
+    Host { name: name.clone(), project: project.clone(), program: program.clone(), errors: errors.clone(), saves: saves.clone(), for_player, starts: 0, code: 0, patience: patience(), game: [], tab: Vec.new_linear<Tab>(), crashed: .None, tick: 0, now: "", hash: "", log: [], dropped: 0, scene: "", start: "", history: [], snapshots: Map.new(), kept: 0, loose: 0, live: Live {} }
 }
 
 /// How a game that plays keeps up with the clock and the keyboard.
@@ -113,18 +115,21 @@ fn hash_of(data: str) -> str { systole.text_field(std.json.decode<std.json.Value
 const MAX_LOG: u64 = 1000
 
 /// Sends a request to the game. If that ends the game, it is started again with the world as it was before.
-fn Host.data(mut h: Host, request: systole.Request) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env } fails { systole.Refusal } {
+fn Host.data(mut h: Host, request: systole.Request) -> str needs { Hosting } fails { systole.Refusal } {
     if h.game.len() == 0 {
         let why = h.crashed.clone() ?? refuse("crashed", "", "the game isn't running", "")
+        if why.code == "no_tab" { fail why }
         why.hint = "use `systole reload`, `systole load` or `systole restore` to carry on, or `systole stop`"
         fail why
     }
-    let line = match try h.game[0].ask(request, h.project) {
+    let line = match try h.game[0].ask(mut h.tab, request, h.project) {
         .Ok(line) => line
         .Err(why) => {
             let told = why.clone()
             h.end_game()
             h.crashed = .Some(why.clone())
+            // It starts again as soon as there is a tab.
+            if why.code == "no_tab" { h.stand_still(); fail why.clone() }
             if h.recover() { told.hint = "the world is back at tick ${h.tick}, as it was before this command. ${joining(why.hint)} then use `systole reload`" }
             else { told.hint = "${joining(why.hint)} then use `systole reload`, `systole load` or `systole restore`" }
             fail told
@@ -137,8 +142,8 @@ fn Host.data(mut h: Host, request: systole.Request) -> str needs { std.sys.Fs, s
     fail systole.Refusal { code: f.code.clone(), at: f.at.clone(), message: f.message.clone(), hint: f.hint.clone(), problems: f.problems.clone() }
 }
 
-fn Host.end_game(mut h: Host) needs { std.sys.Fs, std.sys.Process } {
-    if (try h.game.pop_linear()) is .Ok(g) { Game.end(move g) }
+fn Host.end_game(mut h: Host) needs { Hosting } {
+    if (try h.game.pop_linear()) is .Ok(g) { Game.end(move g, mut h.tab) }
 }
 
 /// Makes a program that has started the one that this session runs. What the game remembers is kept for this session alone.
@@ -147,33 +152,58 @@ fn Host.take_in(mut h: Host, move g: Game) {
     h.game.push(move g)
 }
 
+/// Stops playing without a word to the game, which is gone.
+fn Host.stand_still(mut h: Host) {
+    h.live.playing = false
+    h.live.keys = []
+    h.live.fresh = []
+    h.live.late = []
+    h.live.watched = 0
+}
+
 /// Each start has its own file for what the game prints, because two games run side by side during a reload.
 fn Host.errors_file(mut h: Host) -> str { h.starts += 1; "${h.errors}-${h.starts}" }
 
 /// Starts the game again after a crash, in the world that was there before the command that crashed it.
-fn Host.recover(mut h: Host) -> bool needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env } {
+fn Host.recover(mut h: Host) -> bool needs { Hosting } {
     while h.history.len() > h.kept { let _undone = try h.history.pop() }
     h.loose = 0
     if h.now == "" || h.for_player { return false }
-    match try Game.start(h.program, h.project, h.errors_file(), h.patience) {
-        .Err(_) => false
-        .Ok(g) => {
-            let loaded = try g.data(.Load { scene: h.now.clone() }, h.project)
-            if loaded.is_ok() { h.take_in(move g); h.crashed = .None; true } else { Game.end(move g); false }
-        }
+    (try h.start_again([])).is_ok()
+}
+
+/// Starts the game in the world that was kept last, and does again what was `done` since.
+fn Host.start_again(mut h: Host, done: Vec<Done>) needs { Hosting } fails { systole.Refusal } {
+    let g = Game.start(mut h.tab, h.program, h.project, h.errors_file(), h.patience)?
+    if (try g.go_on(mut h.tab, h.now, done, h.project)) is .Err(why) { Game.end(move g, mut h.tab); fail why.clone() }
+    h.take_in(move g)
+    h.crashed = .None
+}
+
+fn Game.go_on(mut g: Game, mut tab: Vec<Tab>, world: str, done: Vec<Done>, project: Project) needs { Hosting } fails { systole.Refusal } {
+    g.data(mut tab, .Load { scene: world.clone() }, project)?
+    if done.len() == 0 { return }
+    for d in done {
+        g.script = .Some(d.files.clone())
+        g.data(mut tab, d.request, project)?
     }
+    g.script = .None
+    // The session has all this from the first time.
+    let _files = g.take_files()
+    let _wish = g.take_wish()
+    let _log = g.data(mut tab, .Log, project)?
 }
 
 /// Starts the game's program again if a crash ended it for good.
-fn Host.revive(mut h: Host) needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env } fails { systole.Refusal } {
+fn Host.revive(mut h: Host) needs { Hosting } fails { systole.Refusal } {
     if h.game.len() > 0 { return }
-    let g = Game.start(h.program, h.project, h.errors_file(), h.patience)?
+    let g = Game.start(mut h.tab, h.program, h.project, h.errors_file(), h.patience)?
     h.take_in(move g)
     h.crashed = .None
 }
 
 /// Remembers the world as it is now.
-fn Host.keep(mut h: Host) needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env } fails { systole.Refusal } {
+fn Host.keep(mut h: Host) needs { Hosting } fails { systole.Refusal } {
     let text = h.data(.Keep)?
     try {
         let c = std.json.Cursor.new(std.bytes.of_str(text))
@@ -186,7 +216,7 @@ fn Host.keep(mut h: Host) needs { std.sys.Fs, std.sys.Process, std.sys.Clock, st
 }
 
 /// Catches up with what was left undone while playing, so that commands find everything in order.
-fn Host.settle(mut h: Host) needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env } fails { systole.Refusal } {
+fn Host.settle(mut h: Host) needs { Hosting } fails { systole.Refusal } {
     if h.for_player { return }
     if h.history.len() == h.kept && h.loose == 0 { return }
     h.keep()?
@@ -204,7 +234,7 @@ const FOR_LONG: u64 = 1000000
 fn Host.is_watched(h: Host) -> bool needs { std.sys.Clock } { h.live.watched != 0 && std.sys.Clock.now() - h.live.watched < 2000000000 }
 
 /// Carries out a request while playing: fast, because the world is only saved now and then.
-fn Host.quick(mut h: Host, request: systole.Request) needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env } fails { systole.Refusal } {
+fn Host.quick(mut h: Host, request: systole.Request) needs { Hosting } fails { systole.Refusal } {
     let data = h.data(request)?
     h.live.stamp += 1
     let files = h.game[0].take_files()
@@ -226,7 +256,7 @@ fn Host.quick(mut h: Host, request: systole.Request) needs { std.sys.Fs, std.sys
 @derive(std.Json) struct StepCount { logs: u64 }
 
 /// Turns keys into actions. An action that is let go of before a tick has seen it stays down until one has.
-fn Host.use_keys(mut h: Host, b: Beat) needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env } fails { systole.Refusal } {
+fn Host.use_keys(mut h: Host, b: Beat) needs { Hosting } fails { systole.Refusal } {
     for key in b.pressed {
         for a in h.project.actions.clone() { if a.keys.contains(key) {
             h.quick(.Input { action: a.name.clone(), ticks: FOR_LONG })?
@@ -249,7 +279,7 @@ fn Host.use_keys(mut h: Host, b: Beat) needs { std.sys.Fs, std.sys.Process, std.
 }
 
 /// Lets go of all that the window holds down.
-fn Host.let_go(mut h: Host) needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env } fails { systole.Refusal } {
+fn Host.let_go(mut h: Host) needs { Hosting } fails { systole.Refusal } {
     h.live.late = []
     h.live.fresh = []
     let keys = h.live.keys.clone()
@@ -261,7 +291,7 @@ fn Host.let_go(mut h: Host) needs { std.sys.Fs, std.sys.Process, std.sys.Clock, 
     }
 }
 
-fn Host.pause(mut h: Host) needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env } fails { systole.Refusal } {
+fn Host.pause(mut h: Host) needs { Hosting } fails { systole.Refusal } {
     if !h.live.playing { return }
     h.live.playing = false
     h.let_go()?
@@ -269,7 +299,7 @@ fn Host.pause(mut h: Host) needs { std.sys.Fs, std.sys.Process, std.sys.Clock, s
 }
 
 /// Runs the ticks that are due.
-fn Host.catch_up(mut h: Host, b: Beat, passed: u64) needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env } fails { systole.Refusal } {
+fn Host.catch_up(mut h: Host, b: Beat, passed: u64) needs { Hosting } fails { systole.Refusal } {
     h.use_keys(b)?
     h.live.owed = std.num.min(h.live.owed + passed, MOST_DUE * TICK)
     let due = h.live.owed / TICK
@@ -283,7 +313,7 @@ fn Host.catch_up(mut h: Host, b: Beat, passed: u64) needs { std.sys.Fs, std.sys.
     if h.loose >= systole.TICKS_PER_SECOND { h.settle()? }
 }
 
-fn Host.beat(mut h: Host, b: Beat) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env } fails { systole.Refusal } {
+fn Host.beat(mut h: Host, b: Beat) -> BeatData needs { Hosting } fails { systole.Refusal } {
     let now = std.sys.Clock.now()
     let passed = if h.live.watched == 0 { 0 } else { now - h.live.watched }
     // An exported game plays from its first picture on.
@@ -307,11 +337,11 @@ fn Host.beat(mut h: Host, b: Beat) -> str needs { std.sys.Fs, std.sys.Process, s
         }
     }
     let wish = if h.game.len() > 0 { h.game[0].take_wish() } else { "" }
-    std.json.encode(BeatData { playing: h.live.playing, code: h.code, stamp: h.live.stamp, picture, wish })
+    BeatData { playing: h.live.playing, code: h.code, stamp: h.live.stamp, picture, wish }
 }
 
 /// Takes over the game's new messages, so that a crash or a reload can't lose them.
-fn Host.pull_log(mut h: Host) needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env } {
+fn Host.pull_log(mut h: Host) needs { Hosting } {
     if h.game.len() == 0 { return }
     let text = (try h.data(.Log)).ok() ?? ""
     let more = std.json.decode<systole.LogData>(text) ?? systole.LogData { messages: [], dropped: 0 }
@@ -321,7 +351,7 @@ fn Host.pull_log(mut h: Host) needs { std.sys.Fs, std.sys.Process, std.sys.Clock
     for m in more.messages { if h.log.len() < MAX_LOG { h.log.push(m.clone()) } else { h.dropped += 1 } }
 }
 
-fn Host.load(mut h: Host, path: str) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env } fails { systole.Refusal } {
+fn Host.load(mut h: Host, path: str) -> str needs { Hosting } fails { systole.Refusal } {
     let text = h.project.scene_text(path)?
     h.revive()?
     // `systole export` has checked it.
@@ -338,7 +368,7 @@ fn Host.load(mut h: Host, path: str) -> str needs { std.sys.Fs, std.sys.Process,
 }
 
 /// Makes this moment the one that a recording starts from.
-fn Host.begin_history(mut h: Host) needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env } fails { systole.Refusal } {
+fn Host.begin_history(mut h: Host) needs { Hosting } fails { systole.Refusal } {
     h.start = h.data(.Save)?
     h.history = []
     h.live.trouble = .None
@@ -349,7 +379,7 @@ fn Host.begin_history(mut h: Host) needs { std.sys.Fs, std.sys.Process, std.sys.
 @derive(std.Json) struct ReloadData { entities: u64, hash: str, @std.Json(omit_empty) dropped: Vec<str> = [] }
 
 /// Moves the running world into a program with new code. If anything goes wrong, the old program carries on.
-fn Host.reload(mut h: Host, program: str, drop: bool, edited: str) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env } fails { systole.Refusal } {
+fn Host.reload(mut h: Host, program: str, drop: bool, edited: str) -> str needs { Hosting } fails { systole.Refusal } {
     if (std.path.parent(program) ?? "") != std.path.join(h.project.dir, ".systole") { fail refuse("bad_path", program, "`$program` isn't one of this game's programs", "") }
     match try h.switch_to(program, drop, edited) {
         .Ok(data) => data
@@ -361,14 +391,14 @@ fn Host.reload(mut h: Host, program: str, drop: bool, edited: str) -> str needs 
     }
 }
 
-fn Host.switch_to(mut h: Host, program: str, drop: bool, edited: str) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env } fails { systole.Refusal } {
+fn Host.switch_to(mut h: Host, program: str, drop: bool, edited: str) -> str needs { Hosting } fails { systole.Refusal } {
     let project = Project.open(h.project.dir)?
     let old = h.project.edits.clone() ?? Edited { dir: h.project.dir.clone(), program: "" }
     project.edits = .Some(Edited { dir: old.dir.clone(), program: if edited != "" { edited.clone() } else { program.clone() } })
     let world = if h.game.len() > 0 { h.data(.Save)? } else { h.now.clone() }
-    let g = Game.start(program, project, h.errors_file(), h.patience)?
-    match try g.data(.Load { scene: world, drop }, project) {
-        .Err(why) => { Game.end(move g); fail misfit(why) }
+    let g = Game.start(mut h.tab, program, project, h.errors_file(), h.patience)?
+    match try g.data(mut h.tab, .Load { scene: world, drop }, project) {
+        .Err(why) => { Game.end(move g, mut h.tab); fail misfit(why) }
         .Ok(text) => {
             h.end_game()
             h.take_in(move g)
@@ -402,7 +432,7 @@ fn misfit(why: systole.Refusal) -> systole.Refusal {
 }
 
 /// Carries out a request for the game and adds it to the list of what was done.
-fn Host.play(mut h: Host, request: systole.Request) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env } fails { systole.Refusal } {
+fn Host.play(mut h: Host, request: systole.Request) -> str needs { Hosting } fails { systole.Refusal } {
     let result = try h.data(request)
     if request is .Step { .. } | .Until { .. } { h.pull_log() }
     h.live.trouble = .None
@@ -424,7 +454,7 @@ fn Host.play(mut h: Host, request: systole.Request) -> str needs { std.sys.Fs, s
 @derive(std.Json) struct Difference { command: u64, request: systole.Request, message: str }
 @derive(std.Json) struct ReplayData { same: bool, commands: u64, tick: u64, hash: str, @std.Json(omit_empty) first_difference: Option<Difference> = .None }
 
-fn Host.record(mut h: Host, file: str) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env } fails { systole.Refusal } {
+fn Host.record(mut h: Host, file: str) -> str needs { Hosting } fails { systole.Refusal } {
     let hash = hash_of(h.data(.Hash)?)
     if std.sys.Fs.exists(file) ?? false {
         let old = std.sys.Fs.read_text(file) ?? ""
@@ -439,21 +469,21 @@ fn Host.record(mut h: Host, file: str) -> str needs { std.sys.Fs, std.sys.Proces
 }
 
 /// Repeats a recording in a second copy of the game, so the session itself isn't touched.
-fn Host.replay(h: Host, file: str) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env } fails { systole.Refusal } {
+fn Host.replay(mut h: Host, file: str) -> str needs { Hosting } fails { systole.Refusal } {
     let text = read_text(file, file)?
     let r = match try std.json.decode<Recording>(text) {
         .Ok(r) => r
         .Err(_) => fail refuse("bad_recording", file, "`$file` isn't a recording", "make one with `systole record FILE`")
     }
     if r.systole_recording != 1 { fail refuse("bad_recording", file, "this engine can't read version ${r.systole_recording} of recordings", "") }
-    let g = Game.start(h.program, h.project, "${h.errors}-replay", h.patience)?
-    let result = try repeat(mut g, r, h.project)
-    Game.end(move g)
+    let g = Game.start(mut h.tab, h.program, h.project, "${h.errors}-replay", h.patience)?
+    let result = try repeat(mut g, mut h.tab, r, h.project)
+    Game.end(move g, mut h.tab)
     match result { .Ok(data) => std.json.encode(data), .Err(why) => fail why }
 }
 
-fn repeat(mut g: Game, r: Recording, project: Project) -> ReplayData needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env } fails { systole.Refusal } {
-    g.data(.Load { scene: std.json.encode(r.start) }, project)?
+fn repeat(mut g: Game, mut tab: Vec<Tab>, r: Recording, project: Project) -> ReplayData needs { Hosting } fails { systole.Refusal } {
+    g.data(mut tab, .Load { scene: std.json.encode(r.start) }, project)?
     let first: Option<Difference> = .None
     let tick: u64 = 0
     let ended = false
@@ -461,7 +491,7 @@ fn repeat(mut g: Game, r: Recording, project: Project) -> ReplayData needs { std
         let want = r.commands[i].clone()
         let message = ""
         g.script = .Some(want.files.clone())
-        match try g.ask(want.request, project) {
+        match try g.ask(mut tab, want.request, project) {
             .Err(why) => { message = why.message.clone(); ended = true }
             .Ok(line) => {
                 let reply = read_reply(line)
@@ -470,21 +500,21 @@ fn repeat(mut g: Game, r: Recording, project: Project) -> ReplayData needs { std
                 else if met_of(reply.data) != want.met { message = "the check answered ${met_word(met_of(reply.data))} instead of ${met_word(want.met)}" }
                 else if tick != want.tick { message = "it ended at tick $tick instead of ${want.tick}" }
                 else {
-                    let hash = hash_of(g.data(.Hash, project)?)
+                    let hash = hash_of(g.data(mut tab, .Hash, project)?)
                     if want.hash != "" && hash != want.hash { message = "the world is different after it: $hash instead of ${want.hash}" }
                 }
             }
         }
         if message != "" { first = .Some(Difference { command: i + 1, request: want.request.clone(), message }); break }
     }
-    let hash = if ended { "" } else { hash_of(g.data(.Hash, project)?) }
+    let hash = if ended { "" } else { hash_of(g.data(mut tab, .Hash, project)?) }
     ReplayData { same: first is .None, commands: r.commands.len(), tick, hash, first_difference: first }
 }
 
 fn met_word(met: Option<bool>) -> str { match met { .Some(true) => "true", .Some(false) => "false", .None => "nothing" } }
 
-fn Host.answer(mut h: Host, ask: Ask) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env } fails { systole.Refusal } {
-    if ask is .Beat { beat } { return h.beat(beat)? }
+fn Host.answer(mut h: Host, ask: Ask) -> str needs { Hosting } fails { systole.Refusal } {
+    if ask is .Beat { beat } { return std.json.encode(h.beat(beat)?) }
     // A window that is gone without a word can't make time go by.
     if h.live.playing && !h.is_watched() { h.pause()? }
     if h.game.len() > 0 { h.settle()? }
@@ -492,6 +522,7 @@ fn Host.answer(mut h: Host, ask: Ask) -> str needs { std.sys.Fs, std.sys.Process
     match ask {
         .Beat { .. } => "{}"
         .Play => {
+            if h.game.len() == 0 && h.tab.len() > 0 { h.data(.Status)? }
             if !h.is_watched() { fail refuse("no_window", "", "no window is open, so there is nobody to play for", "") }
             h.live.playing = true
             h.live.owed = 0
@@ -541,8 +572,9 @@ fn Host.answer(mut h: Host, ask: Ask) -> str needs { std.sys.Fs, std.sys.Process
             v = systole.with_field(v, "dir", systole.text_value(h.project.dir))
             if h.project.edits is .Some(e) { if e.dir != h.project.dir { v = systole.with_field(v, "edits", systole.text_value(e.dir)) } }
             v = systole.with_field(v, "scene", systole.text_value(h.scene))
-            v = systole.with_field(v, "state", systole.text_value(if h.game.len() == 0 { "crashed" } else if h.live.playing { "playing" } else { "paused" }))
+            v = systole.with_field(v, "state", systole.text_value(if h.game.len() == 0 && !h.is_waiting() { "crashed" } else if h.live.playing { "playing" } else { "paused" }))
             v = systole.with_field(v, "window", .Bool { value: h.is_watched() })
+            if h.tab.len() > 0 { v = systole.with_field(systole.with_field(v, "tab", .Bool { value: h.tab[0].is_there() }), "url", systole.text_value(h.tab[0].url)) }
             if h.live.trouble is .Some(why) { v = systole.with_field(v, "stopped_playing", systole.text_value("${why.message}. ${why.hint}")) }
             if h.game.len() > 0 { v = systole.merge(v, std.json.decode<std.json.Value>(h.data(.Status)?) ?? .Null) }
             v = systole.with_field(v, "commands", systole.to_value(h.history.len()))
@@ -552,7 +584,7 @@ fn Host.answer(mut h: Host, ask: Ask) -> str needs { std.sys.Fs, std.sys.Process
     }
 }
 
-fn Host.reply(mut h: Host, ask: Ask) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env } {
+fn Host.reply(mut h: Host, ask: Ask) -> str needs { Hosting } {
     match try h.answer(ask) {
         .Ok(data) => systole.good_reply(h.tick, data)
         .Err(why) => systole.bad_reply(h.tick, why)
@@ -561,7 +593,7 @@ fn Host.reply(mut h: Host, ask: Ask) -> str needs { std.sys.Fs, std.sys.Process,
 
 /// Runs a session until it is told to stop, holding its lock all the while. The first reply goes to `systole start`,
 /// which is waiting for it.
-pub fn serve(name: str, dir: str, program: str, edits: Edited) needs { std.sys.Fs, std.sys.Process, Wire, std.sys.Env, std.sys.Stdio, std.sys.Clock } fails { systole.Refusal } {
+pub fn serve(name: str, dir: str, program: str, edits: Edited) needs { Hosting, Wire, std.sys.Stdio } fails { systole.Refusal } {
     let sessions = sessions_dir()?
     // A command that is looking whether the session is alive has the lock for a moment, so one try isn't enough.
     for turn in 0..40u64 {
@@ -577,7 +609,7 @@ pub fn serve(name: str, dir: str, program: str, edits: Edited) needs { std.sys.F
     fail refuse("already_running", name, "the session `$name` is already running", "end it with `systole stop --session $name`")
 }
 
-fn run_session(sessions: str, name: str, dir: str, program: str, edits: Edited) needs { std.sys.Fs, std.sys.Process, Wire, std.sys.Env, std.sys.Stdio, std.sys.Clock } fails { systole.Refusal } {
+fn run_session(sessions: str, name: str, dir: str, program: str, edits: Edited) needs { Hosting, Wire, std.sys.Stdio } fails { systole.Refusal } {
     std.sys.Process.ignore_sigpipe()
     let project = Project.open(dir)?
     project.edits = .Some(edits.clone())
@@ -586,18 +618,20 @@ fn run_session(sessions: str, name: str, dir: str, program: str, edits: Edited) 
     let path = socket_path(sessions, name)
     // A session that was killed leaves its socket behind. The lock says that nobody is using it.
     let _stale = try std.sys.Fs.remove(path)
-    match try h.load(first) {
+    let ready: Result<str, systole.Refusal> = if is_for_tab(program) { match try h.find_tab() { .Ok(_) => try h.load(first), .Err(why) => .Err(why) } } else { try h.load(first) }
+    match ready {
         .Err(why) => { Host.close(move h); fail why }
         .Ok(loaded) => {
             match try Link.listen(path) {
                 .Err(why) => { Host.close(move h); fail why }
                 .Ok(listener) => {
                     let hello = systole.merge(std.json.decode<std.json.Value>(loaded) ?? .Null, systole.with_field(systole.with_field(systole.empty_object(), "session", systole.text_value(name)), "scene", systole.text_value(first)))
+                    if h.tab.len() > 0 { hello = systole.with_field(hello, "url", systole.text_value(h.tab[0].url)); listener.never_wait() }
                     print_line(systole.good_reply(0, std.json.encode(hello)))
                     let running = true
                     while running {
-                        match listener.accept() {
-                            .None => std.sys.Clock.sleep(std.time.millis(50))
+                        match if h.tab.len() > 0 { h.attend(listener) } else { listener.accept() } {
+                            .None => { if h.tab.len() == 0 { std.sys.Clock.sleep(std.time.millis(50)) } }
                             .Some(l) => {
                                 if receive_line(l) is .Some(line) {
                                     let reply = match try std.json.decode<Ask>(line) {
@@ -619,11 +653,83 @@ fn run_session(sessions: str, name: str, dir: str, program: str, edits: Edited) 
     Host.close(move h)
 }
 
+/// Opens the door for a tab, says where it is, and waits until a browser comes.
+fn Host.find_tab(mut h: Host) needs { Hosting, std.sys.Stdio } fails { systole.Refusal } {
+    h.tab.push_linear(Tab.open(h.project, h.name)?)
+    let url = h.tab[0].url.clone()
+    print_line(std.json.encode(OpenThis { open: url.clone() }))
+    let until = std.sys.Clock.now() + h.patience
+    while !h.tab[0].is_there() {
+        let now = std.sys.Clock.now()
+        if now >= until { fail refuse("no_tab", "", "no browser opened $url within ${h.patience / 1000000000} seconds", "set SYSTOLE_BROWSER to the program that should open it, or to `off` and open it yourself in time") }
+        h.tab[0].wait(std.num.min(until - now, 1000000000))
+    }
+}
+
+/// What a session with a tab prints before anything else: the address that a browser has to open.
+@derive(std.Json) struct OpenThis { open: str }
+
+/// What the page sends for a window's beat: where the mouse is in it is for the session to find out.
+@derive(std.Json) struct PageBeat { beat: Beat, width: f64, height: f64 }
+/// What it gets back. On the next line is the picture, if there is a new one.
+@derive(std.Json) struct PageData { playing: bool = false, code: u64 = 0, stamp: u64 = 0, @std.Json(omit_empty) wish: str = "", @std.Json(omit_empty) trouble: str = "" }
+
+/// Waits a moment for the tab or a command, and looks after the tab. Answers a command if there is one.
+fn Host.attend(mut h: Host, listener: Link) -> Option<Link> needs { Hosting, Wire } {
+    let is_windows = std.os.target() is std.os.Os.Windows
+    h.tab[0].watch(listener)
+    // The sockets for commands are unknown to Blood's library on Windows, so there somebody has to look again and again.
+    h.tab[0].wait(if is_windows { 10000000 } else { 1000000000 })
+    if h.tab[0].is_there() {
+        // Somebody closed the tab or loaded it again. The world is still here, so the game starts again in the new one.
+        if h.game.len() > 0 { if !h.game[0].is_alive(h.tab) { h.lose_tab() } }
+        if h.game.len() == 0 && h.is_waiting() {
+            // While a game plays, its world is only kept now and then.
+            let since = [d.clone() for d in h.history[h.kept..h.history.len()]]
+            // If this tab is gone as well, the next one gets another try.
+            if (try h.start_again(since)) is .Err(why) { h.crashed = .Some(why.clone()) }
+            h.code += 1
+            h.live.stamp += 1
+        }
+        if h.tab[0].beat != 0 {
+            let text = h.tab[0].beat_said.clone()
+            let answer = h.show_page(text)
+            h.tab[0].answer_beat(answer)
+        }
+    } else if h.game.len() > 0 { h.lose_tab() }
+    if is_windows || h.tab[0].knocked { listener.accept() } else { .None }
+}
+
+/// Whether nothing is wrong but that there is no tab.
+fn Host.is_waiting(h: Host) -> bool { if h.crashed is .Some(why) { why.code == "no_tab" } else { false } }
+
+/// Notes that the tab is gone, and the game with it.
+fn Host.lose_tab(mut h: Host) needs { Hosting } {
+    h.end_game()
+    h.crashed = .Some(no_tab(h.tab[0].url))
+    h.stand_still()
+}
+
+/// Answers a page as a window is answered.
+fn Host.show_page(mut h: Host, text: str) -> str needs { Hosting } {
+    let .Ok(p) = try std.json.decode<PageBeat>(text) else { return std.json.encode(PageData { trouble: "the session didn't understand the page" }) }
+    if p.beat.point is .Some(m) { p.beat.point = .Some(h.project.mouse_at(m, p.width, p.height)) }
+    match try h.beat(p.beat) {
+        .Ok(b) => {
+            let line = std.json.encode(PageData { playing: b.playing, code: b.code, stamp: b.stamp, wish: b.wish.clone() })
+            if b.picture == "null" { line } else { "$line\n${b.picture}" }
+        }
+        .Err(why) => std.json.encode(PageData { trouble: "${why.message}\n${why.hint}" })
+    }
+}
+
 /// Ends the game and removes what only this session used.
-fn Host.close(move h: Host) needs { std.sys.Fs, std.sys.Process } {
-    let Host { game, program, project, .. } = move h
+fn Host.close(move h: Host) needs { Hosting } {
+    h.end_game()
+    let Host { game, tab, program, project, .. } = move h
     if project.edits is .Some(e) { if e.program != program { let _gone_too = try std.sys.Fs.remove(e.program) } }
-    game.drain_with { move g => Game.end(move g) }
+    game.drain_with { move g => forget_game(move g) }
+    close_tab(move tab)
     let _gone = try std.sys.Fs.remove(program)
 }
 

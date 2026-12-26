@@ -3,7 +3,7 @@
 # Needs `blood` on the PATH. Run from anywhere: tests/commands.sh
 # Its parts don't share anything, so they run at the same time. `tests/commands.sh coins` runs one.
 cd "$(dirname "$0")/.." || exit 1
-S="$PWD/bin/systole"; HOME_DIR="$PWD"
+S="${SYSTOLE_UNDER_TEST:-$PWD/bin/systole}"; HOME_DIR="$PWD"
 if [ -z "$1" ]; then
   mkdir -p bin && blood build systole_cli.main -o bin/systole || exit 1
   pids=""; for part in coins meteors pictures models trouble files reload parts menu graphite words sounds editor busy; do "$0" $part & pids="$pids $!"; done
@@ -378,7 +378,9 @@ t 0 '"tick":8' step 3
 HASH=$("$S" hash --session trouble)
 t 0 '' input crash
 t 4 'during tick 8: bounds_check in trouble' step 4
-t 4 'printed before that:' step 4
+# Blood prints nothing in a browser.
+PRINTED='printed before that:'; [ -z "$SYSTOLE_IN_TAB" ] || PRINTED='bounds_check in trouble.tick'
+t 4 "$PRINTED" step 4
 t 4 'the world is back at tick 8' step 4
 t 0 '"tick":8' status
 t 0 '' input crash --ticks 0
@@ -517,7 +519,8 @@ want 2 '"at":"prefabs.coin.spin"' load scenes/main.json
 sed -i.bak '/"spin"/d; s/"trigger": true },/"trigger": true }/' $B/scenes/main.json
 want 0 '"entities":9' load scenes/main.json
 want 0 '"tick":0' stop
-n=$((n+1)); left=$(ls $B/.systole); if [ -n "$left" ]; then bad=$((bad+1)); echo "WRONG: programs were left behind: $left"; fi
+# The code that a tab's game is built from stays, so that the next build is quick.
+n=$((n+1)); left=$(ls $B/.systole | grep -v '^tab$'); if [ -n "$left" ]; then bad=$((bad+1)); echo "WRONG: programs were left behind: $left"; fi
 }
 
 menu() {

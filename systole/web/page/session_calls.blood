@@ -1,0 +1,77 @@
+/// What the tab of a session and the worker with the game call. `systole start --web` adds this file to its copy of a game, with
+/// the words in capitals replaced.
+namespace NAMESPACE
+
+/// Makes a game that has nothing yet. [[systole_answer]] wants the number that this gives.
+@export("systole_game")
+pub fn systole_game() -> u64 { std.hot.box_new<systole.Running<PARTS>>(systole.Running.new<PARTS>()) }
+
+/// Answers a request of the session.
+@export("systole_answer")
+pub fn systole_answer(game: u64, line: [u8]) {
+    let .Some(g) = std.hot.try_box_take<systole.Running<PARTS>>(game) else { return }
+    provide { std.Unsafe } { provide { systole_web.Worker } { systole_web.answer_line(mut g, (try std.text.from_utf8_slice(line)).ok() ?? "", TICK, DRAW) } }
+    std.hot.box_put<systole.Running<PARTS>>(game, move g)
+}
+
+/// Makes what shows a session. The other functions want the number that this gives.
+@export("systole_viewer")
+pub fn systole_viewer() -> u64 {
+    provide { std.Unsafe } { provide { bgpu.Gpu, std.Log.Null } {
+        let d = bgpu.Device.of_page()
+        let v = systole_web.Viewer.new(d, |x| x.canvas())
+        d.close()
+        std.hot.box_new<systole_web.Viewer>(move v)
+    } }
+}
+
+extern service SystoleTab {
+    /// Brings a list of names, as JSON.
+    fn names(list: [u8]) = "systole_names"
+}
+
+/// Takes the next picture. Gives 1 if it holds the mouse.
+@export("systole_take_picture")
+pub fn systole_take_picture(viewer: u64, picture: [u8]) -> u32 {
+    let .Some(v) = std.hot.try_box_take<systole_web.Viewer>(viewer) else { return 0 }
+    let holds = v.take((try std.text.from_utf8_slice(picture)).ok() ?? "")
+    std.hot.box_put<systole_web.Viewer>(viewer, move v)
+    if holds { 1 } else { 0 }
+}
+
+/// Names the shapes that needn't be sent again, or if `files` isn't 0, the files that the picture needs.
+@export("systole_name")
+pub fn systole_name(viewer: u64, files: u32) {
+    let .Some(v) = std.hot.try_box_take<systole_web.Viewer>(viewer) else { return }
+    let list = std.json.encode(if files != 0 { v.wanted() } else { v.known() })
+    provide { std.Unsafe } { provide { SystoleTab } { SystoleTab.names(std.bytes.of_str(list)) } }
+    std.hot.box_put<systole_web.Viewer>(viewer, move v)
+}
+
+/// Brings a file by its name in `assets/`. Without any data there is none.
+@export("systole_add_file")
+pub fn systole_add_file(viewer: u64, name: [u8], data: [u8]) {
+    let .Some(v) = std.hot.try_box_take<systole_web.Viewer>(viewer) else { return }
+    provide { std.Unsafe } { provide { bgpu.Gpu, std.Log.Null } {
+        let d = bgpu.Device.of_page()
+        v.add_file(d, (try std.text.from_utf8_slice(name)).ok() ?? "", data)
+        d.close()
+    } }
+    std.hot.box_put<systole_web.Viewer>(viewer, move v)
+}
+
+/// Forgets all files and shapes.
+@export("systole_forget")
+pub fn systole_forget(viewer: u64) {
+    let .Some(v) = std.hot.try_box_take<systole_web.Viewer>(viewer) else { return }
+    provide { std.Unsafe } { provide { bgpu.Gpu, std.Log.Null } { let d = bgpu.Device.of_page(); v.forget(d); d.close() } }
+    std.hot.box_put<systole_web.Viewer>(viewer, move v)
+}
+
+/// Draws on the canvas, which has this size, if there is anything new.
+@export("systole_paint")
+pub fn systole_paint(viewer: u64, width: u32, height: u32) {
+    let .Some(v) = std.hot.try_box_take<systole_web.Viewer>(viewer) else { return }
+    provide { std.Unsafe } { provide { bgpu.Gpu, std.Log.Null } { let d = bgpu.Device.of_page(); v.paint(d, (width, height), |d| d.canvas()); d.close() } }
+    std.hot.box_put<systole_web.Viewer>(viewer, move v)
+}

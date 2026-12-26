@@ -257,8 +257,7 @@ pub fn World.only<G: Part>(w: World<G>, component: str) -> u64 {
     match try w.find_only(component) {
         .Ok(i) => i
         .Err(why) => {
-            let _said = G.say("$STOPPED${why.message}; ${why.hint}")
-            assert false
+            stop_tick<G>("${why.message}; ${why.hint}")
             0
         }
     }
@@ -266,6 +265,15 @@ pub fn World.only<G: Part>(w: World<G>, component: str) -> u64 {
 
 /// What the `systole` program looks for in the last words of a game that stopped on purpose.
 pub const STOPPED: str = "systole stopped the tick: "
+
+/// Stops the tick, and the game with it, because of something that the game's code has to put right. In a browser nobody hears what a
+/// program prints. There the page looks for these words in its memory, so they are kept for it, and the line ends with them.
+fn stop_tick<G: Part>(why: str) {
+    let words = "$STOPPED$why\n"
+    let _said = G.say(words)
+    let _kept = std.hot.box_new<str>(words)
+    assert false
+}
 
 /// The same, with a refusal instead of stopping.
 pub fn World.find_only<G: Part>(w: World<G>, component: str) -> u64 fails { Refusal } {
