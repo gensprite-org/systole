@@ -3,8 +3,10 @@ namespace systole_view
 
 /// How many numbers of a [[systole.Scenery]] belong to one light.
 const LIGHT_NUMBERS: u64 = 16
-/// Farther from the camera than this many meters, a sun throws no shadows.
+/// How many meters from the camera the shadows of a sun are sharp, and how far there are any. What is between them has a map of its
+/// own, with larger dots.
 const SUN_REACH: f64 = 60.0
+const SUN_FAR: f64 = 400.0
 
 /// Two directions across `along`, which has length 1.
 fn across(along: systole.Vec3) -> (systole.Vec3, systole.Vec3) {
@@ -152,8 +154,9 @@ fn is_in_sight(rows: Vec<f32>, b: Ball) -> bool {
     true
 }
 
-/// A sun sees what the camera sees, as far as there is anything that throws shadows, and whatever is on the way there.
-fn sun_map(s: systole.Scenery, l: Vec<f32>, casters: Vec<Caster>) -> (Vec<f32>, f32) {
+/// A sun sees what the camera sees up to `most` meters away, as far as there is anything that throws shadows, and whatever is on
+/// the way there.
+fn sun_map(s: systole.Scenery, l: Vec<f32>, casters: Vec<Caster>, most: f64) -> (Vec<f32>, f32) {
     let balls = [c.ball for c in casters]
     let e = [x.to_f64() for x in s.eye]
     let eye = systole.vec3(e[16], e[17], e[18])
@@ -162,7 +165,7 @@ fn sun_map(s: systole.Scenery, l: Vec<f32>, casters: Vec<Caster>) -> (Vec<f32>, 
     let (wide, high) = (1.0 / systole.vec3(e[0], e[1], e[2]).length(), 1.0 / systole.vec3(e[4], e[5], e[6]).length())
     let farthest = 1.0
     for b in balls { farthest = std.f64.max(farthest, b.at.sub(eye).dot(forward) + b.radius) }
-    let reach = std.f64.min(farthest, SUN_REACH)
+    let reach = std.f64.min(farthest, most)
     // The smallest ball around what the camera sees up to there.
     let out_by = std.f64.sqrt(wide * wide + high * high)
     let seen = if flat { Ball { at: eye.add(forward.times(reach * 0.5)), radius: std.f64.sqrt(out_by * out_by + reach * reach * 0.25) } } else {

@@ -155,7 +155,7 @@ pub fn Input.act(i: Input, id: str) -> Option<std.json.Value>
 ### The mouse
 
 ```blood
-pub struct Pointer { x: f64 = 0.0, y: f64 = 0.0, down: bool = false, pressed: bool = false, released: bool = false, right: bool = false, scroll: f64 = 0.0 }
+pub struct Pointer { x: f64 = 0.0, y: f64 = 0.0, down: bool = false, pressed: bool = false, released: bool = false, right: bool = false, scroll: f64 = 0.0, @std.Json(omit_empty) held: Option<Vec2> = .None }
 ```
 
 | Field of `input.pointer` | What it is |
@@ -165,8 +165,22 @@ pub struct Pointer { x: f64 = 0.0, y: f64 = 0.0, down: bool = false, pressed: bo
 | `pressed`, `released` | Whether the left button went down, or up, in this very tick |
 | `right` | Whether the right button is down |
 | `scroll` | How far the wheel turned in this tick |
+| `held` | While the game holds the mouse: how far it moved in this tick, in the same pixels, to the right and down |
 
 While the mouse is over the interface, `input.on_ui` is true, and `pressed` and `scroll` stay empty, so a click on a button isn't also a click in the world. `down`, `released` and `right` aren't changed, so check `on_ui` when you use them.
+
+```blood
+pub fn Commands.hold_mouse(mut c: Commands, on: bool)
+```
+
+`cmd.hold_mouse(true)` is for games in the first person. The window hides the mouse and keeps it, so it can be moved without an end, and from the next tick on `held` says how far. `x` and `y` stand still, and the interface doesn't notice the mouse. While the game is paused or another window is in front, the person has their mouse back.
+
+```blood
+if input.pointer.held is .Some(by) { yaw -= by.x * 0.12; pitch = std.f64.clamp(pitch - by.y * 0.12, -89.0, 89.0) }
+else if input.pointer.pressed { cmd.hold_mouse(true) }
+```
+
+Let go of it with `cmd.hold_mouse(false)`, at the latest when somebody presses Escape. With commands, `systole point 0,0 --by 30,-5` moves it.
 
 ### From the mouse to the world
 
@@ -310,7 +324,7 @@ pub fn Commands.close_window(mut c: Commands)
 pub fn Commands.toggle_full_screen(mut c: Commands)
 ```
 
-`cmd.close_window()` closes it and pauses the game, for a Quit button, for example. In an exported game, closing the window ends the game. `cmd.toggle_full_screen()` fills the screen or goes back, everywhere but in X11 windows on Linux. Without a window, both only leave a message in the log.
+`cmd.hold_mouse` is described [above](#the-mouse). `cmd.close_window()` closes it and pauses the game, for a Quit button, for example. In an exported game, closing the window ends the game. `cmd.toggle_full_screen()` fills the screen or goes back, everywhere but in X11 windows on Linux. Without a window, both only leave a message in the log.
 
 ## Messages
 

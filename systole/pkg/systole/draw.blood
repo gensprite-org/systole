@@ -13,7 +13,7 @@ namespace systole
 /// A model from a file, as it is to be shown: three rows of its place, its color, and what it is doing. Of what it did
 /// `before`, the part `mix` is left. Bones and materials named in `hide` are left out.
 /// `paint` and `turns` are those of the [[Model]].
-@derive(std.Json) pub struct ModelShown { file: str, place: Vec<f64>, color: Vec<f32>, lit: bool, shadows: Shadows, clip: str, time: f64, before: str, before_time: f64, mix: f64, glows: bool = false, fogless: bool = false, surface: Surface = .Simple, @std.Json(omit_empty) hide: Vec<str> = [], @std.Json(omit_empty) paint: Vec<Paint> = [], @std.Json(omit_empty) turns: Vec<BoneTurn> = [], tags: u64 = 0 }
+@derive(std.Json) pub struct ModelShown { file: str, place: Vec<f64>, color: Vec<f32>, lit: bool, shadows: Shadows, clip: str, time: f64, before: str, before_time: f64, mix: f64, glows: bool = false, fogless: bool = false, surface: Surface = .Simple, held: bool = false, @std.Json(omit_empty) hide: Vec<str> = [], @std.Json(omit_empty) paint: Vec<Paint> = [], @std.Json(omit_empty) turns: Vec<BoneTurn> = [], tags: u64 = 0 }
 
 /// Solid things are in front of each other as they are in the world. Clear ones let through what is behind them, so they come
 /// from far to near. Those over the picture hide everything before them.
@@ -22,6 +22,9 @@ namespace systole
 /// A shape that a game made: 12 numbers for each corner of its triangles, which are the position, the direction it faces, the
 /// place on a picture and the color. Also 32 bit, in base64.
 @derive(std.Json) pub struct ModelData { key: str, corners: u64, data: str }
+
+/// Where light that bounces is known: at so many places each way, the first one at `low`, and `step` meters apart.
+@derive(std.Json) pub struct BouncedShown { file: str, count: Vec<u64>, low: Vec3, step: f64 }
 
 /// Everything a viewer needs to draw one picture.
 @derive(std.Json) pub struct Scenery {
@@ -33,7 +36,7 @@ namespace systole
     /// Sixteen numbers each: the direction to a sun or the place of a light, and 0 for a sun, 1 for a point, 2 for a spot,
     /// with 4 times the number of the tag that it shines on and 64 times that of the tag it leaves out, counted from 1;
     /// the color, and the reach; the way a spot shines, and the cosine of half its angle; its falloff, its edge, and 1 if it
-    /// throws shadows.
+    /// throws shadows, then the size of a sun in degrees.
     lights: Vec<f32>
     /// The light from above and from below, and the fog's color with 1 if there is any, then where it starts and ends.
     surroundings: Vec<f32>
@@ -41,6 +44,11 @@ namespace systole
     /// everywhere that is left inside, and 1 if the sky throws shadows; how strong corners are and how far they reach; 1 if there
     /// is a sky, 2 if it shows suns, and its colors at the top, at the horizon and below it.
     look: Vec<f32>
+    /// Only with the `camera` curve: how much the exposure adapts, the contrast, the saturation and the warmth; 1 for a real sky, and
+    /// its clouds; the part of light that haze takes over 100 meters, how high it reaches, where it is thickest, and how much it shines
+    /// toward the sun, then its color; and how strongly the sky lights the scene.
+    @std.Json(omit_empty) full: Vec<f32> = []
+    @std.Json(omit_empty) bounced: Option<BouncedShown> = .None
     /// What happens to the picture of the world before the interface is drawn on it.
     @std.Json(omit_empty) effects: Vec<Effect> = []
     shown: Vec<ModelShown>
@@ -51,6 +59,8 @@ namespace systole
     fonts: Vec<FontFiles>
     /// What can be heard.
     sounds: Vec<SoundShown> = []
+    /// Whether the game holds the mouse.
+    holds_mouse: bool = false
 }
 
 /// The picture that holds the letters.
@@ -283,7 +293,7 @@ fn Draw.world<G>(mut d: Draw, w: World<G>) {
             let a = w.entities[i].animation.clone() ?? Animation { clip: "" }
             let mix = if a.fade > 0.0 { std.f64.clamp(a.fading / a.fade, 0.0, 1.0) } else { 0.0 }
             let place: Vec<f64> = [p.x.x, p.y.x, p.z.x, p.at.x, p.x.y, p.y.y, p.z.y, p.at.y, p.x.z, p.y.z, p.z.z, p.at.z]
-            d.shown.push(ModelShown { file: m.file.clone(), place, color: [c.r, c.g, c.b, c.a], lit: !m.unlit, shadows: m.shadows, clip: a.clip.clone(), time: a.time, before: a.before.clone(), before_time: a.before_time, mix, glows: m.glow, fogless: m.fogless, surface: m.surface, hide: m.hide.clone(), paint: m.paint.clone(), turns: m.turns.clone(), tags })
+            d.shown.push(ModelShown { file: m.file.clone(), place, color: [c.r, c.g, c.b, c.a], lit: !m.unlit, shadows: m.shadows, clip: a.clip.clone(), time: a.time, before: a.before.clone(), before_time: a.before_time, mix, glows: m.glow, fogless: m.fogless, surface: m.surface, hide: m.hide.clone(), paint: m.paint.clone(), turns: m.turns.clone(), tags, held: w.is_held(i, d.sight.camera) })
         }
         if w.entities[i].sprite is .Some(s) {
             let look = Look.board(s.image)
@@ -334,7 +344,7 @@ fn World.lights<G>(w: World<G>) -> Vec<f32> {
         let along = p.z.unit().times(-1.0)
         let kind = match l.kind { .Sun => 0.0, .Point => 1.0, .Spot => 2.0 } + tag_number(asked, l.only_on) * 4.0 + tag_number(asked, l.not_on) * 64.0
         for v in [from.x, from.y, from.z, kind, c.r.to_f64() * l.strength, c.g.to_f64() * l.strength, c.b.to_f64() * l.strength, l.range] { out.push(v.to_f32()) }
-        for v in [along.x, along.y, along.z, std.f64.cos(std.f64.clamp(l.angle, 1.0, 179.0) * 0.5 * 0.017453292519943295), l.falloff, std.f64.clamp(l.edge, 0.001, 1.0), if l.shadows { 1.0 } else { 0.0 }, 0.0] { out.push(v.to_f32()) }
+        for v in [along.x, along.y, along.z, std.f64.cos(std.f64.clamp(l.angle, 1.0, 179.0) * 0.5 * 0.017453292519943295), l.falloff, std.f64.clamp(l.edge, 0.001, 1.0), if l.shadows { 1.0 } else { 0.0 }, if l.kind is .Sun { std.f64.clamp(l.size ?? 0.0, 0.0, 20.0) } else { 0.0 }] { out.push(v.to_f32()) }
     }
     if out.len() == 0 { for v in [0.35f32, 0.8, 0.5, 0.0, 1.0, 1.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0] { out.push(v) } }
     out
@@ -362,6 +372,47 @@ fn World.effects<G>(w: World<G>) -> Vec<f32> {
     let s = sky ?? Sky {}
     for c in [color_of(s.top), color_of(s.horizon), color_of(s.ground)] { for x in [c.r, c.g, c.b] { out.push(x) } }
     out
+}
+
+/// What the scene has added that needs the brightness of everything until the end, in the order that [[Scenery]] says.
+fn World.full<G>(w: World<G>) -> Vec<f32> {
+    let (tones, haze, sky) = (Tones { curve: .None }, Haze { amount: 0.0 }, w.sky() ?? Sky {})
+    for i in 0..w.entities.len() { if w.entities[i].tones is .Some(t) { if w.is_shown(i) { tones = t.clone(); break } } }
+    if !(tones.curve is .Camera) { return [] }
+    for i in 0..w.entities.len() { if w.entities[i].haze is .Some(h) { if w.is_shown(i) { haze = h.clone(); break } } }
+    let out: Vec<f32> = []
+    for x in [
+        std.f64.clamp(tones.adapts, 0.0, 1.0), std.f64.max(tones.contrast, 0.0), std.f64.max(tones.saturation, 0.0), std.f64.clamp(tones.warmth, -1.0, 1.0)
+        if sky.real { 1.0 } else { 0.0 }, std.f64.clamp(sky.clouds, 0.0, 1.0)
+        std.f64.clamp(haze.amount, 0.0, 0.999), std.f64.max(haze.height, 0.1), haze.ground, std.f64.clamp(haze.glow, 0.0, 0.95)
+    ] { out.push(x.to_f32()) }
+    let c = color_of(haze.color)
+    for x in [c.r, c.g, c.b, sky.strength.to_f32()] { out.push(x) }
+    out
+}
+
+/// Where light that bounces is known. The places are half a step away from the edges of its box.
+fn World.bounces<G>(w: World<G>) -> Option<BouncedShown> {
+    for i in 0..w.entities.len() {
+        let .Some(b) = w.entities[i].bounced else { continue }
+        if !w.is_shown(i) { continue }
+        let step = std.f64.max(b.step, 0.1)
+        let count = [std.f64.clamp(std.f64.round(x / step), 2.0, 256.0).to_u64() for x in [b.size.x, b.size.y, b.size.z]]
+        let half = vec3((count[0] - 1).to_f64(), (count[1] - 1).to_f64(), (count[2] - 1).to_f64()).times(step * 0.5)
+        return .Some(BouncedShown { file: b.file.clone(), count, low: w.place(i).at.sub(half), step })
+    }
+    .None
+}
+
+/// Whether it is attached to the camera with this ID, directly or not.
+fn World.is_held<G>(w: World<G>, i: u64, camera: str) -> bool {
+    let up = w.entities[i].parent.clone()
+    for _ in 0..16u64 {
+        if up == "" { return false }
+        if up == camera { return true }
+        up = if w.index_of(up) is .Some(k) { w.entities[k].parent.clone() } else { "" }
+    }
+    false
 }
 
 /// What the camera with this ID does to its picture.
@@ -405,8 +456,9 @@ pub fn World.scenery<G: std.Json + Part>(w: World<G>, width: u64, height: u64, k
     for p in d.sorted_glass() { groups.push(p.sealed(.Clear)) }
     for p in d.over { groups.push(p.sealed(.Over)) }
     Scenery {
-        width, height, background: [b.r, b.g, b.b, 1.0], eye: d.sight.rows(), lights: w.lights(), surroundings: w.air(), look: w.effects(), effects: w.camera_effects(d.sight.camera)
+        width, height, background: [b.r, b.g, b.b, 1.0], eye: d.sight.rows(), lights: w.lights(), surroundings: w.air(), look: w.effects(), full: w.full(), bounced: w.bounces(), effects: w.camera_effects(d.sight.camera)
         shown: d.shown, groups, models: d.models, fonts: [FontFiles { name: d.fonts[i].name.clone(), files: d.fonts[i].files.clone() } for i in d.used_fonts], sounds: w.heard()
+        holds_mouse: if w.pointer is .Some(p) { p.held is .Some(_) } else { false }
     }
 }
 

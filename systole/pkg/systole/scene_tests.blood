@@ -161,3 +161,14 @@ test "a size that is left out is 1, not 0" {
     let flat = if w.entities[1].transform_2d is .Some(t) { t.scale } else { Vec2 {} }
     assert flat == Vec2 { x: 5.0, y: 1.0 }
 }
+
+test "parts that only the camera curve shows are named without it" {
+    let parts = "{\"id\":\"air\",\"haze\":{},\"sky\":{\"real\":true}},{\"id\":\"c\",\"camera\":{},\"effects\":[{\"kind\":\"bloom\"},{\"kind\":\"grain\"}]}"
+    assert [p.at.clone() for p in expand<TParts>(scene(parts)).warnings] == ["air.haze", "air.sky.real", "c.effects[1]"]
+    assert expand<TParts>(scene("$parts,{\"id\":\"t\",\"tones\":{\"curve\":\"camera\"}}")).warnings.len() == 0
+}
+
+test "light can't be kept outside of assets or in another kind of file" {
+    for file in ["../a.light", "/a.light", "city.glb"] { assert codes(scene("{\"id\":\"a\",\"bounced\":{\"file\":\"$file\"}}")) == ["wrong_value a.bounced.file"] }
+    assert codes(scene("{\"id\":\"a\",\"bounced\":{\"file\":\"rooms/a.light\"}}")).len() == 0
+}

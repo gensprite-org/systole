@@ -78,6 +78,8 @@ fn Gathered.take(mut g: Gathered, seen: u64, known: Vec<str>) -> Beat {
     g.point.press = false
     g.point.release = false
     g.point.scroll = 0.0
+    g.point.dx = 0.0
+    g.point.dy = 0.0
     b
 }
 
@@ -238,6 +240,12 @@ fn show_pictures(mut behind: Behind, project: Project, proof: str, deck: std.syn
                     g.point.y = (y.to_f64() - top) * project.height.to_f64() / h
                     g.moved = true
                 }
+                .MouseTurned { x, y } => {
+                    let (_, _, w, _) = systole_view.fit(project.width.to_f64(), project.height.to_f64(), config.width.to_f64(), config.height.to_f64())
+                    g.point.dx += x.to_f64() * project.width.to_f64() / w
+                    g.point.dy += y.to_f64() * project.width.to_f64() / w
+                    g.moved = true
+                }
                 .MouseButton { button, pressed } => {
                     if button is .Left { if pressed { g.point.press = true } else { g.point.release = true } }
                     if button is .Right { g.point.right = pressed }
@@ -255,6 +263,8 @@ fn show_pictures(mut behind: Behind, project: Project, proof: str, deck: std.syn
         let fresh = a.picture is .Some(_)
         if a.picture is .Some(s) { scene = .Some(s.clone()) }
         seen = a.stamp
+        // A game that stands still needs no mouse, and nobody should have to look for theirs.
+        window.hold_mouse(a.playing && (if scene is .Some(s) { s.holds_mouse } else { false }))
         if fresh || a.playing != was_playing { was_playing = a.playing; let now = if scene is .Some(s) { heard_in(s, a.playing) } else { [] }; deck.with { mut x => x.mixer.hear(now) } }
         if !fresh && !g.resized && !painter.is_settling() { std.sys.Clock.sleep(std.time.millis(if a.playing { 2 } else { 30 })); continue }
         g.resized = false
@@ -262,6 +272,7 @@ fn show_pictures(mut behind: Behind, project: Project, proof: str, deck: std.syn
         for file in painter.wanted(s) { painter.add_picture(d, file, systole_view.picture_file(assets, file)) }
         for file in painter.wanted_fonts(s) { painter.add_font(file, systole_view.font_file(assets, file)) }
         for file in painter.wanted_models(s) { painter.add_model(d, file, systole_view.model_file(assets, file)) }
+        if painter.wanted_light(s) is .Some(name) { painter.add_light(d, name, systole_view.light_file(assets, name)) }
         let frame = try { surface.get_current_texture(d)? } catch { why => {
             if why is .Lost | .Validation { return }
             if why is .Outdated { surface.configure(d, config) }
@@ -271,6 +282,7 @@ fn show_pictures(mut behind: Behind, project: Project, proof: str, deck: std.syn
         } }
         let on = d.create_view(frame.texture(), .{ format: .Some(format) })
         let flat = d.create_view(frame.texture(), .{ format: .Some(format.remove_srgb_suffix()) })
+        if !fresh { painter.repeat() }
         painter.paint(d, s, on, flat, config.width, config.height)
         if proof != "" && !said_ready {
             let got: Option<systole_view.Image> = try { .Some(systole_view.read_back(d, frame.texture(), config.width.to_u64(), config.height.to_u64())?) } catch { bgpu.Error { .. } => .None }
@@ -327,6 +339,26 @@ fn shot(sessions: str, name: str, file: str, compare: bool) -> str needs { systo
     let c = CompareData { met: different * 1000 <= pixels, different, pixels }
     if !c.met { c.new = "$file.new.png"; write_png(c.new, image)? }
     systole.good_reply(r.tick, std.json.encode(c))
+}
+
+@derive(std.Json) struct BakeData { file: str, places: u64, megabytes: f64 }
+
+/// Follows light through the scene as it is now, and keeps it in the file that the scene names.
+fn bake(sessions: str, name: str, rays: u64, without: Vec<str>) -> str needs { systole_view.Painting, Wire } fails { systole.Refusal } {
+    let status = read_reply(call(sessions, name, std.json.encode(Ask.Status))?)
+    let assets = picture_folders(std.json.decode<std.json.Value>(status.data) ?? .Null)
+    let line = call(sessions, name, std.json.encode(Ask.Game { request: .Picture { known: [] } }))?
+    let r = read_reply(line)
+    if !r.ok { return line }
+    let s = match try std.json.decode<systole.Scenery>(r.data) { .Ok(s) => s, .Err(b) => fail refuse("bad_reply", "", "the picture made no sense: ${b.format()}", "") }
+    let .Some(want) = s.bounced else { fail refuse("conflict", "bounced", "no entity has `bounced` light", "add \"bounced\": { \"file\": \"scene.light\" } to one, and \"tones\": { \"curve\": \"camera\" }") }
+    // It writes over what is there, so it must be a file for light.
+    if !systole.is_light_name(want.file) { fail refuse("wrong_value", "bounced", "`${want.file}` can't hold light", "use a name in `assets/` that ends with `.light`") }
+    let light = match try systole_view.bake(s, assets, rays, without) { .Ok(b) => b, .Err(e) => fail refuse("no_gpu", "", "can't follow the light: ${e.message}", "") }
+    let bytes = light.to_file()
+    let file = std.path.join(assets[0], want.file)
+    if (try std.sys.Fs.write(file, bytes)) is .Err(e) { fail refuse("no_file", file, "can't write `$file`: ${io_words(e)}", "") }
+    systole.good_reply(r.tick, std.json.encode(BakeData { file, places: want.count[0] * want.count[1] * want.count[2], megabytes: bytes.len().to_f64() / 1000000.0 }))
 }
 
 fn write_png(file: str, image: systole_view.Image) needs { std.sys.Fs } fails { systole.Refusal } {

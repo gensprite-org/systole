@@ -42,7 +42,7 @@ pub fn advance<G: std.Json + Part + std.Clone + std.Storable>(mut w: World<G>, m
     for h in w.held { if h.ticks > 1 { still.push(Hold { action: h.action.clone(), ticks: h.ticks - 1, fresh: false }) } }
     w.held = still
     w.typed = []
-    if w.pointer is .Some(p) { w.pointer = .Some(Pointer { x: p.x, y: p.y, down: p.down, right: p.right }) }
+    if w.pointer is .Some(p) { w.pointer = .Some(Pointer { x: p.x, y: p.y, down: p.down, right: p.right, held: if p.held is .Some(_) { .Some(Vec2 { x: 0.0, y: 0.0 }) } else { .None } }) }
 
     for order in cmd.orders {
         if (try carry_out(mut w, mut log, order)) is .Err(why) {
@@ -79,6 +79,11 @@ fn carry_out<G: std.Json + Part + std.Clone>(mut w: World<G>, mut log: Vec<LogLi
         .Window { wish } => {
             log.push(LogLine { tick: w.tick, text: if wish == "close" { "the game asked to close its window" } else { "the game asked to go to full screen or back" } })
             Outside.wish(wish)
+        }
+        .HoldMouse { on } => {
+            let p = w.pointer ?? Pointer {}
+            if !on { p.held = .None } else if p.held is .None { p.held = .Some(Vec2 { x: 0.0, y: 0.0 }) }
+            w.pointer = .Some(p)
         }
         .LoadScene { path } => {
             let e = expand<G>(Outside.read(path)?)
@@ -227,11 +232,11 @@ pub fn World.hold<G>(mut w: World<G>, action: str, ticks: u64) {
     if ticks > 0 { w.held.push(Hold { action: action.clone(), ticks, fresh: true }) }
 }
 
-/// Moves the mouse, and presses or lets go of its button. A press and a release before the same tick are a click.
-pub fn World.point<G>(mut w: World<G>, x: f64, y: f64, press: bool, release: bool, right: bool, scroll: f64) {
+/// Moves the mouse, and presses or lets go of its button. A press and a release before the same tick are a click. While the game
+/// holds the mouse, only `by` counts, which adds up until the tick.
+pub fn World.point<G>(mut w: World<G>, x: f64, y: f64, press: bool, release: bool, right: bool, scroll: f64, by: Vec2 = Vec2 { x: 0.0, y: 0.0 }) {
     let p = w.pointer ?? Pointer {}
-    p.x = x
-    p.y = y
+    if p.held is .Some(h) { p.held = .Some(Vec2 { x: h.x + by.x, y: h.y + by.y }) } else { p.x = x; p.y = y }
     if press && !p.down { p.pressed = true; p.down = true }
     if release && p.down { p.released = true; p.down = false }
     p.right = right

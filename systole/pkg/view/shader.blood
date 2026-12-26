@@ -5,6 +5,8 @@ namespace systole_view
 const MAX_LIGHTS: u64 = 32
 /// How many suns and spots can throw shadows at once. The others shine without.
 const MAX_SHADOWS: u64 = 4
+/// How many maps that takes: the first sun can have up to four, each for what is farther away than in the one before it.
+const MAX_MAPS: u64 = MAX_SHADOWS + 3
 /// The same for points, each of which needs six maps.
 const MAX_LAMPS: u64 = 24
 /// From how many places in the sky it is checked what light from there gets to.
@@ -23,17 +25,20 @@ struct Scene {
     fog: vec4<f32>,
     fog_reach: vec4<f32>,
     // Four rows each: place or direction and kind; color and reach; the way it shines and the cosine of half its angle;
-    // falloff, edge, the number of its shadow map counted from 1, and how large a dot of that map is.
+    // falloff, edge, the number of its shadow map counted from 1, and how large a dot of that map is. A sun has the number and the dots
+    // of its map for what is far away instead of falloff and edge. One with a size has the tangent of half of it instead of the
+    // cosine, and how many maps it has, one after the other, instead of the falloff.
     lights: array<vec4<f32>, 128>,
     // Four rows for each shadow map, like those of the eye.
-    maps: array<vec4<f32>, 16>,
+    maps: array<vec4<f32>, 28>,
     // The rest is for what a scene adds to its look. The exposure, what is all white, how much light from everywhere is left
     // inside, and 1 if there is a sky, 2 if it shows suns.
     look: vec4<f32>,
     // How many ways into the sky there are maps for, how dark corners are, how far they reach, and how many times brighter the
     // sky shines than it looks.
     more: vec4<f32>,
-    // The colors of the sky.
+    // The colors of the sky. For the `camera` curve the second one also has how bright white is that no light falls on, and the third
+    // one how strongly the sky lights the scene.
     sky_top: vec4<f32>,
     sky_horizon: vec4<f32>,
     sky_ground: vec4<f32>,
@@ -48,6 +53,31 @@ struct Scene {
     sky_ways: array<vec4<f32>, 24>,
     // Three rows for each of these maps.
     sky_rows: array<vec4<f32>, 72>,
+    // From here on for scenes that keep the brightness of everything until the picture is finished. Four rows of the eye when the
+    // last picture was painted, four of the one that the camera had before it moved here, and four of this one, without the small
+    // shift that makes edges smooth.
+    was: array<vec4<f32>, 4>,
+    came: array<vec4<f32>, 4>,
+    still: array<vec4<f32>, 4>,
+    // The number of this picture, that shift in pixels, and how many pictures are in the last one.
+    turn: vec4<f32>,
+    // How much light haze takes over a meter where it is thickest, how much thinner it gets each meter up, where it is thickest, and
+    // how much it shines toward the sun. Then its color, and how many meters away the box of haze ends.
+    haze: vec4<f32>,
+    haze_color: vec4<f32>,
+    // The way to the first sun, and its place among the lights or -1; its light, and 1 if the sky is a real one.
+    sun: vec4<f32>,
+    sun_light: vec4<f32>,
+    // The exposure, how much it adapts, the contrast and the saturation; then the warmth, the vignette, the grain and the blur; then
+    // the strength of the bloom, where it starts, how far it reaches, and how many clouds there are.
+    develop: vec4<f32>,
+    finish: vec4<f32>,
+    glare: vec4<f32>,
+    // The first dot of the box of light that bounces, and how many steps there are in a meter; then how many dots it has each way.
+    bounced_low: vec4<f32>,
+    bounced_count: vec4<f32>,
+    // How many mirrors there are along the box each way.
+    mirrors: vec4<f32>,
 };
 @group(0) @binding(0) var<uniform> scene: Scene;
 @group(0) @binding(1) var shadow_maps: texture_depth_2d_array;
@@ -58,6 +88,18 @@ struct Scene {
 // For each pixel: how open its corner is, how far away it is, and how much of the sky gets there, counted by where the surface
 // faces and from everywhere.
 @group(0) @binding(6) var nearby: texture_2d<f32>;
+// The haze between the camera and what is in front of it: the light that it adds, and the part of what is behind it that is left.
+@group(0) @binding(12) var haze_box: texture_3d<f32>;
+@group(0) @binding(13) var smooth_sampler: sampler;
+// All of a real sky, see `sky_spot`.
+@group(0) @binding(14) var sky_picture: texture_2d<f32>;
+// Light that bounces, for each color: the mean of all of it that gets to a dot, and where more of it comes from. The mean has a
+// minus in front of it if the dot is inside of something.
+@group(0) @binding(21) var bounced_red: texture_3d<f32>;
+@group(0) @binding(22) var bounced_green: texture_3d<f32>;
+@group(0) @binding(23) var bounced_blue: texture_3d<f32>;
+// What can be seen from places in the scene, all directions around each of them.
+@group(0) @binding(24) var mirrors: texture_2d_array<f32>;
 // How deep each pixel is, and what is known about its surroundings before that is made smooth.
 @group(0) @binding(7) var deep: texture_depth_multisampled_2d;
 @group(0) @binding(8) var rough_nearby: texture_2d<f32>;
@@ -213,6 +255,68 @@ fn leaves_out(number: f32) -> bool {
     return not_on > 0u && ((TAGS >> (not_on - 1u)) & 1u) == 1u;
 }
 
+// Whether the picture keeps the brightness of everything until it is finished, and whether there is haze.
+override IS_FULL: bool = false;
+override HAS_HAZE: bool = false;
+// What the camera holds moves with it. A mark in the picture says so, because nothing is mixed there: 1 is for everything else.
+override IS_HELD: bool = false;
+fn solid_mark() -> f32 { return select(1.0, 0.5, IS_FULL && IS_HELD); }
+
+// A number from 0 to 1 that differs a lot between neighbors, and from picture to picture.
+fn speckle(pixel: vec2<f32>) -> f32 {
+    return fract(52.9829189 * fract(dot(pixel + 5.588238 * (scene.turn.x % 64.0), vec2<f32>(0.06711056, 0.00583715))));
+}
+
+// How strongly haze shines in a direction that is this near to the sun's. All directions together make 1.
+fn toward_sun(near: f32) -> f32 {
+    let g = scene.haze.w;
+    let sharp = (1.0 - g * g) / pow(max(1.0 + g * g - 2.0 * g * near, 0.0001), 1.5);
+    return (sharp * 0.75 + 0.25) * 0.0795775;
+}
+// Light in the units of this shader is what a white surface gives off. All that falls on it is pi times as much.
+fn haze_shine(sun_part: f32, way: vec3<f32>) -> vec3<f32> {
+    return (scene.sun_light.rgb * sun_part * 3.14159265 * toward_sun(dot(way, scene.sun.xyz)) + (scene.top.rgb + scene.bottom.rgb) * 0.5) * scene.haze_color.rgb;
+}
+// How much haze is between two places, the second one `long` meters away.
+fn haze_between(from_: vec3<f32>, way: vec3<f32>, long: f32) -> f32 {
+    let high = max((from_.y - scene.haze.z) * scene.haze.y, -2.0);
+    let climb = way.y * scene.haze.y;
+    let part = select((1.0 - exp(-max(climb * long, -20.0))) / climb, long, abs(climb * long) < 0.001);
+    return scene.haze.x * exp(-high) * min(part, long * 8.0);
+}
+// What haze does to a color `away` meters in front of the camera.
+fn through_haze(color: vec3<f32>, pixel: vec2<f32>, world: vec3<f32>, away: f32) -> vec3<f32> {
+    if (!HAS_HAZE) { return color; }
+    let end = scene.haze_color.w;
+    let deep_ = f32(textureDimensions(haze_box).z);
+    let slice = sqrt(clamp(away / end, 0.0, 1.0));
+    let spot = (pixel - scene.frame.xy) / scene.frame.zw;
+    let near = textureSampleLevel(haze_box, smooth_sampler, vec3<f32>(spot, slice - 0.5 / deep_), 0.0);
+    let air = mix(vec4<f32>(0.0, 0.0, 0.0, 1.0), near, min(slice * deep_, 1.0));
+    var out = color;
+    if (away > end) {
+        // Behind the box nobody could tell what is in the shade.
+        let ray = world - scene.camera.xyz;
+        let long = length(ray);
+        let way = ray / long;
+        let start = long * end / away;
+        let left = exp(-haze_between(scene.camera.xyz + way * start, way, long - start));
+        out = out * left + haze_shine(1.0, way) * (1.0 - left);
+    }
+    return out * air.a + air.rgb;
+}
+
+// Where a direction is in the picture of a real sky. The horizon is around its edge, and what is straight up in the middle.
+fn sky_spot(way: vec3<f32>) -> vec2<f32> {
+    let up = max(way.y, 0.0);
+    let p = way.xz / (abs(way.x) + up + abs(way.z));
+    return vec2<f32>(p.x + p.y, p.x - p.y) * 0.4995 + 0.5;
+}
+fn real_sky(way: vec3<f32>) -> vec3<f32> {
+    let seen = textureSampleLevel(sky_picture, smooth_sampler, sky_spot(normalize(way)), 0.0).rgb;
+    return mix(seen, scene.sky_ground.rgb * scene.sun_light.rgb * 0.3, smoothstep(0.0, 0.05, -way.y));
+}
+
 // How much of the fog is between the camera and a place.
 fn fog_at(world: vec3<f32>) -> f32 {
     if (!HAS_FOG || scene.fog.w < 0.5) { return 0.0; }
@@ -229,15 +333,23 @@ fn seen_dot(p: Point) -> vec4<f32> {
 
 @fragment
 fn plain(p: Point) -> @location(0) vec4<f32> {
-    let color = seen_dot(p);
-    return vec4<f32>(mix(color.rgb, scene.fog.rgb, fog_at(p.world)), color.a);
+    var color = seen_dot(p);
+    if (IS_FULL) { color = vec4<f32>(color.rgb * scene.sky_horizon.w, color.a); }
+    var out = mix(color.rgb, scene.fog.rgb, fog_at(p.world));
+    if (HAS_HAZE && HAS_FOG) { out = through_haze(out, p.position.xy, p.world, dot(p.world - scene.camera.xyz, scene.sight_forward.xyz)); }
+    return vec4<f32>(out, select(color.a, solid_mark(), IS_SOLID));
 }
 
 // Fog hides light that is added, but doesn't add its own color a second time.
 @fragment
 fn glowing(p: Point) -> @location(0) vec4<f32> {
     let color = seen_dot(p);
-    return vec4<f32>(color.rgb, color.a * (1.0 - fog_at(p.world)));
+    var left = 1.0 - fog_at(p.world);
+    if (HAS_HAZE && HAS_FOG) {
+        let away = dot(p.world - scene.camera.xyz, scene.sight_forward.xyz);
+        left *= (through_haze(vec3<f32>(1.0), p.position.xy, p.world, away) - through_haze(vec3<f32>(0.0), p.position.xy, p.world, away)).g;
+    }
+    return vec4<f32>(color.rgb * select(1.0, scene.sky_horizon.w, IS_FULL), color.a * left);
 }
 
 // Light as the numbers that pictures are stored with. Interfaces are mixed as such numbers, like in a browser.
@@ -273,6 +385,74 @@ fn let_through(map: u32, world: vec3<f32>, normal: vec3<f32>, dot_size: f32, dis
         sum += textureSampleCompareLevel(shadow_maps, shadow_sampler, uv + vec2<f32>(f32(x), f32(y)) * step, map, at.z);
     } }
     return sum / 9.0;
+}
+
+// The same for a sun with two maps, a sharp one for what is near and one for the rest.
+fn sun_through(light: vec4<f32>, world: vec3<f32>, normal: vec3<f32>) -> f32 {
+    let row = (u32(light.z) - 1u) * 4u;
+    let p = vec4<f32>(world, 1.0);
+    let at = vec3<f32>(dot(scene.maps[row], p), dot(scene.maps[row + 1u], p), dot(scene.maps[row + 2u], p));
+    let out = select(smoothstep(0.9, 0.98, max(abs(at.x), abs(at.y))), 1.0, at.z >= 0.999);
+    var part = 0.0;
+    if (out < 1.0) { part += let_through(u32(light.z) - 1u, world, normal, light.w, 1.0) * (1.0 - out); }
+    if (out > 0.0) { part += let_through(u32(light.x) - 1u, world, normal, light.y, 1.0) * out; }
+    return part;
+}
+
+// One of `count` places that fill a round disc evenly, turned by a part of a full turn.
+fn on_disc(i: u32, count: f32, turned: f32) -> vec2<f32> {
+    let angle = (f32(i) + turned * 16.0) * 2.399963;
+    return vec2<f32>(cos(angle), sin(angle)) * sqrt((f32(i) + turned) / count);
+}
+
+// The same for a sun with a size. Its light comes from all of its disc, so the farther away what throws a shadow is, the softer
+// that shadow gets.
+fn sun_soft(light: vec4<f32>, wide: f32, world: vec3<f32>, normal: vec3<f32>, turned: f32) -> f32 {
+    let first = u32(light.z) - 1u;
+    let count = u32(light.x);
+    let side = f32(textureDimensions(shadow_maps).x);
+    for (var k = 0u; k < count; k += 1u) {
+        let map = first + k;
+        let a = scene.maps[map * 4u];
+        let b = scene.maps[map * 4u + 1u];
+        let c = scene.maps[map * 4u + 2u];
+        // Parts of the map in a meter, and how deep a meter is.
+        let across = length(a.xyz);
+        let deep_ = length(c.xyz);
+        let dot_size = 2.0 / (across * side);
+        let p = vec4<f32>(world + normal * dot_size, 1.0);
+        let at = vec3<f32>(dot(a, p), dot(b, p), dot(c, p));
+        let out = max(abs(at.x), abs(at.y));
+        // From one map to the next pixels change one by one.
+        if (k + 1u < count && out > 0.97 - turned * 0.1) { continue; }
+        if (out >= 0.998 || at.z >= 1.0) { return 1.0; }
+        // How much deeper the surface itself gets with each meter across. Without that it would throw shadows on itself.
+        let faces = vec3<f32>(dot(normal, a.xyz) / across, dot(normal, b.xyz) / across, min(dot(normal, c.xyz) / deep_, -0.12));
+        let slope = -faces.xy / faces.z * deep_;
+        let uv = vec2<f32>(at.x * 0.5 + 0.5, 0.5 - at.y * 0.5);
+        let meter = vec2<f32>(across, -across) * 0.5;
+        // First how far away what is in front of it is.
+        let look_ = clamp(wide * 28.0, dot_size * 1.5, 1.5);
+        let slack = dot_size * 0.7 * deep_;
+        var nearer = 0.0;
+        var found = 0.0;
+        for (var i = 0u; i < 8u; i += 1u) {
+            let by = on_disc(i, 8.0, turned) * look_;
+            let there = textureLoad(shadow_maps, vec2<i32>((uv + by * meter) * side), map, 0);
+            if (there < at.z + dot(slope, by) - slack) { nearer += there; found += 1.0; }
+        }
+        // With nothing found it may still be so close that it is missed. Then a few looks right here have to do.
+        let gap = select((at.z - nearer / max(found, 1.0)) / deep_, 0.0, found < 0.5);
+        let soft_ = clamp(gap * wide, dot_size * 0.8, look_);
+        let looks = select(12u, 5u, found < 0.5);
+        var sum = 0.0;
+        for (var i = 0u; i < looks; i += 1u) {
+            let by = on_disc(i, f32(looks), turned) * soft_;
+            sum += textureSampleCompareLevel(shadow_maps, shadow_sampler, uv + by * meter, map, at.z + dot(slope, by) - slack * 0.5);
+        }
+        return sum / f32(looks);
+    }
+    return 1.0;
 }
 
 // Two directions across another one, the same as in shadow.blood.
@@ -492,6 +672,17 @@ fn sky_behind(@builtin(position) at: vec4<f32>) -> @location(0) vec4<f32> {
     let spot = spot_of(at.xy);
     var way = normalize(scene.sight_forward.xyz);
     if (scene.camera.w < 0.5) { way = normalize(scene.sight_right.xyz * spot.x + scene.sight_up.xyz * spot.y + scene.sight_forward.xyz); }
+    if (IS_FULL && scene.sun_light.w > 0.5) {
+        var real = real_sky(way);
+        // The disc of the sun, which is far brighter than anything else. Clouds and haze hide it.
+        if (scene.look.w > 1.5) {
+            let near = dot(way, scene.sun.xyz);
+            let clear = exp(-max(real.r - scene.sun_light.r * 1.5, 0.0) * 3.0);
+            real += scene.sun_light.rgb * 260.0 * smoothstep(0.99994, 0.99998, near) * clear;
+        }
+        // As if it were some kilometers away, where there is hardly any haze left.
+        return vec4<f32>(through_haze(real, at.xy, scene.camera.xyz + way * 9000.0, 9000.0 * dot(way, normalize(scene.sight_forward.xyz))), 1.0);
+    }
     var color = sky_color(way);
     if (scene.look.w > 1.5) { for (var i = 0u; i < u32(scene.size.z); i += 1u) {
         let from_ = scene.lights[i * 4u];
@@ -529,12 +720,73 @@ override GETS_SHADOWS: bool = true;
 // Whether it is known what is around each pixel.
 override HAS_AROUND: bool = false;
 override HAS_CURVE: bool = false;
+// Whether the first sun that throws shadows has a size.
+override IS_SOFT: bool = false;
+// Whether it is known how light bounces.
+override HAS_BOUNCED: bool = false;
+
+struct Bounce { red: vec4<f32>, green: vec4<f32>, blue: vec4<f32>, share: f32 };
+// The light around a place on a surface, from the eight dots around it. Those behind the surface or inside of something hardly
+// count. `share` gets smaller at the edge of the box.
+fn bounced_at(world: vec3<f32>, n: vec3<f32>) -> Bounce {
+    var out = Bounce(vec4<f32>(0.0), vec4<f32>(0.0), vec4<f32>(0.0), 0.0);
+    let last = scene.bounced_count.xyz - 1.0;
+    let at = (world - scene.bounced_low.xyz) * scene.bounced_low.w + n * 0.25;
+    let edge = min(at, last - at);
+    out.share = clamp(min(edge.x, min(edge.y, edge.z)) + 1.0, 0.0, 1.0);
+    if (out.share <= 0.0) { return out; }
+    let inside_ = clamp(at, vec3<f32>(0.0), last - 0.001);
+    let first = floor(inside_);
+    let f = inside_ - first;
+    var all = 0.0;
+    for (var i = 0u; i < 8u; i += 1u) {
+        let by = vec3<f32>(f32(i & 1u), f32((i >> 1u) & 1u), f32(i >> 2u));
+        let spot = vec3<i32>(first + by);
+        let red = textureLoad(bounced_red, spot, 0);
+        let near = mix(1.0 - f, f, by);
+        let way = first + by - (at - n * 0.25);
+        let front = dot(way, n) / max(length(way), 0.001) * 0.5 + 0.5;
+        var w = (near.x * near.y * near.z + 0.0001) * (front * front + 0.03);
+        if (red.x < 0.0) { w *= 0.01; }
+        out.red += vec4<f32>(abs(red.x), red.yzw) * w;
+        out.green += vec4<f32>(abs(textureLoad(bounced_green, spot, 0).x), textureLoad(bounced_green, spot, 0).yzw) * w;
+        out.blue += vec4<f32>(abs(textureLoad(bounced_blue, spot, 0).x), textureLoad(bounced_blue, spot, 0).yzw) * w;
+        all += w;
+    }
+    out.red /= all;
+    out.green /= all;
+    out.blue /= all;
+    return out;
+}
+// What of it falls on something that faces this way. It is never below zero, however much comes from the other side.
+fn falls_on(c: vec4<f32>, n: vec3<f32>) -> f32 {
+    let long = length(c.yzw);
+    if (long < 0.00001 || c.x <= 0.0) { return max(c.x, 0.0); }
+    let part = min(long / c.x, 0.98);
+    let q = 0.5 + 0.5 * dot(c.yzw, n) / long;
+    let a = (1.0 - part) / (1.0 + part);
+    let p = 1.0 + 2.0 * part;
+    return c.x * (a + (1.0 - a) * (p + 1.0) * pow(q, p));
+}
+// Where a direction is in the picture of a mirror: the upper half in the middle, and the lower one folded around it.
+fn mirror_spot(way: vec3<f32>) -> vec2<f32> {
+    let p = way.xz / (abs(way.x) + abs(way.y) + abs(way.z));
+    let folded = (1.0 - abs(p.yx)) * select(vec2<f32>(-1.0), vec2<f32>(1.0), p >= vec2<f32>(0.0));
+    return select(folded, p, way.y >= 0.0) * 0.496 + 0.5;
+}
+// What a smooth surface shows of the town. Pixels next to each other look into different mirrors, so that none ends at an edge.
+fn mirrored_at(world: vec3<f32>, way: vec3<f32>, turned: f32) -> vec3<f32> {
+    let part = (world.xz - scene.bounced_low.xz) * scene.bounced_low.w / (scene.bounced_count.xz - 1.0) * scene.mirrors.xy - 0.5;
+    let spot = clamp(floor(part + vec2<f32>(turned, fract(turned * 7.31))), vec2<f32>(0.0), scene.mirrors.xy - 1.0);
+    return textureSampleLevel(mirrors, smooth_sampler, mirror_spot(way), i32(spot.x + spot.y * scene.mirrors.x), 0.0).rgb;
+}
+fn bounced_on(b: Bounce, n: vec3<f32>) -> vec3<f32> { return vec3<f32>(falls_on(b.red, n), falls_on(b.green, n), falls_on(b.blue, n)); }
 
 @fragment
 fn lit(p: Point) -> @location(0) vec4<f32> {
     // These need the neighbors, so they come before anything that isn't the same for all pixels.
     let relief_dot = textureSample(relief, picture_sampler, p.uv);
-    let glow = stuff.glow.rgb * textureSample(glow_picture, picture_sampler, p.uv).rgb;
+    let glow = stuff.glow.rgb * textureSample(glow_picture, picture_sampler, p.uv).rgb * select(1.0, scene.sky_horizon.w, IS_FULL);
     let world_x = dpdx(p.world);
     let world_y = dpdy(p.world);
     let uv_x = dpdx(p.uv);
@@ -587,6 +839,11 @@ fn lit(p: Point) -> @location(0) vec4<f32> {
     let inside = scene.look.z;
     let up = n.y * 0.5 + 0.5;
     var light = (scene.top.rgb * up * mix(inside, 1.0, open.y) + scene.bottom.rgb * (1.0 - up) * mix(inside, 1.0, open.z)) * open.x;
+    var bounce = Bounce(vec4<f32>(0.0), vec4<f32>(0.0), vec4<f32>(0.0), 0.0);
+    if (HAS_BOUNCED) {
+        bounce = bounced_at(p.world, flat_n);
+        if (bounce.share > 0.0) { light = mix(light, bounced_on(bounce, n) * open.x, bounce.share); }
+    }
 
     // Things that aren't dull show what is around them.
     var mirrored = vec3<f32>(0.0);
@@ -595,7 +852,8 @@ fn lit(p: Point) -> @location(0) vec4<f32> {
         let back = reflect(-to_eye, n);
         let seen_up = back.y * 0.5 + 0.5;
         var around = mix(scene.bottom.rgb, scene.top.rgb, smoothstep(0.3, 0.7, seen_up));
-        if (scene.look.w > 0.5) { around = mix(sky_color(back) * scene.more.w, around, rough); }
+        if (IS_FULL && scene.sun_light.w > 0.5) { around = mix(real_sky(back), around, rough); }
+        else if (scene.look.w > 0.5) { around = mix(sky_color(back) * scene.more.w, around, rough); }
         let c0 = vec4<f32>(-1.0, -0.0275, -0.572, 0.022);
         let c1 = vec4<f32>(1.0, 0.0425, 1.04, -0.04);
         let r = rough * c0 + c1;
@@ -604,6 +862,13 @@ fn lit(p: Point) -> @location(0) vec4<f32> {
         mirrored = straight * share.x + share.y;
         let sky_there = mix(open.z, open.y, clamp(dot(back, flat_n), 0.0, 1.0));
         shine = around * mirrored * mix(inside, 1.0, sky_there) * mix(open.x, 1.0, 0.3);
+        if (HAS_BOUNCED && bounce.share > 0.0) {
+            // The light from there, and on smooth things a picture of it.
+            var from_there = bounced_on(bounce, back);
+            let sharp = 1.0 - smoothstep(0.2, 0.55, rough);
+            if (scene.mirrors.x > 0.5 && sharp > 0.0) { from_there = mix(from_there, mirrored_at(p.world, back, speckle(p.position.xy)), sharp); }
+            shine = mix(shine, from_there * mirrored * mix(open.x, 1.0, 0.3), bounce.share);
+        }
     }
 
     let count = u32(scene.size.z);
@@ -640,6 +905,8 @@ fn lit(p: Point) -> @location(0) vec4<f32> {
         if (HAS_SURFACE) { strength *= smoothstep(-0.05, 0.1, dot(flat_n, way)); }
         if (GETS_SHADOWS && more.z > 0.5 && strength > 0.0) {
             if (kind == 1u) { strength *= lamp_through(u32(more.z) - 1u, from_.xyz, color.w, p.world, flat_n, more.w, distance); }
+            else if (IS_SOFT && kind == 0u && cone.w > 0.0) { strength *= sun_soft(more, cone.w, p.world, flat_n, speckle(p.position.xy)); }
+            else if (kind == 0u && more.x > 0.5) { strength *= sun_through(more, p.world, flat_n); }
             else { strength *= let_through(u32(more.z) - 1u, p.world, flat_n, more.w, distance); }
         }
         if (strength <= 0.0) { continue; }
@@ -656,15 +923,19 @@ fn lit(p: Point) -> @location(0) vec4<f32> {
     var cover = base.a;
     var color = (body * light + shine + glow) * scene.look.x;
     if (HAS_CURVE) { color = toned(color); }
+    if (HAS_HAZE && HAS_FOG && !IS_GLASS) { color = through_haze(color, p.position.xy, p.world, away); }
     if (IS_GLASS) {
         // Glass keeps its reflections and lets the rest through, less so where one looks along it.
         let kept = 1.0 - through * (1.0 - max(mirrored.r, max(mirrored.g, mirrored.b)));
-        color = mix(color, scene.fog.rgb * kept, fog_at(p.world)) * cover;
+        color = mix(color, scene.fog.rgb * kept, fog_at(p.world));
+        // What is behind the glass has got its own haze already.
+        if (HAS_HAZE && HAS_FOG) { color = through_haze(color, p.position.xy, p.world, away) - through_haze(vec3<f32>(0.0), p.position.xy, p.world, away) * (1.0 - kept); }
+        color *= cover;
         cover *= kept;
         return vec4<f32>(color, cover);
     }
     // Without reflections, glass is only a thin color.
     if (!HAS_SURFACE) { cover *= 1.0 - 0.75 * stuff.surface.w; }
-    return vec4<f32>(mix(color, scene.fog.rgb, fog_at(p.world)), cover);
+    return vec4<f32>(mix(color, scene.fog.rgb, fog_at(p.world)), select(cover, solid_mark(), IS_FULL && IS_SOLID));
 }
 "

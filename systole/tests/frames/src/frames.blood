@@ -20,6 +20,7 @@ fn measure(text: str, assets: str, width: u32, height: u32) needs { systole_view
     begin = std.perf.now_ns()
     for name in p.wanted(s) { p.add_picture(d, name, systole_view.picture_file([assets.clone()], name)) }
     for name in p.wanted_models(s) { p.add_model(d, name, systole_view.model_file([assets.clone()], name)) }
+    if p.wanted_light(s) is .Some(name) { p.add_light(d, name, systole_view.light_file([assets.clone()], name)) }
     say("loading pictures and models: ${ms(std.perf.now_ns() - begin)}")
     let target = d.create_texture(size: .{ width: width, height: height }, format: format, usage: bgpu_types.TextureUsages.RENDER_ATTACHMENT, view_formats: [format.remove_srgb_suffix()])
     let view = d.create_view(target)

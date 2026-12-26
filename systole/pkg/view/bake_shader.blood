@@ -1,0 +1,176 @@
+/// The part of the shader that follows light through a scene. It comes after both others.
+namespace systole_view
+
+const BAKE_SHADER: str = "
+// The first dot and the step between them; how many there are each way, and the number of the first one to do now; how many ways
+// light is followed from each, and how many dots to do now.
+struct Task { low: vec4<f32>, count: vec4<u32>, more: vec4<u32> };
+@group(1) @binding(10) var<uniform> task: Task;
+struct Box { low: vec3<f32>, first: u32, high: vec3<f32>, count: u32 };
+@group(1) @binding(11) var<storage, read> tree: array<Box>;
+// A corner and what is given back; the way to the second corner and what is given off; the way to the third one.
+struct Triangle { a: vec3<f32>, color: u32, b: vec3<f32>, glow: u32, c: vec3<f32>, none: u32 };
+@group(1) @binding(12) var<storage, read> triangles: array<Triangle>;
+struct Found { red: vec4<f32>, green: vec4<f32>, blue: vec4<f32>, more: vec4<f32> };
+@group(1) @binding(13) var<storage, read_write> found: array<Found>;
+@group(1) @binding(14) var<storage, read_write> pixels: array<u32>;
+
+struct Hit { away: f32, which: u32 };
+
+fn box_at(b: Box, from_: vec3<f32>, by: vec3<f32>, most: f32) -> f32 {
+    let a = (b.low - from_) * by;
+    let c = (b.high - from_) * by;
+    let near = max(max(min(a.x, c.x), min(a.y, c.y)), max(min(a.z, c.z), 0.0));
+    let far = min(min(max(a.x, c.x), max(a.y, c.y)), min(max(a.z, c.z), most));
+    return select(1.0e30, near, near <= far);
+}
+
+// What is hit first. With `any` it is enough to know that there is something.
+fn follow(from_: vec3<f32>, way: vec3<f32>, any_: bool) -> Hit {
+    let by = 1.0 / select(way, vec3<f32>(1.0e-9), abs(way) < vec3<f32>(1.0e-9));
+    var hit = Hit(1.0e20, 4294967295u);
+    var todo: array<u32, 40>;
+    var top = 0;
+    var at = 0u;
+    loop {
+        let here = tree[at];
+        var next = 4294967295u;
+        if (here.count > 0u) {
+            for (var i = here.first; i < here.first + here.count; i += 1u) {
+                let t = triangles[i];
+                let p = cross(way, t.c);
+                let det = dot(t.b, p);
+                if (abs(det) < 1.0e-12) { continue; }
+                let s = (from_ - t.a) / det;
+                let u = dot(s, p);
+                let q = cross(s, t.b);
+                let v = dot(way, q);
+                let away = dot(t.c, q);
+                if (u >= 0.0 && v >= 0.0 && u + v <= 1.0 && away > 0.0005 && away < hit.away) {
+                    hit = Hit(away, i);
+                    if (any_) { return hit; }
+                }
+            }
+        } else {
+            let a = box_at(tree[here.first], from_, by, hit.away);
+            let b = box_at(tree[here.first + 1u], from_, by, hit.away);
+            let near = min(a, b);
+            if (near < 1.0e29) {
+                next = here.first + select(0u, 1u, b < a);
+                if (max(a, b) < 1.0e29 && top < 40) { todo[top] = here.first + select(1u, 0u, b < a); top += 1; }
+            }
+        }
+        if (next == 4294967295u) {
+            if (top == 0) { break; }
+            top -= 1;
+            next = todo[top];
+        }
+        at = next;
+    }
+    return hit;
+}
+
+fn stir(x: u32) -> u32 {
+    let a = x * 747796405u + 2891336453u;
+    let b = ((a >> ((a >> 28u) + 4u)) ^ a) * 277803737u;
+    return (b >> 22u) ^ b;
+}
+var<private> luck: u32;
+fn chance() -> f32 { luck = stir(luck); return f32(luck >> 8u) / 16777216.0; }
+
+fn sky_there(way: vec3<f32>) -> vec3<f32> {
+    if (scene.sun_light.w > 0.5) { return real_sky(way) * scene.sky_ground.w; }
+    return sky_color(way) * scene.more.w;
+}
+fn unrooted(c: u32) -> vec3<f32> { let v = unpack4x8unorm(c).rgb; return v * v; }
+
+// The light that comes from a direction, after up to five bounces. The fourth number is 1 if the back of something is there.
+fn light_from(start: vec3<f32>, first: vec3<f32>) -> vec4<f32> {
+    var from_ = start;
+    var way = first;
+    var left = vec3<f32>(1.0);
+    var sum = vec3<f32>(0.0);
+    for (var bounce = 0; bounce < 5; bounce += 1) {
+        let hit = follow(from_, way, false);
+        if (hit.which == 4294967295u) { sum += left * min(sky_there(way), vec3<f32>(30.0)); break; }
+        let t = triangles[hit.which];
+        let n = normalize(cross(t.b, t.c));
+        // Nobody can be inside of walls.
+        if (dot(n, way) > 0.0) { if (bounce == 0) { return vec4<f32>(0.0, 0.0, 0.0, 1.0); } break; }
+        let color = unrooted(t.color);
+        sum += left * unrooted(t.glow) * 16.0;
+        left *= color;
+        from_ += way * hit.away + n * 0.003;
+        let nl = dot(n, scene.sun.xyz);
+        if (scene.sun.w >= 0.0 && nl > 0.0) { if (follow(from_, scene.sun.xyz, true).which == 4294967295u) { sum += left * scene.sun_light.rgb * nl; } }
+        // On, in a random direction, and more often straight away from the surface.
+        let z = chance() * 2.0 - 1.0;
+        let angle = chance() * 6.2831853;
+        way = normalize(n * 1.0001 + vec3<f32>(sqrt(max(1.0 - z * z, 0.0)) * vec2<f32>(cos(angle), sin(angle)), z));
+    }
+    return vec4<f32>(sum, 0.0);
+}
+
+@compute @workgroup_size(64)
+fn follow_light(@builtin(global_invocation_id) id: vec3<u32>) {
+    if (id.x >= task.more.y) { return; }
+    let n = task.count.w + id.x;
+    let spot = vec3<u32>(n % task.count.x, (n / task.count.x) % task.count.y, n / (task.count.x * task.count.y));
+    let place = task.low.xyz + vec3<f32>(spot) * task.low.w;
+    luck = stir(n * 7919u + 17u);
+    let turned = chance();
+    let raised = chance();
+    var red = vec4<f32>(0.0);
+    var green = vec4<f32>(0.0);
+    var blue = vec4<f32>(0.0);
+    var behind = 0.0;
+    let rays = f32(task.more.x);
+    for (var i = 0u; i < task.more.x; i += 1u) {
+        // All directions, evenly.
+        let z = 1.0 - (f32(i) + raised) * 2.0 / rays;
+        let angle = (f32(i) * 0.61803399 + turned) * 6.2831853;
+        let way = vec3<f32>(sqrt(max(1.0 - z * z, 0.0)) * vec2<f32>(cos(angle), sin(angle)), z).xzy;
+        let c = light_from(place, way);
+        red += vec4<f32>(1.0, way) * c.r;
+        green += vec4<f32>(1.0, way) * c.g;
+        blue += vec4<f32>(1.0, way) * c.b;
+        behind += c.a;
+    }
+    found[id.x] = Found(red / rays, green / rays, blue / rays, vec4<f32>(behind / rays, 0.0, 0.0, 0.0));
+}
+
+// All that can be seen from one place, `task.low`, as a picture with `task.count.x` dots each way. What is hit first gets the light
+// that is already known, which is why this comes last.
+@compute @workgroup_size(8, 8, 1)
+fn look_into(@builtin(global_invocation_id) id: vec3<u32>) {
+    let side = task.count.x;
+    if (id.x >= side || id.y >= side) { return; }
+    var sum = vec3<f32>(0.0);
+    for (var i = 0u; i < 16u; i += 1u) {
+        let at = (vec2<f32>(id.xy) + (vec2<f32>(f32(i & 3u), f32(i >> 2u)) + 0.5) * 0.25) / f32(side);
+        var v = (at - 0.5) / 0.496;
+        let high = 1.0 - abs(v.x) - abs(v.y);
+        if (high < 0.0) { v = (1.0 - abs(v.yx)) * select(vec2<f32>(-1.0), vec2<f32>(1.0), v >= vec2<f32>(0.0)); }
+        let way = normalize(vec3<f32>(v.x, high, v.y));
+        let hit = follow(task.low.xyz, way, false);
+        if (hit.which == 4294967295u) { sum += min(real_or_plain(way), vec3<f32>(30.0)); continue; }
+        let t = triangles[hit.which];
+        let n = normalize(cross(t.b, t.c));
+        if (dot(n, way) > 0.0) { continue; }
+        let at_ = task.low.xyz + way * hit.away + n * 0.003;
+        var light = bounced_on(bounced_at(at_, n), n);
+        let nl = dot(n, scene.sun.xyz);
+        if (scene.sun.w >= 0.0 && nl > 0.0) { if (follow(at_, scene.sun.xyz, true).which == 4294967295u) { light += scene.sun_light.rgb * nl; } }
+        sum += light * unrooted(t.color) + unrooted(t.glow) * 16.0;
+    }
+    // Three numbers with one power of two for all of them.
+    let c = clamp(sum / 16.0, vec3<f32>(0.0), vec3<f32>(60000.0));
+    let top = max(c.r, max(c.g, c.b));
+    var power = max(-16.0, floor(log2(max(top, 0.00001)))) + 16.0;
+    var by = exp2(24.0 - power);
+    if (floor(top * by + 0.5) >= 512.0) { power += 1.0; by *= 0.5; }
+    let v = vec3<u32>(floor(c * by + 0.5));
+    pixels[id.y * side + id.x] = v.r | (v.g << 9u) | (v.b << 18u) | (u32(power) << 27u);
+}
+fn real_or_plain(way: vec3<f32>) -> vec3<f32> { if (scene.sun_light.w > 0.5) { return real_sky(way); } return sky_color(way) * scene.more.w; }
+"

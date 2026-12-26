@@ -170,3 +170,52 @@ test "glass lets light through, and a material without a word about metal is met
     assert m.materials[0].clear && m.materials[0].surface[3] == 0.75f32 && m.materials[0].surface[0] == 1.0f32
     assert !m.materials[1].clear && m.materials[1].surface[0] == 0.0f32 && m.materials[1].surface[1] == 0.25f32
 }
+
+fn half_as_whole(h: u16) -> f64 {
+    let (power, rest) = (((h >> 10) & 31).to_f64(), (h & 1023).to_f64())
+    let x = if power == 0.0 { 0.0 } else { std.f64.pow(2.0, power - 15.0) * (1.0 + rest / 1024.0) }
+    if h >= 0x8000 { 0.0 - x } else { x }
+}
+
+test "half numbers are about the same as whole ones" {
+    for x in [1.0f32, 0.5, 0.1, 3.14159, 1000.0, 65000.0] {
+        assert std.f64.abs(half_as_whole(half(x)) - x.to_f64()) <= x.to_f64() / 1000.0
+        assert std.f64.abs(half_as_whole(half(0.0 - x)) + x.to_f64()) <= x.to_f64() / 1000.0
+    }
+    assert half(0.0) == 0 && half(100000.0) == 0x7bff
+}
+
+test "every triangle is in one leaf, and in the boxes above it" {
+    let s = Soup { corners: [], colors: [], glows: [] }
+    for i in 0..100u64 {
+        let (x, y, z) = ((i * 37 % 101).to_f32(), (i * 53 % 89).to_f32(), (i * 71 % 97).to_f32())
+        for v in [x, y, z, x + 1.0, y, z, x, y + 1.0, z + 1.0] { s.corners.push(v) }
+        s.colors.push(0)
+        s.glows.push(0)
+    }
+    let (nodes, order) = tree_of(s)
+    let seen: Vec<bool> = [false for _ in 0..100u64]
+    for o in order { assert !seen[o.to_u64()]; seen[o.to_u64()] = true }
+    let leaves: u64 = 0
+    for i in 0..nodes.len() / 32 {
+        let (first, count) = (std.bytes.load_u32_le(nodes, i * 32 + 12).to_u64(), std.bytes.load_u32_le(nodes, i * 32 + 28).to_u64())
+        leaves += count
+        for k in 0..count {
+            let t = order[first + k].to_u64()
+            for c in 0..9u64 { let v = s.corners[t * 9 + c].to_f64(); assert v >= number_at(nodes, i * 32 + (c % 3) * 4) && v <= number_at(nodes, i * 32 + 16 + (c % 3) * 4) }
+        }
+        if count == 0 { for k in 0..3u64 { for j in [first, first + 1] { assert number_at(nodes, j * 32 + k * 4) >= number_at(nodes, i * 32 + k * 4) && number_at(nodes, j * 32 + 16 + k * 4) <= number_at(nodes, i * 32 + 16 + k * 4) } } }
+    }
+    assert leaves == 100
+}
+
+test "bounced light is the same after it was a file, and a broken file is none" {
+    let b = LightBox { count: (2, 1, 1), low: systole.vec3(1.0, -2.0, 3.5), step: 2.0, data: [(i % 251).to_u8() for i in 0..48u64], mirrors: (1, 1), mirror: [(i % 13).to_u8() for i in 0..MIRROR_SIDE * MIRROR_SIDE * 4] }
+    let .Some(c) = light_of(b.to_file()) else { assert false; return }
+    assert c.count == b.count && c.mirrors == b.mirrors && c.low.y == -2.0 && c.step == 2.0
+    assert c.data == b.data && c.mirror == b.mirror
+    assert light_of([1, 2, 3]) is .None
+    let short = b.to_file()
+    short.truncate(short.len() - 1)
+    assert light_of(short) is .None
+}

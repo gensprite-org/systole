@@ -14,8 +14,9 @@ pub enum Request {
     Step { ticks: u64 = 1 }
     Until { condition: str, max: u64 }
     Input { action: str, ticks: u64 = 1 }
-    /// Moves the mouse. `press` and `release` are for the left button; `right` says whether the right one is down.
-    Point { x: f64, y: f64, press: bool = false, release: bool = false, right: bool = false, scroll: f64 = 0.0 }
+    /// Moves the mouse. `press` and `release` are for the left button; `right` says whether the right one is down. `dx` and `dy`
+    /// are how far it moved, which counts while the game holds it.
+    Point { x: f64, y: f64, press: bool = false, release: bool = false, right: bool = false, scroll: f64 = 0.0, dx: f64 = 0.0, dy: f64 = 0.0 }
     Type { keys: Vec<str> }
     /// Does something to a control of the interface.
     Act { id: str, value: std.json.Value = .Null }
@@ -160,9 +161,9 @@ pub fn Running.answer<G: std.Json + Part + std.Clone + std.Storable>(mut r: Runn
             w.hold(action, ticks)
             "{}"
         }
-        .Point { x, y, press, release, right, scroll } => {
-            for v in [x, y, scroll] { if !std.f64.is_finite(v) { fail Refusal { code: "bad_request", message: "the mouse can't go there" } } }
-            w.point(x, y, press, release, right, scroll)
+        .Point { x, y, press, release, right, scroll, dx, dy } => {
+            for v in [x, y, scroll, dx, dy] { if !std.f64.is_finite(v) { fail Refusal { code: "bad_request", message: "the mouse can't go there" } } }
+            w.point(x, y, press, release, right, scroll, Vec2 { x: dx, y: dy })
             "{}"
         }
         .Type { keys } => { for k in keys { w.typed.push(k.clone()) }; "{}" }

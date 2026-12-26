@@ -305,10 +305,12 @@ The first visible camera in the list is used.
 
 | Field | Default | Meaning |
 |---|---|---|
-| `kind` | required | `bloom` lets bright things shine over what is around them |
+| `kind` | required | `bloom` lets bright things shine over what is around them. The others need the `camera` curve of `tones`: `steady` makes edges smooth and calm, `motion_blur` blurs what the camera moves past, `vignette` darkens the edges of the picture, and `grain` adds that of film. |
 | `strength` | 0.5 | How bright that is |
 | `from` | 0.8 | Only what is brighter than this shines, 0 to 1 |
 | `reach` | 0.6 | How far it spreads, 0 to 1 |
+
+`from` and `reach` are for `bloom`. With the `camera` curve the order in the list doesn't matter: they are done in the order in which they happen in a camera.
 
 **`light`**
 
@@ -321,6 +323,7 @@ The first visible camera in the list is used.
 | `falloff` | 0 | 0 fades evenly up to `range`; 1 to 2 gets weaker with the distance, as real lamps do |
 | `angle` | 60 | How wide the cone of a `spot` is, in degrees |
 | `edge` | 0.2 | How much of the cone is its soft edge, 0 to 1 |
+| `size` | none | For a `sun`, in degrees: its shadows are sharp near what throws them, and get softer farther away. The real sun is half a degree wide. |
 | `shadows` | false | Throws shadows. At most 4 of the kinds `sun` and `spot` at once, and 24 of the kind `point`. |
 | `only_on` | none | A tag. The light shines only on entities that have it, like a lamp that only the actors on a stage need. |
 | `not_on` | none | A tag. The light leaves out entities that have it. A scene can use 15 tags for this and for `only_on`. |
@@ -339,8 +342,10 @@ The first visible camera in the list is used.
 | Field | Default | Meaning |
 |---|---|---|
 | `top`, `horizon`, `ground` | `#4f86bf`, `#c9d8e4`, `#6b665e` | Its colors straight up, at the horizon and below it |
-| `strength` | 1 | How strongly it lights the scene, if that has no `surroundings` |
+| `strength` | 1 | How strongly it lights the scene, if that has no `surroundings`, and how strong its light is in `bounced` |
 | `sun` | true | Shows a disc where each light of the kind `sun` comes from |
+| `real` | false | Shows what the air makes of the light of the first sun, instead of `top` and `horizon`. Needs the `camera` curve. |
+| `clouds` | 0.3 | How much of a `real` sky has clouds, 0 to 1 |
 
 **`corners`: darker corners.** One entity has it for the whole scene. Without it there are none.
 
@@ -354,8 +359,11 @@ The first visible camera in the list is used.
 | Field | Default | Meaning |
 |---|---|---|
 | `exposure` | 1 | Makes the picture brighter or darker, like the exposure of a real camera |
-| `curve` | `film` | With `film`, very bright places fade to white. With `none`, or without `tones`, what is too bright is cut off. |
+| `curve` | `film` | With `film`, very bright places fade to white. With `none`, or without `tones`, what is too bright is cut off. With `camera`, the picture is finished the way a camera does it: brightness has no limit until the very end. |
 | `white` | 16 | With `film`, how many times brighter than a white page something has to be to be as bright as the picture gets |
+| `adapts` | 0 | With `camera`, how much the exposure follows how bright the picture is, as eyes do, 0 to 1 |
+| `contrast`, `saturation` | 1, 1 | With `camera`: 1 changes nothing |
+| `warmth` | 0 | With `camera`: from -1, bluish, to 1, yellowish |
 
 **`fog`: fog.** One entity has it for the whole scene. Without it there is none.
 
@@ -363,6 +371,25 @@ The first visible camera in the list is used.
 |---|---|---|
 | `color` | `#a9c1d6` | The same as the camera's `background` by default, so that far things fade into it |
 | `near`, `far` | 10, 50 | Where it starts, and where nothing can be seen any more, in meters |
+
+**`haze`: air that isn't quite clear.** One entity has it for the whole scene. It shines in the light of the first sun, so beams can be seen between shadows. It needs the `camera` curve of `tones`.
+
+| Field | Default | Meaning |
+|---|---|---|
+| `amount` | 0.2 | The part of the light that it takes away over 100 meters, 0 to 1 |
+| `ground`, `height` | 0, 40 | It is thickest at `ground`, and has a third of that `height` meters farther up |
+| `glow` | 0.7 | How much more it shines when looking toward the sun, 0 to 0.95 |
+| `color` | `#ffffff` | |
+
+**`bounced`: light that bounces from surface to surface.** One entity has it for the whole scene. A red wall makes the shade next to it a little red, and smooth surfaces show what is around them. It needs the `camera` curve too.
+
+| Field | Default | Meaning |
+|---|---|---|
+| `file` | required | Where `systole bake` keeps it in `assets/`. The name ends with `.light`. |
+| `size` | 40, 16, 40 | The box around the entity in which it is known. Outside of it there is the light from `surroundings`. |
+| `step` | 2 | It is known at places this far apart, in meters. There are at most 256 each way. |
+
+`systole bake` follows the light through the scene as it is at that moment, and has to be run again after something that stands still, the sun or the sky has changed. Things that move get this light, but don't change it. Until there is a file, the scene looks as it does without `bounced`, and `systole check` says so.
 
 **`collider`: takes up space**
 
@@ -641,6 +668,7 @@ Use `--session NAME` when more than one game is running. `systole help COMMAND` 
 | `systole list [filters]` | Entities matching all filters: `--has mesh`, `--tag coin`, `--near player 5`, `--where "health.hp < 5"`. Each comes with its position, tags and component names; `--fields health.hp,tags` picks others. |
 | `systole frame` | What would be drawn, as text: each object, its color, distance and box on the screen, nearest first, and every element of the interface. What the game's `draw` function adds is only in `systole shot`. |
 | `systole shot FILE` | Saves a PNG. `--compare` compares with that file instead, and exits with 1 if more than one pixel in a thousand differs. |
+| `systole bake [--rays N] [--without FILE,FILE]` | Follows light through the scene as it is now, for its `bounced` light, and saves it. `--without` leaves out models that move. It needs a GPU. |
 | `systole log` | Messages from the game since the last call |
 | `systole schema` | Every component and field, including the game's own |
 
@@ -749,7 +777,7 @@ Players need macOS 15 on Apple silicon, or a processor with AVX2, which is most 
 
 The viewer supports the components in section 5 and nothing more: light with shadows and fog, models with skeletons, textures, transparency sorted by distance, sprites and text. Shaders are written once in WGSL, and bgpu translates them for each system. Objects with the same shape and picture are drawn together, so "20 coins" is one draw. The same holds for copies of a model without a skeleton.
 
-A light with shadows first draws what it sees into a map of 2,048 by 2,048 dots. A spot sees its cone. A sun sees what the camera sees, up to 60 meters away. Edges are softened a little. The game itself only knows the time of each clip; the viewer works out where the bones are.
+A light with shadows first draws what it sees into a map of 2,048 by 2,048 dots. A spot sees its cone. A sun sees what the camera sees, up to 60 meters away. If there is more behind that, the first sun has a second map with larger dots, for up to 400 meters. Edges are softened a little. The game itself only knows the time of each clip; the viewer works out where the bones are.
 
 **Effects are separate, and off until a scene adds them,** as in Godot's `Environment`. A scene without any has colors, lights and the shadows it asks for.
 
@@ -761,6 +789,11 @@ A light with shadows first draws what it sees into a map of 2,048 by 2,048 dots.
 | Shadows of a lamp | `shadows` in its `light` | A `point` has six small maps, one for each side. They are kept until something within its reach moves. |
 | Exposure and film-like tones | `tones` | Light brighter than the screen can show gets closer and closer to white and keeps its color for longer. Up to 0.8 of the brightest, colors stay as they are. |
 | A sky | `sky` | Drawn where nothing else is |
+| A picture as from a camera | `"curve": "camera"` in `tones` | The world is drawn with all its brightness. Then come, as far as the scene asks for them: smooth edges from the last pictures, exposure, motion blur, bloom, darker edges, colors, the film's curve and grain. The interface is drawn on top as always. |
+| Soft shadows of the sun | `size` in its `light`, with the `camera` curve | Four maps, for 13, 42, 130 and 420 meters. Each pixel first looks how far away what throws the shadow is, then how much of the sun it hides. |
+| A real sky | `real` in `sky` | Light is followed through the air and through clouds once, into a picture of the whole sky. It is made again when the sun or the clouds change. |
+| Beams of light in the air | `haze` | The space before the camera is a box of 160 by 90 by 64 cells, up to 220 meters deep. Each learns how much light of the sun gets there. |
+| Light that bounces | `bounced` | `systole bake` follows light on the GPU, up to five surfaces far, from every place of a grid. The file has how much light gets there from which side, 24 bytes for each place, and small pictures of all directions about every 24 meters for reflections. |
 | Glowing lamps and signs | `bloom` in the `effects` of the camera | What is bright is drawn into smaller and smaller pictures, up to 8 of them, and added again from all of them: strong nearby, faint far away |
 
 ```json
@@ -775,7 +808,7 @@ There is one shader for light. What a scene doesn't use is left out of it when i
 
 `demos/courtyard` is a small scene with everything on, to start your own from. Its keys 1 to 7 turn each effect off and on.
 
-Light doesn't really bounce yet: `inside` is one number for the whole scene.
+Without `bounced`, light doesn't bounce: `inside` is one number for the whole scene. With it, light bounces off what stood still when it was baked. A door that opens doesn't let more of it in.
 
 | System | Route | State today |
 |---|---|---|
@@ -792,14 +825,14 @@ The interface is drawn after the world, in a step of its own, because its colors
 
 ### Planned: better pictures
 
-Planned on 24 December 2026. Part 4 is built, and about half of part 1. These are smaller versions of our own of what Unreal calls Lumen and Nanite, with virtual shadows and a stack of effects. They are built in this order, because each one needs those before it.
+Planned on 24 December 2026. Part 4 is built, most of part 1, and a first form of part 6 for things that stand still. These are smaller versions of our own of what Unreal calls Lumen and Nanite, with virtual shadows and a stack of effects. They are built in this order, because each one needs those before it.
 
 Two rules hold for all of them:
 
 1. **Off until a scene adds it.** A new effect is one more component, or one more field of the thing it belongs to, and never changes scenes that don't have it. So it is always clear from a scene what it pays for. What looks good without any work is the example project that a new game starts from: `demos/courtyard` has everything on. Sprites, text and interfaces always keep the exact colors they were given.
 2. **Pictures stay repeatable.** Bounced light and some smoothing build up over several frames. `systole shot` starts them from nothing and draws a fixed number of frames until the picture has settled, so the same world always gives the same picture and `--compare` keeps working. None of it can change the world.
 
-**1. A good look. Partly built** on 25 December 2026: surfaces from glTF files, light from the sky, darker corners, shadows of lamps, exposure, film-like tones and bloom. Still missing are materials for a `mesh` with their names, a `coat`, and automatic exposure. The goal is the look of the sample scenes of Unreal and Unity's HDRP. With the effects of the example project, three cubes and a floor should already look like a photo of a model, not like a diagram:
+**1. A good look. Partly built** on 25 December 2026: surfaces from glTF files, light from the sky, darker corners, shadows of lamps, exposure, film-like tones and bloom; and with the `camera` curve colors brighter than white, automatic exposure, soft shadows of the sun, a real sky and haze. Still missing are materials for a `mesh` with their names, and a `coat`. The goal is the look of the sample scenes of Unreal and Unity's HDRP. With the effects of the example project, three cubes and a floor should already look like a photo of a model, not like a diagram:
 
 - **Physically based materials (PBR).** A surface is described by what it is, and then looks right in any light: `color`, `metal`, `roughness`, `glow`, and a clear `coat`, as on car paint.
 - **Light from the sky.** It lights everything from all sides and shows in shiny things.
@@ -827,7 +860,7 @@ Much of what makes those sample scenes impressive is their detailed models and s
 ] }
 ```
 
-- Built in: bloom, which exists, and color grading, depth of field, vignette and grain, which don't yet. Bloom works on the finished picture, so it doesn't know how much brighter than white something was. `corners` and `tones` stay components, because they are part of how light is calculated.
+- Built in: bloom, smooth edges, motion blur, vignette and grain, which exist, and depth of field, which doesn't yet. Colors are graded in `tones`. Without the `camera` curve, bloom works on the finished picture, so it doesn't know how much brighter than white something was. Motion blur only knows how the camera moves, not how things do. `corners` and `tones` stay components, because they are part of how light is calculated.
 - Your own effect is one WGSL file in `effects/`. It gets the picture, the depth, the time in ticks and its `values`. It is checked with the scene, and a mistake is reported with its line. `systole reload` reads it again.
 - Interfaces are drawn after the effects, so text stays sharp.
 
@@ -837,7 +870,7 @@ Much of what makes those sample scenes impressive is their detailed models and s
 
 **5. Meshlets.** A model is split into clusters of about 100 triangles when it is imported, with coarser versions of groups of clusters. For each frame the GPU skips clusters that can't be seen and picks a level of detail for the rest, without visible seams. Left out: a drawing method of our own for tiny triangles, and loading models piece by piece from disk.
 
-**6. Bounced light.** Probes around the scene collect light that bounces off things and spread it, and what is already on the screen adds fine detail. Lights and things can move. Left out: mirror-sharp reflections.
+**6. Bounced light.** Probes around the scene collect light that bounces off things and spread it, and what is already on the screen adds fine detail. Lights and things can move. Left out: mirror-sharp reflections. **Begun** with `bounced`, for suns and things that stand still: it is followed once and kept in a file.
 
 **What it runs on.** bgpu has compute shaders, drawing driven by the GPU, ray tracing and mesh shaders. But its authors have not tested the last two on a real Mac, and browsers don't have them. So each part has to work without them, and may use them to be faster. Part 1 and the effects are medium-sized work. Virtual shadows, meshlets and bounced light are each a big project.
 
@@ -930,7 +963,7 @@ With Blood 0.0.22 on an M2 Pro:
 - The player of the coin game falls, lands, walks and reaches a score of 3 at tick 113, using commands only. Replaying it, and going back to a snapshot and playing on, both give the same fingerprint. The recording is `systole/demos/coins/checks/three-coins.json`.
 - 90 tests of the libraries cover fonts, also damaged ones, sound files, mixing, sounds in the world, glTF files, clips, shadow maps, surfaces, what can be seen from where, scenes, transforms in 2D and 3D, data that exists once and is kept, messages about the old form, checking, saving, random numbers, the camera math, physics, pictures, Tailwind classes, layout, controls, undo and editing scenes.
 - 38 physics scenes have to go exactly as recorded, to the last bit after every one of 600 to 900 ticks: 24 flat ones and 14 in 3D. They fall, tip, slide over tiles, roll, bounce, stand as a tower and a pyramid, pass triggers, hit thin walls with up to 3,000 meters per second, touch 70 to 80 others at once, and pile up in heaps of 150 mixed things. The flat ones gave the same numbers in the C code of Box2D before it was taken out.
-- `systole/tests/commands.sh` runs 599 commands through the real program, in parts that run at the same time: playing in 3D and flat, comparing pictures with saved ones, misspellings, broken scenes, code that doesn't compile, crashes, endless loops, changing code while the game runs, an interface, models with their clips and shadows, each effect alone and all together, and the level editor.
+- `systole/tests/commands.sh` runs 610 commands through the real program, in parts that run at the same time: playing in 3D and flat, comparing pictures with saved ones, misspellings, broken scenes, code that doesn't compile, crashes, endless loops, changing code while the game runs, an interface, models with their clips and shadows, each effect alone and all together, and the level editor.
 - In the level editor, a coin is moved once with the mouse and once with commands. Both save the same file, with one line changed. Undoing everything gives the first file again, letter for letter. Scenes with mistakes and files outside the game's folder are refused.
 - `systole/tests/busy.sh`, which `commands.sh` also runs, sends 40 commands at once, reloads twice at the same moment while more commands arrive, kills a caller in the middle of a request, starts one session twice at the same moment, and kills a session.
 - Two commands may build the same game at the same moment. The new program replaces the old one in a single step, so a game that starts just then always finds one.
@@ -988,6 +1021,8 @@ What each effect costs there, in milliseconds for a picture of 1920 by 1080. Cor
 With all of them, 2560 by 1440 took 13.0 by day and 22.1 by night. Before the effects were separate, the simple look took between 3.8 and 4.2 by day, measured at the same time.
 
 `bloom` was measured with `demos/courtyard`, also at 1920 by 1080: 5.1 milliseconds without it, and 6.4 with it.
+
+The `camera` curve with all of its effects, baked light and soft shadows was measured in a town of stone, on Linux with a Radeon RX 7700 XT or 7800 XT, also at 1920 by 1080, with 2,772 pictures of somebody who runs through it. One usually takes 10.8 milliseconds, the slowest hundredth 13.7, and the longest 15.4, waiting for the graphics card included. 60 pictures a second allow 16.7. The sky is drawn anew only when it or the sun changes, in 16 strips, because all of it at once took half a second. Without a graphics card the picture of the sky is 512 dots wide instead of 3,072: on GitHub's computers with Windows, a cloudy one of the full size took more than six minutes.
 
 These are for a camera and things that stand still. One picture with `systole shot`, with loading, takes 11 seconds and 7.2 GB of memory at its peak.
 

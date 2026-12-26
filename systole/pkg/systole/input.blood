@@ -32,6 +32,7 @@ pub enum Order {
     Remember { name: str, text: str }
     Recall { name: str }
     Window { wish: str }
+    HoldMouse { on: bool }
 }
 
 pub struct Commands { orders: Vec<Order> }
@@ -53,5 +54,8 @@ pub fn Commands.remember(mut c: Commands, name: str, value: std.json.Value) { c.
 pub fn Commands.recall(mut c: Commands, name: str) { c.orders.push(.Recall { name: name.clone() }) }
 /// Closes the window that shows the game, if there is one. The game stands still from then on.
 pub fn Commands.close_window(mut c: Commands) { c.orders.push(.Window { wish: "close" }) }
+/// Hides the mouse and keeps it in the window, for games that look around with it, or lets go of it again. From the next tick on
+/// `input.pointer.held` says how far it moves.
+pub fn Commands.hold_mouse(mut c: Commands, on: bool) { c.orders.push(.HoldMouse { on }) }
 /// Lets the window fill the whole screen, or makes it a window again. Only possible on macOS so far.
 pub fn Commands.toggle_full_screen(mut c: Commands) { c.orders.push(.Window { wish: "full-screen" }) }
