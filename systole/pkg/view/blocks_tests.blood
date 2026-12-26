@@ -1,0 +1,64 @@
+namespace systole_view
+
+/// Numbers that look random, but are the same each time.
+fn some(mut state: u64, low: f64, high: f64) -> f64 { state = (state * 1103515245 + 12345) % 2147483648; low + (high - low) * state.to_f64() / 2147483648.0 }
+
+/// The row of a camera with a place.
+fn along(eye: Vec<f64>, i: u64, at: systole.Vec3) -> f64 { eye[i] * at.x + eye[i + 1] * at.y + eye[i + 2] * at.z + eye[i + 3] }
+
+/// The block of a place that the camera sees, counted as the shader does.
+fn block_at(eye: Vec<f64>, at: systole.Vec3) -> Option<u64> {
+    let forward = systole.vec3(eye[8], eye[9], eye[10]).unit()
+    let away = at.sub(systole.vec3(eye[16], eye[17], eye[18])).dot(forward)
+    let by = along(eye, 12, at)
+    if by <= 0.0001 { return .None }
+    let (x, y) = (along(eye, 0, at) / by * 0.5 + 0.5, 0.5 - along(eye, 4, at) / by * 0.5)
+    if x < 0.0 || x >= 1.0 || y < 0.0 || y >= 1.0 { return .None }
+    let layer: u64 = if away < 0.5 { 0 } else { std.num.min(1 + (std.f64.ln(away * 2.0) / std.f64.ln(2.0) * 2.2075503).to_u64(), BLOCKS_DEEP - 1) }
+    .Some((layer * BLOCKS_HIGH + (y * BLOCKS_HIGH.to_f64()).to_u64()) * BLOCKS_WIDE + (x * BLOCKS_WIDE.to_f64()).to_u64())
+}
+
+test "no light is missing in a block that it gets to, and most blocks have few" {
+    let state: u64 = 12345
+    for flat in [false, true] {
+        // It stands at 3, 2, 10, and looks along -z, a little to one side and with a small shift.
+        let (c, s) = (std.f64.cos(0.4), std.f64.sin(0.4))
+        let place = systole.vec3(3.0, 2.0, 10.0)
+        let (right, up, forward) = (systole.vec3(c, 0.0, 0.0 - s), systole.vec3(0.0, 1.0, 0.0), systole.vec3(0.0 - s, 0.0, 0.0 - c))
+        let eye: Vec<f64> = []
+        let (wide, high, shift): (f64, f64, f64) = if flat { (0.05, 0.09, 0.0) } else { (1.0, 1.7, 0.001) }
+        for (way, more) in [(right.times(wide), shift), (up.times(high), shift), (forward, 0.0)] { let r = way.add(forward.times(more)); for v in [r.x, r.y, r.z, 0.0 - r.dot(place)] { eye.push(v) } }
+        for v in if flat { [0.0f64, 0.0, 0.0, 1.0] } else { [forward.x, forward.y, forward.z, 0.0 - forward.dot(place)] } { eye.push(v) }
+        for v in [place.x, place.y, place.z, if flat { 1.0 } else { 0.0 }] { eye.push(v) }
+        let count: u64 = 100
+        let lights: Vec<f32> = []
+        for i in 0..count {
+            let way = systole.vec3(some(mut state, -1.0, 1.0), some(mut state, -1.0, 1.0), some(mut state, -1.0, 1.0)).unit()
+            let kind = if i == 40 { 0.0 } else { 1.0 + (i % 2).to_f64() }
+            let half = some(mut state, 0.05, 1.5)
+            for v in [some(mut state, -30.0, 30.0), some(mut state, -5.0, 10.0), some(mut state, -60.0, 15.0), kind, 1.0, 1.0, 1.0, some(mut state, 0.5, 12.0), way.x, way.y, way.z, std.f64.cos(half), 0.0, 1.0, 0.0, 0.0] { lights.push(v.to_f32()) }
+        }
+        let found = lights_in_blocks([v.to_f32() for v in eye], lights, count)
+        let words = words_for(count)
+        assert words == 4 && found.len() == BLOCKS * words
+        let (hits, all) = (0u64, 0u64)
+        for _ in 0..200000u64 {
+            // Places near a light, so that many are lit.
+            let i = (some(mut state, 0.0, 0.9999) * count.to_f64()).to_u64()
+            let own = [lights[i * LIGHT_NUMBERS + k].to_f64() for k in 0..LIGHT_NUMBERS]
+            if own[3] == 0.0 { continue }
+            let to = systole.vec3(some(mut state, -1.0, 1.0), some(mut state, -1.0, 1.0), some(mut state, -1.0, 1.0)).times(own[7])
+            let far = to.length()
+            if far >= own[7] || far < 0.0001 { continue }
+            if own[3] == 2.0 && to.times(1.0 / far).dot(systole.vec3(own[8], own[9], own[10])) <= own[11] { continue }
+            let .Some(block) = block_at(eye, to.add(systole.vec3(own[0], own[1], own[2]))) else { continue }
+            hits += 1
+            assert found[block * words + i / 32] & (1u32 << (i % 32).to_u32()) != 0
+        }
+        assert hits > 5000
+        for w in found { all += w.popcount().to_u64() }
+        // The sun is in all of them.
+        for b in 0..BLOCKS { assert found[b * words + 1] & (1u32 << 8) != 0 }
+        assert flat || all < BLOCKS * 12
+    }
+}

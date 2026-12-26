@@ -2,7 +2,7 @@
 namespace systole_view
 
 /// How many lights are used at most. More are left out, the last ones first.
-const MAX_LIGHTS: u64 = 32
+const MAX_LIGHTS: u64 = 256
 /// How many suns and spots can throw shadows at once. The others shine without.
 const MAX_SHADOWS: u64 = 4
 /// How many maps that takes: the first sun can have up to four, each for what is farther away than in the one before it.
@@ -17,18 +17,17 @@ struct Scene {
     // Four rows that take a place in the world to the screen, and the place of the camera.
     eye: array<vec4<f32>, 4>,
     camera: vec4<f32>,
-    // Width and height in pixels, and the number of lights.
+    // Width and height in pixels, the number of lights, and how many numbers each block has for them.
     size: vec4<f32>,
     // The light from above and from below, the fog's color with 1 if there is any, and where it starts and ends.
     top: vec4<f32>,
     bottom: vec4<f32>,
     fog: vec4<f32>,
     fog_reach: vec4<f32>,
-    // Four rows each: place or direction and kind; color and reach; the way it shines and the cosine of half its angle;
-    // falloff, edge, the number of its shadow map counted from 1, and how large a dot of that map is. A sun has the number and the dots
-    // of its map for what is far away instead of falloff and edge. One with a size has the tangent of half of it instead of the
-    // cosine, and how many maps it has, one after the other, instead of the falloff.
-    lights: array<vec4<f32>, 128>,
+    // Where the part that is drawn on begins, and how many blocks there are in a pixel, across and down. See `block_of`.
+    blocks: vec4<f32>,
+    // The last row of the first sun, see `lights`.
+    sun_maps: vec4<f32>,
     // Four rows for each shadow map, like those of the eye.
     maps: array<vec4<f32>, 28>,
     // The rest is for what a scene adds to its look. The exposure, what is all white, how much light from everywhere is left
@@ -80,6 +79,13 @@ struct Scene {
     mirrors: vec4<f32>,
 };
 @group(0) @binding(0) var<uniform> scene: Scene;
+// Four rows each: place or direction and kind; color and reach; the way it shines and the cosine of half its angle;
+// falloff, edge, the number of its shadow map counted from 1, and how large a dot of that map is. A sun has the number and the dots
+// of its map for what is far away instead of falloff and edge. One with a size has the tangent of half of it instead of the
+// cosine, and how many maps it has, one after the other, instead of the falloff.
+@group(0) @binding(25) var<storage, read> lights: array<vec4<f32>>;
+// For each block a bit for each light that may get there.
+@group(0) @binding(26) var<storage, read> near_lights: array<u32>;
 @group(0) @binding(1) var shadow_maps: texture_depth_2d_array;
 @group(0) @binding(2) var shadow_sampler: sampler_comparison;
 @group(0) @binding(4) var sky_maps: texture_depth_2d_array;
@@ -685,10 +691,10 @@ fn sky_behind(@builtin(position) at: vec4<f32>) -> @location(0) vec4<f32> {
     }
     var color = sky_color(way);
     if (scene.look.w > 1.5) { for (var i = 0u; i < u32(scene.size.z); i += 1u) {
-        let from_ = scene.lights[i * 4u];
+        let from_ = lights[i * 4u];
         if (kind_of(from_.w) != 0u) { continue; }
         let near = dot(way, from_.xyz);
-        let shine = scene.lights[i * 4u + 1u].rgb;
+        let shine = lights[i * 4u + 1u].rgb;
         let tint = shine / max(max(shine.r, max(shine.g, shine.b)), 0.0001);
         color += tint * (smoothstep(0.99988, 0.99994, near) + 0.35 * pow(max(near, 0.0), 700.0) + 0.12 * pow(max(near, 0.0), 40.0));
     } }
@@ -782,6 +788,15 @@ fn mirrored_at(world: vec3<f32>, way: vec3<f32>, turned: f32) -> vec3<f32> {
 }
 fn bounced_on(b: Bounce, n: vec3<f32>) -> vec3<f32> { return vec3<f32>(falls_on(b.red, n), falls_on(b.green, n), falls_on(b.blue, n)); }
 
+// What the camera sees is cut into 16 by 9 by 24 blocks. This is the one that a pixel is in whose surface is so many meters away.
+// The layers begin at 0, at 0.5 and then at larger and larger steps up to 500 meters.
+fn block_of(at: vec2<f32>, away: f32) -> u32 {
+    let spot = vec2<u32>(clamp((at - scene.blocks.xy) * scene.blocks.zw, vec2<f32>(0.0), vec2<f32>(15.0, 8.0)));
+    var layer = 0u;
+    if (away >= 0.5) { layer = min(1u + u32(log2(away * 2.0) * 2.2075503), 23u); }
+    return (layer * 9u + spot.y) * 16u + spot.x;
+}
+
 @fragment
 fn lit(p: Point) -> @location(0) vec4<f32> {
     // These need the neighbors, so they come before anything that isn't the same for all pixels.
@@ -871,12 +886,16 @@ fn lit(p: Point) -> @location(0) vec4<f32> {
         }
     }
 
-    let count = u32(scene.size.z);
-    for (var i = 0u; i < count; i += 1u) {
-        let from_ = scene.lights[i * 4u];
-        let color = scene.lights[i * 4u + 1u];
-        let cone = scene.lights[i * 4u + 2u];
-        let more = scene.lights[i * 4u + 3u];
+    // Only the lights that may get to this block, in the order that they have in the scene.
+    let words = u32(scene.size.w);
+    let block = block_of(p.position.xy, away) * words;
+    for (var word = 0u; word < words; word += 1u) { var rest = near_lights[block + word]; while (rest != 0u) {
+        let i = word * 32u + firstTrailingBit(rest);
+        rest &= rest - 1u;
+        let from_ = lights[i * 4u];
+        let color = lights[i * 4u + 1u];
+        let cone = lights[i * 4u + 2u];
+        let more = lights[i * 4u + 3u];
         if (leaves_out(from_.w)) { continue; }
         let kind = kind_of(from_.w);
         var strength = 0.75;
@@ -918,7 +937,7 @@ fn lit(p: Point) -> @location(0) vec4<f32> {
         let seen = 0.5 / max(nl * sqrt(nv * nv * (1.0 - a2) + a2) + nv * sqrt(nl * nl * (1.0 - a2) + a2), 0.0001);
         let edge = straight + (1.0 - straight) * pow(1.0 - max(dot(to_eye, halfway), 0.0), 5.0);
         shine += color.rgb * nl * strength * edge * min(a2 / (below * below) * seen, 1000.0);
-    }
+    } }
 
     var cover = base.a;
     var color = (body * light + shine + glow) * scene.look.x;
