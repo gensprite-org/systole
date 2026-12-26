@@ -22,9 +22,11 @@ close_enough() {
   set -- $(printf %s "$1" | sed -n 's/.*"different":\([0-9]*\),"pixels":\([0-9]*\),"new":"\([^"]*\)".*/\1 \2 \3/p')
   [ $# = 3 ] && [ $(($1 * 100)) -le "$2" ] && rm -f "$3"
 }
+# A command that hangs is stopped after five minutes, so that the test says which one it was. macOS has no `timeout`.
+LIMIT=""; if command -v timeout >/dev/null 2>&1; then LIMIT="timeout -k 5 ${SYSTOLE_LIMIT:-300}"; fi
 # want EXIT TEXT ARGUMENTS...: the command must exit with EXIT and its reply must contain TEXT.
 want() {
-  code=$1; text=$2; shift 2; n=$((n+1)); out=$("$S" "$@" 2>&1); got=$?
+  code=$1; text=$2; shift 2; n=$((n+1)); out=$($LIMIT "$S" "$@" 2>&1); got=$?; [ $got != 124 ] || out="it was stopped because it took too long. $out"
   case "$out" in *"$text"*) found=yes;; *) found=no;; esac
   if [ "$text" = '"met":true' ] && [ $got = 1 ] && close_enough "$out"; then return; fi
   if [ $got != "$code" ] || [ $found = no ]; then
