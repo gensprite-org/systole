@@ -27,7 +27,7 @@ const systole = (words, said) => new Promise((done, fail) => {
 const run = async () => (await systole(['get', 'match.run'])).data
 const pause = ms => new Promise(done => setTimeout(done, ms))
 // Asks again and again until the answer is good, for at most 10 seconds. Answers the last one.
-const until = async (ask, good) => { let a; for (const end = Date.now() + 10000; ;) { a = await ask(); if (good(a) || Date.now() > end) return a; await pause(50) } }
+const until = async (ask, good, seconds = 10) => { let a; for (const end = Date.now() + seconds * 1000; ;) { a = await ask(); if (good(a) || Date.now() > end) return a; await pause(50) } }
 
 async function main() {
   // Otherwise a browser without a window plays sounds at once, unlike those that people have.
@@ -60,7 +60,8 @@ async function main() {
     const picture = path.join(temporary, 'shot.png'), most = width * height / 100
     await systole(['shot', picture])
     await page.setViewportSize({ width, height })
-    const n = await until(() => differ(picture), n => n < most)
+    // Without a graphics card it takes a while until everything is there for the first picture.
+    const n = await until(() => differ(picture), n => n < most, 30)
     check(what, n < most, `${n} pixels differ`)
     if (n >= most) for (const [who, bytes] of [['The tab', await page.screenshot()], ['It should be', fs.readFileSync(picture)]]) await print(page, who, `data:image/png;base64,${bytes.toString('base64')}`)
   }
