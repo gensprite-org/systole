@@ -4,7 +4,17 @@ namespace NAMESPACE
 
 /// Makes a game that has nothing yet. [[systole_answer]] wants the number that this gives.
 @export("systole_game")
-pub fn systole_game() -> u64 { std.hot.box_new<systole.Running<PARTS>>(systole.Running.new<PARTS>()) }
+pub fn systole_game() -> u64 {
+    systole_printed.open()
+    std.hot.box_new<systole.Running<PARTS>>(systole.Running.new<PARTS>())
+}
+
+/// Hands on what `dbg` has printed since the last time. This also works after a crash.
+@export("systole_printed")
+pub fn systole_printed_lines() {
+    let text = systole_printed.take()
+    if text != "" { provide { std.Unsafe } { provide { systole_web.Worker } { systole_web.Worker.printed(std.bytes.of_str(text)) } } }
+}
 
 /// Answers a request of the session.
 @export("systole_answer")

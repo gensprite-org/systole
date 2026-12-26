@@ -6,7 +6,7 @@
 namespace systole_cli
 
 /// The parts of the engine that are in a page, as folders of its repository. tools/release.sh packs the same ones.
-const PAGE_PACKAGES: [str; 10] = ["pkg/systole", "pkg/box", "pkg/bbox3d", "pkg/type", "pkg/sound", "pkg/view", "pkg/web", "bgpu/bgpu-types", "bgpu/bnaga", "web/bgpu"]
+const PAGE_PACKAGES: [str; 11] = ["pkg/systole", "pkg/printed", "pkg/box", "pkg/bbox3d", "pkg/type", "pkg/sound", "pkg/view", "pkg/web", "bgpu/bgpu-types", "bgpu/bnaga", "web/bgpu"]
 
 /// Where the code of the engine is: beside the program in a release, and around it in the engine's own repository.
 fn engine_code(me: str) -> str needs { std.sys.Fs } fails { systole.Refusal } {
@@ -52,7 +52,14 @@ fn is_word(c: u8) -> bool { std.text.is_ascii_alnum(c) || c == '_' || c == '.' }
 fn words_of(text: str) -> Vec<str> {
     let bytes = std.bytes.of_str(text)
     let code = bytes.view_of()
-    let out: Vec<str> = []
+    [std.text.from_utf8_lossy(code[p.from..p.end]) for p in pieces_of(code)]
+}
+
+@derive(Copy) struct Piece { from: u64, end: u64 }
+
+/// Where the words, texts and signs of some code are.
+fn pieces_of(code: [u8]) -> Vec<Piece> {
+    let out: Vec<Piece> = []
     let i: u64 = 0
     while i < code.len {
         let c = code[i]
@@ -70,9 +77,44 @@ fn words_of(text: str) -> Vec<str> {
         else if c == '\'' { i = end_after(code, if next == '\\' { i + 3 } else { i + 2 }, "'") }
         else if is_word(c) { while i < code.len && is_word(code[i]) { i += 1 } }
         else { i += 1 }
-        out.push(std.text.from_utf8_lossy(code[from..std.num.min(i, code.len)]))
+        out.push(Piece { from, end: std.num.min(i, code.len) })
     }
     out
+}
+
+/// The code of the file `path` with [[systole_printed.line]] in place of each `dbg`, or nothing if it has none.
+fn with_printed(text: str, path: str) -> Option<str> {
+    if !text.contains("dbg") { return .None }
+    let bytes = std.bytes.of_str(text)
+    let code = bytes.view_of()
+    let pieces = pieces_of(code)
+    let calls: Vec<Piece> = []
+    for i in 0..pieces.len() {
+        let p = pieces[i]
+        if p.end - p.from != 3 || code[p.from..p.end] != b"dbg" || i + 1 >= pieces.len() || code[pieces[i + 1].from] != '(' { continue }
+        // Someone has made a `dbg` of their own.
+        if i > 0 && code[pieces[i - 1].from..pieces[i - 1].end] == b"fn" { return .None }
+        calls.push(Piece { from: p.from, end: pieces[i + 1].end })
+    }
+    if calls.len() == 0 { return .None }
+    let out = std.bytes.Bytes.with_capacity(code.len + 100 * calls.len())
+    let (at, line): (u64, u64) = (0, 1)
+    for c in calls {
+        for i in at..c.from { if code[i] == '\n' { line += 1 } }
+        out.push_bytes(code[at..c.from])
+        out.push_str("systole_printed.line(${std.json.encode("$path:$line")}, ")
+        for i in c.from..c.end { if code[i] == '\n' { line += 1 } }
+        at = c.end
+    }
+    out.push_bytes(code[at..code.len])
+    .Some(std.text.from_utf8_lossy(out.view_of()))
+}
+
+test "what prints is found in code" {
+    let code = "fn f() {\n    // dbg(1)\n    let a = dbg(b(\"dbg(\")) + dbg(\n2)\n    my.dbg(3); dbg (x)\n}\n"
+    let wanted = "fn f() {\n    // dbg(1)\n    let a = PRINT:3\", b(\"dbg(\")) + PRINT:3\", \n2)\n    my.dbg(3); PRINT:5\", x)\n}\n"
+    assert with_printed(code, "src/a.blood") == .Some(wanted.replace("PRINT", "systole_printed.line(\"src/a.blood"))
+    assert with_printed("fn f() { my.dbg(\"dbg(1)\") }", "a") is .None && with_printed("fn dbg(x: u64) {}\nfn f() { dbg(1) }", "a") is .None
 }
 
 test "code is taken apart, and what is in texts and comments stays out of it" {
@@ -240,6 +282,19 @@ fn Project.manifest(p: Project) -> Manifest needs { std.sys.Fs } fails { systole
 @derive(std.Json) struct PackageInfo { source: PackageSource = PackageSource {}, cache_path: str = "", error: str = "" }
 @derive(std.Json) struct PackageSource { path: str = "", kind: str = "" }
 
+/// Lets `dbg` print in the copy `code` of a package, if it is one that may use it: `path` is where the package is in the workspace.
+/// Answers whether there was any.
+fn print_in(code: str, info: PackageInfo, src: str) -> bool needs { std.sys.Fs } fails { systole.Refusal } {
+    if info.source.kind != "workspace" { return false }
+    let any = false
+    for path in files_below(code) {
+        if !path.ends_with(".blood") { continue }
+        let place = std.text.join([p.clone() for p in [info.source.path.clone(), src.clone(), path.clone()] if !(p is "" | ".")], "/")
+        if with_printed(read_text(std.path.join(code, path), path)?, place) is .Some(text) { write_file(std.path.join(code, path), text)?; any = true }
+    }
+    any
+}
+
 /// Finds the folder of a package that the game uses.
 fn Project.package_folder(p: Project, name: str) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Env } fails { systole.Refusal } {
     let info = p.package_info(name)?
@@ -266,9 +321,11 @@ fn Project.package_info(p: Project, name: str) -> PackageInfo needs { std.sys.Pr
 }
 
 /// Copies what the game uses besides the engine into the folder `to`, and what that uses. Packages that were fetched are the same as
-/// others then, so nothing has to be fetched for the copies. `there` are the packages that are there already.
-fn Project.copy_packages(p: Project, m: Manifest, to: str, there: Vec<str>) needs { std.sys.Fs, std.sys.Process, std.sys.Env } fails { systole.Refusal } {
+/// others then, so nothing has to be fetched for the copies. `there` are the packages that are there already. Answers whether `dbg`
+/// prints in any, which it only does if `prints`.
+fn Project.copy_packages(p: Project, m: Manifest, to: str, there: Vec<str>, prints: bool) -> bool needs { std.sys.Fs, std.sys.Process, std.sys.Env } fails { systole.Refusal } {
     let done = there.clone()
+    let any = false
     let wanted: Vec<str> = [d.name.clone() for d in m.deps]
     while (try wanted.pop()).ok() is .Some(name) {
         if done.contains(name) { continue }
@@ -278,14 +335,16 @@ fn Project.copy_packages(p: Project, m: Manifest, to: str, there: Vec<str>) need
         let folder = std.path.join(to, name)
         copy_code(if its.src == "" { from.clone() } else { std.path.join(from, its.src) }, folder)?
         let deps = std.text.join([d.text.clone() for d in its.deps], ", ")
+        if prints && print_in(folder, p.package_info(name)?, its.src)? { any = true; deps = "Dep { name: \"systole_printed\" }, $deps" }
         write_file(std.path.join(folder, "package.blood"), "Package {\n    name: ${std.json.encode(name)}\n    src: \".\"\n${its.rest}    deps: [$deps]\n}\n")?
         for d in its.deps { wanted.push(d.name.clone()) }
     }
+    any
 }
 
 /// Makes the workspace of copies in the folder `work`, with functions for whoever calls the game: a page of its own, or the tab of a
-/// session. Answers the name of the game's package.
-fn Project.stage(p: Project, engine: str, work: str, for_tab: bool) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Env } fails { systole.Refusal } {
+/// session. Answers the name of the game's package, and whether `dbg` prints anywhere, which it only does if `prints`.
+fn Project.stage(p: Project, engine: str, work: str, for_tab: bool, prints: bool) -> (str, bool) needs { std.sys.Fs, std.sys.Process, std.sys.Env } fails { systole.Refusal } {
     let m = p.manifest()?
     // Files that are gone from the game must be gone from its copy. What the compiler keeps beside them makes the next build faster.
     for part in ["engine", "packages", "game"] {
@@ -297,9 +356,10 @@ fn Project.stage(p: Project, engine: str, work: str, for_tab: bool) -> str needs
         copy_code(std.path.join(engine, part), std.path.join(work, "engine/$part"))?
         engines.push(read_manifest(read_text(std.path.join(work, "engine/$part/package.blood"), part)?).name.clone())
     }
-    p.copy_packages(m, std.path.join(work, "packages"), engines)?
+    let any = p.copy_packages(m, std.path.join(work, "packages"), engines, prints)?
     let code = std.path.join(work, "game")
     copy_code(std.path.join(p.dir, m.src), code)?
+    if prints && print_in(code, p.package_info(m.name)?, m.src)? { any = true }
 
     let is_there = false
     for path in files_below(code) {
@@ -315,7 +375,7 @@ fn Project.stage(p: Project, engine: str, work: str, for_tab: bool) -> str needs
     if !is_there { fail refuse("no_main", m.src, "can't find what the game starts with", "its `main` has to call `systole.run<Parts>(tick)` or `systole.run_drawn<Parts>(tick, draw)`") }
     write_file(std.path.join(code, "package.blood"), page_package(m))?
     write_file(std.path.join(work, "workspace.blood"), "Workspace { members: [\"engine/pkg/*\", \"engine/bgpu/*\", \"engine/web/*\", \"packages/*\", \"game\"], toolchain: \"$BLOOD\" }\n")?
-    m.name
+    (m.name, any)
 }
 
 /// The package.blood of the game's copy. It has no `caps`, so that it may pass on to its packages what they ask for.
@@ -323,10 +383,11 @@ fn page_package(m: Manifest) -> str {
     let deps: Vec<str> = [
         "Dep { name: \"systole\", caps: [.Stdio] }"
         "Dep { name: \"systole_web\", allow_ffi: true, caps: [.Env, .Fs, .Clock, .Stdio, .Scheduler] }"
+        "Dep { name: \"systole_printed\" }"
         "Dep { name: \"systole_sound\", allow_ffi: true }"
         "Dep { name: \"bgpu\", allow_ffi: true, caps: [.Env] }"
     ]
-    for d in m.deps { if !(d.name is "systole" | "systole_web" | "systole_sound" | "bgpu") { deps.push(d.text.clone()) } }
+    for d in m.deps { if !(d.name is "systole" | "systole_web" | "systole_printed" | "systole_sound" | "bgpu") { deps.push(d.text.clone()) } }
     "Package {\n    name: ${std.json.encode(m.name)}\n    src: \".\"\n    deps: [\n        ${std.text.join(deps, "\n        ")}\n    ]\n    ffi: Ffi { symbols: [\"systole_*\"], common: Link { ld_flags: [\"--allow-undefined\"] } }\n}\n"
 }
 
@@ -356,11 +417,20 @@ pub fn Project.build_for_tab(p: Project, name: str) -> str needs { std.sys.Fs, s
 /// Builds a page's program at the path `program`, from copies in the folder `work`.
 fn Project.build_in(p: Project, engine: str, work: str, for_tab: bool, program: str) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Env } fails { systole.Refusal } {
     let turn = take_turn(std.path.join(p.dir, ".systole"))?
-    let staged = try p.stage(engine, work, for_tab)
-    let built: Result<(), systole.Refusal> = match staged { .Ok(name) => try p.compile_page(work, name, program, for_tab), .Err(why) => .Err(why) }
+    let built = try p.stage_and_compile(engine, work, for_tab, program)
     let _closed = try std.sys.Fs.close(move turn)
     if built is .Err(why) { fail why.clone() }
     program.clone()
+}
+
+fn Project.stage_and_compile(p: Project, engine: str, work: str, for_tab: bool, program: str) needs { std.sys.Fs, std.sys.Process, std.sys.Env } fails { systole.Refusal } {
+    let (name, prints) = p.stage(engine, work, for_tab, for_tab)?
+    if (try p.compile_page(work, name, program, for_tab)) is .Err(why) {
+        // A mistake is told with the game's code as it is.
+        if !prints { fail why.clone() }
+        let _same = p.stage(engine, work, for_tab, false)?
+        p.compile_page(work, name, program, for_tab)?
+    }
 }
 
 fn Project.compile_page(p: Project, work: str, name: str, program: str, for_tab: bool) needs { std.sys.Fs, std.sys.Process, std.sys.Env } fails { systole.Refusal } {

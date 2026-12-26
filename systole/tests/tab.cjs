@@ -185,6 +185,9 @@ async function main() {
     const twice = await systole(['replay', file])
     check('and all of it can be played again', twice.data?.same === true, twice)
     check('nothing went wrong in the tab', page.said.length === 0, page.said)
+    const printed = page.waitForEvent('console', { predicate: m => m.text().includes('about to crash'), timeout: 10000 }).then(m => m.text(), String)
+    await systole(['input', 'crash']); await systole(['step']); await systole(['input', 'crash', '--ticks', '0'])
+    check('what `dbg` prints is in the console', (await printed) === 'systole/tests/trouble/src/trouble.blood:22: about to crash', await printed)
     check('without sounds nobody has to click', !await page.isVisible('#hint'))
 
     // Pictures need WebGPU, but the game and its commands don't.
