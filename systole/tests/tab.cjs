@@ -240,6 +240,10 @@ async function main() {
     const models = await show(['start', 'tests/models', '--web'])
     check('a game with models starts', models.ok && models.data.warnings.length === 0, models)
     await looksRight('the tab shows models', 960, 540)
+    // Now only one picture comes, because the game stands still and no command follows. A model and the ground share a file.
+    await page.reload()
+    const again = await until(() => differ(path.join(temporary, 'shot.png')), n => n < 960 * 540 / 100, 30)
+    check('and all of them when it is loaded again', again < 960 * 540 / 100, `${again} pixels differ`)
     check('nothing went wrong in the tab with models', page.said.length === 0, page.said)
     await systole(['stop'])
     await page.close()
