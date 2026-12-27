@@ -86,15 +86,12 @@ fn Page.ask<G: std.Json + systole.Part + std.Clone + std.Storable>(mut p: Page<G
     provide { Outside.InPage } { p.game.answer(request, tick, draw)? }
 }
 
-/// What the page tells for each picture that the browser shows: what the player did, and how large the page is. The page of a session
-/// sends the same.
-@derive(std.Json) struct PageBeat { beat: systole.Beat, width: f64, height: f64 }
-
-/// Plays for as long as has `passed` since the last time, in seconds. Answers whether `v` has a new picture to draw.
+/// Plays for as long as has `passed` since the last time, in seconds. `did` is a [[systole.Beat]], as the page of a session sends them
+/// too: what the player did, and how large the page is. Answers whether `v` has a new picture to draw.
 pub fn Page.play<G: std.Json + systole.Part + std.Clone + std.Storable>(mut p: Page<G>, mut v: Viewer, did: str, passed: f64, tick: (mut systole.World<G>, systole.Input, mut systole.Commands) -> (), draw: (systole.World<G>, mut systole.Draw) -> ()) -> bool needs { Keeper } fails { systole.Refusal } {
-    if (try std.json.decode<PageBeat>(did)) is .Ok(b) {
-        if b.beat.point is .Some(m) { b.beat.point = .Some(systole_view.mouse_at(m, p.about.width, p.about.height, (b.width, b.height))) }
-        for r in p.hands.before(p.about.actions, b.beat) { let _ = p.ask(r, tick, draw)? }
+    let resized = false
+    if (try std.json.decode<systole.Beat>(did)) is .Ok(b) {
+        for r in p.hands.before(p.about.actions, b.fitted(p.about.stretch ?? systole.Stretch {}, p.about.width, p.about.height)) { if r is .Canvas { .. } { resized = true }; let _ = p.ask(r, tick, draw)? }
     }
     let due = p.hands.due((std.f64.max(passed, 0.0) * 1e9).to_u64())
     if due > 0 {
@@ -107,7 +104,7 @@ pub fn Page.play<G: std.Json + systole.Part + std.Clone + std.Storable>(mut p: P
         if result is .Err(why) { fail why.clone() }
         for r in p.hands.after() { let _ = p.ask(r, tick, draw)? }
     }
-    if due == 0 && v.scene is .Some(_) { return false }
+    if due == 0 && !resized && v.scene is .Some(_) { return false }
     v.show(p.game.picture(v.known(), draw)?)
     true
 }

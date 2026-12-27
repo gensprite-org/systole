@@ -28,19 +28,19 @@ pub fn model_file(folders: Vec<str>, name: str) -> ModelFile needs { std.sys.Fs,
     missing_model()
 }
 
-/// Draws the picture that `s` describes. `assets` are the folders with the game's pictures.
-pub fn draw_image(s: systole.Scenery, assets: Vec<str>) -> Image needs { Painting } fails { Trouble } {
-    try { draw_off_screen(s, assets)? } catch { bgpu.Error { message, .. } => fail Trouble { message: message.clone() } }
+/// Draws the picture that `s` describes, as a window of this `size` shows it. `assets` are the folders with the game's pictures.
+pub fn draw_image(s: systole.Scenery, assets: Vec<str>, size: (u64, u64)) -> Image needs { Painting } fails { Trouble } {
+    try { draw_off_screen(s, assets, size)? } catch { bgpu.Error { message, .. } => fail Trouble { message: message.clone() } }
 }
 
-fn draw_off_screen(s: systole.Scenery, assets: Vec<str>) -> Image needs { Painting } fails { bgpu.Error } {
+fn draw_off_screen(s: systole.Scenery, assets: Vec<str>, size: (u64, u64)) -> Image needs { Painting } fails { bgpu.Error } {
     let instance = bgpu.Instance.from_env()
     defer instance.close()
     let adapter = instance.request_adapter()?
     defer adapter.close()
     let d = adapter.request_device(required_limits: bgpu_types.Limits.downlevel_defaults().using_resolution(adapter.limits()))?
     defer d.close()
-    let (width, height) = (s.width.to_u32(), s.height.to_u32())
+    let (width, height) = (size.0.to_u32(), size.1.to_u32())
     let format = bgpu_types.TextureFormat.Rgba8UnormSrgb
     let p = Painter.new(d, format)
     for name in p.wanted(s) { p.add_picture(d, name, picture_file(assets, name)) }

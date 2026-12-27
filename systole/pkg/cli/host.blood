@@ -88,11 +88,13 @@ struct Live {
     /// Goes up with every change that can be seen.
     stamp: u64 = 1
     hands: systole.Hands = systole.Hands {}
+    /// The size of the last picture, if that depends on the window.
+    shown: Option<systole.Canvas> = .None
 }
 
 /// Whether a request belongs in a recording: it changes the world, or it checks it.
 fn is_recorded(r: systole.Request) -> bool {
-    r is .Step { .. } | .Until { .. } | .Input { .. } | .Point { .. } | .Type { .. } | .Act { .. } | .Patch { .. } | .Spawn { .. } | .Delete { .. } | .Expect { .. }
+    r is .Step { .. } | .Until { .. } | .Input { .. } | .Point { .. } | .Type { .. } | .Canvas { .. } | .Act { .. } | .Patch { .. } | .Spawn { .. } | .Delete { .. } | .Expect { .. }
 }
 
 fn met_of(data: str) -> Option<bool> {
@@ -107,6 +109,8 @@ const MAX_LOG: u64 = 1000
 
 /// Sends a request to the game. If that ends the game, it is started again with the world as it was before.
 fn Host.data(mut h: Host, request: systole.Request) -> str needs { Hosting } fails { systole.Refusal } {
+    // Another world knows nothing of the window.
+    if request is .Load { .. } { h.live.hands.canvas = .None }
     if h.game.len() == 0 {
         let why = h.crashed.clone() ?? refuse("crashed", "", "the game isn't running", "")
         if why.code == "no_tab" { fail why }
@@ -140,6 +144,7 @@ fn Host.end_game(mut h: Host) needs { Hosting } {
 /// Makes a program that has started the one that this session runs. What the game remembers is kept for this session alone.
 fn Host.take_in(mut h: Host, move g: Game) {
     g.saves = h.saves.clone()
+    h.live.hands.canvas = .None
     h.game.push(move g)
 }
 
@@ -254,7 +259,10 @@ fn Host.catch_up(mut h: Host, b: systole.Beat, passed: u64) needs { Hosting } fa
     if h.loose >= systole.TICKS_PER_SECOND { h.settle()? }
 }
 
-fn Host.beat(mut h: Host, b: systole.Beat) -> BeatData needs { Hosting } fails { systole.Refusal } {
+fn Host.beat(mut h: Host, from_: systole.Beat) -> BeatData needs { Hosting } fails { systole.Refusal } {
+    let b = from_.fitted(h.project.stretch, h.project.width, h.project.height)
+    // A window of another size needs another picture, even while the game stands still.
+    if b.canvas is .Some(_) && b.canvas != h.live.shown { h.live.shown = b.canvas; h.live.stamp += 1 }
     let now = std.sys.Clock.now()
     let passed = if h.live.watched == 0 { 0 } else { now - h.live.watched }
     // An exported game plays from its first picture on.
@@ -272,7 +280,7 @@ fn Host.beat(mut h: Host, b: systole.Beat) -> BeatData needs { Hosting } fails {
     }
     if h.for_player { if h.live.trouble is .Some(why) { fail why.clone() } }
     let picture = if b.seen == h.live.stamp || b.gone { "null" } else {
-        match try h.data(.Picture { known: b.known.clone() }) {
+        match try h.data(.Picture { known: b.known.clone(), canvas: b.canvas }) {
             .Ok(p) => p.clone()
             .Err(why) => { if h.for_player { h.live.playing = false; h.live.trouble = .Some(why.clone()) }; fail why.clone() }
         }
@@ -610,9 +618,7 @@ fn Host.find_tab(mut h: Host) needs { Hosting, std.sys.Stdio } fails { systole.R
 /// What a session with a tab prints before anything else: the address that a browser has to open.
 @derive(std.Json) struct OpenThis { open: str }
 
-/// What the page sends for a window's beat: where the mouse is in it is for the session to find out.
-@derive(std.Json) struct PageBeat { beat: systole.Beat, width: f64, height: f64 }
-/// What it gets back. On the next line is the picture, if there is a new one.
+/// What a page gets back for its beat. On the next line is the picture, if there is a new one.
 @derive(std.Json) struct PageData { playing: bool = false, code: u64 = 0, stamp: u64 = 0, @std.Json(omit_empty) wish: str = "", @std.Json(omit_empty) trouble: str = "" }
 
 /// Waits a moment for the tab or a command, and looks after the tab. Answers a command if there is one.
@@ -653,9 +659,8 @@ fn Host.lose_tab(mut h: Host) needs { Hosting } {
 
 /// Answers a page as a window is answered.
 fn Host.show_page(mut h: Host, text: str) -> str needs { Hosting } {
-    let .Ok(p) = try std.json.decode<PageBeat>(text) else { return std.json.encode(PageData { trouble: "the session didn't understand the page" }) }
-    if p.beat.point is .Some(m) { p.beat.point = .Some(systole_view.mouse_at(m, h.project.width, h.project.height, (p.width, p.height))) }
-    match try h.beat(p.beat) {
+    let .Ok(b) = try std.json.decode<systole.Beat>(text) else { return std.json.encode(PageData { trouble: "the session didn't understand the page" }) }
+    match try h.beat(b) {
         .Ok(b) => {
             let line = std.json.encode(PageData { playing: b.playing, code: b.code, stamp: b.stamp, wish: b.wish.clone() })
             if b.picture == "null" { line } else { "$line\n${b.picture}" }

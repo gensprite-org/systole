@@ -2,7 +2,7 @@
 // Plays exported pages in a real browser: the coin game, one that is told what a player does, one that ends by itself, and one with
 // models. Pictures are compared with those of the native build.
 // Needs bin/systole, `blood` on the PATH, and Playwright with its Chromium. Run from anywhere: node tests/browser.cjs
-// or only a part of it, which is `coins`, `trouble`, `exported` or `courtyard`: node tests/browser.cjs coins
+// or only a part of it, which is `coins`, `trouble`, `exported`, `stretched` or `courtyard`: node tests/browser.cjs coins
 const { launch, holdsMouse, record, differences, print, settled } = require('./launch.cjs')
 const { spawn } = require('child_process')
 const fs = require('fs'), os = require('os'), path = require('path')
@@ -253,6 +253,16 @@ async function main() {
   }
 
   // Models of three kinds, with their pictures, and all of the light.
+  // A project that may show more does so in a page of another shape.
+  async function stretched() {
+    const page = await open(await exported('tests/menu'))
+    await pass(page, 1)
+    await looksLike(page, 'tests/menu/wide.png', [1800, 720])
+    await looksLike(page, 'tests/menu/settings.png')
+    check('nothing went wrong', page.said.length === 0 && await trouble(page) === '', page.said)
+    await page.close()
+  }
+
   async function courtyard() {
     const address = await exported('demos/courtyard')
     const page = await open(address)
@@ -262,7 +272,7 @@ async function main() {
     await page.close()
   }
 
-  const parts = { coins, trouble: troubled, exported: twice, courtyard }
+  const parts = { coins, trouble: troubled, exported: twice, stretched, courtyard }
   const wanted = process.argv.length > 2 ? process.argv.slice(2) : Object.keys(parts)
   // In twos, because each one builds its game first.
   const next = async () => { for (let name; (name = wanted.shift());) await parts[name]().catch(e => { wrong++; console.log(`WRONG: ${name} stopped:`, e) }) }

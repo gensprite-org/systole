@@ -235,6 +235,11 @@ want 0 '"entities":15' start tests/looks
 want 0 '"met":true' shot tests/looks/looks.png --compare
 want 0 '"width":960,"height":540' shot "$T/a.png"
 want 0 '"different":0' shot "$T/a.png" --compare
+# In a window of the same shape it is the same, and in others there are bars.
+want 0 '"different":0' shot "$T/a.png" --compare --window 960x540
+want 0 '"width":1200,"height":540' shot "$T/w.png" --window 1200x540
+want 2 'like 1920x1080' shot "$T/w.png" --window 1200
+want 2 'from 1 to 8192' shot "$T/w.png" --window 0x540
 want 0 '' patch ball '{"mesh":{"color":"lime"}}'
 want 1 '"met":false' shot "$T/a.png" --compare
 want 0 '"different":0' shot "$T/a.png.new.png" --compare
@@ -536,6 +541,8 @@ menu() {
 # An interface that a scene describes: drawn, used with commands and with the mouse, and checked.
 want 0 '"entities":4' start tests/menu
 want 0 '"met":true' shot tests/menu/settings.png --compare
+# Its project lets it show more in a window of another shape.
+want 0 '"met":true' shot tests/menu/wide.png --compare --window 1800x720
 want 0 '' act volume 0.25
 want 2 'did you mean `volume`' act volum 1
 want 2 '"wrong_value"' act volume 7
@@ -582,6 +589,10 @@ want 2 'did you mean `bg-panel`' patch top '{"ui":{"class":"bg-pannel"}}'
 want 0 '' stop
 mkdir "$T/odd"; echo '{ "theme": "grafite" }' > "$T/odd/project.json"
 want 2 'did you mean `graphite`' start "$T/odd"
+echo '{ "stretch": { "aspect": "keep_widht" } }' > "$T/odd/project.json"
+want 2 'did you mean `keep_width`' start "$T/odd"
+echo '{ "stretch": { "scale": 0 } }' > "$T/odd/project.json"
+want 2 '`stretch.scale` must be from 0.1 to 10' start "$T/odd"
 }
 
 editor() {

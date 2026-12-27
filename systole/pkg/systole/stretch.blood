@@ -1,0 +1,142 @@
+/// How the picture of a game fits a window that has another shape than its project: the settings under `stretch` in project.json,
+/// with the names that Godot has for them.
+namespace systole
+
+/// What is stretched. `canvas_items` draws everything as finely as the window can show it. `viewport` draws the picture in the
+/// project's own pixels and makes those larger. With `disabled` a pixel of the game is one of the screen.
+@derive(Copy, Eq, std.Json, Part) @std.Json(rename_all: "snake_case") pub enum StretchMode { CanvasItems, Viewport, Disabled }
+/// What happens when the window has another shape: bars beside the picture (`keep`), a picture that is pulled out of shape (`ignore`), or
+/// one that shows more: only to the sides (`keep_height`), only up and down (`keep_width`), or both (`expand`).
+@derive(Copy, Eq, std.Json, Part) @std.Json(rename_all: "snake_case") pub enum StretchAspect { Keep, Ignore, KeepWidth, KeepHeight, Expand }
+/// Whether everything may get larger by any number, or only by a whole one, which keeps pixels even.
+@derive(Copy, Eq, std.Json, Part) @std.Json(rename_all: "snake_case") pub enum StretchScale { Fractional, Integer }
+
+/// What project.json says. `scale` makes the interface and everything else that is measured in pixels larger, but not the world.
+@derive(Copy, Eq, std.Json, Part) @std.Json(deny_unknown_fields)
+pub struct Stretch { mode: StretchMode = .CanvasItems, aspect: StretchAspect = .Keep, scale: f64 = 1.0, scale_mode: StretchScale = .Fractional }
+
+/// How large the game's picture is, in its own pixels, and how many times as high as that of the project is what its camera sees.
+@derive(Copy, Eq, std.Json, Part) @std.Json(deny_unknown_fields)
+pub struct Canvas { width: u64, height: u64, taller: f64 = 1.0 }
+
+/// The most that a picture shows in one direction, in pictures of the project. Beyond that there are bars.
+const MOST_ROOM: f64 = 8.0
+
+/// Whether there is nothing to say about it, because it is as in a project that says nothing.
+pub fn Stretch.is_usual(s: Stretch) -> bool { s == Stretch {} }
+
+/// Whether the size of the picture depends on the window.
+pub fn Stretch.varies(s: Stretch) -> bool { s.grows_across() || s.grows_down() }
+
+fn Stretch.even(s: Stretch, by: f64) -> f64 { if s.scale_mode is .Integer && by >= 1.0 { std.f64.floor(by) } else { by } }
+fn Stretch.grows_across(s: Stretch) -> bool { s.mode is .Disabled || s.aspect is .KeepHeight | .Expand }
+fn Stretch.grows_down(s: Stretch) -> bool { s.mode is .Disabled || s.aspect is .KeepWidth | .Expand }
+fn Stretch.pixels(s: Stretch, x: f64) -> u64 { std.f64.max(if s.scale_mode is .Integer { std.f64.floor(x) } else { std.f64.round(x) }, 1.0).to_u64() }
+
+/// The picture of a project of `width` by `height` in a window of this size, in pixels of the screen.
+pub fn Stretch.canvas(s: Stretch, width: u64, height: u64, window: (f64, f64)) -> Canvas {
+    let (across, down) = (std.f64.max(window.0, 1.0), std.f64.max(window.1, 1.0))
+    if s.mode is .Disabled { let by = s.even(s.scale); return Canvas { width: s.pixels(across / by), height: s.pixels(down / by) } }
+    let (w, h) = (width.to_f64() / s.scale, height.to_f64() / s.scale)
+    let by = s.even(std.f64.min(across / w, down / h))
+    let wide = s.pixels(if s.grows_across() { std.f64.clamp(across / by, w, w * MOST_ROOM) } else { w })
+    let high = s.pixels(if s.grows_down() { std.f64.clamp(down / by, h, h * MOST_ROOM) } else { h })
+    Canvas { width: wide, height: high, taller: if s.grows_down() { high.to_f64() / s.pixels(h).to_f64() } else { 1.0 } }
+}
+
+/// How many of the `most` pixels of a window a picture takes. It takes all if it has `missed` only so few.
+fn filled(most: f64, size: f64, missed: f64) -> f64 {
+    let whole = std.f64.max(std.f64.round(size), 1.0)
+    if most - whole <= missed { most } else { whole }
+}
+
+/// Where a picture of `width` by `height` is in a window of this size: left, top, width and height.
+pub fn Stretch.frame(s: Stretch, width: u64, height: u64, window: (f64, f64)) -> (f64, f64, f64, f64) {
+    if s.aspect is .Ignore && !(s.mode is .Disabled) { return (0.0, 0.0, window.0, window.1) }
+    let by = s.even(std.f64.min(window.0 / width.to_f64(), window.1 / height.to_f64()))
+    // A picture that grows with its window has a whole number of pixels, so it can miss the edge by a part of one.
+    let missed = if s.varies() && s.scale_mode is .Fractional { by + 1.0 } else { 0.0 }
+    let (w, h) = (filled(window.0, width.to_f64() * by, missed), filled(window.1, height.to_f64() * by, missed))
+    (std.f64.floor((window.0 - w) * 0.5), std.f64.floor((window.1 - h) * 0.5), w, h)
+}
+
+/// The mouse in pixels of the game's picture, from where it is in a window.
+pub fn Stretch.mouse_at(s: Stretch, m: Moved, on: Canvas, window: (f64, f64)) -> Moved {
+    let (left, top, w, h) = s.frame(on.width, on.height, window)
+    if w <= 0.0 || h <= 0.0 { return m }
+    let to_pixels = on.width.to_f64() / w
+    let out = m
+    out.x = (m.x - left) * to_pixels
+    out.y = (m.y - top) * on.height.to_f64() / h
+    out.dx = m.dx * to_pixels
+    out.dy = m.dy * to_pixels
+    out
+}
+
+/// How a picture is stretched, and how large it is when no window says so.
+fn Scenery.how(s: Scenery) -> Stretch { s.stretch ?? Stretch {} }
+pub fn Scenery.frame(s: Scenery, window: (f64, f64)) -> (f64, f64, f64, f64) { s.how().frame(s.width, s.height, window) }
+pub fn Scenery.is_coarse(s: Scenery) -> bool { s.how().mode is .Viewport }
+pub fn Scenery.size(s: Scenery) -> (u64, u64) {
+    let how = s.how()
+    if how.mode is .Viewport || how.scale == 1.0 { return (s.width, s.height) }
+    (std.f64.max(std.f64.round(s.width.to_f64() * how.scale), 1.0).to_u64(), std.f64.max(std.f64.round(s.height.to_f64() * how.scale), 1.0).to_u64())
+}
+
+fn shown_in(s: Stretch, window: (f64, f64)) -> (u64, u64, (f64, f64, f64, f64)) {
+    let c = s.canvas(1600, 900, window)
+    (c.width, c.height, s.frame(c.width, c.height, window))
+}
+
+test "a picture that keeps its shape has bars beside it" {
+    let s = Stretch {}
+    assert s.is_usual()
+    assert shown_in(s, (2000.0, 900.0)) == (1600, 900, (200.0, 0.0, 1600.0, 900.0))
+    assert shown_in(s, (800.0, 900.0)) == (1600, 900, (0.0, 225.0, 800.0, 450.0))
+}
+
+test "a picture that ignores its shape fills the window" {
+    assert shown_in(Stretch { aspect: .Ignore }, (1000.0, 1000.0)) == (1600, 900, (0.0, 0.0, 1000.0, 1000.0))
+}
+
+test "a picture that grows shows more, and what the project shows is always there" {
+    let (across, down, both) = (Stretch { aspect: .KeepHeight }, Stretch { aspect: .KeepWidth }, Stretch { aspect: .Expand })
+    let (wide, high) = ((2000.0f64, 900.0f64), (800.0f64, 900.0f64))
+    assert shown_in(across, wide) == (2000, 900, (0.0, 0.0, 2000.0, 900.0)) && shown_in(across, high) == shown_in(Stretch {}, high)
+    assert shown_in(down, high) == (1600, 1800, (0.0, 0.0, 800.0, 900.0)) && shown_in(down, wide) == shown_in(Stretch {}, wide)
+    assert shown_in(both, wide) == shown_in(across, wide) && shown_in(both, high) == shown_in(down, high)
+    assert both.canvas(1600, 900, high).taller == 2.0 && both.canvas(1600, 900, wide).taller == 1.0 && both.canvas(1600, 900, (1600.0, 900.0)) == Canvas { width: 1600, height: 900 }
+    // There are no bars of a pixel or two, whatever the window has for a size.
+    for w in 300..340u64 { for h in 200..240u64 { let to = (w.to_f64() * 3.0, h.to_f64() * 5.0); assert shown_in(both, to).2 == (0.0, 0.0, to.0, to.1) } }
+    // Nobody needs a picture as high as a tower.
+    assert both.canvas(1600, 900, (1.0, 5000.0)).height == 7200
+}
+
+test "without stretching a pixel is a pixel" {
+    assert shown_in(Stretch { mode: .Disabled }, (1000.0, 500.0)) == (1000, 500, (0.0, 0.0, 1000.0, 500.0))
+    assert shown_in(Stretch { mode: .Disabled, scale: 2.0 }, (1000.0, 500.0)) == (500, 250, (0.0, 0.0, 1000.0, 500.0))
+    assert Stretch { mode: .Disabled }.canvas(1600, 900, (10.0, 1000.0)).taller == 1.0
+}
+
+test "a larger scale leaves less room, but the camera sees the same" {
+    let c = Stretch { aspect: .Expand, scale: 2.0 }.canvas(1600, 900, (1600.0, 1800.0))
+    assert c == Canvas { width: 800, height: 900, taller: 2.0 }
+}
+
+test "whole numbers keep pixels even" {
+    let s = Stretch { mode: .Viewport, scale_mode: .Integer }
+    assert s.frame(640, 360, (1366.0, 768.0)) == (43.0, 24.0, 1280.0, 720.0)
+    assert Stretch { mode: .Viewport, scale_mode: .Integer, aspect: .Expand }.canvas(640, 360, (1366.0, 768.0)) == Canvas { width: 683, height: 384, taller: 384.0 / 360.0 }
+    // A window that is too small for one shows it smaller all the same.
+    assert s.frame(640, 360, (320.0, 180.0)) == (0.0, 0.0, 320.0, 180.0)
+}
+
+test "the mouse is where the picture is, not the window" {
+    let m = Moved { x: 500.0, y: 100.0, press: true, release: false, right: false, scroll: 0.0, dx: 10.0, dy: -5.0 }
+    let at = Stretch {}.mouse_at(m, Canvas { width: 1280, height: 720 }, (1000.0, 360.0))
+    assert at.x == 640.0 && at.y == 200.0 && at.dx == 20.0 && at.dy == -10.0 && at.press
+    let wide = Stretch { aspect: .Expand }
+    let on = wide.canvas(1280, 720, (1000.0, 360.0))
+    let there = wide.mouse_at(m, on, (1000.0, 360.0))
+    assert there.x == 1000.0 && there.y == 200.0 && there.dx == 20.0
+}

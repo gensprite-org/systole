@@ -141,6 +141,8 @@ pub struct Painter {
     smooth_group: Option<bgpu.BindGroup>
     /// Made when a camera has effects for the first time.
     effects: Option<Effects>
+    /// Made when a picture is drawn in its own pixels for the first time.
+    small: Option<Small>
     /// The same for scenes with the `camera` curve.
     full_layout: bgpu.BindGroupLayout
     full_module: Option<bgpu.ShaderModule>
@@ -183,6 +185,9 @@ fn Painter.pipeline(mut p: Painter, d: bgpu.Device, k: Kind) -> bgpu.RenderPipel
             label: name.clone(), layout: .Some(d.create_pipeline_layout(bind_group_layouts: [.Some(p.scene_layout)])), vertex: .{ module: p.module, entry_point: "whole_picture", buffers: [] }
             fragment: .Some(.{ module: p.module, entry_point: "sky_behind", constants: if k.full { [switch_("IS_FULL", true), switch_("HAS_HAZE", k.haze)] } else { [] }, targets: [.Some(.{ format: onto })] })
             depth_stencil: .Some(.{ format: .Depth32Float, depth_write_enabled: .Some(false), depth_compare: .Some(.LessEqual) }), multisample: .{ count: SAMPLES }
+        ) } else if k.fragment == "enlarge" { d.create_render_pipeline(
+            label: name.clone(), layout: .Some(d.create_pipeline_layout(bind_group_layouts: [.Some(p.effect_layout)])), vertex: .{ module: p.module, entry_point: "whole_picture", buffers: [] }
+            fragment: .Some(.{ module: p.module, entry_point: "enlarge", targets: [.Some(.{ format: p.format })] })
         ) } else if k.fragment.starts_with("bloom") { d.create_render_pipeline(
             label: name.clone(), layout: .Some(d.create_pipeline_layout(bind_group_layouts: [.Some(p.effect_layout)])), vertex: .{ module: p.module, entry_point: "whole_picture", buffers: [] }
             fragment: .Some(.{ module: p.module, entry_point: k.fragment.clone(), targets: [.Some(.{ format: if k.mix is .Add { p.format } else { .Rgba16Float }, blend: match k.mix { .Through => .Some(blend(.SrcAlpha, .OneMinusSrcAlpha)), .Add => .Some(blend(.SrcAlpha, .One)), _ => .None } })] })
@@ -298,7 +303,7 @@ pub fn Painter.new(d: bgpu.Device, format: bgpu_types.TextureFormat) -> Painter 
         shapes: Map.new(), pictures: Map.new(), painted: Map.new(), models: [], font_names: [], fonts: [], sheet: new_sheet(d)
         things: things_buffer(d, room), room
         poses, pose_group: pose_group(d, pose_layout, poses), pose_room: POSE_SIZE
-        size: (1, 1), has_around: false, samples, flat_samples, depth, nearby: (white, white), look_group: .None, smooth_group: .None, effects: .None
+        size: (1, 1), has_around: false, samples, flat_samples, depth, nearby: (white, white), look_group: .None, smooth_group: .None, effects: .None, small: .None
         full_layout: full_layout(d), full_module: .None, fill_haze: .None, full: .None, lasting: .None, boxes: .None, before: Before { turn: 0, count: 0, which: 0, again: false, was: [], came: [] }
     }
     for name in BUILT_IN { p.add_shape(d, name, bgpu.bytes_of(corners_of(name))) }
@@ -527,6 +532,16 @@ fn has_lit(s: systole.Scenery) -> bool {
 
 /// Draws the picture on `target`, which has this size in pixels. `flat_target` is the same one, for colors as they are stored.
 pub fn Painter.paint(mut p: Painter, d: bgpu.Device, s: systole.Scenery, target: bgpu.TextureView, flat_target: bgpu.TextureView, width: u32, height: u32) needs { Gpu } {
+    let frame = s.frame((width.to_f64(), height.to_f64()))
+    if !s.is_coarse() || s.width > MOST_SMALL || s.height > MOST_SMALL || (s.width == width.to_u64() && s.height == height.to_u64()) { p.paint_in(d, s, target, flat_target, width, height, frame); return }
+    let (w, h) = (s.width.to_u32(), s.height.to_u32())
+    let small = p.ready_small(d, w, h)
+    p.paint_in(d, s, small.view, small.flat, w, h, (0.0, 0.0, s.width.to_f64(), s.height.to_f64()))
+    p.enlarge(d, small, target, frame, s.background)
+}
+
+/// Draws the picture in the `drawn` part of the target. The rest gets the color of the background.
+fn Painter.paint_in(mut p: Painter, d: bgpu.Device, s: systole.Scenery, target: bgpu.TextureView, flat_target: bgpu.TextureView, width: u32, height: u32, drawn: (f64, f64, f64, f64)) needs { Gpu } {
     // What the scene has added to its look. Where light falls on nothing, as in flat games, nobody would notice corners.
     let has_effects = s.look.len() == 16 && s.surroundings.len() == 12
     let sky_shadows = has_effects && s.look[3] > 0.5 && has_lit(s)
@@ -537,7 +552,6 @@ pub fn Painter.paint(mut p: Painter, d: bgpu.Device, s: systole.Scenery, target:
     for m in s.models { p.add_shape(d, m.key, unpacked(m.data)) }
 
 
-    let drawn = fit(s.width.to_f64(), s.height.to_f64(), width.to_f64(), height.to_f64())
     // One row for each thing, first those of the groups and then the models.
     let data = std.bytes.Bytes.new()
     let starts: Vec<u64> = []
@@ -979,30 +993,4 @@ fn Painter.draw_models(mut p: Painter, mut pass: bgpu.RenderPass, d: bgpu.Device
         } }
         if !clear && s.look.len() == 16 && s.look[6] > 0.5 { pass.set_pipeline(p.pipeline(d, Kind { vertex: "whole_picture", fragment: "sky_behind", mix: .Solid, full, haze: has_haze(s) })); pass.draw(0..3) }
     }
-}
-
-/// The largest box with the shape of `width` by `height` in the middle of another one: left, top, width and height.
-pub fn fit(width: f64, height: f64, into_width: f64, into_height: f64) -> (f64, f64, f64, f64) {
-    let by = std.f64.min(into_width / width, into_height / height)
-    let (w, h) = (std.f64.max(std.f64.round(width * by), 1.0), std.f64.max(std.f64.round(height * by), 1.0))
-    (std.f64.floor((into_width - w) * 0.5), std.f64.floor((into_height - h) * 0.5), w, h)
-}
-
-/// The mouse in pixels of a project of `width` by `height`, from where it is in a window.
-pub fn mouse_at(m: systole.Moved, width: u64, height: u64, window: (f64, f64)) -> systole.Moved {
-    let (left, top, w, h) = fit(width.to_f64(), height.to_f64(), window.0, window.1)
-    if w <= 0.0 || h <= 0.0 { return m }
-    let to_pixels = width.to_f64() / w
-    let out = m
-    out.x = (m.x - left) * to_pixels
-    out.y = (m.y - top) * height.to_f64() / h
-    out.dx = m.dx * to_pixels
-    out.dy = m.dy * to_pixels
-    out
-}
-
-test "the mouse is where the picture is, not the window" {
-    let m = systole.Moved { x: 500.0, y: 100.0, press: true, release: false, right: false, scroll: 0.0, dx: 10.0, dy: -5.0 }
-    let at = mouse_at(m, 1280, 720, (1000.0, 360.0))
-    assert at.x == 640.0 && at.y == 200.0 && at.dx == 20.0 && at.dy == -10.0 && at.press
 }

@@ -6,11 +6,28 @@ namespace systole
 @derive(std.Json) pub struct Action { name: str, keys: Vec<str> }
 
 /// What the player has done since the last beat. `seen` is the stamp of the picture that is shown, `known` are the shapes that are
-/// there already, and `gone` says that the window is being closed. An exported page needs none of these three.
-@derive(std.Json) pub struct Beat { seen: u64 = 0, known: Vec<str> = [], pressed: Vec<str> = [], released: Vec<str> = [], point: Option<Moved> = .None, typed: Vec<str> = [], gone: bool = false }
+/// there already, and `gone` says that the window is being closed. An exported page needs none of these three. `window` is
+/// how large the window is. With it the mouse is in pixels of the window, until [[Beat.fitted]] has found out what that is in the
+/// picture, and `canvas`, which is how large the picture has to be for it, if that depends on the window.
+@derive(std.Json) pub struct Beat { seen: u64 = 0, known: Vec<str> = [], pressed: Vec<str> = [], released: Vec<str> = [], point: Option<Moved> = .None, typed: Vec<str> = [], gone: bool = false, @std.Json(omit_empty) window: Option<WindowSize> = .None, @std.Json(omit_empty) canvas: Option<Canvas> = .None }
+
+@derive(Copy, std.Json) pub struct WindowSize { width: f64, height: f64 }
 
 /// The mouse, in pixels of the project. `dx` and `dy` are how far it moved while the game holds it.
 @derive(Copy, std.Json) pub struct Moved { x: f64, y: f64, press: bool, release: bool, right: bool, scroll: f64, dx: f64 = 0.0, dy: f64 = 0.0 }
+
+/// The same with everything in pixels of the picture, for a project of `width` by `height` that is stretched like this.
+pub fn Beat.fitted(b: Beat, how: Stretch, width: u64, height: u64) -> Beat {
+    let out = b.clone()
+    if b.window is .Some(size) {
+        let window = (size.width, size.height)
+        let on = how.canvas(width, height, window)
+        if b.point is .Some(m) { out.point = .Some(how.mouse_at(m, on, window)) }
+        if how.varies() { out.canvas = .Some(on) }
+        out.window = .None
+    }
+    out
+}
 
 /// How long a tick takes, in nanoseconds.
 const TICK_TIME: i64 = 1000000000 / 60
@@ -27,11 +44,14 @@ pub struct Hands {
     late: Vec<str> = []
     /// In nanoseconds. It is a little less than nothing after a tick that came a moment early.
     owed: i64 = 0
+    /// The size of the picture that the game knows of.
+    canvas: Option<Canvas> = .None
 }
 
 /// Takes what the player did. Answers what the game has to be asked for that before the ticks that are due.
 pub fn Hands.before(mut h: Hands, actions: Vec<Action>, b: Beat) -> Vec<Request> {
     let out: Vec<Request> = []
+    if b.canvas is .Some(c) { if h.canvas != b.canvas { h.canvas = b.canvas; out.push(.Canvas { width: c.width, height: c.height, taller: c.taller }) } }
     for key in b.pressed {
         for a in actions {
             if !a.keys.contains(key) { continue }
@@ -83,7 +103,7 @@ pub fn Hands.let_go(mut h: Hands, actions: Vec<Action>) -> Vec<Request> {
 }
 
 /// Forgets what is down, because the game that knew of it is gone.
-pub fn Hands.drop(mut h: Hands) { h.keys = []; h.fresh = []; h.late = [] }
+pub fn Hands.drop(mut h: Hands) { h.keys = []; h.fresh = []; h.late = []; h.canvas = .None }
 
 fn some_actions() -> Vec<Action> { [Action { name: "right", keys: ["right", "d"] }, Action { name: "jump", keys: ["space"] }] }
 
@@ -134,6 +154,26 @@ test "the mouse and letters are passed on" {
     assert all.len() == 2 && all[1] is .Type { .. }
     let .Point { x, press, dx, .. } = all[0] else { assert false; return }
     assert x == 1.0 && press && dx == 3.0
+}
+
+test "a window's mouse is found in the picture" {
+    let b = std.json.decode<Beat>("{\"window\":{\"width\":800,\"height\":300},\"point\":{\"x\":400,\"y\":30,\"press\":false,\"release\":false,\"right\":false,\"scroll\":0}}") ?? Beat {}
+    let keeps = b.fitted(Stretch {}, 400, 300)
+    let .Some(m) = keeps.point else { assert false; return }
+    assert m.x == 200.0 && m.y == 30.0 && keeps.canvas is .None
+    let grows = b.fitted(Stretch { aspect: .Expand }, 400, 300)
+    let .Some(at) = grows.point else { assert false; return }
+    assert at.x == 400.0 && grows.canvas == .Some(Canvas { width: 800, height: 300 })
+}
+
+test "a game is told of the size of its picture once" {
+    let h = Hands {}
+    let b = Beat { canvas: .Some(Canvas { width: 5, height: 4 }) }
+    assert h.before([], b).len() == 1 && h.before([], b).len() == 0
+    // After a pause the world may be another one.
+    let _ = h.let_go([])
+    let .Canvas { width, .. } = h.before([], b)[0] else { assert false; return }
+    assert width == 5
 }
 
 test "ticks keep up with the clock, but not after a long pause" {

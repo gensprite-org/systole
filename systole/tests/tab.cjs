@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 // Does what a player does with the tab of `systole start --web`: keys, mouse, closing it, opening it twice, and listening.
 // Needs bin/systole, `blood` on the PATH, and Playwright with its Chromium. Run from anywhere: node tests/tab.cjs
-// or only a part of it, which is `playing`, `looking` or `hearing`: node tests/tab.cjs looking
+// or only a part of it, which is `playing`, `stretching`, `looking` or `hearing`: node tests/tab.cjs looking
 // What commands do with a game in a tab is tested with `node tests/in-tabs.cjs tests/commands.sh coins`, and so on.
 const { launch, holdsMouse, record, differences, print, settled } = require('./launch.cjs')
 const { spawn } = require('child_process')
@@ -48,7 +48,7 @@ async function main() {
     return reply
   }
 
-  const parts = { playing, looking, hearing }
+  const parts = { playing, stretching, looking, hearing }
   for (const name of process.argv.length > 2 ? process.argv.slice(2) : Object.keys(parts)) { await parts[name](); await page.close() }
   await browser.close()
 
@@ -219,6 +219,23 @@ async function main() {
   }
 
   // Files for pictures: models of both kinds, and light that was followed through a scene.
+  // A project that may show more does so in a tab of another shape.
+  async function stretching() {
+    const menu = await show(['start', 'tests/menu', '--web'])
+    check('a menu starts', menu.ok, menu)
+    const wide = path.join(home, 'tests/menu/wide.png')
+    await page.setViewportSize({ width: 1800, height: 720 })
+    const n = await until(() => differ(wide), n => n < 1800 * 720 / 100, 30)
+    check('a wide tab shows more', n < 1800 * 720 / 100, `${n} pixels differ`)
+    await page.setViewportSize({ width: 450, height: 180 })
+    await systole(['play'])
+    await page.mouse.click(249, 8)
+    const at = await until(async () => (await systole(['get', 'data.menu.page'])).data, p => p === 'shop')
+    check('a click finds the button where it is shown', at === 'shop', at)
+    check('nothing went wrong in the wide tab', page.said.length === 0, page.said)
+    await systole(['stop'])
+  }
+
   async function looking() {
     const models = await show(['start', 'tests/models', '--web'])
     check('a game with models starts', models.ok && models.data.warnings.length === 0, models)

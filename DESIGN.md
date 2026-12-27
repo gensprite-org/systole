@@ -62,7 +62,7 @@ In a browser, the game runs in a worker of the page and the page draws, so the t
 
 ```text
 my-game/
-  project.json      title, window size, first scene, input actions, fonts, theme
+  project.json      title, window size and how it stretches, first scene, input actions, fonts, theme
   package.blood
   src/game.blood    your components and tick
   scenes/main.json
@@ -592,6 +592,38 @@ pub fn main() -> u8 needs { std.sys.Stdio } { systole.run_drawn<Parts>(tick, dra
 
 `draw` can't change the world, so looking at a game never affects it.
 
+### Windows of other shapes
+
+`width` and `height` in `project.json` are the size that a game is made for. `stretch` says what a window, a tab or an exported page of another size shows, with the names that Godot uses:
+
+```json
+"stretch": { "mode": "canvas_items", "aspect": "expand", "scale": 1, "scale_mode": "fractional" }
+```
+
+| `aspect` | In a window of another shape |
+|---|---|
+| `keep` | The picture keeps its shape, with bars beside it in the color of the background. This is the default. |
+| `ignore` | The picture is pulled out of shape until it fills the window. |
+| `keep_height` | A wider window shows more to the sides. A taller one has bars. |
+| `keep_width` | A taller window shows more above and below. A wider one has bars. |
+| `expand` | Both, so there are never bars. |
+
+| `mode` | What is made larger |
+|---|---|
+| `canvas_items` | Everything, drawn as finely as the window can show it. This is the default. |
+| `viewport` | A picture that was drawn in the project's own pixels, dot by dot. This is for pixel art. |
+| `disabled` | Nothing: a pixel of the game is one of the screen, and a larger window shows more. `aspect` doesn't matter then. |
+
+`scale` from 0.1 to 10 makes the interface and everything else that is measured in pixels larger, but not the world. With `"scale_mode": "integer"` things only get larger by whole numbers, so that all pixels of pixel art are as large.
+
+Whatever a camera shows in a window of the project's shape, it also shows in one that shows more; only with `disabled` a narrow window cuts off its sides. A picture shows at most 8 times as much in each direction, and then has bars.
+
+Interfaces in scenes find their place by themselves, because their classes go by the edges of the picture. In `draw`, `d.width` and `d.height` are the size of the picture, which may now differ from `project.json`. The mouse is always in pixels of that picture.
+
+A window's size can decide what a click hits, so it is a part of the world, and a recording has a `canvas` command wherever it changed. The world hears of it when the game plays. While a game stands still, a window shows as much as it should, but nothing changes in the world. `systole shot FILE --window 2560x1080` shows what a window of any size would, without opening one.
+
+Godot's defaults are others: there `disabled` is the default mode, and its bars are black.
+
 ### Input
 
 `project.json` maps keys to named actions, and game code only sees the names:
@@ -667,7 +699,7 @@ Use `--session NAME` when more than one game is running. `systole help COMMAND` 
 | `systole get PATH` | One entity, component or value: `player`, `player.transform.pos.x`, `match.score` |
 | `systole list [filters]` | Entities matching all filters: `--has mesh`, `--tag coin`, `--near player 5`, `--where "health.hp < 5"`. Each comes with its position, tags and component names; `--fields health.hp,tags` picks others. |
 | `systole frame` | What would be drawn, as text: each object, its color, distance and box on the screen, nearest first, and every element of the interface. What the game's `draw` function adds is only in `systole shot`. |
-| `systole shot FILE` | Saves a PNG. `--compare` compares with that file instead, and exits with 1 if more than one pixel in a thousand differs. |
+| `systole shot FILE` | Saves a PNG. `--window 2560x1080` draws what a window of that size would show. `--compare` compares with that file instead, and exits with 1 if more than one pixel in a thousand differs. |
 | `systole bake [--rays N] [--without FILE,FILE]` | Follows light through the scene as it is now, for its `bounced` light, and saves it. `--without` leaves out models that move. It needs a GPU. |
 | `systole log` | Messages from the game since the last call |
 | `systole schema` | Every component and field, including the game's own |
@@ -697,7 +729,7 @@ These change the running game only. To change a level for good, edit its scene f
 | `systole record FILE` / `systole replay FILE` | Saves everything done since the scene was loaded or the code was reloaded, then repeats it in a separate copy of the game and compares |
 | `systole reload` | Rebuilds the game code and carries on from the same tick; `--drop` leaves out what the new code no longer has |
 
-`record` can be decided on afterwards, because a session always remembers what was done. It keeps `step`, `until`, `input`, `act`, `point`, `type`, `patch`, `spawn`, `delete` and `expect`, and the files that an editor opened. `replay` compares the tick, the fingerprint and the outcome of each check, reports the first difference, and exits with 1 if there is one. `record` only overwrites files that are recordings.
+`record` can be decided on afterwards, because a session always remembers what was done. It keeps `step`, `until`, `input`, `act`, `point`, `type`, `canvas`, `patch`, `spawn`, `delete` and `expect`, and the files that an editor opened. `replay` compares the tick, the fingerprint and the outcome of each check, reports the first difference, and exits with 1 if there is one. `record` only overwrites files that are recordings.
 
 ### Conditions
 
@@ -997,18 +1029,18 @@ With Blood 0.0.22 on an M2 Pro:
 - The player of the coin game falls, lands, walks and reaches a score of 3 at tick 113, using commands only. Replaying it, and going back to a snapshot and playing on, both give the same fingerprint. The recording is `systole/demos/coins/checks/three-coins.json`.
 - 90 tests of the libraries cover fonts, also damaged ones, sound files, mixing, sounds in the world, glTF files, clips, shadow maps, surfaces, what can be seen from where, scenes, transforms in 2D and 3D, data that exists once and is kept, messages about the old form, checking, saving, random numbers, the camera math, physics, pictures, Tailwind classes, layout, controls, undo and editing scenes.
 - 38 physics scenes have to go exactly as recorded, to the last bit after every one of 600 to 900 ticks: 24 flat ones and 14 in 3D. They fall, tip, slide over tiles, roll, bounce, stand as a tower and a pyramid, pass triggers, hit thin walls with up to 3,000 meters per second, touch 70 to 80 others at once, and pile up in heaps of 150 mixed things. The flat ones gave the same numbers in the C code of Box2D before it was taken out.
-- `systole/tests/commands.sh` runs 610 commands through the real program, in parts that run at the same time: playing in 3D and flat, comparing pictures with saved ones, misspellings, broken scenes, code that doesn't compile, crashes, endless loops, changing code while the game runs, an interface, models with their clips and shadows, each effect alone and all together, and the level editor.
+- `systole/tests/commands.sh` runs 617 commands through the real program, in parts that run at the same time: playing in 3D and flat, comparing pictures with saved ones, misspellings, broken scenes, code that doesn't compile, crashes, endless loops, changing code while the game runs, an interface, models with their clips and shadows, each effect alone and all together, and the level editor.
 - In the level editor, a coin is moved once with the mouse and once with commands. Both save the same file, with one line changed. Undoing everything gives the first file again, letter for letter. Scenes with mistakes and files outside the game's folder are refused.
 - `systole/tests/busy.sh`, which `commands.sh` also runs, sends 40 commands at once, reloads twice at the same moment while more commands arrive, kills a caller in the middle of a request, starts one session twice at the same moment, and kills a session.
 - Two commands may build the same game at the same moment. The new program replaces the old one in a single step, so a game that starts just then always finds one.
-- `systole/tests/playing.py` makes 23 checks of playing in real time.
+- `systole/tests/playing.py` makes 35 checks of playing in real time, some of them in windows of other shapes.
 - `systole/tests/api.py` compares every signature in `API.md`, and the game in `README.md`, with the engine's code.
 - `systole/tests/installing.sh` makes a release of a copy of this repository, installs it into an empty home folder and plays a new game with it, in 35 checks. Damaged downloads, installing twice, and an update while a game is running are among them. `installing.ps1` does the same on Windows, in 12 checks.
 - `systole/tests/window.ps1` opens a window on Windows, presses keys in it, and fills the screen and goes back with F11.
 - `systole/tests/exporting.py` exports a game, moves it to another folder and plays it there with an empty home folder and without Blood, in 22 checks: that it has all files and licenses, goes to another scene, remembers something for the next run, closes itself, and leaves a reason when it crashes.
 - `systole/tests/pages.py` exports a game as a page, in 39 checks: that it has all files and licenses, and the code of other packages that the game uses, and that `--serve` gives a browser those files and no others.
-- `systole/tests/browser.cjs` plays exported pages in Chromium, in 49 checks: keys, the mouse and holding it, typing, sound, files that a game saves and opens, what it remembers for the next visit, full screen, models, a game that ends itself, and what the page says when something goes wrong.
-- `systole/tests/tab.cjs` does in Chromium what a player does with the tab of `systole start --web`, in 53 checks: keys, typing, the mouse and holding it, a browser that fails to send, a game that hangs, loading the page again, and closing the tab while the game plays. It also compares pictures with models and baked light with those of `systole shot`, and listens to what the page plays.
+- `systole/tests/browser.cjs` plays exported pages in Chromium, in 53 checks: keys, the mouse and holding it, typing, a page of another shape, sound, files that a game saves and opens, what it remembers for the next visit, full screen, models, a game that ends itself, and what the page says when something goes wrong.
+- `systole/tests/tab.cjs` does in Chromium what a player does with the tab of `systole start --web`, in 57 checks: keys, typing, the mouse and holding it, a tab of another shape, a browser that fails to send, a game that hangs, loading the page again, and closing the tab while the game plays. It also compares pictures with models and baked light with those of `systole shot`, and listens to what the page plays.
 - `systole/tests/in-tabs.cjs` runs another test with its games in tabs. All parts of `tests/commands.sh` pass that way, and so does `tests/busy.sh`.
 - `systole/tests/hearing.py` opens a window for three seconds and listens to a recording of what it plays: a loop, a different tone on each side, and a short beep. Reading Ogg Vorbis was compared with ffmpeg on 12 pieces of music, and no number was off by more than 2 of 32,768. `hum.ogg` was made with `oggenc`: ffmpeg's own Vorbis encoder lets tones falter, and its fast decoder can differ from the format's description, which `-cpuflags 0` avoids.
 - The font of the tests is our own: `systole/tests/make-font.py` makes it.

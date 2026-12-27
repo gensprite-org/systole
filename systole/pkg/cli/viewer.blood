@@ -69,8 +69,8 @@ fn Gathered.key(mut g: Gathered, key: bgpu_window.Key, pressed: bool) {
     }
 }
 
-fn Gathered.take(mut g: Gathered, seen: u64, known: Vec<str>) -> systole.Beat {
-    let b = systole.Beat { seen, known: known.clone(), pressed: g.pressed.clone(), released: g.released.clone(), point: if g.moved { .Some(g.point) } else { .None }, typed: g.typed.clone() }
+fn Gathered.take(mut g: Gathered, seen: u64, known: Vec<str>, window: (u32, u32)) -> systole.Beat {
+    let b = systole.Beat { seen, known: known.clone(), pressed: g.pressed.clone(), released: g.released.clone(), point: if g.moved { .Some(g.point) } else { .None }, typed: g.typed.clone(), window: .Some(systole.WindowSize { width: window.0.to_f64(), height: window.1.to_f64() }) }
     g.pressed = []
     g.released = []
     g.typed = []
@@ -235,15 +235,13 @@ fn show_pictures(mut behind: Behind, project: Project, proof: str, deck: std.syn
                 .Resized { width: w, height: h } => { if w > 0 && h > 0 { config.width = w; config.height = h; surface.configure(d, config); g.resized = true } }
                 .Key { key, pressed } => g.key(key, pressed)
                 .MouseMoved { x, y } => {
-                    let at = systole_view.mouse_at(systole.Moved { x: x.to_f64(), y: y.to_f64(), press: false, release: false, right: false, scroll: 0.0 }, project.width, project.height, (config.width.to_f64(), config.height.to_f64()))
-                    g.point.x = at.x
-                    g.point.y = at.y
+                    g.point.x = x.to_f64()
+                    g.point.y = y.to_f64()
                     g.moved = true
                 }
                 .MouseTurned { x, y } => {
-                    let by = systole_view.mouse_at(systole.Moved { x: 0.0, y: 0.0, press: false, release: false, right: false, scroll: 0.0, dx: x.to_f64(), dy: y.to_f64() }, project.width, project.height, (config.width.to_f64(), config.height.to_f64()))
-                    g.point.dx += by.dx
-                    g.point.dy += by.dy
+                    g.point.dx += x.to_f64()
+                    g.point.dy += y.to_f64()
                     g.moved = true
                 }
                 .MouseButton { button, pressed } => {
@@ -255,7 +253,7 @@ fn show_pictures(mut behind: Behind, project: Project, proof: str, deck: std.syn
                 _ => {}
             }
         }
-        let .Some(a) = send_beat(mut behind, g.take(seen, painter.known()), project.width, project.height) else { return }
+        let .Some(a) = send_beat(mut behind, g.take(seen, painter.known(), (config.width, config.height)), project.width, project.height) else { return }
         if a.code != code { code = a.code; painter.forget(d); deck.with { mut x => x.mixer.forget() }; if seen != 0 { seen = 0; continue } }
         // The player of an exported game may have no other way out of a full screen.
         if a.failed && behind.here.len() > 0 && g.down.contains("escape") { break }
@@ -291,7 +289,7 @@ fn show_pictures(mut behind: Behind, project: Project, proof: str, deck: std.syn
         frame.present(surface, d)
         if !said_ready { said_ready = true; if behind.here.len() == 0 { print_line("{\"ok\":true,\"tick\":0,\"data\":{\"window\":true}}") } }
     }
-    let last = g.take(seen, [])
+    let last = g.take(seen, [], (config.width, config.height))
     last.gone = true
     let _told = send_beat(mut behind, move last, 1, 1)
 }
@@ -319,15 +317,20 @@ fn open_window(sessions: str, name: str, dir: str) needs { Hosting, std.sys.Stdi
 @derive(Copy, std.Json) struct ShotData { width: u64, height: u64 }
 @derive(std.Json) struct CompareData { met: bool, different: u64, pixels: u64, @std.Json(omit_empty) new: str = "" }
 
-/// Draws what the camera sees into a PNG file, or compares it with the file that is there.
-fn shot(sessions: str, name: str, file: str, compare: bool) -> str needs { systole_view.Painting, Wire } fails { systole.Refusal } {
+/// Draws what the camera sees into a PNG file, or compares it with the file that is there. With a `window` it is what one of this size
+/// would show.
+fn shot(sessions: str, name: str, file: str, compare: bool, window: Option<(u64, u64)>) -> str needs { systole_view.Painting, Wire } fails { systole.Refusal } {
     let status = read_reply(call(sessions, name, std.json.encode(Ask.Status))?)
     let assets = picture_folders(std.json.decode<std.json.Value>(status.data) ?? .Null)
-    let line = call(sessions, name, std.json.encode(Ask.Game { request: .Picture { known: [] } }))?
+    let canvas: Option<systole.Canvas> = if window is .Some(size) {
+        let p = Project.open(systole.text_field(std.json.decode<std.json.Value>(status.data) ?? .Null, "dir"))?
+        .Some(p.stretch.canvas(p.width, p.height, (size.0.to_f64(), size.1.to_f64())))
+    } else { .None }
+    let line = call(sessions, name, std.json.encode(Ask.Game { request: .Picture { known: [], canvas } }))?
     let r = read_reply(line)
     if !r.ok { return line }
     let s = match try std.json.decode<systole.Scenery>(r.data) { .Ok(s) => s, .Err(b) => fail refuse("bad_reply", "", "the picture made no sense: ${b.format()}", "") }
-    let image = match try systole_view.draw_image(s, assets) { .Ok(m) => m, .Err(e) => fail refuse("no_gpu", "", "can't draw: ${e.message}", "`systole frame` describes the picture without drawing it") }
+    let image = match try systole_view.draw_image(s, assets, window ?? s.size()) { .Ok(m) => m, .Err(e) => fail refuse("no_gpu", "", "can't draw: ${e.message}", "`systole frame` describes the picture without drawing it") }
     if !compare {
         write_png(file, image)?
         return systole.good_reply(r.tick, std.json.encode(ShotData { width: image.width, height: image.height }))

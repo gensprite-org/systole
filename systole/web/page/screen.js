@@ -76,8 +76,13 @@ class Screen {
   // Draws, if that changes what is there.
   paint() { this.program.call('systole_paint', this.viewer, [], this.canvas.width, this.canvas.height) }
 
-  // What has been done since the last time, and how large the page is.
-  beat(more) { return { beat: { ...this.input.take(), ...more }, width: this.canvas.clientWidth, height: this.canvas.clientHeight } }
+  // What has been done since the last time, and how large the page is, in pixels of the screen. Browsers count others for the mouse.
+  beat(more) {
+    const { canvas } = this, did = this.input.take()
+    const across = canvas.width / (canvas.clientWidth || 1), down = canvas.height / (canvas.clientHeight || 1)
+    if (did.point) for (const [name, by] of [['x', across], ['y', down], ['dx', across], ['dy', down]]) did.point[name] *= by
+    return { ...did, ...more, window: { width: canvas.width, height: canvas.height } }
+  }
 
   // Fills the whole screen, or stops that. Browsers allow it only just after a click or a key.
   fullScreen() { (document.fullscreenElement ? document.exitFullscreen() : document.documentElement.requestFullscreen?.())?.catch(() => {}) }

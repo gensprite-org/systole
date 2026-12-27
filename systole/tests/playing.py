@@ -26,9 +26,10 @@ def check(what, good, got=""):
         wrong += 1
         print("WRONG:", what, str(got)[:400])
 
-def beat(pressed=(), released=(), point=None, typed=(), gone=False, seen=0):
-    c = wire.connect(tmp.name, "trouble")
+def beat(pressed=(), released=(), point=None, typed=(), gone=False, seen=0, window=None, session="trouble"):
+    c = wire.connect(tmp.name, session)
     b = {"seen": seen, "known": [], "pressed": list(pressed), "released": list(released), "point": point, "typed": list(typed), "gone": gone}
+    if window: b["window"] = {"width": window[0], "height": window[1]}
     c.sendall((json.dumps({"ask": "beat", "beat": b}) + "\n").encode())
     data = b""
     while not data.endswith(b"\n"):
@@ -42,9 +43,10 @@ def keep_going(seconds, **first):
     """Beats like a window does, 100 times a second."""
     end = time.time() + seconds
     last = beat(**first)
+    rest = {k: v for k, v in first.items() if k in ("window", "session")}
     while time.time() < end:
         time.sleep(0.01)
-        last = beat()
+        last = beat(**rest)
     return last
 
 def mouse(x, y, press=False, release=False, right=False, scroll=0):
@@ -138,7 +140,39 @@ try:
     beat(); run("play"); keep_going(0.2); time.sleep(2.2)
     st = run("status")[1]
     check("a window that vanished pauses too", st["state"] == "paused" and not st["window"], st)
+
+    # A project that always looks the same has bars in a window of another shape, and the mouse is found all the same.
+    run("restore", "begin"); wide = {"window": (1600, 600)}
+    r = beat(**wide)["data"]["picture"]
+    check("a picture that keeps its shape stays as large", (r["width"], r["height"]) == (800, 600) and "stretch" not in r, (r["width"], r["height"]))
+    run("play"); keep_going(0.1, point=mouse(500, 50, press=True), **wide); keep_going(0.1, point=mouse(700, 50, release=True), **wide)
+    check("the mouse is found beside bars", run("get", "match.run.drag")[1] == 100, run("get", "match.run"))
+    run("pause"); run("stop")
+
+    # One that may grow shows more in a wide window, and so has its buttons elsewhere.
+    menu = {"session": "menu", "window": (900, 360)}
+    check("the menu starts", run("start", "tests/menu")[0] == 0)
+    size = lambda r: (r["data"]["picture"]["width"], r["data"]["picture"]["height"])
+    before = run("hash"); r = beat(**menu)
+    check("a paused game shows more in a wide window", size(r) == (1800, 720), size(r))
+    check("but not twice", beat(seen=r["data"]["stamp"], **menu)["data"]["picture"] is None)
+    r = beat(seen=r["data"]["stamp"], session="menu", window=(360, 360))
+    check("another size is another picture", size(r) == (1280, 1280), size(r))
+    check("looking changes nothing", run("hash") == before)
+    run("play"); keep_going(0.1, **menu)
+    page = run("get", "data.menu.page")[1]
+    keep_going(0.1, point=mouse(499, 16, press=True, release=True), **menu)
+    check("a click finds the button where it is shown", (page, run("get", "data.menu.page")[1]) == ("settings", "shop"), page)
+    keep_going(0.1, session="menu", window=(1280, 720)); keep_going(0.1, point=mouse(640, 32, press=True, release=True), session="menu", window=(1280, 720))
+    check("and in a window of the usual size again", run("get", "data.menu.page")[1] == "settings")
+    run("pause"); run("record", file); commands = [c["request"] if "request" in c else c for c in json.load(open(file))["commands"]]
+    check("the size is recorded only when it changes", json.dumps(commands).count('"canvas"') == 2, commands)
+    code, r = run("replay", file)
+    check("a game in a window that was resized can be replayed exactly", code == 0 and r["same"], r)
+    # A world that is loaded while it plays has to hear of the window again.
+    beat(**menu); run("play"); keep_going(0.1, **menu); run("load", "scenes/main.json"); beat(**menu); run("play"); keep_going(0.1, **menu)
+    check("a new world has the size of the window", size(beat(**menu)) == (1800, 720))
 finally:
-    subprocess.run([S, "stop", "--session", "trouble"], capture_output=True)
+    for name in ("trouble", "menu"): subprocess.run([S, "stop", "--session", name], capture_output=True)
 print(f"playing: {checks} checks, {wrong} wrong")
 sys.exit(1 if wrong else 0)

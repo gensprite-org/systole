@@ -53,7 +53,7 @@ It has a cube that moves with the arrow keys. The window opens paused, and `syst
 |---|---|
 | `package.blood` | The versions of Blood and of the engine that the game is built with |
 | `package.lock` | What exactly was fetched for that. It belongs in your repository. |
-| `project.json` | The window, the first scene and the keys |
+| `project.json` | The window, [what it shows in other shapes](DESIGN.md#windows-of-other-shapes), the first scene and the keys |
 | `scenes/main.json` | What is in the world |
 | `src/game.blood` | The game's code |
 

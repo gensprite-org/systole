@@ -5,7 +5,7 @@ namespace systole
 @derive(std.Json) @std.Json(tag: "do", rename_all: "snake_case", deny_unknown_fields)
 pub enum Request {
     /// Sets up the project. Comes first.
-    Open { actions: Vec<str>, width: u64, height: u64 }
+    Open { actions: Vec<str>, width: u64, height: u64, @std.Json(omit_empty) stretch: Option<Stretch> = .None }
     /// Tells what is in the project's models, fonts and sounds, and its theme if it names one. Comes before a scene is loaded.
     Assets { models: Vec<ModelInfo>, fonts: Vec<FontInfo>, sounds: Vec<SoundInfo>, @std.Json(omit_empty) theme: str = "" }
     Check { scene: str }
@@ -18,13 +18,15 @@ pub enum Request {
     /// are how far it moved, which counts while the game holds it.
     Point { x: f64, y: f64, press: bool = false, release: bool = false, right: bool = false, scroll: f64 = 0.0, dx: f64 = 0.0, dy: f64 = 0.0 }
     Type { keys: Vec<str> }
+    /// Says how large the picture is from now on, because the window has another shape: see [[Canvas]].
+    Canvas { width: u64, height: u64, taller: f64 = 1.0 }
     /// Does something to a control of the interface.
     Act { id: str, value: std.json.Value = .Null }
     Get { path: str }
     List { filter: Filter = Filter {} }
     Frame { limit: u64 = 50 }
-    /// Describes what the camera sees for a viewer that already has these shapes.
-    Picture { known: Vec<str> }
+    /// Describes what the camera sees for a viewer that already has these shapes. With a `canvas`, only this picture has that size.
+    Picture { known: Vec<str>, @std.Json(omit_empty) canvas: Option<Canvas> = .None }
     Log
     Schema
     Patch { id: str, change: std.json.Value }
@@ -59,6 +61,8 @@ pub fn bad_reply(tick: u64, r: Refusal) -> str {
 
 /// The most ticks that one command may run.
 pub const MAX_TICKS: u64 = 1000000
+/// The most pixels that a picture may have in one direction.
+const MOST_PIXELS: u64 = 1000000
 /// How many log messages are kept until someone reads them.
 const MAX_LOG: u64 = 1000
 
@@ -77,15 +81,16 @@ pub struct Running<G> {
     log: Vec<LogLine>
     dropped: u64
     actions: Vec<str>
-    width: u64
-    height: u64
+    /// The size of the picture until a window says something else.
+    canvas: Canvas
+    stretch: Stretch = Stretch {}
     models: Vec<ModelInfo>
     fonts: Vec<FontInfo>
     sounds: Vec<SoundInfo>
     theme: Theme = .Slate
 }
 
-pub fn Running.new<G>() -> Running<G> { Running { world: .None, log: [], dropped: 0, actions: [], width: 1280, height: 720, models: [], fonts: [], sounds: [] } }
+pub fn Running.new<G>() -> Running<G> { Running { world: .None, log: [], dropped: 0, actions: [], canvas: Canvas { width: 1280, height: 720 }, models: [], fonts: [], sounds: [] } }
 
 fn nothing_loaded() -> Refusal { Refusal { code: "no_scene", message: "no scene is loaded", hint: "use `systole load SCENE`" } }
 
@@ -96,10 +101,10 @@ fn check_ticks(n: u64) fails { Refusal } {
 /// Answers one request with the JSON of its data. If it fails, the world is as it was before.
 pub fn Running.answer<G: std.Json + Part + std.Clone + std.Storable>(mut r: Running<G>, request: Request, tick: (mut World<G>, Input, mut Commands) -> (), draw: (World<G>, mut Draw) -> ()) -> str needs { Outside } fails { Refusal } {
     match request {
-        .Open { actions, width, height } => {
+        .Open { actions, width, height, stretch } => {
             r.actions = actions.clone()
-            r.width = width
-            r.height = height
+            r.stretch = stretch ?? Stretch {}
+            r.canvas = r.stretch.canvas(width, height, (width.to_f64(), height.to_f64()))
             return "{}"
         }
         .Assets { models, fonts, sounds, theme } => { r.theme = theme_named(theme); r.models = models.clone(); r.fonts = fonts.clone(); r.sounds = sounds.clone(); return "{}" }
@@ -117,6 +122,9 @@ pub fn Running.answer<G: std.Json + Part + std.Clone + std.Storable>(mut r: Runn
             w.fonts = r.fonts.clone()
             w.sounds = r.sounds.clone()
             w.theme = r.theme
+            w.usual = if r.stretch.is_usual() { .None } else { .Some(r.canvas) }
+            // It comes from other settings.
+            if !r.stretch.varies() { w.canvas = .None }
             let n = w.entities.len()
             r.world = .Some(w)
             return std.json.encode(CheckData { entities: n, warnings: e.warnings.clone(), pictures: e.pictures.clone(), dropped: d.dropped.clone() })
@@ -134,12 +142,13 @@ pub fn Running.answer<G: std.Json + Part + std.Clone + std.Storable>(mut r: Runn
     // Everything below works on a copy, so a request that fails halfway leaves no trace.
     let .Some(w) = r.world.clone() else { fail nothing_loaded() }
     let changed = true
+    let on = w.canvas ?? r.canvas
     let data = match request {
         .Step { ticks } => {
             check_ticks(ticks)?
             let log: Vec<LogLine> = []
             // Messages are kept even when a tick fails, because they may say why.
-            for i in 0..ticks { if (try advance(mut w, mut log, r.width, r.height, tick)) is .Err(why) { r.keep_log(move log); fail why.clone() } }
+            for i in 0..ticks { if (try advance(mut w, mut log, on.width, on.height, tick)) is .Err(why) { r.keep_log(move log); fail why.clone() } }
             let logs = log.len()
             r.keep_log(move log)
             std.json.encode(StepData { steps: ticks, logs })
@@ -151,7 +160,7 @@ pub fn Running.answer<G: std.Json + Part + std.Clone + std.Storable>(mut r: Runn
             let v = w.judge(c)?
             let steps: u64 = 0
             while !v.met && steps < max {
-                if (try advance(mut w, mut log, r.width, r.height, tick)) is .Err(why) { r.keep_log(move log); fail why.clone() }
+                if (try advance(mut w, mut log, on.width, on.height, tick)) is .Err(why) { r.keep_log(move log); fail why.clone() }
                 steps += 1
                 v = w.judge(c)?
             }
@@ -170,8 +179,13 @@ pub fn Running.answer<G: std.Json + Part + std.Clone + std.Storable>(mut r: Runn
             "{}"
         }
         .Type { keys } => { for k in keys { w.typed.push(k.clone()) }; "{}" }
-        .Act { id, value } => { w.act(id, value, r.width.to_f64(), r.height.to_f64())?; "{}" }
-        .Picture { known } => { changed = false; std.json.encode(w.scenery(r.width, r.height, known, draw)?) }
+        .Act { id, value } => { w.act(id, value, on.width.to_f64(), on.height.to_f64())?; "{}" }
+        .Canvas { width, height, taller } => {
+            if width == 0 || height == 0 || width > MOST_PIXELS || height > MOST_PIXELS || !(taller > 0.0) || !std.f64.is_finite(taller) { fail Refusal { code: "bad_request", message: "a picture can't have that size" } }
+            w.canvas = .Some(Canvas { width, height, taller })
+            "{}"
+        }
+        .Picture { known, canvas } => { changed = false; if canvas is .Some(_) { w.canvas = canvas }; std.json.encode(r.seen(w, known, draw)?) }
         .Patch { id, change } => { w.patch(id, change)?; whole_of(w, id)? }
         .Spawn { prefab, pos } => {
             let id = w.spawn(prefab, pos)?
@@ -181,7 +195,7 @@ pub fn Running.answer<G: std.Json + Part + std.Clone + std.Storable>(mut r: Runn
             if w.index_of(id) is .None { fail no_entity(w, id) }
             std.json.encode(with_field(empty_object(), "deleted", to_value(w.delete(id))))
         }
-        other => { changed = false; look_only(w, other, r.width, r.height)? }
+        other => { changed = false; look_only(w, other, on.width, on.height)? }
     }
     if changed { r.world = .Some(w) }
     data
@@ -190,7 +204,14 @@ pub fn Running.answer<G: std.Json + Part + std.Clone + std.Storable>(mut r: Runn
 /// What the camera sees, for a viewer in the same program. [[Request.Picture]] is the same for one in another program.
 pub fn Running.picture<G: std.Json + Part + std.Clone + std.Storable>(r: Running<G>, known: Vec<str>, draw: (World<G>, mut Draw) -> ()) -> Scenery fails { Refusal } {
     let .Some(w) = r.world else { fail nothing_loaded() }
-    w.scenery(r.width, r.height, known, draw)?
+    r.seen(w, known, draw)?
+}
+
+fn Running.seen<G: std.Json + Part + std.Clone + std.Storable>(r: Running<G>, w: World<G>, known: Vec<str>, draw: (World<G>, mut Draw) -> ()) -> Scenery fails { Refusal } {
+    let on = w.canvas ?? r.canvas
+    let s = w.scenery(on.width, on.height, known, draw)?
+    if !r.stretch.is_usual() { s.stretch = .Some(r.stretch) }
+    s
 }
 
 fn no_entity<G>(w: World<G>, id: str) -> Refusal {
@@ -307,6 +328,7 @@ pub fn check_json(path: str, text: str) fails { Refusal } {
     build: str
     width: u64
     height: u64
+    @std.Json(omit_empty) stretch: Option<Stretch> = .None
     actions: Vec<Action>
     /// What the game is asked before its first scene is loaded.
     first: Vec<Request>
