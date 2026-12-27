@@ -551,7 +551,7 @@ want 0 '' act level hard
 want 0 '' step
 want 0 '"level":"hard"' get data.menu
 want 0 '"met":true' expect 'data.menu.volume == 0.25'
-want 0 '' point 738,32 --click
+want 0 '' point 709,32 --click
 want 0 '' step
 want 0 '"met":true' shot tests/menu/shop.png --compare
 want 0 '' act buy-1
@@ -571,7 +571,7 @@ want 0 '' stop
 }
 
 graphite() {
-# The same controls in the theme that project.json chooses: drawn, open, and a slider that is as wide as it looks.
+# The same controls as the theme has them: drawn, open, and a slider that is as wide as it looks.
 want 0 '"entities":4' start tests/graphite
 want 0 '"met":true' shot tests/graphite/controls.png --compare
 want 0 '' point 252,206 --press
@@ -593,6 +593,8 @@ echo '{ "stretch": { "aspect": "keep_widht" } }' > "$T/odd/project.json"
 want 2 'did you mean `keep_width`' start "$T/odd"
 echo '{ "stretch": { "scale": 0 } }' > "$T/odd/project.json"
 want 2 '`stretch.scale` must be from 0.1 to 10' start "$T/odd"
+echo '{ "theme": "slate" }' > "$T/odd/project.json"
+want 2 'there is no theme `slate`' start "$T/odd"
 }
 
 editor() {
@@ -620,7 +622,7 @@ for x in 715 735 746; do m 0 '' point $x,370; m 0 '' step; done
 m 0 '' point 746,370 --release
 m 0 '' step
 m 0 '"x":5.0' get coin-2.transform.pos
-m 0 '' point 393,24 --click
+m 0 '' point 369,24 --click
 m 0 '' step 2
 m 0 '"Saved"' get editor.work.note
 

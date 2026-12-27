@@ -62,7 +62,7 @@ In a browser, the game runs in a worker of the page and the page draws, so the t
 
 ```text
 my-game/
-  project.json      title, window size and how it stretches, first scene, input actions, fonts, theme
+  project.json      title, window size and how it stretches, first scene, input actions, fonts
   package.blood
   src/game.blood    your components and tick
   scenes/main.json
@@ -475,28 +475,28 @@ Colors that can be seen through are mixed as in a browser, which looks darker th
 
 They are TrueType files in `assets/`, for any alphabet that is written from left to right in single letters. A letter that isn't in the first file is taken from the next. `font-display` chooses a font, `font-bold` a weight, if the file has several, and `italic` the font called `-italic`, or else leaning letters. Beyond Tailwind there are `stroke-4 stroke-red-600` for a line around letters, and `rotate-[-4deg]`, `skew-x-6`, `scale-110` and `scale-x-50` turn any element with all that is in it, but clicks go by where it was before. Letters keep their distance from each other in every pair, because kerning isn't read.
 
-A project without fonts whose theme brings none either gets letters made of dots, only those of an American keyboard, whose height is always a multiple of 9 pixels: `text-xs` is 9, `text-sm` to `text-lg` are 18, and `text-xl` and `text-2xl` are 27.
+A project that names no fonts gets those of the theme.
 
-**Themes.** `"theme": "graphite"` in `project.json` changes how everything looks where its classes say nothing: controls, open lists, marks, and words. It is made for tools: gray and small, with red only for what is chosen, held or typed in, and yellow for danger. A project that names no theme gets `slate`, which is blue. A class always wins over the theme.
+**The theme.** It is called `graphite`, and it is how everything looks where its classes say nothing: controls, open lists, marks, and words. It is made for tools: gray and small, with red only for what is chosen, held or typed in, and yellow for danger. Every project has it. `project.json` may say `"theme": "graphite"`, but there is no other. A class always wins over the theme.
 
-Classes can also name a color by what it is for, as in `bg-panel`, `text-dim` or `border-danger/40`. The names work in both themes, so an interface that uses only them can change its theme with that one line:
+Classes can also name a color by what it is for, as in `bg-panel`, `text-dim` or `border-danger/40`:
 
-| Name | For | `slate` | `graphite` |
-|---|---|---|---|
-| `ground` | What is behind panels | `#020617` | `#121010` |
-| `panel` | Panels | `#0f172a` | `#211d1d` |
-| `field` | Buttons and boxes with values | `#1e293b` | `#2a2626` |
-| `hover` | What the mouse is over | `#334155` | `#363030` |
-| `line` | Borders | `#475569` | `#3b3535` |
-| `soft` | A checkbox that is on | `#64748b` | `#857b78` |
-| `dim` | Captions | `#94a3b8` | `#a59c99` |
-| `text` | Words | `#f1f5f9` | `#e8e2e0` |
-| `value` | Values and headings | `#f8fafc` | `#f4efed` |
-| `active` | The border of what is held or typed in | `#3b82f6` | `#e5484d` |
-| `selected` | What is behind something chosen | `#3b82f6` | `#5c2328` |
-| `danger` | Mistakes, and buttons that delete | `#fbbf24` | `#f2b63c` |
+| Name | For | Color |
+|---|---|---|
+| `ground` | What is behind panels | `#121010` |
+| `panel` | Panels | `#211d1d` |
+| `field` | Buttons and boxes with values | `#2a2626` |
+| `hover` | What the mouse is over | `#363030` |
+| `line` | Borders | `#3b3535` |
+| `soft` | A checkbox that is on | `#857b78` |
+| `dim` | Captions | `#a59c99` |
+| `text` | Words | `#e8e2e0` |
+| `value` | Values and headings | `#f4efed` |
+| `active` | The border of what is held or typed in | `#e5484d` |
+| `selected` | What is behind something chosen | `#5c2328` |
+| `danger` | Mistakes, and buttons that delete | `#f2b63c` |
 
-`graphite` brings its own letters, 13 pixels high at first: `sans` for words and `mono` for the values of controls, for Latin, Greek and Cyrillic alphabets. They are in the program `systole`, so a project needs no files for them. A project that names fonts uses only its own, with its `sans` for values if it has no `mono`. A slider is one block with its number on it.
+The theme brings its own letters, 13 pixels high at first: `sans` for words and `mono` for the values of controls, for Latin, Greek and Cyrillic alphabets. They are in the program `systole`, so a project needs no files for them. A project that names fonts uses only its own, with its `sans` for values if it has no `mono`. A slider is one block with its number on it.
 
 One thing differs from a browser: the outermost elements are always placed on the screen by `left`, `top`, `right` and `bottom`, from the top left if nothing is said.
 

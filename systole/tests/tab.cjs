@@ -229,7 +229,7 @@ async function main() {
     check('a wide tab shows more', n < 1800 * 720 / 100, `${n} pixels differ`)
     await page.setViewportSize({ width: 450, height: 180 })
     await systole(['play'])
-    await page.mouse.click(249, 8)
+    await page.mouse.click(242, 8)
     const at = await until(async () => (await systole(['get', 'data.menu.page'])).data, p => p === 'shop')
     check('a click finds the button where it is shown', at === 'shop', at)
     check('nothing went wrong in the wide tab', page.said.length === 0, page.said)
