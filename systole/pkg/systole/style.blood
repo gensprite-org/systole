@@ -50,14 +50,14 @@ struct Style {
     /// The line around letters.
     edge: f64 = 0.0
     edge_color: str = "#000000"
-    color: str = "#f1f5f9"
+    color: str = "#e8e2e0"
     text_at: Align = .Start
     case: Case = .AsIs
     one_line: bool = false
     background: str = ""
     border: f64 = 0.0
-    border_color: str = "#e5e7eb"
-    accent: str = "#3b82f6"
+    border_color: str = "#3b3535"
+    accent: str = "#5c2328"
     radius: f64 = 0.0
     opacity: f64 = 1.0
     /// Degrees that it is turned and leaning by, and how much larger it is than its box.
@@ -66,10 +66,8 @@ struct Style {
     scale: f64 = 1.0
     /// How much wider it is shown than it is.
     wide: f64 = 1.0
-    /// Whether the project has fonts. Dots need other sizes.
+    /// Whether there are fonts. The built-in dots need other sizes.
     real: bool = false
-    /// What names of colors such as `panel` stand for.
-    theme: Theme = .Slate
 }
 
 fn Style.lettering(s: Style) -> Lettering { Lettering { font: s.font.clone(), weight: s.weight, italic: s.italic, size: s.size, edge: s.edge, edge_color: faded(s.edge_color, s.opacity) } }
@@ -106,7 +104,7 @@ fn hex2(x: u64) -> str { let s = ""; for n in [x / 16 % 16, x % 16] { s.push_byt
 
 /// Reads what comes after `bg-`, `text-` or `border-`: `slate-800`, `white`, `[#ff8800]`, or a name from the
 /// theme like `panel`, each also with `/50` for half solid.
-fn tailwind_color(name: str, theme: Theme) -> Option<str> {
+fn tailwind_color(name: str) -> Option<str> {
     let (base, solid) = (name.clone(), 1.0f64)
     if (try name.rsplit_once("/")).ok() is .Some(p) {
         let .Some(n) = number_in(p.after) else { return .None }
@@ -121,7 +119,7 @@ fn tailwind_color(name: str, theme: Theme) -> Option<str> {
         "transparent" => { return .Some("#00000000") }
         _ => {
             if in_brackets(base) is .Some(c) { if is_color(c) { color = plain_color(c) } }
-            else if theme.color(base) is .Some(c) { color = c }
+            else if role_color(base) is .Some(c) { color = c }
             else if (try base.rsplit_once("-")).ok() is .Some(p) {
                 for (family, all) in PALETTE { if family == p.before { for i in 0..11u64 { if SHADES[i] == p.after { color = "#"; for k in 0..6u64 { color.push_byte(std.text.byte(all, i * 6 + k)) } } } } }
             }
@@ -248,7 +246,7 @@ fn Style.add(mut s: Style, word: str) -> bool {
     for part in ["bg", "text", "border", "accent", "stroke"] {
         let .Some(c) = (try rest.strip_prefix("$part-")).ok() else { continue }
         if less { return false }
-        if tailwind_color(c, s.theme) is .Some(color) {
+        if tailwind_color(c) is .Some(color) {
             match part { "bg" => { s.background = color }, "text" => { s.color = color }, "border" => { s.border_color = color }, "stroke" => { s.edge_color = color }, _ => { s.accent = color } }
             return true
         }
@@ -308,7 +306,7 @@ fn Style.add(mut s: Style, word: str) -> bool {
 }
 
 /// What is true of an element right now, for classes such as `hover:bg-slate-600`.
-@derive(Copy) struct Moment { hover: bool = false, active: bool = false, focus: bool = false, real: bool = false, theme: Theme = .Slate }
+@derive(Copy) struct Moment { hover: bool = false, active: bool = false, focus: bool = false, real: bool = false }
 
 /// Splits `hover:bg-red-500`. The third part says whether there is such a condition.
 fn variant_of(word: str, m: Moment) -> (str, bool, bool) {
@@ -319,8 +317,8 @@ fn variant_of(word: str, m: Moment) -> (str, bool, bool) {
 }
 
 fn style_of(kind: UiKind, classes: str, m: Moment) -> Style {
-    let s = m.theme.style(m.real)
-    for list in [m.theme.classes(kind), classes.clone()] { for word in list.split(" ") {
+    let s = Style { real: m.real, size: if m.real { 13.0 } else { 18.0 } }
+    for list in [theme_classes(kind), classes.clone()] { for word in list.split(" ") {
         if word == "" { continue }
         let (name, now, _) = variant_of(word, m)
         if now { let _known = s.add(name) }
