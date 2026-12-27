@@ -6,8 +6,10 @@
 ///
 /// - `next` waits for what the tab is to do: start a game, end one, or give up. There is always one that waits, as long as the
 ///   tab is there.
-/// - `game/N` brings a line that game N says, and waits for the next line for it. The game is in a worker, which asks for itself.
-///   Browsers don't wait for ever, so after a while these two get an empty answer and ask again.
+/// - `game/N/Q` brings a line that game N says, and waits for the next line for it. The game is in a worker, which asks for itself.
+///   Browsers don't wait for ever, so after a while these two get an empty answer and ask again. Q counts the game's questions. When
+///   a browser fails to send one, or loses the answer, the worker asks it again with the same Q: what it says is then not heard
+///   twice, and an answer that was given already is given again.
 /// - `crashed/N` says why the game is gone, and `at/N` which tick it is in.
 /// - `beat` is what a window sends many times a second. The session answers it when it has nothing else to do.
 ///
@@ -15,8 +17,9 @@
 namespace systole_cli
 
 /// A game in the tab. `told` are lines for it that it hasn't asked for yet, `said` is what it said and nobody has read, `turn` counts
-/// the lines that it got, and `caller` is the connection on which it waits for the next.
-struct TabGame { number: u64, program: str, errors: str, told: Vec<str> = [], turn: u64 = 0, said: std.bytes.Bytes, at: Option<u64> = .None, caller: u64 = 0, since: u64 = 0, is_over: bool = false }
+/// the lines that it got, and `caller` is the connection on which it waits for the next. `asked` is the number of its last question,
+/// and `given` the line that answered it.
+struct TabGame { number: u64, program: str, errors: str, told: Vec<str> = [], turn: u64 = 0, asked: u64 = 0, given: Option<str> = .None, said: std.bytes.Bytes, at: Option<u64> = .None, caller: u64 = 0, since: u64 = 0, is_over: bool = false }
 
 /// What the page in the tab is to do. `over` says why it is to give up.
 @derive(std.Json) struct Order { @std.Json(omit_empty) start: Option<u64> = .None, @std.Json(omit_empty) end: Option<u64> = .None, @std.Json(omit_empty) over: str = "" }
@@ -235,7 +238,7 @@ fn Tab.receive(mut t: Tab, number: u64, q: Question) needs { Hosting } {
     }
     if place == "beat" { t.beat = number; t.beat_said = text; return }
     let parts = place.split("/")
-    let found: Option<u64> = if parts.len() == 2 { t.game_at(std.num.parse_u64(parts[1]) ?? 0) } else { .None }
+    let found: Option<u64> = if parts.len() == (if parts[0] == "game" { 3 } else { 2 }) { t.game_at(std.num.parse_u64(parts[1]) ?? 0) } else { .None }
     let .Some(at) = found else {
         // What is said about a game may come after its end, but a worker has to hear that nobody wants its game any more.
         if parts[0] == "game" { t.not_found(number) } else { t.say_text(number, "") }
@@ -243,8 +246,16 @@ fn Tab.receive(mut t: Tab, number: u64, q: Question) needs { Hosting } {
     }
     match parts[0] {
         "game" => {
-            // Its first question brings nothing.
-            if q.body.len() > 0 { t.games[at].said.push_bytes(q.body); t.games[at].said.push_byte('\n') }
+            let asked = std.num.parse_u64(parts[2]) ?? 0
+            // The worker has given up this one, and asked more since.
+            if asked < t.games[at].asked { t.say_text(number, ""); return }
+            if asked > t.games[at].asked {
+                t.games[at].asked = asked
+                t.games[at].given = .None
+                // Its first question brings nothing.
+                if q.body.len() > 0 { t.games[at].said.push_bytes(q.body); t.games[at].said.push_byte('\n') }
+            }
+            if t.games[at].given is .Some(line) { t.say_text(number, line.clone()); return }
             t.games[at].caller = number
             t.games[at].since = std.sys.Clock.now()
             t.feed(at)
@@ -280,6 +291,7 @@ fn Tab.feed(mut t: Tab, at: u64) needs { std.sys.Net, std.sys.Poll } {
     t.games[at].caller = 0
     t.games[at].turn += 1
     t.games[at].at = .None
+    t.games[at].given = .Some(line.clone())
     t.say_text(number, line)
 }
 

@@ -138,6 +138,23 @@ async function main() {
     const again = await systole(['replay', file])
     check('what was played in a tab can be played again', again.data?.same === true, again)
 
+    // Browsers sometimes fail to send a long text, or lose the answer. Here both happen to each question of the game.
+    const tries = new Map(), start = await systole(['hash'])
+    await page.route('**/game/*/*', async route => {
+      const url = route.request().url(), n = (tries.get(url) ?? 0) + 1
+      tries.set(url, n)
+      if (n > 2) return route.continue()
+      if (n === 2) await route.fetch().catch(() => {})
+      await route.abort().catch(() => {})
+    })
+    const steps = []
+    for (let i = 0; i < 3; i++) steps.push((await systole(['step'])).tick - start.tick)
+    check('nothing is lost or heard twice when a browser fails to send', steps.join() === '1,2,3' && [...tries.values()].some(n => n > 2), [steps, [...tries]])
+    await systole(['record', file])
+    const resent = await systole(['replay', file])
+    check('and what was played then can be played again', resent.data?.same === true, resent)
+    await page.unroute('**/game/*/*')
+
     // A picture that a page has lost comes back, and the world is as it was.
     const before = await systole(['hash'])
     await page.reload()
