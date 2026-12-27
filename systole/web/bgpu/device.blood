@@ -1,0 +1,143 @@
+/// The device, and what it makes. Each of those is a small value that names something in the page, and copies.
+namespace bgpu
+
+/// The GPU that the page has opened, with its queue.
+pub linear struct Device { priv is_slow: bool }
+
+/// The one device there is. It is the same each time.
+pub fn Device.of_page() -> Device needs { Gpu } { Device { is_slow: Page.is_slow() != 0 } }
+
+/// Ends the use of it. The page keeps it open, with everything it made.
+pub fn Device.close(move d: Device) { let Device { is_slow: _ } = move d }
+
+/// What draws. A browser says little more than whether it is a graphics card.
+pub fn Device.adapter_info(d: Device) -> bgpu_types.AdapterInfo { bgpu_types.AdapterInfo.new(if d.is_slow { .Cpu } else { .Other }, .BrowserWebGpu) }
+
+/// The texture that the browser shows when this call of the page's is over, black at first. It has another one for each picture, so
+/// drop it after use.
+pub fn Device.canvas(_d: Device) -> Texture needs { Gpu } {
+    let size: [u32; 3] = [0, 0, 0]
+    let id = Page.canvas(mut size)
+    Texture { id, size: bgpu_types.Extent3d { width: size[0], height: size[1] }, format: if size[2] != 0 { .Bgra8Unorm } else { .Rgba8Unorm } }
+}
+
+@derive(Copy, Eq, Hash) pub struct Buffer { priv id: u32, priv size: u64 }
+@derive(Copy, Eq, Hash) pub struct Texture { priv id: u32, priv size: bgpu_types.Extent3d, priv format: bgpu_types.TextureFormat }
+/// The size of the first mip level, with the layers.
+pub fn Texture.size(t: Texture) -> bgpu_types.Extent3d { t.size }
+/// What each texel is made of.
+pub fn Texture.format(t: Texture) -> bgpu_types.TextureFormat { t.format }
+
+@derive(Copy, Eq, Hash) pub struct TextureView { priv id: u32 }
+@derive(Copy, Eq, Hash) pub struct Sampler { priv id: u32 }
+@derive(Copy, Eq, Hash) pub struct ShaderModule { priv id: u32 }
+@derive(Copy, Eq, Hash) pub struct BindGroupLayout { priv id: u32 }
+@derive(Copy, Eq, Hash) pub struct PipelineLayout { priv id: u32 }
+@derive(Copy, Eq, Hash) pub struct BindGroup { priv id: u32 }
+@derive(Copy, Eq, Hash) pub struct ComputePipeline { priv id: u32 }
+@derive(Copy, Eq, Hash) pub struct RenderPipeline { priv id: u32 }
+@derive(Copy, Eq, Hash) pub struct CommandBuffer { priv id: u32 }
+
+/// What [[Device.drop]] takes.
+pub trait Resource { fn number(x: Self) -> u32 }
+impl Resource for Buffer { fn number(x: Buffer) -> u32 { x.id } }
+impl Resource for Texture { fn number(x: Texture) -> u32 { x.id } }
+impl Resource for TextureView { fn number(x: TextureView) -> u32 { x.id } }
+impl Resource for Sampler { fn number(x: Sampler) -> u32 { x.id } }
+impl Resource for ShaderModule { fn number(x: ShaderModule) -> u32 { x.id } }
+impl Resource for BindGroupLayout { fn number(x: BindGroupLayout) -> u32 { x.id } }
+impl Resource for PipelineLayout { fn number(x: PipelineLayout) -> u32 { x.id } }
+impl Resource for BindGroup { fn number(x: BindGroup) -> u32 { x.id } }
+impl Resource for ComputePipeline { fn number(x: ComputePipeline) -> u32 { x.id } }
+impl Resource for RenderPipeline { fn number(x: RenderPipeline) -> u32 { x.id } }
+
+/// Lets go of something the device made. The browser frees it when nothing else needs it.
+pub fn Device.drop<T: Resource>(_d: Device, x: T) needs { Gpu } { Page.drop(x.number()) }
+
+/// Makes a buffer of `size` bytes, all zeros.
+pub fn Device.create_buffer(_d: Device, desc: bgpu_types.BufferDescriptor) -> Buffer needs { Gpu } {
+    Buffer { id: Page.create_buffer(desc.size.to_u32(), desc.usage.to_u32(), []), size: desc.size }
+}
+
+/// What [[Device.create_buffer_init]] takes.
+pub struct BufferInitDescriptor { pub label: str = "", pub contents: [u8], pub usage: u64 }
+
+/// Makes a buffer that has `contents` in it, with zeros up to a multiple of 4.
+pub fn Device.create_buffer_init(_d: Device, desc: BufferInitDescriptor) -> Buffer needs { Gpu } {
+    let size = (desc.contents.len() + 3) & ~3u64
+    Buffer { id: Page.create_buffer(size.to_u32(), desc.usage.to_u32(), desc.contents), size }
+}
+
+/// Copies `data` to a buffer, before the next submission runs. `offset` and the length are multiples of 4.
+pub fn Device.write_buffer(_d: Device, buffer: Buffer, offset: u64, data: [u8]) needs { Gpu } { Page.write_buffer(buffer.id, offset.to_u32(), data) }
+
+/// The usages that a browser knows. The others are advice that computers can do without.
+const TEXTURE_USAGES: u32 = 0x1F
+
+/// Makes a texture, all zeros.
+pub fn Device.create_texture(_d: Device, desc: bgpu_types.TextureDescriptor) -> Texture needs { Gpu } {
+    // A canvas can't have an sRGB format, only views with one. SwiftShader, which draws where there is no graphics card,
+    // forgets to encode samples on their way to a canvas unless they are kept in the canvas's own format too. For WebGPU
+    // that is the same, because each view says which format it has.
+    let (format, view_formats) = (desc.format, desc.view_formats.clone())
+    let flat = format.remove_srgb_suffix()
+    if desc.sample_count > 1 && format != flat && view_formats.contains(flat) { format = flat; view_formats.push(desc.format) }
+    let what = object([
+        named("size", extent(desc.size)), named("mipLevelCount", "${desc.mip_level_count}"), named("sampleCount", "${desc.sample_count}")
+        named("dimension", quoted(match desc.dimension { .D1 => "1d", .D2 => "2d", .D3 => "3d" })), named("format", quoted(format.name()))
+        named("usage", "${desc.usage & TEXTURE_USAGES}"), named("viewFormats", list([quoted(f.name()) for f in view_formats]))
+    ])
+    Texture { id: Page.create_texture(std.bytes.of_str(what)), size: desc.size, format: desc.format }
+}
+
+/// Makes a view of part of a texture, or of all of it if nothing is said.
+pub fn Device.create_view(_d: Device, texture: Texture, desc: bgpu_types.TextureViewDescriptor = bgpu_types.TextureViewDescriptor {}) -> TextureView needs { Gpu } {
+    let parts: Vec<str> = [named("format", quoted((desc.format ?? texture.format).name())), named("baseMipLevel", "${desc.base_mip_level}"), named("baseArrayLayer", "${desc.base_array_layer}")]
+    if desc.dimension is .Some(x) { parts.push(named("dimension", quoted(view_dimension(x)))) }
+    if desc.mip_level_count is .Some(n) { parts.push(named("mipLevelCount", "$n")) }
+    if desc.array_layer_count is .Some(n) { parts.push(named("arrayLayerCount", "$n")) }
+    TextureView { id: Page.create_view(texture.id, std.bytes.of_str(object(parts))) }
+}
+
+/// Copies `data` to a texture, before the next submission runs. `layout` says how the rows lie in `data`.
+pub fn Device.write_texture(_d: Device, to: bgpu_types.TexelCopyTextureInfo<Texture>, data: [u8], layout: bgpu_types.TexelCopyBufferLayout, size: bgpu_types.Extent3d) needs { Gpu } {
+    let rows: Vec<str> = [named("offset", "${layout.offset}")]
+    if layout.bytes_per_row is .Some(n) { rows.push(named("bytesPerRow", "$n")) }
+    if layout.rows_per_image is .Some(n) { rows.push(named("rowsPerImage", "$n")) }
+    let what = object([
+        named("texture", "${to.texture.id}"), named("mipLevel", "${to.mip_level}"), named("origin", list(["${to.origin.x}", "${to.origin.y}", "${to.origin.z}"]))
+        named("layout", object(rows)), named("size", extent(size))
+    ])
+    Page.write_texture(std.bytes.of_str(what), data)
+}
+
+/// Makes a sampler, which says how a shader reads between texels and beyond the edges.
+pub fn Device.create_sampler(_d: Device, desc: bgpu_types.SamplerDescriptor = bgpu_types.SamplerDescriptor {}) -> Sampler needs { Gpu } {
+    let parts: Vec<str> = [
+        named("addressModeU", quoted(address(desc.address_mode_u))), named("addressModeV", quoted(address(desc.address_mode_v))), named("addressModeW", quoted(address(desc.address_mode_w)))
+        named("magFilter", quoted(if desc.mag_filter is .Linear { "linear" } else { "nearest" })), named("minFilter", quoted(if desc.min_filter is .Linear { "linear" } else { "nearest" }))
+        named("mipmapFilter", quoted(if desc.mipmap_filter is .Linear { "linear" } else { "nearest" }))
+        named("lodMinClamp", "${desc.lod_min_clamp}"), named("lodMaxClamp", "${desc.lod_max_clamp}"), named("maxAnisotropy", "${desc.anisotropy_clamp}")
+    ]
+    if desc.compare is .Some(c) { parts.push(named("compare", quoted(compare(c)))) }
+    Sampler { id: Page.create_sampler(std.bytes.of_str(object(parts))) }
+}
+
+/// What [[Device.create_shader_module]] takes.
+pub struct ShaderModuleDescriptor { pub label: str = "", pub source: ShaderSource }
+
+/// Browsers only read WGSL.
+@derive(Copy) pub enum ShaderSource { Wgsl(view str) }
+
+/// Reads a shader.
+pub fn Device.create_shader_module(_d: Device, desc: ShaderModuleDescriptor) -> ShaderModule needs { Gpu } {
+    let .Wgsl(code) = desc.source
+    ShaderModule { id: Page.create_shader_module(std.bytes.of_str(code)) }
+}
+
+/// Runs command buffers, in this order. Each can be submitted once, and is gone after that.
+pub fn Device.submit(_d: Device, commands: [CommandBuffer]) -> Option<u64> needs { Gpu } {
+    let ids: Vec<u32> = [c.id for c in commands]
+    Page.submit(ids)
+    .None
+}

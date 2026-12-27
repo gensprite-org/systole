@@ -1,0 +1,44 @@
+/// What `dbg` prints in the tab of a session. Blood's own prints nothing in WebAssembly, so `systole start --web` writes [[line]] in
+/// its place into its copy of a game.
+///
+/// Game code may not call the page, and has nothing that outlives a tick but its world. So the lines wait in a box that both sides
+/// find: the first one that the program makes.
+namespace systole_printed
+
+/// So many lines are kept from one answer to the next. The first go first.
+const MOST: u64 = 1000
+
+struct Lines { all: Vec<str> }
+
+/// Makes the box. Before this, and if it isn't the first box of the program, nothing is printed.
+pub fn open() { let _first = std.hot.box_new<Lines>(Lines { all: [] }) }
+
+/// The number of a program's first box. See `std.hot`: 28 bits are the same for all boxes of a program, 20 count how often a place
+/// was used, and 16 are the place, from 1 on. If this is ever wrong, there is no box with [[Lines]] at it.
+fn first_box() -> u64 {
+    let any = std.hot.box_new<u8>(0)
+    std.hot.box_drop<u8>(any)
+    any >> 36 << 36 | 1 << 16 | 1
+}
+
+/// Does what `dbg(x)` does, at a place in the code like `src/coins.blood:12`.
+pub fn line<T: std.Show + ?Discard>(place: str, move x: T) -> T {
+    let text = "$place: ${std.text.show(x)}"
+    let at = first_box()
+    if std.hot.try_box_take<Lines>(at) is .Some(l) {
+        if l.all.len() >= MOST * 2 { l.all = l.all.slice(MOST, l.all.len()) }
+        l.all.push(text)
+        std.hot.box_put<Lines>(at, move l)
+    }
+    x
+}
+
+/// Takes what was printed since the last time.
+pub fn take() -> str {
+    let at = first_box()
+    let .Some(l) = std.hot.try_box_take<Lines>(at) else { return "" }
+    let text = std.text.join(l.all.slice(if l.all.len() > MOST { l.all.len() - MOST } else { 0 }, l.all.len()), "\n")
+    l.all.clear()
+    std.hot.box_put<Lines>(at, move l)
+    text
+}

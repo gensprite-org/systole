@@ -93,7 +93,8 @@ main() {
   mkdir -p "$root/bin"
   cp "$work/systole/bin/systole" "$root/bin/.systole.new" && chmod 755 "$root/bin/.systole.new"
   mv -f "$root/bin/.systole.new" "$root/bin/systole"
-  rm -rf "$root/licenses"; cp -R "$work/systole/licenses" "$root/licenses"
+  # Releases up to 0.2.0 have no `engine`.
+  for d in licenses engine; do rm -rf "${root:?}/$d"; [ ! -d "$work/systole/$d" ] || cp -R "$work/systole/$d" "$root/$d"; done
   say "Installed $told"
   say "  in $root/bin"
 

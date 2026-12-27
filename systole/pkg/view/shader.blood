@@ -666,6 +666,14 @@ fn bloom_up(@builtin(position) at: vec4<f32>) -> @location(0) vec4<f32> { return
 @fragment
 fn bloom_add(@builtin(position) at: vec4<f32>) -> @location(0) vec4<f32> { return vec4<f32>(spread(at.xy) * step_.how.z, 1.0); }
 
+// The dot of a smaller picture that is here, as it is. The place of the large one is in `how`.
+@fragment
+fn enlarge(@builtin(position) at: vec4<f32>) -> @location(0) vec4<f32> {
+    let size = vec2<f32>(textureDimensions(before));
+    let dot_ = floor((at.xy - step_.how.xy) / step_.how.zw * size);
+    return vec4<f32>(textureLoad(before, vec2<i32>(clamp(dot_, vec2<f32>(0.0), size - 1.0)), 0).rgb, 1.0);
+}
+
 // What is seen of the sky in this direction.
 fn sky_color(way: vec3<f32>) -> vec3<f32> {
     let up = way.y;

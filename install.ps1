@@ -72,8 +72,11 @@ function Install-Systole {
         Get-ChildItem "$root\bin\systole.old-*.exe" | Remove-Item -ErrorAction SilentlyContinue
         if (Test-Path "$root\bin\systole.exe") { Rename-Item "$root\bin\systole.exe" "systole.old-$([Guid]::NewGuid()).exe" }
         Copy-Item "$work\systole\bin\systole.exe" "$root\bin\systole.exe"
-        if (Test-Path "$root\licenses") { Remove-Item -Recurse "$root\licenses" }
-        Copy-Item -Recurse "$work\systole\licenses" "$root\licenses"
+        # Releases up to 0.2.0 have no `engine`.
+        foreach ($folder in 'licenses', 'engine') {
+            if (Test-Path "$root\$folder") { Remove-Item -Recurse "$root\$folder" }
+            if (Test-Path "$work\systole\$folder") { Copy-Item -Recurse "$work\systole\$folder" "$root\$folder" }
+        }
         Write-Host "Installed $told"
         Write-Host "  in $root\bin"
 

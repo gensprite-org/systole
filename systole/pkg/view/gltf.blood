@@ -138,6 +138,7 @@ fn Reading.order(r: Reading, index: u64) -> Vec<u32> fails { Trouble } {
     [std.bytes.load_u32_le(data, start + i * 4) for i in 0..a.count]
 }
 
+fn name_of(uri: str) -> str { std.text.from_utf8_lossy(std.enc.percent_decode_bytes(std.bytes.of_str(uri)) ?? []) }
 fn is_inside(uri: str) -> bool { !std.path.is_abs(uri) && !uri.split("/").contains("..") && !uri.contains(":") && !uri.contains("\\") }
 
 /// What a `uri` stands for: data written into it, or a file next to the model.
@@ -146,17 +147,30 @@ fn from_uri(uri: str, folder: str) -> Vec<u8> needs { std.sys.Fs } fails { Troub
         let after = (try uri.split_once(";base64,")).ok() ?? fail bad("it has data that isn't base64")
         return std.enc.base64_decode_vec(std.bytes.of_str(after.after), .Standard) ?? fail bad("it has damaged base64 data")
     }
-    let name = std.text.from_utf8_lossy(std.enc.percent_decode_bytes(std.bytes.of_str(uri)) ?? [])
+    let name = name_of(uri)
     if !is_inside(name) { fail bad("it uses `$name`, which isn't next to it") }
     std.sys.Fs.read(std.path.join(folder, name)) ?? fail bad("it needs the file `$name` next to it, which isn't there")
 }
 
 fn le(b: [u8], at: u64) -> u64 { std.bytes.load_u32_le(b, at).to_u64() }
 
+/// The files in `assets/` that the model `path` there needs besides its own, which has the data `bytes`.
+pub fn files_beside(path: str, bytes: [u8]) -> Vec<str> {
+    let .Ok(taken) = try take_apart(bytes) else { return [] }
+    let uris = [b.uri.clone() for b in taken.0.buffers]
+    for i in taken.0.images { uris.push(i.uri.clone()) }
+    let out: Vec<str> = []
+    for uri in uris {
+        let name = name_of(uri)
+        if name == "" || uri.starts_with("data:") || !is_inside(name) { continue }
+        let file = std.path.join(std.path.parent(path) ?? "", name)
+        if !out.contains(file) { out.push(file) }
+    }
+    out
+}
+
 /// Takes the file apart into its description and its data.
-fn open_model(path: str) -> Reading needs { std.sys.Fs } fails { Trouble } {
-    let bytes: Vec<u8> = std.sys.Fs.read(path) ?? fail bad("there is no such file")
-    let folder = std.path.parent(path) ?? "."
+fn take_apart(bytes: [u8]) -> (GFile, Vec<u8>) fails { Trouble } {
     let text: Vec<u8> = []
     let inner: Vec<u8> = []
     if bytes.len() >= 20 && le(bytes, 0) == 0x46546c67 {
@@ -169,7 +183,7 @@ fn open_model(path: str) -> Reading needs { std.sys.Fs } fails { Trouble } {
             if kind == 0x004e4942 && inner.len() == 0 { inner = Vec.with_capacity(long); for i in at + 8..at + 8 + long { inner.push(bytes[i]) } }
             at += 8 + long
         }
-    } else { text = bytes }
+    } else { text = bytes.to_vec() }
     let file = match try std.json.decode<GFile>(std.text.from_utf8_lossy(text)) { .Ok(f) => f, .Err(b) => fail bad("it isn't a glTF file: expected ${b.expected}${if b.path() is .Some(p) { " at $p" } else { "" }}") }
     if !file.asset.version.starts_with("2") { fail bad("it is version ${file.asset.version} of glTF, and only version 2 can be read") }
     for x in file.extensions_required {
@@ -177,6 +191,13 @@ fn open_model(path: str) -> Reading needs { std.sys.Fs } fails { Trouble } {
         for e in EXTENSIONS { if e == x { known = true } }
         if !known { fail bad("it needs the glTF extension `$x`, which isn't supported; export it without it${if x.contains("draco") || x.contains("meshopt") { ", that is without compression" } else { "" }}") }
     }
+    (file, inner)
+}
+
+fn open_model(path: str) -> Reading needs { std.sys.Fs } fails { Trouble } {
+    let bytes: Vec<u8> = std.sys.Fs.read(path) ?? fail bad("there is no such file")
+    let folder = std.path.parent(path) ?? "."
+    let (file, inner) = take_apart(bytes)?
     let buffers: Vec<Vec<u8>> = []
     for i in 0..file.buffers.len() { buffers.push(if file.buffers[i].uri == "" { if i == 0 { inner.clone() } else { [] } } else { from_uri(file.buffers[i].uri, folder)? }) }
     Reading { file, buffers }

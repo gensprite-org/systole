@@ -1,16 +1,9 @@
 /// What editors may do with files: open and save the data of one game, and nothing else.
 namespace systole_cli
 
-/// The folders of a game that editors may use, and what is in them.
-const EDITABLE: [str; 2] = ["scenes/", "data/"]
-
 /// The full path of a data file in the game that is being edited.
 fn data_file(e: Edited, path: str) -> str needs { std.sys.Fs } fails { systole.Refusal } {
-    let allowed = false
-    for folder in EDITABLE { if path.starts_with(folder) { allowed = true } }
-    if !allowed || !path.ends_with(".json") || path.split("/").contains("..") || path.contains("\\") {
-        fail refuse("bad_path", path, "an editor can't use `$path`", "it may open and save .json files in `scenes/` and `data/` of the game it edits")
-    }
+    systole.check_data_path(path)?
     let full = std.path.join(e.dir, path)
     // A link in the game's folder could lead out of it.
     let home = std.sys.Fs.resolve(e.dir) ?? e.dir
@@ -23,21 +16,21 @@ fn data_file(e: Edited, path: str) -> str needs { std.sys.Fs } fails { systole.R
 fn open_data(p: Project, path: str) -> str needs { std.sys.Fs } fails { systole.Refusal } {
     let .Some(e) = p.edits else { fail nothing_to_edit(path) }
     let text = read_text(data_file(e, path)?, path)?
-    if (try std.json.decode<std.json.Value>(text)) is .Err(b) { fail refuse("not_json", path, "this isn't valid JSON: expected ${b.expected}", "") }
+    systole.check_json(path, text)?
     text
 }
 
 fn nothing_to_edit(path: str) -> systole.Refusal { refuse("no_game", path, "there is no game to edit", "start the editor with `systole start EDITOR --edit GAME`") }
 
 /// Checks a file as `systole check` would, and only then replaces the old one.
-fn save_data(p: Project, path: str, text: str) needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env } fails { systole.Refusal } {
+fn save_data(mut tab: Vec<Tab>, p: Project, path: str, text: str) needs { Hosting } fails { systole.Refusal } {
     let .Some(e) = p.edits else { fail nothing_to_edit(path) }
     let full = data_file(e, path)?
     if path.starts_with("scenes/") {
         let game = Project.open(e.dir)?
-        let g = Game.start(e.program, game, "${e.program}.saving", patience())?
-        let result = try g.check(text, game)
-        Game.end(move g)
+        let g = Game.start(mut tab, e.program, game, "${e.program}.saving", patience())?
+        let result = try g.check(mut tab, text, game)
+        Game.end(move g, mut tab)
         if result is .Err(why) { fail why.clone() }
     }
     if (try std.sys.Fs.make_dir_all(folder_of(full))) is .Err(why) { fail refuse("no_file", path, "can't make a folder for `$path`: ${io_words(why)}", "") }
@@ -52,14 +45,12 @@ fn save_data(p: Project, path: str, text: str) needs { std.sys.Fs, std.sys.Proce
 
 fn FileSeen.answer(f: FileSeen) -> systole.Fetched { systole.Fetched { scene: f.text.clone(), error: f.refused.clone() } }
 
-fn failure_of(r: systole.Refusal) -> systole.Failure { systole.Failure { code: r.code.clone(), at: r.at.clone(), message: r.message.clone(), hint: r.hint.clone(), problems: r.problems.clone() } }
-
 /// Answers a game's question about a file.
-fn Game.fetch(mut g: Game, w: systole.Wanted, project: Project) -> systole.Fetched needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env } {
+fn Game.fetch(mut g: Game, mut tab: Vec<Tab>, w: systole.Wanted, project: Project) -> systole.Fetched needs { Hosting } {
     if w.want == "window" { g.wish = w.file.clone(); return systole.Fetched { scene: .Some("") } }
     let about_files = w.want is "open" | "save" | "remember" | "recall"
     if !about_files {
-        return match try project.scene_text(w.want) { .Ok(text) => systole.Fetched { scene: .Some(text) }, .Err(why) => systole.Fetched { error: .Some(failure_of(why)) } }
+        return match try project.scene_text(w.want) { .Ok(text) => systole.Fetched { scene: .Some(text) }, .Err(why) => systole.Fetched { error: .Some(why.failure()) } }
     }
     if g.script is .Some(left) {
         if left.len() > 0 { if left[0].do == w.want && left[0].path == w.file {
@@ -71,8 +62,8 @@ fn Game.fetch(mut g: Game, w: systole.Wanted, project: Project) -> systole.Fetch
         } }
         return systole.Fetched { error: .Some(systole.Failure { code: "no_file", at: w.file.clone(), message: "the recording has no answer for this file" }) }
     }
-    let result: Result<str, systole.Refusal> = if w.want == "open" { try open_data(project, w.file) } else if w.want == "recall" { try recall(g.saves, w.file) } else { match (if w.want == "save" { try save_data(project, w.file, w.text) } else { try remember(g.saves, w.file, w.text) }) { .Ok(_) => .Ok(""), .Err(why) => .Err(why) } }
-    let seen = match result { .Ok(text) => FileSeen { do: w.want.clone(), path: w.file.clone(), text: .Some(text) }, .Err(why) => FileSeen { do: w.want.clone(), path: w.file.clone(), refused: .Some(failure_of(why)) } }
+    let result: Result<str, systole.Refusal> = if w.want == "open" { try open_data(project, w.file) } else if w.want == "recall" { try recall(g.saves, w.file) } else { match (if w.want == "save" { try save_data(mut tab, project, w.file, w.text) } else { try remember(g.saves, w.file, w.text) }) { .Ok(_) => .Ok(""), .Err(why) => .Err(why) } }
+    let seen = match result { .Ok(text) => FileSeen { do: w.want.clone(), path: w.file.clone(), text: .Some(text) }, .Err(why) => FileSeen { do: w.want.clone(), path: w.file.clone(), refused: .Some(why.failure()) } }
     let answer = seen.answer()
     g.files.push(seen)
     answer
@@ -80,9 +71,7 @@ fn Game.fetch(mut g: Game, w: systole.Wanted, project: Project) -> systole.Fetch
 
 /// Where a game keeps something under a name. `saves` is the session's folder for that, and only a session has one.
 fn save_file(saves: str, name: str) -> str fails { systole.Refusal } {
-    let fine = name != "" && name.len() <= 64
-    for c in std.bytes.of_str(name) { if !(std.text.is_ascii_lower(c) || std.text.is_ascii_upper(c) || std.text.is_ascii_digit(c) || c == '-' || c == '_') { fine = false } }
-    if !fine { fail refuse("bad_name", name, "nothing can be remembered as `$name`", "names have letters, digits, `-` and `_`") }
+    systole.check_save_name(name)?
     if saves == "" { "" } else { std.path.join(saves, "$name.json") }
 }
 

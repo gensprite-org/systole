@@ -1,0 +1,191 @@
+/// `systole export --web --serve`: shows an exported page to browsers on this computer. A browser doesn't load a program from
+/// a file that was opened by itself, so somebody has to answer when it asks.
+namespace systole_cli
+
+/// A browser's connection: what it has said and nobody has read yet, and then the answer, of which `sent` bytes are on their way.
+/// If it `stays`, the browser asks its next question here too.
+linear struct Caller { number: u64, fd: std.os.Fd, said: std.bytes.Bytes, answer: std.bytes.Bytes, sent: u64 = 0, stays: bool = false, head: u64 = 0, whole: u64 = 0 }
+
+/// The first line of a question, and what came with it.
+struct Question { line: str, body: Vec<u8> }
+
+/// What there is to hear from a browser. It may have said only a part yet.
+enum Heard { All(Question), Part, Gone }
+
+/// The longest question that is listened to, without what comes with it.
+const LONGEST_QUESTION: u64 = 65536
+
+/// How much comes with a question, by what it says about that before the empty line.
+fn length_in(head: str) -> u64 {
+    for line in head.split("\r\n") {
+        let p = std.text.ascii_lower_str(line).split_once(":") ?? std.text.Pair { before: "", after: "" }
+        if p.before == "content-length" { return std.num.parse_u64(p.after.trim()) ?? 0 }
+    }
+    0
+}
+
+test "a question says how much comes with it" {
+    assert length_in("POST /x HTTP/1.1\r\nHost: a:80\r\ncontent-LENGTH: 12") == 12
+    assert length_in("GET / HTTP/1.1\r\nHost: a") == 0 && length_in("POST / HTTP/1.1\r\nContent-Length: many") == 0
+}
+
+/// Listens. `most` is how much may come with a question.
+fn Caller.hear(mut c: Caller, most: u64) -> Heard needs { std.sys.Net } {
+    loop {
+        if c.whole == 0 {
+            let said = c.said.view_of()
+            while c.whole == 0 && c.head + 4 <= said.len {
+                if said[c.head] == '\r' && said[c.head + 1] == '\n' && said[c.head + 2] == '\r' && said[c.head + 3] == '\n' {
+                    let more = length_in(std.text.from_utf8_lossy(said[0..c.head]))
+                    if more > most { return .Gone }
+                    c.whole = c.head + 4 + more
+                } else { c.head += 1 }
+            }
+            if c.whole == 0 && c.said.len() >= LONGEST_QUESTION { return .Gone }
+        }
+        if c.whole > 0 && c.said.len() >= c.whole {
+            let line = std.text.from_utf8_lossy(c.said.view_range(0, c.head)).split("\r\n")[0].clone()
+            let q = Question { line, body: c.said.view_range(c.head + 4, c.whole).to_vec() }
+            c.said.consume(c.whole)
+            c.head = 0
+            c.whole = 0
+            return .All(q)
+        }
+        match try std.sys.Net.recv_upto(c.fd, mut c.said, 1 << 20) { .Ok(n) => { if n == 0 { return .Gone } }, .Err(e) => { return if e.kind is .WouldBlock { .Part } else { .Gone } } }
+    }
+}
+
+/// Sends what is left of the answer. Says whether there is more to do for this browser.
+fn Caller.go_on(mut c: Caller, mut waiting: std.sys.Poller) -> bool needs { std.sys.Net, std.sys.Poll } {
+    let was_waiting = c.sent > 0
+    while c.sent < c.answer.len() {
+        match try std.sys.Net.send_from(c.fd, c.answer, c.sent) {
+            .Ok(n) => c.sent += n
+            .Err(e) => {
+                if !(e.kind is .WouldBlock) { return false }
+                return was_waiting || (try std.sys.Poll.modify_fd(mut waiting, c.fd.borrow(), std.sys.Token { raw: c.number }, std.sys.Interest.of(.Writable))).is_ok()
+            }
+        }
+    }
+    if !c.stays {
+        // Without this a browser on Windows could lose the end of what it was sent.
+        let _told = try std.sys.Net.shutdown_write(c.fd)
+        return false
+    }
+    c.answer.clear()
+    c.sent = 0
+    (try std.sys.Poll.modify_fd(mut waiting, c.fd.borrow(), std.sys.Token { raw: c.number }, std.sys.Interest.of(.Readable))).is_ok()
+}
+
+/// Notes a file as the answer. The browser keeps nothing, so that it shows a page that was exported again.
+fn Caller.give(mut c: Caller, kind: str, data: [u8]) {
+    c.answer.push_str("HTTP/1.1 200 OK\r\nContent-Type: $kind\r\nContent-Length: ${data.len}\r\nCache-Control: no-store\r\n${if c.stays { "" } else { "Connection: close\r\n" }}\r\n")
+    c.answer.push_bytes(data)
+}
+
+/// Notes that there is no such file.
+fn Caller.refuse(mut c: Caller) { c.answer.push_str("HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n${if c.stays { "" } else { "Connection: close\r\n" }}\r\n") }
+
+/// The path in the first line of a question, from the page's folder on, or nothing if it isn't one for a file in there.
+fn asked_file(line: str) -> Option<str> {
+    let words = line.split(" ")
+    if words.len() != 3 || words[0] != "GET" || !words[1].starts_with("/") { return .None }
+    let from = std.bytes.of_str(words[1].split("?")[0])
+    let bytes: Vec<u8> = []
+    let i: u64 = 1
+    while i < from.len() {
+        if from[i] == '%' {
+            if i + 2 >= from.len() { return .None }
+            let .Some(high) = hex_digit(from[i + 1]) else { return .None }
+            let .Some(low) = hex_digit(from[i + 2]) else { return .None }
+            bytes.push(high * 16 + low)
+            i += 3
+        } else { bytes.push(from[i]); i += 1 }
+    }
+    let .Ok(path) = try std.text.from_utf8(bytes) else { return .None }
+    if path == "" { return .Some("index.html") }
+    if leads_out(path) || path.contains("\0") { .None } else { .Some(path) }
+}
+
+fn hex_digit(c: u8) -> Option<u8> {
+    let low = std.text.ascii_lower(c)
+    if low >= '0' && low <= '9' { .Some(low - '0') } else if low >= 'a' && low <= 'f' { .Some(low - 'a' + 10) } else { .None }
+}
+
+test "a browser gets files of the page and no others" {
+    assert asked_file("GET / HTTP/1.1") == .Some("index.html")
+    assert asked_file("GET /files/assets/%C3%9Cbung%201.png?x=/../ HTTP/1.1") == .Some("files/assets/Übung 1.png")
+    for bad in ["GET /../secret HTTP/1.1", "GET /a/%2e%2E/%2e%2e/b HTTP/1.1", "GET //etc/passwd HTTP/1.1", "GET /%2Fetc HTTP/1.1", "GET /%00 HTTP/1.1", "GET /%zz HTTP/1.1", "GET /%f HTTP/1.1", "GET /%ff HTTP/1.1", "POST / HTTP/1.1", "GET x HTTP/1.1", ""] { assert asked_file(bad) is .None }
+}
+
+fn kind_of(path: str) -> str {
+    for (end, kind) in [(".html", "text/html"), (".js", "text/javascript"), (".wasm", "application/wasm"), (".json", "application/json")] { if path.ends_with(end) { return kind.clone() } }
+    "application/octet-stream"
+}
+
+/// Answers a browser that asks for a file of an exported page. Says whether there is more to do for it.
+fn Caller.serve(mut c: Caller, folder: str, mut waiting: std.sys.Poller) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Fs } {
+    if c.answer.len() == 0 {
+        match c.hear(0) {
+            .Gone => { return false }
+            .Part => { return true }
+            .All(q) => {
+                let path = asked_file(q.line) ?? ""
+                let found: Option<Vec<u8>> = if path == "" { .None } else { (try std.sys.Fs.read(std.path.join(folder, path))).ok() }
+                match found { .Some(data) => c.give(kind_of(path), data), .None => c.refuse() }
+            }
+        }
+    }
+    c.go_on(mut waiting)
+}
+
+/// A place where browsers on this computer, and only those, can ask for files. Usually it has the number 8000.
+pub fn open_door() -> std.os.Fd needs { std.sys.Net } fails { systole.Refusal } {
+    for port in [8000u16, 8001, 8002, 8003, 8004, 0] {
+        if (try std.sys.Net.listen(std.sys.SocketAddr.localhost(port), std.sys.ListenOptions {})) is .Ok(fd) { return move fd }
+    }
+    fail refuse("no_socket", "", "the page can't be shown on this computer", "any web server can show the exported folder")
+}
+
+/// Shows what `line` says was exported, until somebody stops the program. Prints the line first, with the page's address.
+fn serve_page(line: str) -> u8 needs { std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Stdio } {
+    let made = std.json.decode<Exported>(read_reply(line).data) ?? Exported { folder: "", start: "", system: "", files: 0, bytes: 0 }
+    let door = match try open_door() { .Ok(fd) => move fd, .Err(why) => { print_line(systole.bad_reply(0, why)); return 2 } }
+    made.url = "http://localhost:${std.sys.Net.local_port(door) ?? 0}/"
+    print_line(systole.good_reply(0, std.json.encode(made)))
+    answer_all(door, made.folder)
+    std.sys.Net.close_quiet(move door)
+    2
+}
+
+/// Browsers also open connections that they only need later, so all of them are waited for at once.
+fn answer_all(door: std.os.Fd, folder: str) needs { std.sys.Net, std.sys.Poll, std.sys.Fs } {
+    let .Ok(waiting) = try std.sys.Poll.open() else { return }
+    let callers: Vec<Caller> = Vec.new_linear<Caller>()
+    let last: u64 = 0
+    let events: Vec<std.sys.PollEvent> = []
+    let good = (try std.sys.Poll.register_fd(mut waiting, door.borrow(), std.sys.Token { raw: 0 }, std.sys.Interest.of(.Readable))).is_ok()
+    while good && (try std.sys.Poll.wait(mut waiting, mut events, .None)).is_ok() {
+        for e in events {
+            if e.token.raw == 0 {
+                let .Ok(fd) = try std.sys.Net.accept_nonblocking(door) else { continue }
+                last += 1
+                let _heard = try std.sys.Poll.register_fd(mut waiting, fd.borrow(), std.sys.Token { raw: last }, std.sys.Interest.of(.Readable))
+                callers.push_linear(Caller { number: last, fd: move fd, said: std.bytes.Bytes.new(), answer: std.bytes.Bytes.new() })
+                continue
+            }
+            let at: u64 = 0
+            while at < callers.len() && callers[at].number != e.token.raw { at += 1 }
+            if at == callers.len() || callers[at].serve(folder, mut waiting) { continue }
+            let _over = try std.sys.Poll.deregister_fd(mut waiting, callers[at].fd.borrow())
+            if (try callers.swap_remove(at)) is .Ok(c) { hang_up(move c) }
+        }
+    }
+    let _closed = try std.sys.Poll.close(mut waiting)
+    callers.drain_with({ move c => hang_up(move c) })
+}
+
+fn hang_up(move c: Caller) needs { std.sys.Net } {
+    let Caller { fd, .. } = move c
+    std.sys.Net.close_quiet(move fd)
+}

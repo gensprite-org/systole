@@ -1,0 +1,40 @@
+/// A game that belongs to a session of `systole start --web`. It is in the tab of a browser, but apart from the page as games are
+/// apart from windows on a computer: it answers one request at a time in a worker, and the page shows what the session sends it.
+namespace systole_web
+
+/// What the worker does for the game in it.
+pub extern service Worker {
+    /// Notes the tick that is about to run, for the reason of a crash.
+    fn reached(tick: f64) = "systole_reached"
+    /// Asks the session something and waits. Gives the length of the answer, which `take` then brings.
+    fn ask(question: [u8]) -> u32 = "systole_ask_session"
+    fn take(mut into: [u8]) = "systole_take_answer"
+    fn reply(line: [u8]) = "systole_reply"
+    /// Shows what the game has printed.
+    fn printed(lines: [u8]) = "systole_show_printed"
+}
+
+fn ask_session(w: systole.Wanted) -> str needs { Worker } fails { systole.Refusal } {
+    let answer: Vec<u8> = Vec.filled(Worker.ask(std.bytes.of_str(std.json.encode(w))).to_u64(), 0u8)
+    Worker.take(mut answer)
+    systole.fetched_text((try std.text.from_utf8(answer)).ok() ?? "")?
+}
+
+/// Talks to the session in the middle of a request, as `systole.Outside.Pipe` does on a computer.
+layer Outside.Session: systole.Outside needs { Worker } {
+    fn reached(tick: u64) { Worker.reached(tick.to_f64()) }
+    fn read(path: str) -> str fails { systole.Refusal } {
+        match try ask_session(systole.Wanted { want: path.clone() }) { .Ok(text) => text, .Err(why) => fail systole.no_scene(path, why) }
+    }
+    fn open(path: str) -> str fails { systole.Refusal } { ask_session(systole.Wanted { want: "open", file: path.clone() })? }
+    fn save(path: str, text: str) fails { systole.Refusal } { let _done = ask_session(systole.Wanted { want: "save", file: path.clone(), text: text.clone() })? }
+    fn remember(name: str, text: str) fails { systole.Refusal } { let _done = ask_session(systole.Wanted { want: "remember", file: name.clone(), text: text.clone() })? }
+    fn recall(name: str) -> str fails { systole.Refusal } { ask_session(systole.Wanted { want: "recall", file: name.clone() })? }
+    fn wish(what: str) { let _done = try ask_session(systole.Wanted { want: "window", file: what.clone() }) }
+}
+
+/// Answers a request of the session, as the `main` of a game does on a computer.
+pub fn answer_line<G: std.Json + systole.Part + std.Clone + std.Storable>(mut game: systole.Running<G>, line: str, tick: (mut systole.World<G>, systole.Input, mut systole.Commands) -> (), draw: (systole.World<G>, mut systole.Draw) -> ()) needs { Worker } {
+    let reply = provide { Outside.Session } { game.answer_line(line, tick, draw) }
+    Worker.reply(std.bytes.of_str(reply))
+}

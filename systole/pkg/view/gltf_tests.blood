@@ -219,3 +219,10 @@ test "bounced light is the same after it was a file, and a broken file is none" 
     short.truncate(short.len() - 1)
     assert light_of(short) is .None
 }
+
+test "a model names the files beside it" {
+    let text = r#"{"asset":{"version":"2.0"},"buffers":[{"uri":"table%20top.bin"},{"uri":"data:;base64,AAAA"},{}],"images":[{"uri":"../secret.png"},{"uri":"wood/oak.png"},{"uri":"wood/oak.png"},{"bufferView":0}]}"#
+    assert files_beside("props/table.gltf", std.bytes.of_str(text)) == ["props/table top.bin", "props/wood/oak.png"]
+    assert files_beside("table.gltf", std.bytes.of_str(text)) == ["table top.bin", "wood/oak.png"]
+    assert files_beside("table.gltf", std.bytes.of_str("nothing")).len() == 0
+}

@@ -1,0 +1,154 @@
+/// Command encoders and passes: writing down what the GPU is to do. Each command is a number that `web/page/gpu.js` knows too,
+/// followed by what belongs to it.
+namespace bgpu
+
+const RENDER_PASS: u32 = 1
+const COMPUTE_PASS: u32 = 2
+const END: u32 = 3
+const PIPELINE: u32 = 4
+const BIND_GROUP: u32 = 5
+const VERTEX_BUFFER: u32 = 6
+const INDEX_BUFFER: u32 = 7
+const VIEWPORT: u32 = 8
+const SCISSOR: u32 = 9
+const DRAW: u32 = 10
+const DRAW_INDEXED: u32 = 11
+const DISPATCH: u32 = 12
+const COPY_BUFFER: u32 = 13
+/// A size that goes to the end.
+const THE_REST: u32 = 0xFFFF_FFFF
+
+fn size_or_rest(size: Option<u64>) -> u32 { if size is .Some(n) { n.to_u32() } else { THE_REST } }
+
+/// Takes down commands.
+pub linear struct CommandEncoder { priv words: Vec<u32> }
+
+/// Starts to take down commands. End it with [[CommandEncoder.finish]].
+pub fn Device.create_command_encoder(_d: Device, label: str = "") -> CommandEncoder { let _ = label; CommandEncoder { words: [] } }
+
+/// Makes what was written down ready for [[Device.submit]].
+pub fn CommandEncoder.finish(move e: CommandEncoder) -> CommandBuffer needs { Gpu } {
+    let CommandEncoder { words } = move e
+    CommandBuffer { id: Page.finish(words) }
+}
+
+/// Copies bytes between buffers. Without a size it copies up to the end of `src`.
+pub fn CommandEncoder.copy_buffer_to_buffer(mut e: CommandEncoder, src: Buffer, src_offset: u64, dst: Buffer, dst_offset: u64, size: Option<u64> = .None) {
+    for x in [COPY_BUFFER, src.id, src_offset.to_u32(), dst.id, dst_offset.to_u32(), (size ?? src.size - src_offset).to_u32()] { e.words.push(x) }
+}
+
+/// A texture to draw on. `resolve_target` gets each pixel's samples as one.
+@derive(Copy) pub struct RenderPassColorAttachment {
+    pub view: TextureView
+    pub resolve_target: Option<TextureView> = .None
+    pub ops: bgpu_types.Operations<bgpu_types.Color>
+}
+
+/// Without operations, the depth is only read.
+@derive(Copy) pub struct RenderPassDepthStencilAttachment { pub view: TextureView, pub depth_ops: Option<bgpu_types.Operations<f32>> = .None }
+
+/// What [[CommandEncoder.begin_render_pass]] takes. The attachments go by the location of the outputs.
+pub struct RenderPassDescriptor {
+    pub label: str = ""
+    pub color_attachments: [Option<RenderPassColorAttachment>]
+    pub depth_stencil_attachment: Option<RenderPassDepthStencilAttachment> = .None
+}
+
+/// Takes down draws. Its encoder takes nothing else until [[RenderPass.end]].
+pub linear struct RenderPass { priv words: Vec<u32> }
+
+fn is_kept(s: bgpu_types.StoreOp) -> u32 { if s is .Store { 1 } else { 0 } }
+
+/// Starts to draw on the attachments.
+pub fn CommandEncoder.begin_render_pass(mut e: CommandEncoder, desc: RenderPassDescriptor) -> RenderPass {
+    let words = std.mem.take(mut e.words)
+    words.push(RENDER_PASS)
+    words.push(desc.color_attachments.len().to_u32())
+    for a in desc.color_attachments {
+        let .Some(c) = a else { for _ in 0..8u64 { words.push(0) }; continue }
+        let (clears, color) = if c.ops.load is .Clear(x) { (1u32, x) } else { (0u32, bgpu_types.Color {}) }
+        for x in [c.view.id, if c.resolve_target is .Some(v) { v.id } else { 0 }, clears, is_kept(c.ops.store)] { words.push(x) }
+        for x in [color.r, color.g, color.b, color.a] { words.push(x.to_f32().to_bits()) }
+    }
+    if desc.depth_stencil_attachment is .Some(a) {
+        words.push(a.view.id)
+        if a.depth_ops is .Some(o) {
+            let (clears, depth) = if o.load is .Clear(x) { (1u32, x) } else { (0u32, 0.0f32) }
+            for x in [1u32, clears, is_kept(o.store), depth.to_bits()] { words.push(x) }
+        } else { for _ in 0..4u64 { words.push(0) } }
+    } else { for _ in 0..5u64 { words.push(0) } }
+    RenderPass { words }
+}
+
+/// Gives the encoder back what it can do.
+pub fn RenderPass.end(move p: RenderPass, mut e: CommandEncoder) {
+    let RenderPass { words } = move p
+    words.push(END)
+    e.words = move words
+}
+
+pub fn RenderPass.set_pipeline(mut p: RenderPass, x: RenderPipeline) { p.words.push(PIPELINE); p.words.push(x.id) }
+
+/// `offsets` has one number for each binding with a dynamic offset.
+pub fn RenderPass.set_bind_group(mut p: RenderPass, index: u32, group: BindGroup, offsets: [u32] = NO_OFFSETS) { bind(mut p.words, index, group, offsets) }
+
+const NO_OFFSETS: [u32; 0] = []
+
+fn bind(mut words: Vec<u32>, index: u32, group: BindGroup, offsets: [u32]) {
+    for x in [BIND_GROUP, index, group.id, offsets.len().to_u32()] { words.push(x) }
+    for x in offsets { words.push(x) }
+}
+
+/// Without a size it takes all from `offset` on.
+pub fn RenderPass.set_vertex_buffer(mut p: RenderPass, slot: u32, buffer: Buffer, offset: u64 = 0, size: Option<u64> = .None) {
+    for x in [VERTEX_BUFFER, slot, buffer.id, offset.to_u32(), size_or_rest(size)] { p.words.push(x) }
+}
+
+/// Where the indexed draws that come after take their indices from.
+pub fn RenderPass.set_index_buffer(mut p: RenderPass, buffer: Buffer, format: bgpu_types.IndexFormat, offset: u64 = 0, size: Option<u64> = .None) {
+    for x in [INDEX_BUFFER, buffer.id, if format is .Uint32 { 1 } else { 0 }, offset.to_u32(), size_or_rest(size)] { p.words.push(x) }
+}
+
+/// Where on the target the picture goes. At first, on all of it.
+pub fn RenderPass.set_viewport(mut p: RenderPass, x: f32, y: f32, w: f32, h: f32, min_depth: f32, max_depth: f32) {
+    p.words.push(VIEWPORT)
+    for v in [x, y, w, h, min_depth, max_depth] { p.words.push(v.to_bits()) }
+}
+
+/// Nothing is drawn outside of it.
+pub fn RenderPass.set_scissor_rect(mut p: RenderPass, x: u32, y: u32, width: u32, height: u32) { for v in [SCISSOR, x, y, width, height] { p.words.push(v) } }
+
+pub fn RenderPass.draw(mut p: RenderPass, vertices: std.Range, instances: std.Range = 0..1) {
+    let (first_vertex, vertex_count) = span(vertices)
+    let (first_instance, instance_count) = span(instances)
+    for x in [DRAW, vertex_count, instance_count, first_vertex, first_instance] { p.words.push(x) }
+}
+
+/// `base_vertex` is added to each index.
+pub fn RenderPass.draw_indexed(mut p: RenderPass, indices: std.Range, base_vertex: i32 = 0, instances: std.Range = 0..1) {
+    let (first_index, index_count) = span(indices)
+    let (first_instance, instance_count) = span(instances)
+    for x in [DRAW_INDEXED, index_count, instance_count, first_index, base_vertex.to_u32(), first_instance] { p.words.push(x) }
+}
+
+/// The first number of a range and how many there are.
+fn span(r: std.Range) -> (u32, u32) { (r.cur.to_u32(), (r.end - r.cur).to_u32()) }
+
+/// Takes down what compute shaders are to do. Its encoder takes nothing else until [[ComputePass.end]].
+pub linear struct ComputePass { priv words: Vec<u32> }
+
+pub fn CommandEncoder.begin_compute_pass(mut e: CommandEncoder) -> ComputePass {
+    let words = std.mem.take(mut e.words)
+    words.push(COMPUTE_PASS)
+    ComputePass { words }
+}
+
+pub fn ComputePass.end(move p: ComputePass, mut e: CommandEncoder) {
+    let ComputePass { words } = move p
+    words.push(END)
+    e.words = move words
+}
+
+pub fn ComputePass.set_pipeline(mut p: ComputePass, x: ComputePipeline) { p.words.push(PIPELINE); p.words.push(x.id) }
+pub fn ComputePass.set_bind_group(mut p: ComputePass, index: u32, group: BindGroup, offsets: [u32] = NO_OFFSETS) { bind(mut p.words, index, group, offsets) }
+pub fn ComputePass.dispatch_workgroups(mut p: ComputePass, x: u32, y: u32, z: u32) { for v in [DISPATCH, x, y, z] { p.words.push(v) } }

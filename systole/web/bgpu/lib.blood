@@ -1,0 +1,59 @@
+/// `bgpu` for browsers. Its names and what they mean are those of the package `bgpu` for computers, whose documentation
+/// serves too. What `systole_view` doesn't use is missing.
+///
+/// - The page opens the GPU before the program starts, because a browser lets nobody wait for that. [[Device.of_page]]
+///   gives it.
+/// - What a device makes is a number. The page keeps the real thing under it until [[Device.drop]].
+/// - Commands are written down here as numbers, and go to the page all at once when their encoder is finished.
+/// - The browser checks every call, and reports what is wrong later. The page shows that and stops.
+namespace bgpu
+
+/// What the page does. Texts are JSON, with the names that WebGPU gives things and the numbers of what a device made.
+pub extern service Page {
+    fn create_buffer(size: u32, usage: u32, contents: [u8]) -> u32 = "gpu_create_buffer"
+    fn create_texture(what: [u8]) -> u32 = "gpu_create_texture"
+    fn create_view(texture: u32, what: [u8]) -> u32 = "gpu_create_view"
+    fn create_sampler(what: [u8]) -> u32 = "gpu_create_sampler"
+    fn create_shader_module(code: [u8]) -> u32 = "gpu_create_shader_module"
+    fn create_bind_group_layout(what: [u8]) -> u32 = "gpu_create_bind_group_layout"
+    fn create_pipeline_layout(what: [u8]) -> u32 = "gpu_create_pipeline_layout"
+    fn create_bind_group(what: [u8]) -> u32 = "gpu_create_bind_group"
+    fn create_render_pipeline(what: [u8]) -> u32 = "gpu_create_render_pipeline"
+    fn create_compute_pipeline(what: [u8]) -> u32 = "gpu_create_compute_pipeline"
+    fn write_buffer(buffer: u32, offset: u32, data: [u8]) = "gpu_write_buffer"
+    fn write_texture(what: [u8], data: [u8]) = "gpu_write_texture"
+    fn finish(commands: [u32]) -> u32 = "gpu_finish"
+    fn submit(buffers: [u32]) = "gpu_submit"
+    fn drop(thing: u32) = "gpu_drop"
+    /// The texture that the browser shows next. Its size goes to `size`, and 1 behind that if blue comes first.
+    fn canvas(mut size: [u32]) -> u32 = "gpu_canvas"
+    /// 1 if the computer draws without a graphics card.
+    fn is_slow() -> u32 = "gpu_is_slow"
+}
+
+/// What it takes to call a GPU.
+pub bundle Gpu = { Page }
+
+/// The bytes of numbers, as the GPU reads them.
+pub fn bytes_of<T: Plain>(xs: [T]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(xs.len() * std.mem.size_of<T>())
+    for x in xs { x.push_to(mut out) }
+    out
+}
+
+/// What [[bytes_of]] takes.
+pub trait Plain { fn push_to(x: Self, mut out: Vec<u8>) }
+
+impl Plain for u32 { @inline fn push_to(x: u32, mut out: Vec<u8>) { out.push_u32_le(x) } }
+impl Plain for f32 { @inline fn push_to(x: f32, mut out: Vec<u8>) { out.push_u32_le(x.to_bits()) } }
+
+/// The attributes of vertices whose fields follow each other with no space between them, each with its shader location.
+pub fn vertex_attributes(fields: [(u32, bgpu_types.VertexFormat)]) -> Vec<bgpu_types.VertexAttribute> {
+    let out: Vec<bgpu_types.VertexAttribute> = Vec.with_capacity(fields.len())
+    let offset: u64 = 0
+    for (shader_location, format) in fields {
+        out.push(bgpu_types.VertexAttribute { format, offset, shader_location })
+        offset += format.size()
+    }
+    out
+}

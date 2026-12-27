@@ -191,7 +191,7 @@ pub fn Sight.point(s: Sight, p: Vec3) -> Option<Vec3>
 pub fn World.pick<G>(w: World<G>, sight: Sight, x: f64, y: f64, tag: str) -> Option<u64>
 ```
 
-`sight` is the view through the camera. Give it the `width` and `height` of `project.json`, because the mouse is measured in those. It fails only if there is no camera and no interface.
+`sight` is the view through the camera. Give it the `width` and `height` of `project.json`, because the mouse is measured in those. If [`stretch`](DESIGN.md#windows-of-other-shapes) has made the picture larger, it takes that size by itself, and `width` and `height` of the answer say which. It fails only if there is no camera and no interface.
 
 A `Ray` starts at `from_` and goes along `along`. In a flat game, `from_` already has the right `x` and `y`:
 

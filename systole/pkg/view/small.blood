@@ -1,0 +1,42 @@
+/// Pictures that are drawn in the pixels of the project and then made larger, dot by dot: `"mode": "viewport"` under `stretch`.
+namespace systole_view
+
+/// The most pixels in one direction, which every graphics card and browser can draw on. A larger picture is drawn as finely as the window.
+const MOST_SMALL: u64 = 8192
+
+/// A picture in the pixels of the project, and what makes it larger. `view` and `flat` show the same dots, as those of a target do.
+@derive(Copy) struct Small { width: u32, height: u32, view: bgpu.TextureView, flat: bgpu.TextureView, group: bgpu.BindGroup, place: bgpu.Buffer }
+
+/// The one of this size.
+fn Painter.ready_small(mut p: Painter, d: bgpu.Device, width: u32, height: u32) -> Small needs { Gpu } {
+    if p.small is .Some(old) {
+        if old.width == width && old.height == height { return old }
+        d.drop(old.view)
+        d.drop(old.flat)
+        d.drop(old.place)
+    }
+    let flat = p.format.remove_srgb_suffix()
+    let texture = d.create_texture(size: .{ width: width, height: height }, format: p.format, usage: bgpu_types.TextureUsages.RENDER_ATTACHMENT | bgpu_types.TextureUsages.TEXTURE_BINDING, view_formats: [flat])
+    let (on, on_flat) = (d.create_view(texture), d.create_view(texture, format: .Some(flat)))
+    // The views keep the texture.
+    d.drop(texture)
+    let place = d.create_buffer(size: 256, usage: bgpu_types.BufferUsages.UNIFORM | bgpu_types.BufferUsages.COPY_DST)
+    let group = d.create_bind_group(layout: p.effect_layout, entries: [.{ binding: 9, resource: .TextureView(on) }, .{ binding: 10, resource: .Sampler(p.soft) }, .{ binding: 11, resource: .Buffer(.{ buffer: place, size: .Some(STEP_SIZE) }) }])
+    let new = Small { width, height, view: on, flat: on_flat, group, place }
+    p.small = .Some(new)
+    new
+}
+
+/// Draws the small picture in this part of the target, and the background around it.
+fn Painter.enlarge(mut p: Painter, d: bgpu.Device, small: Small, target: bgpu.TextureView, frame: (f64, f64, f64, f64), background: Vec<f32>) needs { Gpu } {
+    d.write_buffer(small.place, 0, bgpu.bytes_of([frame.0.to_f32(), frame.1.to_f32(), frame.2.to_f32(), frame.3.to_f32(), 0.0f32, 0.0, 0.0, 0.0]))
+    let encoder = d.create_command_encoder()
+    let b = background
+    let pass = encoder.begin_render_pass(color_attachments: [.Some(.{ view: target, ops: .{ load: .Clear(.{ r: b[0].to_f64(), g: b[1].to_f64(), b: b[2].to_f64(), a: 1.0 }) } })])
+    pass.set_scissor_rect(frame.0.to_u32(), frame.1.to_u32(), frame.2.to_u32(), frame.3.to_u32())
+    pass.set_pipeline(p.pipeline(d, Kind { vertex: "whole_picture", fragment: "enlarge", mix: .Solid }))
+    pass.set_bind_group(0, small.group, [0u32])
+    pass.draw(0..3)
+    pass.end(mut encoder)
+    let _ = d.submit([encoder.finish()])
+}

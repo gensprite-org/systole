@@ -3,7 +3,7 @@
 # Needs `blood` on the PATH. Run from anywhere: tests/commands.sh
 # Its parts don't share anything, so they run at the same time. `tests/commands.sh coins` runs one.
 cd "$(dirname "$0")/.." || exit 1
-S="$PWD/bin/systole"; HOME_DIR="$PWD"
+S="${SYSTOLE_UNDER_TEST:-$PWD/bin/systole}"; HOME_DIR="$PWD"
 if [ -z "$1" ]; then
   mkdir -p bin && blood build systole_cli.main -o bin/systole || exit 1
   pids=""; for part in coins meteors pictures models trouble files reload parts menu graphite words sounds editor busy; do "$0" $part & pids="$pids $!"; done
@@ -235,6 +235,11 @@ want 0 '"entities":15' start tests/looks
 want 0 '"met":true' shot tests/looks/looks.png --compare
 want 0 '"width":960,"height":540' shot "$T/a.png"
 want 0 '"different":0' shot "$T/a.png" --compare
+# In a window of the same shape it is the same, and in others there are bars.
+want 0 '"different":0' shot "$T/a.png" --compare --window 960x540
+want 0 '"width":1200,"height":540' shot "$T/w.png" --window 1200x540
+want 2 'like 1920x1080' shot "$T/w.png" --window 1200
+want 2 'from 1 to 8192' shot "$T/w.png" --window 0x540
 want 0 '' patch ball '{"mesh":{"color":"lime"}}'
 want 1 '"met":false' shot "$T/a.png" --compare
 want 0 '"different":0' shot "$T/a.png.new.png" --compare
@@ -378,7 +383,7 @@ t 0 '"tick":8' step 3
 HASH=$("$S" hash --session trouble)
 t 0 '' input crash
 t 4 'during tick 8: bounds_check in trouble' step 4
-t 4 'printed before that:' step 4
+t 4 'printed before that:\nsystole/tests/trouble/src/trouble.blood:22: about to crash"' step 4
 t 4 'the world is back at tick 8' step 4
 t 0 '"tick":8' status
 t 0 '' input crash --ticks 0
@@ -456,6 +461,9 @@ cp $G "$T/good"; sed -i.bak 's/points += 1/points += "one"/' $G
 want 5 '"tick":78,"error":{"code":"build_failed"' reload
 want 5 'the old code keeps running' reload
 want 0 '"tick":79' step
+# What it says is about the code as it was written.
+cp "$T/good" $G; sed -i.bak 's/points += 1/points += dbg("one")/' $G
+want 5 'points += dbg(' reload
 cp "$T/good" $G
 
 # Code that crashes: fix it and carry on.
@@ -464,7 +472,15 @@ want 0 '"tick":79' reload
 want 1 'the game crashed during tick 6' replay $B/checks/three-coins.json
 want 4 'the world is back at tick 79' step 60
 want 0 '"tick":79' status
-cp "$T/good" $G
+# The same in another package that the game uses, which prints something first.
+mkdir pkg/lucky; echo 'Package { name: "lucky", src: "code" }' > pkg/lucky/package.blood; mkdir pkg/lucky/code
+printf 'namespace lucky\npub fn number(n: u64) -> u64 {\n    dbg(n) / (n - n)\n}\n' > pkg/lucky/code/number.blood
+cp $B/package.blood "$T/package.good"; sed -i.bak 's/deps: \[/deps: [Dep { name: "lucky" }, /' $B/package.blood
+cp "$T/good" $G; sed -i.bak 's/points += 1/points += lucky.number(7)/' $G
+want 0 '"tick":79' reload
+want 4 'division_by_zero in ' step 60
+want 4 'printed before that:\npkg/lucky/code/number.blood:3: 7"' step 60
+cp "$T/good" $G; cp "$T/package.good" $B/package.blood
 want 0 '"tick":79' reload
 want 0 '"met":true' until 'match.score.points >= 3' --max 60
 
@@ -517,13 +533,16 @@ want 2 '"at":"prefabs.coin.spin"' load scenes/main.json
 sed -i.bak '/"spin"/d; s/"trigger": true },/"trigger": true }/' $B/scenes/main.json
 want 0 '"entities":9' load scenes/main.json
 want 0 '"tick":0' stop
-n=$((n+1)); left=$(ls $B/.systole); if [ -n "$left" ]; then bad=$((bad+1)); echo "WRONG: programs were left behind: $left"; fi
+# The code that a tab's game is built from stays, so that the next build is quick.
+n=$((n+1)); left=$(ls $B/.systole | grep -v '^tab$'); if [ -n "$left" ]; then bad=$((bad+1)); echo "WRONG: programs were left behind: $left"; fi
 }
 
 menu() {
 # An interface that a scene describes: drawn, used with commands and with the mouse, and checked.
 want 0 '"entities":4' start tests/menu
 want 0 '"met":true' shot tests/menu/settings.png --compare
+# Its project lets it show more in a window of another shape.
+want 0 '"met":true' shot tests/menu/wide.png --compare --window 1800x720
 want 0 '' act volume 0.25
 want 2 'did you mean `volume`' act volum 1
 want 2 '"wrong_value"' act volume 7
@@ -570,6 +589,10 @@ want 2 'did you mean `bg-panel`' patch top '{"ui":{"class":"bg-pannel"}}'
 want 0 '' stop
 mkdir "$T/odd"; echo '{ "theme": "grafite" }' > "$T/odd/project.json"
 want 2 'did you mean `graphite`' start "$T/odd"
+echo '{ "stretch": { "aspect": "keep_widht" } }' > "$T/odd/project.json"
+want 2 'did you mean `keep_width`' start "$T/odd"
+echo '{ "stretch": { "scale": 0 } }' > "$T/odd/project.json"
+want 2 '`stretch.scale` must be from 0.1 to 10' start "$T/odd"
 echo '{ "theme": "slate" }' > "$T/odd/project.json"
 want 2 'there is no theme `slate`' start "$T/odd"
 }

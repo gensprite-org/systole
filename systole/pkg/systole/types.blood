@@ -224,6 +224,8 @@ pub struct World<G> {
     /// What the interface is in the middle of.
     ui: Option<UiState> = .None
     contacts: Vec<Contact> = []
+    /// How large the picture is, if a window has said so. It decides what is under the mouse.
+    canvas: Option<Canvas> = .None
     prefabs: std.json.Value
     entities: Vec<Entity<G>>
     /// The model files in `assets/`. These aren't saved, because they are files already.
@@ -231,6 +233,8 @@ pub struct World<G> {
     /// The same for the fonts of the project, and for its sounds.
     fonts: Vec<FontInfo> = []
     sounds: Vec<SoundInfo> = []
+    /// How large the picture is until a window says so, if that isn't the size in project.json. It isn't saved.
+    usual: Option<Canvas> = .None
 }
 
 pub fn Entity.has_tag<G>(e: Entity<G>, tag: str) -> bool { e.tags.contains(tag) }
@@ -255,8 +259,7 @@ pub fn World.only<G: Part>(w: World<G>, component: str) -> u64 {
     match try w.find_only(component) {
         .Ok(i) => i
         .Err(why) => {
-            let _said = G.say("$STOPPED${why.message}; ${why.hint}")
-            assert false
+            stop_tick<G>("${why.message}; ${why.hint}")
             0
         }
     }
@@ -264,6 +267,15 @@ pub fn World.only<G: Part>(w: World<G>, component: str) -> u64 {
 
 /// What the `systole` program looks for in the last words of a game that stopped on purpose.
 pub const STOPPED: str = "systole stopped the tick: "
+
+/// Stops the tick, and the game with it, because of something that the game's code has to put right. In a browser nobody hears what a
+/// program prints. There the page looks for these words in its memory, so they are kept for it, and the line ends with them.
+fn stop_tick<G: Part>(why: str) {
+    let words = "$STOPPED$why\n"
+    let _said = G.say(words)
+    let _kept = std.hot.box_new<str>(words)
+    assert false
+}
 
 /// The same, with a refusal instead of stopping.
 pub fn World.find_only<G: Part>(w: World<G>, component: str) -> u64 fails { Refusal } {

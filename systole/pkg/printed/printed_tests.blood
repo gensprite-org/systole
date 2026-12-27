@@ -1,0 +1,12 @@
+namespace systole_printed
+
+test "lines wait until they are taken, and the last ones are kept" {
+    open()
+    let _other = std.hot.box_new<u64>(1)
+    let _ = line("src/a.blood:1", "a text")
+    assert line("src/a.blood:2", (1u64, true)) == (1u64, true)
+    assert take() == "src/a.blood:1: a text\nsrc/a.blood:2: (1, true)" && take() == ""
+    for i in 0u64..4500 { let _ = line("a", i) }
+    let last = take()
+    assert last.starts_with("a: 3500\n") && last.ends_with("\na: 4499")
+}
