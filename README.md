@@ -2,7 +2,7 @@
 
 A small 2D and 3D game engine in [Blood](https://blood-lang.org), built for coding agents. Scenes are JSON, game code is ordinary Blood, and everything can be run and checked with commands.
 
-> **Experimental.** It runs on Macs with Apple silicon, and on Linux and Windows on x86-64. People have only played it on one Mac (M2 Pro) and one Linux PC (Hyprland, Radeon). On Windows only automatic tests have run, on a computer without a graphics card or speakers. In browsers, too, only automatic tests have run, in Chromium. Blood itself is pre-alpha, and scenes, commands and game code may change from one version of Systole to the next.
+> **Experimental.** It runs on Macs with Apple silicon, and on Linux and Windows on x86-64. People have only played it on one Mac (M2 Pro) and one Linux PC (Hyprland, Radeon). On Windows only automatic tests have run, on a computer without a graphics card or speakers. In browsers, automatic tests have run in Chromium, and one game in Chrome on that Linux PC. Nobody has tried Firefox or Safari. Blood itself is pre-alpha, and scenes, commands and game code may change from one version of Systole to the next.
 
 [API.md](API.md) lists the functions that games need. [DESIGN.md](DESIGN.md) explains how it all works, what is built and what comes next.
 
@@ -124,8 +124,6 @@ After an update of Systole, change the engine's `tag` in `package.blood` to the 
 
 ## In a browser
 
-This is newer than the release 0.2.0. Until the next release it needs a `systole` that you [build yourself](#work-on-the-engine).
-
 ```bash
 systole start my-game --web
 systole play
@@ -150,7 +148,7 @@ A game can do the same in a browser as on a computer, and use other Blood packag
 - What an exported game saves with `cmd.remember` stays in the player's browser. If they delete the site's data, it is gone.
 - `cmd.log` writes to the browser's console, and so does `dbg` with `start --web`.
 
-It has only been tested in Chromium, on a computer without a graphics card.
+It has been tested in Chromium without a graphics card, and in Chrome on Linux with one. Nobody has tried Firefox or Safari.
 
 ## Work on the engine
 
