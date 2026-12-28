@@ -1,0 +1,53 @@
+namespace systole
+
+fn wavy() -> MaterialInfo {
+    MaterialInfo { file: "wave.wgsl", uniforms: [
+        Uniform { name: "strength", kind: .Number, start: [1.0] }, Uniform { name: "steps", kind: .Count, start: [3.0] }, Uniform { name: "on", kind: .Bool }
+        Uniform { name: "way", kind: .Two }, Uniform { name: "tint", kind: .Three, is_color: true, start: [1.0, 1.0, 1.0] }, Uniform { name: "gusts", kind: .Picture }
+    ] }
+}
+
+fn misfits(uniforms: str) -> Vec<str> fails { std.json.Bad } { [p.message.clone() for p in wrong_uniforms(wavy().uniforms, "wave.wgsl", std.json.decode<std.json.Value>(uniforms)?, "a.mesh.material.uniforms")] }
+
+test "values of a material have to fit what its file says" {
+    assert misfits("{\"strength\":2,\"steps\":4,\"on\":true,\"way\":{\"x\":1,\"y\":0},\"tint\":\"gold\",\"gusts\":\"gusts.png\"}")?.len() == 0
+    assert misfits("null")?.len() == 0 && misfits("{\"tint\":{\"x\":1,\"y\":0.5,\"z\":0}}")?.len() == 0
+    assert misfits("{\"strenght\":2}")? == ["the material `wave.wgsl` has no uniform `strenght`"]
+    assert misfits("{\"strength\":\"much\"}")? == ["this must be a number, not the text `much`"]
+    assert misfits("{\"steps\":1.5}")? == ["this must be a whole number, 0 or more, not 1.5"]
+    assert misfits("{\"way\":{\"x\":1,\"z\":0}}")? == ["this must be an object like {\"x\": 1, \"y\": 0}, not {\"x\":1,\"z\":0}"]
+    assert misfits("{\"tint\":\"glod\",\"gusts\":3}")?.len() == 2
+    assert misfits("[1]")?.len() == 1
+}
+
+test "a tick sets uniforms of all materials that have them" {
+    let w = load<TParts>(scene("{\"id\":\"tree\",\"transform\":{},\"model\":{\"file\":\"tree.glb\",\"materials\":[{\"of\":\"Bark\",\"shader\":\"wave.wgsl\",\"uniforms\":{\"steps\":4}},{\"of\":\"Leaves\",\"shader\":\"plain.wgsl\"}]}},{\"id\":\"flag\",\"transform\":{},\"sprite\":{\"image\":\"flag.png\",\"material\":{\"shader\":\"wave.wgsl\"}}}"))?
+    w.materials = [wavy(), MaterialInfo { file: "plain.wgsl" }]
+    w.set_uniform(0, "strength", 2.5f64)
+    w.set_uniform(0, "tint", "gold")
+    w.set_uniform(1, "way", Vec2 { x: 0.0, y: 1.0 })
+    let .Some(tree) = w.entities[0].model else { assert false
+        return }
+    assert std.json.encode(tree.materials[0].uniforms) == "{\"steps\":4,\"strength\":2.5,\"tint\":\"gold\"}"
+    assert tree.materials[1].uniforms is .Null
+    let .Some(flag) = w.entities[1].sprite else { assert false
+        return }
+    let .Some(cloth) = flag.material else { assert false
+        return }
+    assert std.json.encode(cloth.uniforms) == "{\"way\":{\"x\":0.0,\"y\":1.0}}"
+    // They are saved with the world, like everything else.
+    let again = load<TParts>(save(w)?)?
+    assert fingerprint(again) == fingerprint(w)
+}
+
+test "materials that can't be used are drawn as something striking" {
+    let w = load<TParts>(scene("{\"id\":\"ball\",\"transform\":{},\"mesh\":{\"shape\":\"sphere\",\"material\":{\"shader\":\"wave.wgsl\"}}}"))?
+    let own = Material { shader: "wave.wgsl" }
+    w.materials = [wavy()]
+    assert w.drawn_as(own).shader == "wave.wgsl"
+    w.materials[0].trouble = "line 3: no"
+    assert w.drawn_as(own).shader == BROKEN_MATERIAL
+    let said = ""
+    check_entity_materials(w, w.entities[0]) catch { Refusal { code, at, .. } => { said = "$code at $at" } }
+    assert said == "bad_material at ball.mesh.material.shader"
+}

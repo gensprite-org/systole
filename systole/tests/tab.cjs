@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 // Does what a player does with the tab of `systole start --web`: keys, mouse, closing it, opening it twice, and listening.
 // Needs bin/systole, `blood` on the PATH, and Playwright with its Chromium. Run from anywhere: node tests/tab.cjs
-// or only a part of it, which is `playing`, `stretching`, `looking` or `hearing`: node tests/tab.cjs looking
+// or only a part of it, which is `playing`, `stretching`, `looking`, `shading` or `hearing`: node tests/tab.cjs looking
 // What commands do with a game in a tab is tested with `node tests/in-tabs.cjs tests/commands.sh coins`, and so on.
 const { launch, holdsMouse, record, differences, print, settled } = require('./launch.cjs')
 const { spawn } = require('child_process')
@@ -48,7 +48,7 @@ async function main() {
     return reply
   }
 
-  const parts = { playing, stretching, looking, hearing }
+  const parts = { playing, stretching, looking, shading, hearing }
   for (const name of process.argv.length > 2 ? process.argv.slice(2) : Object.keys(parts)) { await parts[name](); await page.close() }
   await browser.close()
 
@@ -269,6 +269,31 @@ async function main() {
   }
 
   // What a page plays, as in tests/hearing.py: a hum that loops, 440 on the left and 660 on the right, and a beep.
+  // Shaders that the game wrote, and one that is changed while the tab is open. In a copy, because of that.
+  async function shading() {
+    const copy = path.join(temporary, 'shading'), game = path.join(copy, 'tests/materials')
+    for (const part of ['pkg/systole', 'pkg/box', 'pkg/bbox3d', 'tests/materials']) fs.cpSync(path.join(home, part), path.join(copy, part), { recursive: true })
+    fs.writeFileSync(path.join(copy, 'workspace.blood'), 'Workspace { members: ["pkg/*", "tests/*"] }\n')
+    const started = await show(['start', game, '--web'])
+    check('a game with shaders starts', started.ok, started)
+    await systole(['input', 'go']); await systole(['step', '20'])
+    await looksRight('the tab shows the shaders of a game', 960, 540)
+    const file = path.join(game, 'assets/materials/toon.wgsl'), first = fs.readFileSync(file, 'utf8')
+    fs.writeFileSync(file, first.replace('paint.rgb', 'paint.bgr'))
+    const reloaded = await systole(['reload'])
+    check('a changed shader is read again', reloaded.ok, reloaded)
+    await looksRight('the tab shows the changed shader', 960, 540)
+    fs.writeFileSync(file, first.replace('paint.rgb', 'paint.rgbb.x'))
+    const refused = await systole(['reload'])
+    check('a shader with a mistake is refused', refused.error?.problems?.[0].code === 'bad_material', refused)
+    // `systole shot` reads the files each time, so it would show that one in pink. The tab keeps what it has.
+    await pause(1000)
+    const kept = await differ(path.join(temporary, 'shot.png'))
+    check('the tab goes on showing the one before', kept < 960 * 540 / 100, `${kept} pixels differ`)
+    check('nothing went wrong in the tab with shaders', page.said.length === 0 && await box(page) === '', [page.said, await box(page)])
+    await systole(['stop'])
+  }
+
   async function hearing() {
     let opened
     const reply = await systole(['start', 'tests/sounds', '--web'], url => { opened = open(url, p => p.addInitScript(record)) })

@@ -308,7 +308,7 @@ fn Host.load(mut h: Host, path: str) -> str needs { Hosting } fails { systole.Re
     let seen = std.json.decode<Checked>(h.data(.Check { scene: text.clone() })?) ?? Checked { entities: 0, warnings: [], pictures: [] }
     let problems = h.project.missing_pictures(seen.pictures)
     if problems.len() > 0 { fail systole.Refusal.of_all("bad_scene", "the scene", problems) }
-    h.data(.Assets { models: h.project.models(), fonts: h.project.font_info(), sounds: h.project.sounds() })?
+    h.data(.Assets { models: h.project.models(), fonts: h.project.font_info(), sounds: h.project.sounds(), materials: h.project.materials() })?
     h.data(.Load { scene: text })?
     h.scene = path.clone()
     h.begin_history()?
@@ -324,7 +324,7 @@ fn Host.begin_history(mut h: Host) needs { Hosting } fails { systole.Refusal } {
     h.keep()?
 }
 
-@derive(std.Json) struct Loaded { entities: u64, @std.Json(omit_empty) dropped: Vec<str> = [] }
+@derive(std.Json) struct Loaded { entities: u64, pictures: Vec<systole.Picture> = [], @std.Json(omit_empty) dropped: Vec<str> = [] }
 @derive(std.Json) struct ReloadData { entities: u64, hash: str, @std.Json(omit_empty) dropped: Vec<str> = [] }
 
 /// Moves the running world into a program with new code. If anything goes wrong, the old program carries on.
@@ -349,6 +349,10 @@ fn Host.switch_to(mut h: Host, program: str, drop: bool, edited: str) -> str nee
     match try g.data(mut h.tab, .Load { scene: world, drop }, project) {
         .Err(why) => { Game.end(move g, mut h.tab); fail misfit(why) }
         .Ok(text) => {
+            let l = std.json.decode<Loaded>(text) ?? Loaded { entities: 0 }
+            // Those who write a material reload to see it, so they want to hear of mistakes in it.
+            let problems = project.material_problems(l.pictures)
+            if problems.len() > 0 { Game.end(move g, mut h.tab); fail systole.Refusal { code: "bad_scene", message: "a material can't be used like this, so everything keeps running as before", problems } }
             h.end_game()
             h.take_in(move g)
             h.crashed = .None
@@ -358,7 +362,6 @@ fn Host.switch_to(mut h: Host, program: str, drop: bool, edited: str) -> str nee
             h.project = project
             h.code += 1
             h.begin_history()?
-            let l = std.json.decode<Loaded>(text) ?? Loaded { entities: 0 }
             std.json.encode(ReloadData { entities: l.entities, hash: h.hash.clone(), dropped: l.dropped.clone() })
         }
     }

@@ -2,8 +2,8 @@
 namespace systole
 
 /// A picture or model file that a scene uses, and the clip that is to be in it. The engine library can't see files, so whoever
-/// asked for the check looks.
-@derive(std.Json) pub struct Picture { at: str, file: str, @std.Json(omit_empty) clip: str = "", @std.Json(omit_empty) part: str = "", @std.Json(omit_empty) font: str = "" }
+/// asked for the check looks. For a material that the game wrote, `uniforms` is what the scene says for it, as JSON.
+@derive(std.Json) pub struct Picture { at: str, file: str, @std.Json(omit_empty) clip: str = "", @std.Json(omit_empty) part: str = "", @std.Json(omit_empty) font: str = "", @std.Json(omit_empty) uniforms: str = "" }
 
 pub struct Expanded { world: std.json.Value, problems: Vec<Problem>, warnings: Vec<Problem>, pictures: Vec<Picture> }
 
@@ -76,6 +76,8 @@ pub fn expand<G: Part>(text: str) -> Expanded {
             settled(own, at, mut problems)
             check_fields(entity, own, at, true, mut problems)
             check_colors(own, at, mut problems)
+            // A game can spawn it later, and then nobody looks.
+            check_materials(own, at, mut pictures)
         }
     } else { problems.push(problem("wrong_type", "prefabs", "this must be an object, not ${describe(prefabs)}", "")) }
 
@@ -136,6 +138,7 @@ pub fn expand<G: Part>(text: str) -> Expanded {
                         if picture != "" { pictures.push(Picture { at: "$at.model.$list.$i.picture", file: picture }) }
                     }
                 } } }
+                check_materials(whole, at, mut pictures)
                 for part in ["mesh.texture", "sprite.image", "model.file", "sound.file", "bounced.file"] {
                     let names = part.split_once(".") ?? std.text.Pair { before: "", after: "" }
                     if field(whole, names.before) is .Some(v) {

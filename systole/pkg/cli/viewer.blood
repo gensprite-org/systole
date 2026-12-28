@@ -267,10 +267,7 @@ fn show_pictures(mut behind: Behind, project: Project, proof: str, deck: std.syn
         if !fresh && !g.resized && !painter.is_settling() { std.sys.Clock.sleep(std.time.millis(if a.playing { 2 } else { 30 })); continue }
         g.resized = false
         let .Some(s) = scene else { continue }
-        for file in painter.wanted(s) { painter.add_picture(d, file, systole_view.picture_file(assets, file)) }
-        for file in painter.wanted_fonts(s) { painter.add_font(file, systole_view.font_file(assets, file)) }
-        for file in painter.wanted_models(s) { painter.add_model(d, file, systole_view.model_file(assets, file)) }
-        if painter.wanted_light(s) is .Some(name) { painter.add_light(d, name, systole_view.light_file(assets, name)) }
+        painter.bring(d, s, assets)
         let frame = try { surface.get_current_texture(d)? } catch { why => {
             if why is .Lost | .Validation { return }
             if why is .Outdated { surface.configure(d, config) }

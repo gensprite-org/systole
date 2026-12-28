@@ -11,7 +11,7 @@ A small 2D and 3D game engine in [Blood](https://blood-lang.org), built for codi
 | `systole/pkg` | The engine: `systole` (scenes, ticks, interfaces), `box` and `bbox3d` (physics), `view` (pictures), `type` (fonts), `sound`, `web` and `printed` (browsers), `cli` (the command) |
 | `systole/bgpu` | A fixed copy of [bgpu](https://github.com/Joseluk/bgpu), which draws |
 | `systole/web` | What makes a page for browsers out of a game |
-| `systole/demos` | The coin game, a flat game with meteors to shoot, a small level editor, a courtyard with every effect on to start from, and Intel's Sponza |
+| `systole/demos` | The coin game, a flat game with meteors to shoot, a small level editor, a courtyard with every effect on to start from, trees and grass in the wind with shaders of their own, and Intel's Sponza |
 | `systole/tests` | Tests that use the real command, and `frames.py`, which measures how fast a game is drawn |
 
 ## Getting started

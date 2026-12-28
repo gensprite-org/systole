@@ -2,7 +2,7 @@
 // Plays exported pages in a real browser: the coin game, one that is told what a player does, one that ends by itself, and one with
 // models. Pictures are compared with those of the native build.
 // Needs bin/systole, `blood` on the PATH, and Playwright with its Chromium. Run from anywhere: node tests/browser.cjs
-// or only a part of it, which is `coins`, `trouble`, `exported`, `stretched` or `courtyard`: node tests/browser.cjs coins
+// or only a part of it, which is `coins`, `trouble`, `exported`, `stretched`, `courtyard` or `materials`: node tests/browser.cjs coins
 const { launch, holdsMouse, record, differences, print, settled } = require('./launch.cjs')
 const { spawn } = require('child_process')
 const fs = require('fs'), os = require('os'), path = require('path')
@@ -272,7 +272,22 @@ async function main() {
     await page.close()
   }
 
-  const parts = { coins, trouble: troubled, exported: twice, stretched, courtyard }
+  // Shaders that the game wrote. A browser is stricter with them than the native build. They are in a scene that the game goes to later,
+  // so their files and pictures arrive while it runs.
+  async function materials() {
+    const address = await exported('tests/materials')
+    const page = await open(address)
+    await pass(page, 1)
+    await page.keyboard.down('KeyO'); await pass(page, 1); await page.keyboard.up('KeyO')
+    await settled(() => page.evaluate(() => picture()))
+    await looksLike(page, 'tests/materials/checks/start.png', [960, 540])
+    await page.keyboard.down('KeyD'); await pass(page, 1); await page.keyboard.up('KeyD')
+    await looksLike(page, 'tests/materials/checks/dyed.png', [960, 540])
+    check('nothing went wrong', page.said.length === 0 && await trouble(page) === '', [page.said, await trouble(page)])
+    await page.close()
+  }
+
+  const parts = { coins, trouble: troubled, exported: twice, stretched, courtyard, materials }
   const wanted = process.argv.length > 2 ? process.argv.slice(2) : Object.keys(parts)
   // In twos, because each one builds its game first.
   const next = async () => { for (let name; (name = wanted.shift());) await parts[name]().catch(e => { wrong++; console.log(`WRONG: ${name} stopped:`, e) }) }

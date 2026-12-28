@@ -1,0 +1,16 @@
+/// Goes to a scene full of shaders, and sets values in one of them.
+namespace materials
+
+@derive(std.Json, systole.Part) @std.Json(deny_unknown_fields) pub struct Parts {}
+
+pub fn tick(mut w: systole.World<Parts>, input: systole.Input, mut cmd: systole.Commands) {
+    if input.was_pressed("go") { cmd.load_scene("scenes/shaders.json") }
+    let .Some(i) = w.index_of("other-ball") else { return }
+    if input.was_pressed("dye") {
+        w.set_uniform(i, "paint", "gold")
+        w.set_uniform(i, "steps", 2u64)
+    }
+    if input.was_pressed("misdye") { w.set_uniform(i, "pant", "gold") }
+}
+
+pub fn main() -> u8 needs { std.sys.Stdio } { systole.run<Parts>(tick) }

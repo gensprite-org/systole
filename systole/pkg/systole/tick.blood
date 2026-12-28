@@ -96,6 +96,7 @@ fn carry_out<G: std.Json + Part + std.Clone>(mut w: World<G>, mut log: Vec<LogLi
             next.models = w.models.clone()
             next.fonts = w.fonts.clone()
             next.sounds = w.sounds.clone()
+            next.materials = w.materials.clone()
             next.canvas = w.canvas
             next.usual = w.usual
             w = next
@@ -173,6 +174,7 @@ pub fn World.spawn<G: std.Json + Part>(mut w: World<G>, prefab: str, pos: Option
     if pos is .Some(p) { whole = placed_at(whole, if is_flat_value(whole) { to_value(Vec2 { x: p.x, y: p.y }) } else { to_value(p) }) }
     let e = entity_from<G>(whole, id)?
     check_entity_links(w, e)?
+    check_entity_materials(w, e)?
     w.entities.push(e)
     w.next_id += 1
     id

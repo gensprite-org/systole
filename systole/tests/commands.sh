@@ -6,7 +6,7 @@ cd "$(dirname "$0")/.." || exit 1
 S="${SYSTOLE_UNDER_TEST:-$PWD/bin/systole}"; HOME_DIR="$PWD"
 if [ -z "$1" ]; then
   mkdir -p bin && blood build systole_cli.main -o bin/systole || exit 1
-  pids=""; for part in coins meteors pictures models trouble files reload parts menu graphite words sounds editor busy; do "$0" $part & pids="$pids $!"; done
+  pids=""; for part in coins meteors pictures models materials trouble files reload parts menu graphite words sounds editor busy; do "$0" $part & pids="$pids $!"; done
   wrong=0; for p in $pids; do wait $p || wrong=1; done
   exit $wrong
 fi
@@ -14,7 +14,7 @@ fi
 T=$(mktemp -d); export TMPDIR="$T"; unset XDG_RUNTIME_DIR; bad=0; n=0
 # Without this, `ln -s` makes copies on Windows.
 export MSYS=winsymlinks:nativestrict
-trap 'for s in coins meteors trouble models looks menu graphite mouse words sounds; do "$S" stop --session $s >/dev/null 2>&1; done; rm -rf "$T"' EXIT
+trap 'for s in coins meteors trouble models materials looks grove menu graphite mouse words sounds; do "$S" stop --session $s >/dev/null 2>&1; done; rm -rf "$T"' EXIT
 # The saved pictures were made on a Mac. Drivers on Linux smooth textures a little differently, so there 1 pixel in 100 may
 # differ, instead of 1 in 1000.
 close_enough() {
@@ -226,6 +226,81 @@ for x in corners sky_shadows lamp_shadows surfaces tones sky bloom; do
   want 0 '' input $x; want 0 '' step 2; want 1 '"met":false' shot demos/courtyard/checks/evening.png --compare
   want 0 '' input $x; want 0 '' step 2; want 0 '"met":true' shot demos/courtyard/checks/evening.png --compare
 done
+want 0 '' stop
+}
+
+materials() {
+# Shaders that a game writes itself. In a copy, because some files get broken here.
+mkdir -p "$T/w/pkg" "$T/w/tests/materials" && cp -R pkg/systole pkg/box pkg/bbox3d "$T/w/pkg/" && cp -R tests/materials/* "$T/w/tests/materials/" && cd "$T/w" || exit 1
+echo 'Workspace { members: ["pkg/*", "tests/*"] }' > workspace.blood; M=tests/materials; A=$M/assets/materials
+want 0 '' start $M
+# The game goes to a scene with materials by itself. `tests/browser.cjs` does the same.
+want 0 '' input go
+want 0 '' step
+want 0 '"entities":17' status
+want 0 '"met":true' shot $M/checks/start.png --compare
+want 0 '' input dye
+want 0 '' step
+want 0 '"met":true' shot $M/checks/dyed.png --compare
+want 0 '' stop
+want 0 '' start $M
+want 0 '"entities":17,"warnings":[]' load scenes/shaders.json
+# Vertex, fragment and light functions, bones, holes in shadows, glass, bumps, sprites, and things without light.
+want 0 '' step 20
+want 0 '"met":true' shot $M/checks/later.png --compare
+want 0 '' step 10
+want 1 '"met":false' shot $M/checks/later.png --compare
+# The same time gives the same picture.
+want 0 '' shot "$T/later.png"
+want 0 '' snapshot later
+want 0 '' step 10
+want 0 '' restore later
+want 0 '"different":0' shot "$T/later.png" --compare
+# With all effects.
+want 0 '' patch sun '{"tones":{"curve":"camera"},"haze":{},"sky":{"real":true},"corners":{"strength":1},"surroundings":{"sky_shadows":true}}'
+want 0 '' patch camera '{"effects":[{"kind":"steady"},{"kind":"bloom"}]}'
+want 0 '' patch lamp '{"light":{"shadows":true}}'
+want 0 '' shot "$T/all.png"
+want 0 '' patch ghost '{"mesh":{"material":null}}'
+want 1 '"met":false' shot "$T/all.png" --compare
+# Values from the game's code, and wrong ones.
+want 0 '"steps":5' get other-ball.mesh.material
+want 0 '' input dye
+want 0 '' step
+want 0 '"uniforms":{"paint":"gold","steps":2,"shiny":false}' get other-ball.mesh.material
+want 0 '' input misdye
+want 4 'the material of `other-ball` has no uniform `pant`' step
+want 2 'did you mean `steps`' patch ball '{"mesh":{"material":{"uniforms":{"stepz":3}}}}'
+want 2 'this must be a whole number, 0 or more, not -3' patch ball '{"mesh":{"material":{"uniforms":{"steps":-3}}}}'
+want 2 'did you mean `materials/toon.wgsl`' patch ball '{"mesh":{"material":{"shader":"materials/tooon.wgsl"}}}'
+for x in '"code":"no_material","at":"lost.mesh.material.shader"' '"at":"ball.mesh.material.uniforms.step",' '"at":"ball.mesh.material.uniforms.shiny","message":"this must be true or false, not 1"' '"at":"ball.mesh.material.uniforms.paint"' '"code":"no_picture","at":"flag.sprite.material.uniforms.pattern"' 'has no bone or material `pots`' '"at":"post.model.materials.0.uniforms.many","message":"this must be an object like {\"x\": 1, \"y\": 0}, not {\"x\":3,\"z\":3}"' 'has no uniform `color`'; do
+  want 2 "$x" check $M/wrong/scene.json
+done
+# A shader is changed while the game runs. One with a mistake changes nothing.
+want 0 '' load scenes/shaders.json
+want 0 '' step 20
+sed -i.bak 's/f32(steps)/float(steps)/' $A/toon.wgsl
+want 2 '"at":"assets/materials/toon.wgsl line 10"' reload
+want 2 'everything keeps running as before' reload
+want 2 '"code":"bad_material"' check $M/scenes/shaders.json
+mv $A/toon.wgsl.bak $A/toon.wgsl; sed -i.bak 's/ALBEDO = paint.rgb/ALBEDO = paint.bgr/' $A/toon.wgsl
+want 0 '"tick":20' reload
+want 1 '"met":false' shot $M/checks/later.png --compare
+mv $A/toon.wgsl.bak $A/toon.wgsl
+want 0 '' reload
+want 0 '"met":true' shot $M/checks/later.png --compare
+rm $A/toon.wgsl
+want 2 '"code":"no_material"' reload
+want 0 '' stop
+cd "$HOME_DIR" || exit 1
+# The example: trees, grass and a pond in a wind that the game can turn up.
+want 0 '"warnings":[]' start demos/grove
+want 0 '' step 60
+want 0 '"met":true' shot demos/grove/checks/windy.png --compare
+want 0 '' input stormier --ticks 50
+want 0 '' step 50
+want 0 '"strength":2' get tree-1.model.materials.0.uniforms
+want 1 '"met":false' shot demos/grove/checks/windy.png --compare
 want 0 '' stop
 }
 
@@ -734,6 +809,6 @@ want 2 'did you mean `beep.wav`' step
 want 0 '' stop
 }
 
-case "$1" in coins|meteors|pictures|models|trouble|files|reload|parts|menu|graphite|words|sounds|editor) "$1";; busy) exec tests/busy.sh;; *) echo "parts: coins, meteors, pictures, models, trouble, files, reload, parts, menu, graphite, words, sounds, editor, busy"; exit 2;; esac
+case "$1" in coins|meteors|pictures|models|materials|trouble|files|reload|parts|menu|graphite|words|sounds|editor) "$1";; busy) exec tests/busy.sh;; *) echo "parts: coins, meteors, pictures, models, materials, trouble, files, reload, parts, menu, graphite, words, sounds, editor, busy"; exit 2;; esac
 echo "$1: $n commands, $bad wrong"
 [ $bad = 0 ]

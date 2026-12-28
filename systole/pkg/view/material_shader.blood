@@ -1,0 +1,206 @@
+/// What a material that a game wrote is put together with. The names in capitals are those of Godot, because many people know them.
+namespace systole_view
+
+/// How many numbers of four a material has for itself, and how many of them come before its uniforms.
+const OWN_ROOM: u64 = 64
+const OWN_FIRST: u64 = 3
+const OWN_SIZE: u64 = OWN_ROOM * 16
+const MOST_UNIFORMS: u64 = OWN_ROOM - OWN_FIRST
+/// The scene, its maps and the pictures of the thing itself need the other 13 of the 16 that every GPU has.
+const MOST_OWN_PICTURES: u64 = 3
+const MOST_VARYINGS: u64 = 8
+
+/// Each name that a material can use, its type, and where: `v`, `f` and `l` are for the three functions.
+const BUILT_INS: [(str, str, str); 30] = [
+    ("TIME", "f32", "vfl"), ("CAMERA_POSITION_WORLD", "vec3<f32>", "vfl")
+    ("VERTEX", "vec3<f32>", "vfl"), ("NORMAL", "vec3<f32>", "vfl"), ("UV", "vec2<f32>", "vfl"), ("COLOR", "vec4<f32>", "vfl")
+    ("MODEL_MATRIX", "mat4x4<f32>", "v"), ("NODE_POSITION_WORLD", "vec3<f32>", "v")
+    ("VIEW", "vec3<f32>", "fl"), ("FRAGCOORD", "vec4<f32>", "fl"), ("SCREEN_UV", "vec2<f32>", "fl"), ("FRONT_FACING", "bool", "fl")
+    ("ALBEDO", "vec3<f32>", "fl"), ("ALPHA", "f32", "fl"), ("ALPHA_SCISSOR_THRESHOLD", "f32", "f")
+    ("METALLIC", "f32", "fl"), ("ROUGHNESS", "f32", "fl"), ("SPECULAR", "f32", "fl"), ("EMISSION", "vec3<f32>", "f"), ("BACKLIGHT", "vec3<f32>", "fl")
+    ("NORMAL_MAP", "vec3<f32>", "f"), ("NORMAL_MAP_DEPTH", "f32", "f")
+    ("LIGHT", "vec3<f32>", "l"), ("LIGHT_COLOR", "vec3<f32>", "l"), ("ATTENUATION", "f32", "l"), ("LIGHT_IS_DIRECTIONAL", "bool", "l")
+    ("DIFFUSE_LIGHT", "vec3<f32>", "l"), ("SPECULAR_LIGHT", "vec3<f32>", "l")
+    ("SAMPLER", "", "vfl"), ("SAMPLER_NEAREST", "", "vfl")
+]
+
+// ---------------------------------------------------------------- the lines of the engine's shader that a material replaces
+
+const PLAIN_MOVED: str = "fn moved(c: Corner) -> Corner { return c; }"
+const PLAIN_MADE: str = "fn made(p: Point, to_eye: vec3<f32>, flat_n: vec3<f32>, start: Dot) -> Dot { return start; }"
+const PLAIN_MADE_FLAT: str = "fn made_flat(p: Point, color: vec4<f32>) -> vec4<f32> { return color; }"
+/// Whether a dot lets light through is decided after the material had its say.
+const PLAIN_SEEN: str = "return vec4<f32>(color.rgb, select(color.a, 1.0, IS_SOLID));"
+const PLAIN_POINT: str = "    @location(4) @interpolate(flat) round_box: vec4<f32>,\n"
+const PLAIN_SENT: str = "    out.round_box = vec4<f32>(0.0);\n"
+const PLAIN_SIDE: str = "        if (nl <= 0.0 || strength <= 0.0) { continue; }
+        // Bumps can't catch light that comes from behind the surface.
+        if (HAS_SURFACE) { strength *= smoothstep(-0.05, 0.1, dot(flat_n, way)); }
+        let lit_side = flat_n;
+"
+const PLAIN_FALLS: str = "        light += color.rgb * nl * strength;
+        if (!HAS_SURFACE) { continue; }
+        let halfway = normalize(way + to_eye);
+        let nh = max(dot(n, halfway), 0.0);
+        let below = nh * nh * (a2 - 1.0) + 1.0;
+        let seen = 0.5 / max(nl * sqrt(nv * nv * (1.0 - a2) + a2) + nv * sqrt(nl * nl * (1.0 - a2) + a2), 0.0001);
+        let edge = straight + (1.0 - straight) * pow(1.0 - max(dot(to_eye, halfway), 0.0), 5.0);
+        shine += color.rgb * nl * strength * edge * min(a2 / (below * below) * seen, 1000.0);
+"
+const PLAIN_AFTER: str = "    var cover = base.a;\n"
+
+// ---------------------------------------------------------------- what comes there instead
+
+/// A corner is given to `vertex` in meters along the axes of its thing, whatever size that has.
+const OWN_MOVED: str = "fn moved(c: Corner) -> Corner {
+    begin();
+    let size = vec3<f32>(length(vec3<f32>(c.row_x.x, c.row_y.x, c.row_z.x)), length(vec3<f32>(c.row_x.y, c.row_y.y, c.row_z.y)), length(vec3<f32>(c.row_x.z, c.row_y.z, c.row_z.z)));
+    let by = 1.0 / max(size, vec3<f32>(0.000001));
+    MODEL_MATRIX = mat4x4<f32>(
+        vec4<f32>(vec3<f32>(c.row_x.x, c.row_y.x, c.row_z.x) * by.x, 0.0), vec4<f32>(vec3<f32>(c.row_x.y, c.row_y.y, c.row_z.y) * by.y, 0.0),
+        vec4<f32>(vec3<f32>(c.row_x.z, c.row_y.z, c.row_z.z) * by.z, 0.0), vec4<f32>(c.row_x.w, c.row_y.w, c.row_z.w, 1.0));
+    NODE_POSITION_WORLD = MODEL_MATRIX[3].xyz;
+    VERTEX = c.position * size;
+    NORMAL = normalize(c.normal * by);
+    UV = mix(c.part.xy, c.part.zw, c.uv);
+    COLOR = c.color * c.tint;
+    vertex();
+    let m = MODEL_MATRIX;
+    return Corner(VERTEX, NORMAL, UV, COLOR, vec4<f32>(m[0].x, m[1].x, m[2].x, m[3].x), vec4<f32>(m[0].y, m[1].y, m[2].y, m[3].y), vec4<f32>(m[0].z, m[1].z, m[2].z, m[3].z), vec4<f32>(1.0), vec4<f32>(0.0, 0.0, 1.0, 1.0));
+}"
+
+const OWN_MADE: str = "fn made(p: Point, to_eye: vec3<f32>, flat_n: vec3<f32>, start: Dot) -> Dot {
+    begin_dot(p, start.color);
+    VIEW = to_eye;
+    NORMAL = start.normal;
+    METALLIC = start.metal;
+    ROUGHNESS = start.rough;
+    EMISSION = start.glow;
+    OWN_FRAGMENT_HERE
+    if (ALPHA < ALPHA_SCISSOR_THRESHOLD) { discard; }
+    NORMAL = normalize(NORMAL);
+    OWN_BUMPS_HERE
+    METALLIC = clamp(METALLIC, 0.0, 1.0);
+    ROUGHNESS = clamp(ROUGHNESS, 0.0, 1.0);
+    return Dot(vec4<f32>(ALBEDO, select(ALPHA, 1.0, IS_SOLID)), NORMAL, METALLIC, ROUGHNESS, 0.16 * SPECULAR * SPECULAR, EMISSION, BACKLIGHT);
+}"
+const OWN_MADE_FLAT: str = "fn made_flat(p: Point, color: vec4<f32>) -> vec4<f32> {
+    begin_dot(p, color);
+    begin_flat(p);
+    OWN_FRAGMENT_HERE
+    if (ALPHA < ALPHA_SCISSOR_THRESHOLD) { discard; }
+    return vec4<f32>(ALBEDO + EMISSION, select(ALPHA, 1.0, IS_SOLID));
+}"
+/// Light may also fall on the back, so the shadow is looked up on the side that it comes from.
+const OWN_SIDE: str = "        if (strength <= 0.0) { continue; }
+        let lit_side = select(flat_n, -flat_n, dot(flat_n, way) < 0.0);
+"
+/// What of the light doesn't come back from the front gets through from behind.
+const THIN_FALLS: str = "        light += color.rgb * strength * (1.0 - max(nl, 0.0)) * own.thin;
+        if (nl <= 0.0) { continue; }
+        if (HAS_SURFACE) { strength *= smoothstep(-0.05, 0.1, dot(flat_n, way)); }
+"
+const OWN_FALLS: str = "        falls(way, color.rgb, strength, kind == 0u);\n"
+const OWN_AFTER: str = "    light += DIFFUSE_LIGHT;\n    shine += SPECULAR_LIGHT;\n    var cover = base.a;\n"
+
+/// What every material gets besides. A sun counts for three quarters of its strength in `lit`, which isn't the business of a
+/// material.
+const OWN_SHADER: str = "
+const PI: f32 = 3.14159265;
+const TAU: f32 = 6.2831853;
+const E: f32 = 2.7182818;
+@group(3) @binding(0) var<uniform> block: array<vec4<u32>, 64>;
+@group(3) @binding(1) var SAMPLER: sampler;
+@group(3) @binding(2) var SAMPLER_NEAREST: sampler;
+
+fn begin() {
+    let first = bitcast<vec4<f32>>(block[0]);
+    CAMERA_POSITION_WORLD = first.xyz;
+    TIME = first.w;
+    OWN_UNIFORMS_HERE
+}
+
+fn begin_dot(p: Point, color: vec4<f32>) {
+    begin();
+    let frame = bitcast<vec4<f32>>(block[1]);
+    VERTEX = p.world;
+    UV = p.uv;
+    COLOR = p.color;
+    FRAGCOORD = p.position;
+    SCREEN_UV = (p.position.xy - frame.xy) * frame.zw;
+    ALBEDO = color.rgb;
+    ALPHA = color.a;
+    SPECULAR = 0.5;
+    NORMAL_MAP = vec3<f32>(0.5, 0.5, 1.0);
+    NORMAL_MAP_DEPTH = 1.0;
+    FRONT_FACING = dot(p.normal, toward_camera(p.world)) >= 0.0;
+    OWN_GETS_HERE
+}
+
+fn toward_camera(world: vec3<f32>) -> vec3<f32> {
+    let ahead = bitcast<vec4<f32>>(block[2]);
+    return select(normalize(CAMERA_POSITION_WORLD - world), -ahead.xyz, ahead.w > 0.5);
+}
+
+// Where no light falls, a material still knows where it is seen from.
+fn begin_flat(p: Point) {
+    VIEW = toward_camera(p.world);
+    NORMAL = normalize(p.normal);
+    ROUGHNESS = 1.0;
+}
+
+// The same as for the bumps of a model, see `lit`.
+fn bumped(p: Point, flat_n: vec3<f32>) -> vec3<f32> {
+    let uv_x = dpdx(p.uv);
+    let uv_y = dpdy(p.uv);
+    let a = cross(flat_n, dpdy(p.world));
+    let b = cross(dpdx(p.world), flat_n);
+    let right = a * uv_x.x + b * uv_y.x;
+    let down = a * uv_x.y + b * uv_y.y;
+    let size = max(dot(right, right), dot(down, down));
+    let bump = NORMAL_MAP.xy * 2.0 - 1.0;
+    let high = sqrt(max(1.0 - dot(bump, bump), 0.01));
+    let by = bump * NORMAL_MAP_DEPTH * inverseSqrt(max(size, 0.0000000001));
+    return normalize(right * by.x - down * by.y + flat_n * high);
+}
+
+OWN_LIGHT_HERE
+
+// For shadows with holes: the same corners, seen by a light, and only what is left of them.
+fn looked_at(c: Corner) -> Point {
+    var out: Point;
+    out.world = place(c);
+    let p = vec4<f32>(out.world, 1.0);
+    out.position = vec4<f32>(dot(looker[0], p), dot(looker[1], p), dot(looker[2], p), dot(looker[3], p));
+    out.normal = facing(vec3<f32>(c.row_x.x, c.row_y.x, c.row_z.x), vec3<f32>(c.row_x.y, c.row_y.y, c.row_z.y), vec3<f32>(c.row_x.z, c.row_y.z, c.row_z.z), c.normal);
+    out.uv = mix(c.part.xy, c.part.zw, c.uv);
+    out.color = c.color * c.tint;
+    out.round_box = vec4<f32>(0.0);
+    OWN_SENDS_HERE
+    return out;
+}
+@vertex
+fn holed(c: Corner) -> Point { return looked_at(moved(c)); }
+@vertex
+fn holed_bones(c: Corner, b: Bones) -> Point { return looked_at(moved(bent(c, b))); }
+@fragment
+fn holes(p: Point) {
+    begin_dot(p, seen_dot(p));
+    begin_flat(p);
+    OWN_FRAGMENT_HERE
+    if (ALPHA < ALPHA_SCISSOR_THRESHOLD) { discard; }
+}
+"
+const OWN_LIGHT: str = "
+fn falls(way: vec3<f32>, color: vec3<f32>, strength: f32, is_sun: bool) {
+    let part = select(1.0, 0.75, is_sun);
+    LIGHT = way;
+    LIGHT_COLOR = color * part * PI;
+    ATTENUATION = strength / part;
+    LIGHT_IS_DIRECTIONAL = is_sun;
+    light();
+}
+"
+
+/// Stands for a material that isn't there or that can't be used.
+const NO_MATERIAL: str = "fn fragment() { ALBEDO = vec3<f32>(1.0, 0.0, 0.58) * (0.4 + 0.6 * step(0.5, fract((UV.x + UV.y) * 4.0))); EMISSION = ALBEDO * 0.5; }"
