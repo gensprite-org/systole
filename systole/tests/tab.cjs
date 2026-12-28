@@ -40,6 +40,9 @@ async function main() {
     return p
   }
   const box = p => p.textContent('#trouble')
+  // Waits until the session knows what was done in the tab, and the tab shows what came of it. On a slow computer that takes longer than
+  // any fixed time: one request may be on its way already, the next one tells, and the one after that comes when the answer is shown.
+  const settle = async () => { await pause(200); for (let i = 0; i < 3; i++) await page.waitForResponse('**/beat') }
   // Runs a command that wants a tab, and opens it.
   const show = async words => {
     let opened
@@ -79,7 +82,7 @@ async function main() {
     // Drawing without a graphics card is slow.
     await page.setViewportSize({ width: 320, height: 240 })
     await page.keyboard.press('c')
-    await pause(100)
+    await settle()
     check('keys do nothing while the game stands still', (await run()).presses === 0)
 
     check('it plays', (await systole(['play'])).ok)
@@ -89,7 +92,7 @@ async function main() {
     const a = (await until(run, r => r.presses > 1)).held, b = (await until(run, r => r.held > a)).held
     check('a key is held until it goes up', b > a, [a, b])
     await page.keyboard.up('ArrowUp')
-    await pause(200)
+    await settle()
     const c = (await run()).held
     await pause(200)
     check('and not longer', (await run()).held === c)
@@ -112,7 +115,7 @@ async function main() {
       await systole(['input', 'look'])
       // Browsers give the mouse to a page only when somebody clicks.
       const isHeld = () => page.evaluate(() => document.pointerLockElement !== null)
-      await pause(200)
+      await settle()
       await page.mouse.click(160, 120)
       check('a game can hold the mouse', await until(isHeld, x => x))
       const before = await settled(async () => (await run()).turned)
