@@ -163,6 +163,13 @@ test "senseless numbers do no harm" {
     }
 }
 
+test "only attached particles are held by the camera" {
+    let w = load<TParts>(scene("{\"id\":\"eye\",\"camera\":{}},{\"id\":\"a\",\"parent\":\"eye\",\"particles\":{\"burst\":5,\"attached\":true}},{\"id\":\"b\",\"parent\":\"eye\",\"transform\":{\"pos\":{\"z\":-1}},\"particles\":{\"burst\":5}},{\"id\":\"c\",\"transform\":{\"pos\":{\"z\":-2}},\"particles\":{\"burst\":5,\"attached\":true}}"))?
+    ticks(mut w, 2)?
+    // From far to near: c, b and a.
+    assert [g.look.held for g in w.scenery(200, 100, [], { _w, mut _d => () })?.groups] == [false, false, true]
+}
+
 test "mistakes in particles are found" {
     assert codes(emitter("{\"rate\":5,\"colors\":[\"white\",\"rde\"],\"tints\":[\"#12\"],\"dot\":\"star\"}")) == ["wrong_value e.particles.dot", "wrong_value e.particles.colors.1", "wrong_value e.particles.tints.0"]
     let warned = [ "${p.code} ${p.at}" for p in expand<TParts>(emitter("{\"wind\":{\"x\":1},\"once\":true}")).warnings ]

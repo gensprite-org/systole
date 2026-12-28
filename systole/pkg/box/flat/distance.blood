@@ -2,23 +2,13 @@
 /// licence in `LICENSE-Box2D`.
 namespace systole_box
 
-/// Up to four corners, and how round they are.
-@derive(Copy)
-struct Hull { points: [Vec2; 4], count: u64, radius: f32 }
-
-fn Shape.hull(s: Shape) -> Hull {
-    if s.round { dot_hull(s.half.x) } else { Hull { points: s.corners(), count: 4, radius: 0.0 } }
-}
-/// A circle around the middle.
-fn dot_hull(radius: f32) -> Hull { Hull { points: [ZERO, ZERO, ZERO, ZERO], count: 1, radius } }
-
 /// The corner that is farthest in this direction.
 @inline(always)
-fn Hull.farthest(h: Hull, way: Vec2) -> u64 {
+fn Shape.farthest(s: Shape, way: Vec2) -> u64 {
     let best: u64 = 0
-    let value = h.points[0].dot(way)
-    for i in 1..h.count {
-        let d = h.points[i].dot(way)
+    let value = s.corner[0].dot(way)
+    for i in 1..s.count {
+        let d = s.corner[i].dot(way)
         if d > value {
             best = i
             value = d
@@ -35,8 +25,8 @@ struct Corner { a: Vec2, b: Vec2, w: Vec2, share: f32, ia: u64, ib: u64 }
 @derive(Copy)
 struct Nearest { count: u64 = 0, a: [u64; 3] = [0, 0, 0], b: [u64; 3] = [0, 0, 0] }
 
-fn corner_of(a: Hull, b: Hull, ia: u64, ib: u64, share: f32) -> Corner {
-    let (p, q) = (a.points[ia], b.points[ib])
+fn corner_of(a: Shape, b: Shape, ia: u64, ib: u64, share: f32) -> Corner {
+    let (p, q) = (a.corner[ia], b.corner[ib])
     Corner { a: p, b: q, w: p.minus(q), share, ia, ib }
 }
 
@@ -142,9 +132,9 @@ fn remember(s: [Corner; 3], count: u64) -> Nearest {
 
 /// How far apart the corners are and in which direction, with `b` at the place `at` as seen from `a`. If they overlap it is
 /// zero, and so is the direction. This doesn't count the radii.
-fn distance(a: Hull, far: Hull, at: Place, mut near: Nearest) -> (f32, Vec2) {
+fn distance(a: Shape, far: Shape, at: Place, mut near: Nearest) -> (f32, Vec2) {
     let b = far
-    for i in 0..far.count { b.points[i] = at.at(far.points[i]) }
+    for i in 0..far.count { b.corner[i] = at.at(far.corner[i]) }
     let none = corner_of(a, b, 0, 0, 1.0)
     let s: [Corner; 3] = [none, none, none]
     let count = near.count
@@ -182,7 +172,7 @@ fn distance(a: Hull, far: Hull, at: Place, mut near: Nearest) -> (f32, Vec2) {
 }
 
 /// Whether `b` touches `a` on its way from `at` along `way`, or already does.
-fn crosses(a: Hull, b: Hull, at: Place, way: Vec2) -> bool {
+fn crosses(a: Shape, b: Shape, at: Place, way: Vec2) -> bool {
     let target = most(SLOP, a.radius + b.radius - SLOP)
     let tolerance = 0.25 * SLOP
     let near = Nearest {}
@@ -217,32 +207,32 @@ enum Between { Points, SideOfA, SideOfB }
 @derive(Copy)
 struct Line { kind: Between, point: Vec2, axis: Vec2 }
 
-fn line_between(near: Nearest, a: Hull, wa: Way, b: Hull, wb: Way, t: f32) -> Line {
+fn line_between(near: Nearest, a: Shape, wa: Way, b: Shape, wb: Way, t: f32) -> Line {
     let xa = wa.place(t)
     let xb = wb.place(t)
     if near.count == 1 {
-        let axis = xb.at(b.points[near.b[0]]).minus(xa.at(a.points[near.a[0]])).unit()
+        let axis = xb.at(b.corner[near.b[0]]).minus(xa.at(a.corner[near.a[0]])).unit()
         return Line { kind: .Points, point: ZERO, axis }
     }
     if near.a[0] == near.a[1] {
         // Two points of b and one of a.
-        let p1 = b.points[near.b[0]]
-        let p2 = b.points[near.b[1]]
+        let p1 = b.corner[near.b[0]]
+        let p2 = b.corner[near.b[1]]
         let axis = p2.minus(p1).right().unit()
         let point = vec2(0.5 * (p1.x + p2.x), 0.5 * (p1.y + p2.y))
-        let s = xa.at(a.points[near.a[0]]).minus(xb.at(point)).dot(xb.q.turn(axis))
+        let s = xa.at(a.corner[near.a[0]]).minus(xb.at(point)).dot(xb.q.turn(axis))
         return Line { kind: .SideOfB, point, axis: if s < 0.0 { axis.negative() } else { axis } }
     }
-    let p1 = a.points[near.a[0]]
-    let p2 = a.points[near.a[1]]
+    let p1 = a.corner[near.a[0]]
+    let p2 = a.corner[near.a[1]]
     let axis = p2.minus(p1).right().unit()
     let point = vec2(0.5 * (p1.x + p2.x), 0.5 * (p1.y + p2.y))
-    let s = xb.at(b.points[near.b[0]]).minus(xa.at(point)).dot(xa.q.turn(axis))
+    let s = xb.at(b.corner[near.b[0]]).minus(xa.at(point)).dot(xa.q.turn(axis))
     Line { kind: .SideOfA, point, axis: if s < 0.0 { axis.negative() } else { axis } }
 }
 
 /// The corners that are closest to the line at the time `t`.
-fn Line.closest(l: Line, a: Hull, wa: Way, b: Hull, wb: Way, t: f32) -> (u64, u64) {
+fn Line.closest(l: Line, a: Shape, wa: Way, b: Shape, wb: Way, t: f32) -> (u64, u64) {
     let qa = wa.place(t).q
     let qb = wb.place(t).q
     match l.kind {
@@ -253,19 +243,19 @@ fn Line.closest(l: Line, a: Hull, wa: Way, b: Hull, wb: Way, t: f32) -> (u64, u6
 }
 
 /// How far apart these corners are along the line at the time `t`.
-fn Line.gap(l: Line, a: Hull, wa: Way, b: Hull, wb: Way, ia: u64, ib: u64, t: f32) -> f32 {
+fn Line.gap(l: Line, a: Shape, wa: Way, b: Shape, wb: Way, ia: u64, ib: u64, t: f32) -> f32 {
     let xa = wa.place(t)
     let xb = wb.place(t)
     match l.kind {
-        .Points => xb.at(b.points[ib]).minus(xa.at(a.points[ia])).dot(l.axis)
-        .SideOfA => xb.at(b.points[ib]).minus(xa.at(l.point)).dot(xa.q.turn(l.axis))
-        .SideOfB => xa.at(a.points[ia]).minus(xb.at(l.point)).dot(xb.q.turn(l.axis))
+        .Points => xb.at(b.corner[ib]).minus(xa.at(a.corner[ia])).dot(l.axis)
+        .SideOfA => xb.at(b.corner[ib]).minus(xa.at(l.point)).dot(xa.q.turn(l.axis))
+        .SideOfB => xa.at(a.corner[ia]).minus(xb.at(l.point)).dot(xb.q.turn(l.axis))
     }
 }
 
 /// When two shapes first touch, as a part of the tick. Zero if they overlap from the start, and `limit` if they don't touch
 /// before that.
-fn first_touch(a: Hull, wa: Way, b: Hull, wb: Way, limit: f32) -> f32 {
+fn first_touch(a: Shape, wa: Way, b: Shape, wb: Way, limit: f32) -> f32 {
     let target = most(SLOP, a.radius + b.radius - SLOP)
     let tolerance = 0.25 * SLOP
     let t1: f32 = 0.0

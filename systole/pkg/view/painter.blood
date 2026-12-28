@@ -160,6 +160,11 @@ fn blend(source: bgpu_types.BlendFactor, other: bgpu_types.BlendFactor) -> bgpu_
     }
 }
 
+/// The same for something that the camera holds: what it covers is no longer the world.
+fn held_blend(b: bgpu_types.BlendState) -> bgpu_types.BlendState {
+    bgpu_types.BlendState { color: b.color, alpha: bgpu_types.BlendComponent { operation: .Add, src_factor: .Zero, dst_factor: .OneMinusSrcAlpha } }
+}
+
 /// The pipeline for things of this kind.
 fn Painter.pipeline(mut p: Painter, d: bgpu.Device, k: Kind) -> bgpu.RenderPipeline needs { Gpu } {
     let name = k.name()
@@ -207,6 +212,7 @@ fn Painter.pipeline(mut p: Painter, d: bgpu.Device, k: Kind) -> bgpu.RenderPipel
     } else {
         // What is already there counts for as much as the new color lets through. The result is always solid.
         let mixed: Option<bgpu_types.BlendState> = match k.mix { .Solid => .None, .Add => .Some(blend(.SrcAlpha, .One)), .Through if k.light.surface => .Some(blend(.One, .OneMinusSrcAlpha)), _ => .Some(blend(.SrcAlpha, .OneMinusSrcAlpha)) }
+        if k.held { if mixed is .Some(b) { mixed = .Some(held_blend(b)) } }
         let switches: Vec<bnaga.PipelineConstant> = if k.fragment == "flat_thing" { [] } else { [
             switch_("HAS_HOLES", k.holes), switch_("IS_SOLID", k.mix is .Solid), switch_("HAS_FOG", !k.fogless), switch_("TWO_SIDED", k.hidden is .Nothing), switch_("HAS_SURFACE", k.light.surface)
             switch_("IS_GLASS", k.light.surface && k.mix is .Through), switch_("GETS_SHADOWS", k.light.shadows), switch_("HAS_AROUND", k.light.around), switch_("HAS_CURVE", k.light.curve)
@@ -816,9 +822,10 @@ fn Painter.paint_in(mut p: Painter, d: bgpu.Device, s: systole.Scenery, target: 
         let fragment = if g.glows { "glowing" } else if g.lit { "lit" } else { "plain" }
         let own = light.on(fragment == "lit", gets(g.shadows), g.surface is .Full)
         let tags = if g.lit && !g.glows { g.tags } else { 0 }
+        let held = g.held && full
         pass.set_pipeline(p.pipeline(d, match s.groups[i].layer {
-            .Clear => Kind { vertex: "in_world", fragment, mix: if g.glows { .Add } else { .Through }, fogless: g.fogless, light: own, tags, full, haze }
-            _ => Kind { vertex: "in_world", fragment, mix: if picture.clear || shape.clear { .Hide } else { .Solid }, fogless: g.fogless, light: own, tags, full, haze }
+            .Clear => Kind { vertex: "in_world", fragment, mix: if g.glows { .Add } else { .Through }, fogless: g.fogless, light: own, tags, full, haze, held }
+            _ => Kind { vertex: "in_world", fragment, mix: if picture.clear || shape.clear { .Hide } else { .Solid }, fogless: g.fogless, light: own, tags, full, haze, held }
         }))
         pass.set_bind_group(1, if g.repeats { picture.repeated } else { picture.once })
         pass.set_vertex_buffer(0, shape.corners)
@@ -989,7 +996,7 @@ fn Painter.draw_models(mut p: Painter, mut pass: bgpu.RenderPass, d: bgpu.Device
             pass.set_pipeline(p.pipeline(d, Kind {
                 vertex: if piece.bones is .Some(_) { "with_bones" } else { "in_world" }, fragment: fragment.clone(), light: light.on(fragment == "lit", gets(x.shadows), x.surface is .Full)
                 mix: if x.glows { .Add } else if clear { .Through } else { .Solid }, holes: piece.holes, fogless: x.fogless, hidden: hidden_side(piece, x), tags: if fragment == "lit" { x.tags } else { 0 }
-                full, haze: full && has_haze(s), held: x.held && !clear
+                full, haze: full && has_haze(s), held: x.held
             }))
             pass.set_bind_group(1, p.stuff_of(d, s, x, piece))
             p.draw_piece(mut pass, piece, x, drawing.data, rows)

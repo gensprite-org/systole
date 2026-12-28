@@ -1,0 +1,82 @@
+/// Finding out what is in the way between two places.
+namespace systole
+
+/// Where a ray gets to the collider of an entity.
+pub struct RayHit {
+    /// Where the entity is in `w.entities`, and its ID.
+    index: u64
+    id: str
+    point: Vec3
+    /// Which way the surface faces there.
+    normal: Vec3
+    /// How far the point is from where the ray begins.
+    distance: f64
+}
+
+/// The first collider in 3D that a ray gets to within `far` meters. With a `mask`, only colliders on one of its layers count.
+/// Triggers only do with `triggers`. Colliders that the ray begins in don't, so a character can look out of itself. `ray.along`
+/// can have any length.
+pub fn World.raycast<G>(w: World<G>, ray: Ray, far: f64, mask: Vec<str> = [], triggers: bool = false) -> Option<RayHit> {
+    w.cast(ray, far, mask, triggers, false)
+}
+
+/// The same for flat games. Only the x and y of the ray count.
+pub fn World.raycast_2d<G>(w: World<G>, ray: Ray, far: f64, mask: Vec<str> = [], triggers: bool = false) -> Option<RayHit> {
+    w.cast(Ray { from_: vec3(ray.from_.x, ray.from_.y, 0.0), along: vec3(ray.along.x, ray.along.y, 0.0) }, far, mask, triggers, true)
+}
+
+fn World.cast<G>(w: World<G>, ray: Ray, far: f64, mask: Vec<str>, triggers: bool, flat: bool) -> Option<RayHit> {
+    let way = ray.along.unit()
+    // This also ends a ray that goes nowhere, and one with numbers that aren't any.
+    if !(way.dot(way) > 0.5) || !ray.from_.is_finite() { return .None }
+    let first: Option<RayHit> = .None
+    let nearest = far
+    for i in 0..w.entities.len() {
+        if w.entities[i].collider is .None || !w.entities[i].is_somewhere() || w.entities[i].is_flat() != flat { continue }
+        let .Some(c) = w.entities[i].collider.clone() else { continue }
+        if c.trigger && !triggers { continue }
+        if mask.len() > 0 {
+            let counts = false
+            for name in mask { if c.is_on(name) { counts = true } }
+            if !counts { continue }
+        }
+        // Most are too far away from the ray, which a ball around the whole collider tells quickly.
+        let p = w.place(i)
+        let to = p.at.sub(ray.from_)
+        if flat { to.z = 0.0 }
+        let radius = c.reach(p)
+        let beside = to.dot(way)
+        if !(beside + radius >= 0.0 && beside - radius <= nearest && to.dot(to) - beside * beside <= radius * radius * 1.0001) { continue }
+        // Small numbers are exact, so the ray begins again just before the collider.
+        let skipped = std.f64.max(0.0, std.f64.floor(beside - radius - 1.0))
+        let from_ = way.times(skipped).sub(to)
+        let corners: Vec<[f32; 3]> = []
+        let t = w.thing(i, c, flat, mut corners)
+        if !t.is_finite() || !c.points_are_finite() { continue }
+        let left = std.f64.min(nearest, beside + radius + 1.0) - skipped
+        let .Some(hit) = t.ray(corners, flat, [from_.x.to_f32(), from_.y.to_f32(), from_.z.to_f32()], [way.x.to_f32(), way.y.to_f32(), way.z.to_f32()], left.to_f32()) else { continue }
+        let distance = skipped + tidy(hit.distance)
+        if distance >= nearest && first is .Some(_) { continue }
+        nearest = distance
+        first = .Some(RayHit { index: i, id: w.entities[i].id.clone(), point: ray.from_.add(way.times(distance)), normal: vec3(tidy(hit.normal[0]), tidy(hit.normal[1]), tidy(hit.normal[2])), distance })
+    }
+    first
+}
+
+/// The radius of a ball around its place that all of it is in.
+fn Collider.reach(c: Collider, p: Place) -> f64 {
+    let (x, y, z) = (p.x.length() * std.f64.abs(c.size.x), p.y.length() * std.f64.abs(c.size.y), p.z.length() * std.f64.abs(c.size.z))
+    // Nothing is thinner than a centimeter.
+    let least = 0.02
+    match c.shape {
+        .Sphere => x * 0.5 + least
+        .Capsule => std.f64.max(x, y) * 0.5 + least
+        .Box => vec3(x, y, z).length() * 0.5 + least
+        .Convex => {
+            let far = 0.0
+            for v in c.points { far = std.f64.max(far, vec3(v.x * x, v.y * y, v.z * z).dot(vec3(v.x * x, v.y * y, v.z * z))) }
+            // With a parent that is stretched its axes may not be square to each other.
+            std.f64.sqrt(far) * 1.7321 + least
+        }
+    }
+}

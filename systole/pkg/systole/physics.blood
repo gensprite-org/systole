@@ -43,8 +43,8 @@ pub fn Entity.set_vel<G>(mut e: Entity<G>, vel: Vec3) {
 /// are left alone: [[physics_2d]] moves those.
 pub fn physics<G: Part>(mut w: World<G>) -> Vec<Hit> { w.simulate(false) }
 
-/// The same for flat games, for things with a `transform_2d`: boxes and balls are rectangles and circles, and things touch
-/// whatever their layers are.
+/// The same for flat games, for things with a `transform_2d`: boxes and balls are rectangles and circles. What is drawn in front of
+/// what, the `layer` of a `transform_2d`, doesn't matter here. The `layers` of a collider do.
 pub fn physics_2d<G: Part>(mut w: World<G>) -> Vec<Hit> { w.simulate(true) }
 
 fn World.simulate<G: Part>(mut w: World<G>, flat: bool) -> Vec<Hit> {
@@ -53,12 +53,18 @@ fn World.simulate<G: Part>(mut w: World<G>, flat: bool) -> Vec<Hit> {
     let who: Vec<u64> = []
     let others = false
     w.settle()
+    let corners: Vec<[f32; 3]> = []
+    let names = w.masked(flat)
+    if names.len() > 63 { stop_tick<G>("the masks of all colliders name ${names.len()} layers; there can be 63") }
     for i in 0..w.entities.len() {
         if w.entities[i].is_flat() != flat { others = true; continue }
         if w.entities[i].collider is .Some(c) {
             // Infinity stops the tick with a message that names it, once the game's code is done.
-            let t = w.thing(i, c, flat)
-            if !t.is_finite() { continue }
+            let t = w.thing(i, c, flat, mut corners)
+            if !t.is_finite() || !c.points_are_finite() { continue }
+            let (layers, mask) = c.bits(names)
+            t.layers = layers
+            t.mask = mask
             things.push(t)
             who.push(i)
         } else if w.entities[i].body is .Some(b) {
@@ -71,7 +77,7 @@ fn World.simulate<G: Part>(mut w: World<G>, flat: bool) -> Vec<Hit> {
     let before = things.clone()
     let old = w.old_touches(who)
     let touches: Vec<systole_box.Touch> = []
-    match try systole_box.step(mut things, old, flat, TICK.to_f32(), GRAVITY.to_f32()) {
+    match try systole_box.step(mut things, corners, old, flat, TICK.to_f32(), GRAVITY.to_f32()) {
         .Ok(found) => { touches = found.clone() }
         .Err(_) => {
             stop_tick<G>("there are too many things for physics in 3D; use fewer colliders")
@@ -123,7 +129,60 @@ fn narrow(x: f64) -> f32 { if std.f64.is_finite(x) { std.f64.max(-1e15, std.f64.
 /// Half a size, which can't be nothing.
 fn half(x: f64) -> f32 { narrow(std.f64.max(std.f64.abs(x) * 0.5, 0.005)) }
 
-fn World.thing<G>(w: World<G>, index: u64, c: Collider, flat: bool) -> systole_box.Thing {
+/// The names in the masks of all colliders. Other layers don't have to be told apart.
+fn World.masked<G>(w: World<G>, flat: bool) -> Vec<str> {
+    let names: Vec<str> = []
+    for e in w.entities {
+        if e.is_flat() != flat { continue }
+        if e.collider is .Some(c) { for name in c.mask { if !names.contains(name) { names.push(name.clone()) } } }
+    }
+    names
+}
+
+/// Whether it is on the layer `name`.
+fn Collider.is_on(c: Collider, name: str) -> bool { if c.layers.len() == 0 { name == "default" } else { c.layers.contains(name) } }
+
+/// Its layers and its mask as bits, one for each of `names`. The first bit is for every layer that no mask names.
+fn Collider.bits(c: Collider, names: Vec<str>) -> (u64, u64) {
+    let (layers, mask) = (1u64, if c.mask.len() == 0 { std.u64.MAX } else { 0 })
+    for i in 0..std.num.min(names.len(), 63) {
+        let bit = 1u64 << (i + 1).to_u32()
+        if c.is_on(names[i]) { layers |= bit }
+        if c.mask.contains(names[i]) { mask |= bit }
+    }
+    (layers, mask)
+}
+
+fn Collider.points_are_finite(c: Collider) -> bool {
+    for p in c.points { if !p.is_finite() { return false } }
+    true
+}
+
+/// The middle of the box around it, and the size of that.
+fn Collider.room(c: Collider) -> (Vec3, Vec3) {
+    match c.shape {
+        .Capsule => (Vec3 {}, vec3(c.size.x, std.f64.max(std.f64.abs(c.size.x), std.f64.abs(c.size.y)), c.size.x))
+        .Convex => {
+            if c.points.len() == 0 { return (Vec3 {}, Vec3 {}) }
+            let (low, high) = (c.points[0], c.points[0])
+            for p in c.points {
+                low = vec3(std.f64.min(low.x, p.x), std.f64.min(low.y, p.y), std.f64.min(low.z, p.z))
+                high = vec3(std.f64.max(high.x, p.x), std.f64.max(high.y, p.y), std.f64.max(high.z, p.z))
+            }
+            let (middle, size) = (low.add(high).times(0.5), high.sub(low))
+            (vec3(middle.x * c.size.x, middle.y * c.size.y, middle.z * c.size.z), vec3(size.x * c.size.x, size.y * c.size.y, size.z * c.size.z))
+        }
+        _ => (Vec3 {}, c.size)
+    }
+}
+
+/// How many points something convex has to have, if this many are wrong.
+fn wrong_count(count: u64, flat: bool) -> Option<str> {
+    if flat { if count < 3 || count > 8 { .Some("3 to 8") } else { .None } } else if count < 4 || count > 32 { .Some("4 to 32") } else { .None }
+}
+
+/// What the collider of an entity is to physics, without its layers. The corners of a convex one go to the end of `corners`.
+fn World.thing<G>(w: World<G>, index: u64, c: Collider, flat: bool, mut corners: Vec<[f32; 3]>) -> systole_box.Thing {
     let p = w.place(index)
     let size = vec3(c.size.x * p.x.length(), c.size.y * p.y.length(), c.size.z * p.z.length())
     let round = c.shape is .Sphere
@@ -133,17 +192,32 @@ fn World.thing<G>(w: World<G>, index: u64, c: Collider, flat: bool) -> systole_b
     if round { flags |= systole_box.ROUND }
     if c.trigger { flags |= systole_box.TRIGGER }
     if !b.turns { flags |= systole_box.UPRIGHT }
+    if c.shape is .Capsule { flags |= systole_box.CAPSULE }
+    let first = corners.len().to_u32()
+    if c.shape is .Convex && c.points.len() > 0 {
+        flags |= systole_box.CONVEX
+        // They are given as the entity's turning sees them, with its scale in them.
+        let x = (if flat { vec3(p.x.x, p.x.y, 0.0) } else { p.x }).unit()
+        let z = if flat { vec3(0.0, 0.0, 1.0) } else { p.x.cross(p.y).unit() }
+        let y = z.cross(x)
+        for v in c.points {
+            let d = p.direction(vec3(v.x * c.size.x, v.y * c.size.y, if flat { 0.0 } else { v.z * c.size.z }))
+            corners.push([narrow(x.dot(d)), narrow(y.dot(d)), if flat { 0.0 } else { narrow(z.dot(d)) }])
+        }
+    }
     systole_box.Thing {
         pos: [narrow(p.at.x), narrow(p.at.y), if flat { 0.0 } else { narrow(p.at.z) }]
         rot: if flat { flat_turn(p) } else { turn_of(p) }
         vel: [narrow(b.vel.x), narrow(b.vel.y), if flat { 0.0 } else { narrow(b.vel.z) }]
         spin: [if flat { 0.0 } else { narrow(b.spin.x / DEGREES) }, if flat { 0.0 } else { narrow(b.spin.y / DEGREES) }, narrow(b.spin.z / DEGREES)]
-        half: [half(size.x), half(if round { size.x } else { size.y }), half(if round || flat { size.x } else { size.z })]
+        half: [half(size.x), half(if round { size.x } else { size.y }), half(if round || flat || c.shape is .Capsule { size.x } else { size.z })]
         gravity: narrow(b.gravity)
         bounce: narrow(std.f64.max(b.bounce, 0.0))
         friction: narrow(std.f64.max(b.friction, 0.0))
         density: narrow(std.f64.max(b.density, 0.001))
         flags
+        first
+        count: corners.len().to_u32() - first
     }
 }
 
