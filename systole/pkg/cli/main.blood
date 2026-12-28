@@ -226,13 +226,14 @@ fn start(v: Verb, a: Args) -> str needs { Hosting, Wire, std.sys.Stdio } fails {
     if name.len() > 32 { fail refuse("bad_id", name, "a session name can't be longer than 32 letters", "") }
     let sessions = sessions_dir()?
     if is_running(sessions, name) { fail refuse("already_running", name, "the session `$name` is already running", "use it, or end it with `systole stop --session $name`, or pick another name with --session") }
-    project.tidy(name)
+    project.tidy(sessions, name)
+    let own = owner(sessions, name)
     let is_web = a.last("web") is .Some(_)
-    let program = if is_web { project.build_for_tab(name)? } else { project.build(name)? }
+    let program = if is_web { project.build_for_tab(own)? } else { project.build(own)? }
     let edits = Edited { dir: dir.clone(), program: program.clone() }
     if a.last("edit") is .Some(given) {
         let other = match try std.sys.Fs.resolve(given) { .Ok(d) => d, .Err(e) => fail refuse("no_project", given, "can't open the folder `$given`: ${io_words(e)}", "") }
-        if other != dir { let edited = Project.open(other)?; edited.tidy("edited-$name"); edits = Edited { dir: other.clone(), program: edited.build("edited-$name")? } }
+        if other != dir { let edited = Project.open(other)?; edited.tidy(sessions, "edited-$name"); edits = Edited { dir: other.clone(), program: edited.build(owner(sessions, "edited-$name"))? } }
     }
 
     let me = match try std.sys.Process.self_path() { .Ok(p) => p, .Err(e) => fail refuse("no_session", name, "can't find the systole program: ${io_words(e)}", "") }
@@ -357,9 +358,9 @@ fn reload(sessions: str, name: str, a: Args) -> str needs { std.sys.Fs, std.sys.
     let status = read_reply(call(sessions, name, std.json.encode(Ask.Status))?)
     let dir = systole.text_field(std.json.decode<std.json.Value>(status.data) ?? .Null, "dir")
     let other = systole.text_field(std.json.decode<std.json.Value>(status.data) ?? .Null, "edits")
-    let built: Result<(str, str), systole.Refusal> = match try build_again(dir, name, systole.text_field(std.json.decode<std.json.Value>(status.data) ?? .Null, "url") != "") {
+    let built: Result<(str, str), systole.Refusal> = match try build_again(dir, owner(sessions, name), systole.text_field(std.json.decode<std.json.Value>(status.data) ?? .Null, "url") != "") {
         .Err(why) => .Err(why)
-        .Ok(own) => if other == "" { .Ok((own, "")) } else { match try build_again(other, "edited-$name", false) { .Ok(edited) => .Ok((own, edited)), .Err(why) => .Err(why) } }
+        .Ok(own) => if other == "" { .Ok((own, "")) } else { match try build_again(other, owner(sessions, "edited-$name"), false) { .Ok(edited) => .Ok((own, edited)), .Err(why) => .Err(why) } }
     }
     let (program, edited) = match built {
         .Ok(both) => both
@@ -375,9 +376,9 @@ fn reload(sessions: str, name: str, a: Args) -> str needs { std.sys.Fs, std.sys.
     }
 }
 
-fn build_again(dir: str, name: str, for_tab: bool) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Env } fails { systole.Refusal } {
-    let (project, own) = (Project.open(dir)?, "$name.${std.sys.Process.pid()}")
-    if for_tab { project.build_for_tab(own)? } else { project.build(own)? }
+fn build_again(dir: str, own: str, for_tab: bool) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Env } fails { systole.Refusal } {
+    let (project, name) = (Project.open(dir)?, "$own.${std.sys.Process.pid()}")
+    if for_tab { project.build_for_tab(name)? } else { project.build(name)? }
 }
 
 fn help(a: Args) -> str fails { systole.Refusal } {
