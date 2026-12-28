@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
-"""Compares every signature in API.md, and the game in README.md, with the engine's code, so that they can't drift apart."""
+"""Compares every signature in API.md, and the game in README.md, with the engine's code, and looks for what the AGENTS.md of new
+games names, so that they can't drift apart."""
 import glob, os, re, sys
 
 ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
@@ -21,5 +22,15 @@ shown = [text for kind, text in re.findall(r"```(json|blood)\n(.*?)```", open(os
 for text in shown:
     if f'r#"{text}"#' not in new: print("WRONG: `systole new` doesn't make what README.md shows:", text.splitlines()[:2]); wrong.append(text)
 if len(shown) != 2: print("WRONG: README.md should show a scene and code"); wrong.append("")
+# The AGENTS.md of new games leads to files of this repository, and to sections of DESIGN.md.
+agents = re.search(r"^fn agents\(.*?^}", new, re.S | re.M).group()
+links = re.findall(r"\]\(\$docs/([^)]+)\)", agents)
+for path in links:
+    if not os.path.isfile(os.path.join(ROOT, path)): print("WRONG: AGENTS.md leads to a file that isn't there:", path); wrong.append(path)
+titles = re.findall(r"^## \d+\. (.+)$", open(os.path.join(ROOT, "DESIGN.md")).read(), re.M)
+sections = re.findall(r'"([^"]+)"', re.search(r"The sections .*", agents).group())
+for title in sections:
+    if title not in titles: print("WRONG: AGENTS.md names a section that DESIGN.md doesn't have:", title); wrong.append(title)
+if not links or not sections: print("WRONG: AGENTS.md should name files and sections"); wrong.append("")
 print(f"api: {len(named)} signatures, {len(wrong)} wrong")
 sys.exit(len(wrong) > 0 or len(named) == 0)
