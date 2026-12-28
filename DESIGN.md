@@ -64,6 +64,7 @@ In a browser, the game runs in a worker of the page and the page draws, so the t
 my-game/
   project.json      title, window size and how it stretches, first scene, input actions, fonts
   package.blood
+  AGENTS.md         what coding agents read first, with links to the documentation
   src/game.blood    your components and tick
   scenes/main.json
   data/             other JSON files, for the game's own editors
@@ -1166,7 +1167,7 @@ Not tested: browsers with a graphics card, Firefox and Safari, and Windows with 
 
 To run the tests, with `blood` on the PATH and from the `systole/` folder: `tests/commands.sh`, then `blood test pkg/box pkg/bbox3d pkg/systole pkg/view pkg/type pkg/sound pkg/web pkg/printed`, `python3 tests/playing.py`, `python3 tests/hearing.py`, `python3 tests/exporting.py`, `python3 tests/pages.py`, `python3 tests/api.py` and `tests/installing.sh`. Together they take about two minutes, building included. `node tests/browser.cjs`, `node tests/tab.cjs` and `node tests/in-tabs.cjs tests/commands.sh coins` need Playwright with its Chromium.
 
-**Making a release.** Set `VERSION` in `systole/pkg/cli/new.blood` and get that into `main`. Then start the workflow `release` on GitHub, under Actions. It runs `tools/release.sh` on macOS, Linux and Windows, which builds `systole` from that commit and packs it with all licenses and with the code that pages are built from. What comes out is collected in a draft under Releases, and nobody else sees it until you publish it there. `tools/release.sh` also works by hand, for the system that it runs on. The tag has to be `v` and the version, because `systole new` writes it into the `package.blood` of new games. A new version of Blood has to be set in `workspace.blood`, `new.blood`, `install.sh` and `install.ps1`; the script refuses if they differ.
+**Making a release.** Set `VERSION` in `systole/pkg/cli/new.blood` and get that into `main`. Then start the workflow `release` on GitHub, under Actions. It runs `tools/release.sh` on macOS, Linux and Windows, which builds `systole` from that commit and packs it with all licenses and with the code that pages are built from. What comes out is collected in a draft under Releases, and nobody else sees it until you publish it there. `tools/release.sh` also works by hand, for the system that it runs on. The tag has to be `v` and the version, because `systole new` writes it into the `package.blood` of new games, and into the links to the documentation in their `AGENTS.md`. A new version of Blood has to be set in `workspace.blood`, `new.blood`, `install.sh` and `install.ps1`; the script refuses if they differ.
 
 ## 15. Open questions
 
