@@ -50,7 +50,8 @@ async function main() {
   // Opens a page in which time stands still. `said` are its mistakes, and `told` is what the game logs.
   const listen = page => {
     page.said = []; page.told = []
-    page.on('console', m => { if (m.type() === 'error') page.said.push(m.text()); if (m.type() === 'log') page.told.push(m.text()) })
+    // Chromium on Windows sometimes has no room for one more connection. The page asks again, and says so itself if that doesn't help.
+    page.on('console', m => { if (m.type() === 'error' && !m.text().includes('net::ERR_NO_BUFFER_SPACE')) page.said.push(m.text()); if (m.type() === 'log') page.told.push(m.text()) })
     page.on('pageerror', e => page.said.push(String(e)))
     return page
   }
@@ -111,6 +112,16 @@ async function main() {
       await page.close()
     }
 
+    // Each file gets lost the first time.
+    const loses = async () => {
+      const lost = new Set()
+      const page = await open(address, page => page.route('**/*.{json,wasm,glb,png,ttf,wav,ogg}', route => { const url = route.request().url(); if (lost.has(url)) return route.continue(); lost.add(url); return route.abort('failed') }))
+      check('files that get lost on their way are asked for again', lost.size > 2 && await trouble(page) === '', [[...lost], await trouble(page)])
+      await pass(page, 1)
+      await looksLike(page, 'demos/coins/checks/start.png')
+      await page.close()
+    }
+
     const says = async (what, before, words) => {
       const page = await open(address, before), text = await trouble(page)
       check(what, words.every(w => text.includes(w)), text)
@@ -118,9 +129,10 @@ async function main() {
     }
 
     await Promise.all([
-      plays(), letsGo(),
+      plays(), letsGo(), loses(),
       says('a browser without WebGPU is told so', page => page.addInitScript(() => Object.defineProperty(Navigator.prototype, 'gpu', { get: () => undefined })), ['no WebGPU']),
       says('a file that is missing is named', page => page.route('**/scenes/main.json', route => route.fulfill({ status: 404 })), ['scenes/main.json', '404']),
+      says('a file that never comes is named', page => page.route('**/scenes/main.json', route => route.abort('failed')), ['scenes/main.json could not be loaded']),
       says('a scene with a mistake is named', page => page.route('**/scenes/main.json', route => route.fulfill({ body: '{ "entities": [{ "id": "a", "colour": 1 }] }' })), ['`version` is required', 'no field `colour`']),
     ])
   }
