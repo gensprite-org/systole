@@ -1,0 +1,10 @@
+/// Whether the shaders can be read at all. That needs no GPU, and finds a mistake faster than a picture does.
+namespace systole_view
+
+test "the shaders can be read" {
+    for (name, text) in [("everything", SHADER.clone()), ("the camera curve", "$SHADER$FULL_SHADER"), ("baking", "$SHADER$FULL_SHADER$BAKE_SHADER")] {
+        let result = try bnaga.parse_str(text)
+        if result is .Err(why) { let _said = dbg("$name: ${why.message}") }
+        assert result is .Ok(_)
+    }
+}

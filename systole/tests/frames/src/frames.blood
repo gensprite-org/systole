@@ -1,14 +1,26 @@
 /// Draws the same picture again and again, and waits for the GPU each time.
 namespace frames
 
-const TIMES: u64 = 400
+const USUAL_TIMES: u64 = 400
 
 fn ms(ns: u64) -> str { let us = ns / 1000; let rest = "${us % 1000}"; while rest.len() < 3 { rest = "0$rest" }; "${us / 1000}.$rest ms" }
 
 fn measure(text: str, assets: str, width: u32, height: u32) needs { systole_view.Painting, std.sys.Stdio } fails { bgpu.Error, bgpu_core.WaitIdleError, std.json.Bad } {
+    let times = std.num.parse_u64(std.sys.Env.var("FRAMES") ?? "") ?? USUAL_TIMES
     let begin = std.perf.now_ns()
-    let s = std.json.decode<systole.Scenery>(text)?
-    say("reading the description: ${ms(std.perf.now_ns() - begin)}")
+    let first = std.json.decode<systole.Scenery>(text)?
+    let took = std.perf.now_ns() - begin
+    // Meshes that the game has made come only with the first picture.
+    let s = first.clone()
+    s.models = []
+    if first.models.len() > 0 {
+        say("reading the first description: ${ms(took)}")
+        let usual = std.json.encode(s)
+        begin = std.perf.now_ns()
+        s = std.json.decode<systole.Scenery>(usual)?
+        took = std.perf.now_ns() - begin
+    }
+    say("reading the description: ${ms(took)}")
     let instance = bgpu.Instance.from_env()
     defer instance.close()
     let adapter = instance.request_adapter()?
@@ -25,8 +37,14 @@ fn measure(text: str, assets: str, width: u32, height: u32) needs { systole_view
     let target = d.create_texture(size: .{ width: width, height: height }, format: format, usage: bgpu_types.TextureUsages.RENDER_ATTACHMENT, view_formats: [format.remove_srgb_suffix()])
     let view = d.create_view(target)
     let flat = d.create_view(target, format: .Some(format.remove_srgb_suffix()))
+    if first.models.len() > 0 {
+        begin = std.perf.now_ns()
+        p.paint(d, first, view, flat, width, height)
+        let _ = d.poll()?
+        say("drawing the first picture: ${ms(std.perf.now_ns() - begin)}")
+    }
     let (all, cpu): (Vec<u64>, Vec<u64>) = ([], [])
-    for i in 0..TIMES + 20 {
+    for i in 0..times + 20 {
         begin = std.perf.now_ns()
         p.paint(d, s, view, flat, width, height)
         let sent = std.perf.now_ns() - begin
@@ -36,11 +54,11 @@ fn measure(text: str, assets: str, width: u32, height: u32) needs { systole_view
     }
     all.sort()
     cpu.sort()
-    say("drawing at $width x $height: usually ${ms(all[TIMES / 2])}, slowest hundredth ${ms(all[TIMES * 99 / 100])}; of that ${ms(cpu[TIMES / 2])} before the GPU starts")
+    say("drawing at $width x $height: usually ${ms(all[times / 2])}, slowest hundredth ${ms(all[times * 99 / 100])}; of that ${ms(cpu[times / 2])} before the GPU starts")
     // As a window does it: the next picture is prepared while the GPU still draws the last one.
     begin = std.perf.now_ns()
-    for i in 0..TIMES { p.paint(d, s, view, flat, width, height); if i % 4 == 3 { let _ = d.poll()? } }
-    say("one after the other without waiting: ${ms((std.perf.now_ns() - begin) / TIMES)} each")
+    for i in 0..times { p.paint(d, s, view, flat, width, height); if i % 4 == 3 { let _ = d.poll()? } }
+    say("one after the other without waiting: ${ms((std.perf.now_ns() - begin) / times)} each")
 }
 
 fn say(line: str) needs { std.sys.Stdio } { std.sys.Stdio.eprintln(line) }
