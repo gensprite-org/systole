@@ -2,7 +2,7 @@
 
 The functions that games need, by topic. Two other lists come from the engine itself: `systole schema` prints every component with its fields and defaults, and `systole help` every command. [DESIGN.md](DESIGN.md) explains the ideas behind them.
 
-Two small games to copy from: [coins](systole/demos/coins/src/game.blood) is in 3D, and [meteors](systole/demos/meteors/src/game.blood) is flat, with the mouse, shots, random numbers and a menu.
+Three small games to copy from: [coins](systole/demos/coins/src/game.blood) is in 3D, [meteors](systole/demos/meteors/src/game.blood) is flat, with the mouse, shots, random numbers and a menu, and [blocks](systole/demos/blocks/src/land.blood) is a world of blocks to dig and build in, whose meshes are made in code.
 
 In the signatures, `G` is your own `Parts`. `World.pick(w: World<G>, ...)` is called as `w.pick(...)`. A function that `fails { Refusal }` is called with `try`:
 
@@ -377,6 +377,86 @@ pub fn draw(w: systole.World<Parts>, mut d: systole.Draw) {
 ```
 
 A color is `#rrggbb`, `#rrggbbaa`, or one of white, black, gray, silver, red, green, blue, yellow, orange, purple, pink, brown, gold, cyan, magenta, lime and navy.
+
+## Meshes made in code
+
+For everything whose shape isn't known before the game runs: the ground of a world of blocks, mountains, roads, a rock that looks different each time.
+
+```blood
+pub fn Draw.made(mut d: Draw, name: str, at: Place, look: Finish = Finish {}, make: (mut Shape) -> ())
+pub fn place_at(pos: Vec3) -> Place
+pub struct Finish { texture: str = "", color: str = "white", clear: bool = false, unlit: bool = false, glow: bool = false, fogless: bool = false, shadows: Shadows = .Full, surface: Surface = .Simple }
+```
+
+`d.made` belongs in a `draw` function. It draws the mesh called `name`, and `make` fills it with corners and triangles:
+
+```blood
+pub fn draw(w: systole.World<Parts>, mut d: systole.Draw) {
+    d.made("stairs", systole.place_at(systole.vec3(0.0, 0.0, -4.0)), color: "silver") { s =>
+        for i in 0..8u64 {
+            let n = i.to_f64()
+            s.box(systole.vec3(0.0, 0.0, 0.0 - n), systole.vec3(2.0, (n + 1.0) * 0.25, 1.0 - n))
+        }
+    }
+}
+```
+
+**`make` only runs if the window doesn't have a mesh of this name yet.** That is what makes large worlds fast. It also means that **a mesh that has changed needs another name**, so put everything into the name that the mesh depends on, such as `"rock ${r.seed}"` or `"land $x $z, change ${c.changes}"`. A mesh that wasn't in a picture for half a second is forgotten, so old names cost nothing.
+
+- The same name can be drawn in many places, and all of them together are one draw.
+- `at` is where the mesh is and how it is turned: `place_at(pos)`, or `w.place(i)` for the place of an entity. The corners are measured from there.
+- What the mesh is made from belongs in a component, like all data. The mesh itself isn't part of the world, so it isn't saved, and after `restore` or `reload` it is made again.
+- It is only a picture. Physics, `pick` and `systole frame` don't know it. Give an entity a `collider`, or work out in `tick` what is solid, as [blocks](systole/demos/blocks/src/game.blood) does.
+
+### Filling a mesh
+
+```blood
+pub fn Shape.box(mut s: Shape, low: Vec3, high: Vec3)
+pub fn Shape.side(mut s: Shape, side: Side, low: Vec3, high: Vec3, shade: [f64; 4] = BRIGHT)
+pub fn Shape.quad(mut s: Shape, corners: [Vec3; 4], shade: [f64; 4] = BRIGHT)
+pub fn Shape.corner(mut s: Shape, at: Vec3, u: f64 = 0.0, v: f64 = 0.0, normal: Vec3 = Vec3 {}) -> u64
+pub fn Shape.triangle(mut s: Shape, a: u64, b: u64, c: u64)
+```
+
+`box` and `side` are for blocks. `quad` is a flat piece with four corners: bottom left, bottom right, top right and top left, as seen from its front. `shade` has a number for each of them, usually 1. Less makes it darker, for places that little light gets to.
+
+`corner` answers a number, and `triangle` connects three of them. Without a `normal`, the direction that it faces, a corner gets one from its triangles. So a surface whose triangles share corners looks smooth, and one with corners of its own for each triangle has edges. Both sides of everything can be seen.
+
+These say how whatever comes after them looks:
+
+```blood
+pub fn Shape.paint(mut s: Shape, color: str)
+pub fn Shape.tile(mut s: Shape, n: u64, columns: u64, rows: u64)
+pub fn Shape.repeat(mut s: Shape, across: f64, up: f64)
+```
+
+`tile` takes one tile of a `texture` that is a sheet of them, counted from 0 at the top left, like the frames of a sprite. A tile never shows anything of those next to it. `repeat` repeats it across each quad, so that one large quad can take the place of many blocks. `u` and `v` of a `corner` go from 0 to 1 across the tile, from its top left, and beyond that it starts over.
+
+### Worlds of blocks
+
+```blood
+pub enum Side { Left, Right, Bottom, Top, Back, Front }
+pub const SIDES: [Side; 6]
+pub fn Side.way(side: Side) -> Vec3
+pub fn Side.corners(side: Side, low: Vec3, high: Vec3) -> [Vec3; 4]
+```
+
+One mesh for 16 by 16 columns of blocks is a good size. Leave out the sides that nobody can see: `side.way()` leads to the neighbor.
+
+```blood
+for side in systole.SIDES {
+    let way = side.way()
+    if is_solid(x + way.x.to_i64(), y + way.y.to_i64(), z + way.z.to_i64()) { continue }
+    s.tile(tile_of(block, side), 4, 4)
+    s.side(side, low, low.add(systole.vec3(1.0, 1.0, 1.0)))
+}
+```
+
+### How it looks
+
+The fields of `Finish` go right into the call, as `color` does above, and mean the same as those of the `mesh` component. Where a `texture` is less than half solid it has a hole, for leaves and grass, and light gets through that. With `clear: true`, or a `color` that isn't quite solid such as `#3e82f7a0`, the whole mesh is mixed with what is behind it instead, like water or glass. It throws no shadow then, and such meshes are drawn from far to near by where their `at` is.
+
+A mistake, such as a triangle that uses a corner that isn't there, refuses the picture with the code `bad_mesh` and the mesh's name.
 
 ## Sound and animation
 

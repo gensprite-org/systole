@@ -37,8 +37,6 @@ const BUILT_IN: [str; 5] = ["quad", "plane", "cube", "sphere", "cylinder"]
 
 fn is_built_in(name: str) -> bool { for b in BUILT_IN { if b == name { return true } }; false }
 
-/// `low` and `high` are the box around it.
-struct Shape { corners: bgpu.Buffer, count: u64, clear: bool, low: systole.Vec3, high: systole.Vec3 }
 /// A picture that ends at its edges, and the same one repeated.
 /// `clear` if light gets through some of its dots.
 @derive(Copy) struct Dressed { view: bgpu.TextureView, once: bgpu.BindGroup, repeated: bgpu.BindGroup, clear: bool }
@@ -79,6 +77,7 @@ pub struct Painter {
     map_bones_layout: bgpu.PipelineLayout
     copy_layout: bgpu.PipelineLayout
     map_copy_layout: bgpu.PipelineLayout
+    map_tiles_layout: bgpu.PipelineLayout
     scene_layout: bgpu.BindGroupLayout
     picture_layout: bgpu.BindGroupLayout
     looker_layout: bgpu.BindGroupLayout
@@ -120,6 +119,8 @@ pub struct Painter {
     sky_ways: Vec<f32>
     sky_rows: Vec<f32>
     shapes: Map<str, Shape>
+    /// How many pictures ago those that a game has made were used. The others aren't in it.
+    idle: Map<str, u64>
     pictures: Map<str, Dressed>
     /// Materials with other pictures, by the file of the model, the place of the material in it, and the picture.
     painted: Map<str, bgpu.BindGroup>
@@ -190,7 +191,11 @@ fn Painter.pipeline(mut p: Painter, d: bgpu.Device, k: Kind) -> bgpu.RenderPipel
     let has_bones = k.vertex.ends_with("bones")
     let is_copy = k.vertex.starts_with("copy")
     let own_place = bgpu.vertex_attributes([(4, .Float32x4), (5, .Float32x4), (6, .Float32x4)])
+    let has_tiles = k.vertex.ends_with("tiles")
+    let tile = bgpu.vertex_attributes([(11, .Uint16x4), (12, .Uint16x2)])
     let is_ahead = k.for_ is .Ahead
+    // What only some shapes have for each corner.
+    let (own_size, own) = if has_tiles { (TILE_SIZE, tile) } else { (BONES_SIZE, bones) }
     let side: bgpu_types.PrimitiveState = .{ cull_mode: match k.hidden { .Nothing => .None, .Back => .Some(.Back), .Front => .Some(.Front) } }
     let onto: bgpu_types.TextureFormat = if k.full { FULL_FORMAT } else { p.format }
     let made = if k.vertex == "whole_uv" {
@@ -218,11 +223,11 @@ fn Painter.pipeline(mut p: Painter, d: bgpu.Device, k: Kind) -> bgpu.RenderPipel
             label: name.clone(), layout: .Some(d.create_pipeline_layout(bind_group_layouts: [.Some(if k.fragment == "look_around" { p.look_layout } else { p.smooth_layout })])), vertex: .{ module: p.module, entry_point: "whole_picture", buffers: [] }
             fragment: .Some(.{ module: p.module, entry_point: k.fragment.clone(), targets: [.Some(.{ format: .Rgba16Float })] })
         ) }
-    } else if k.fragment == "" {
+    } else if k.fragment == "" || k.fragment == "only_holes" || k.fragment == "some_dots" {
         d.create_render_pipeline(
-            label: name.clone(), layout: .Some(if has_bones { p.map_bones_layout } else if is_copy { p.map_copy_layout } else { p.map_layout }),
-            vertex: .{ module: p.module, entry_point: k.vertex.clone(), buffers: if has_bones { [.Some(.{ array_stride: CORNER_SIZE, attributes: corner }), .Some(.{ array_stride: THING_SIZE, step_mode: .Instance, attributes: thing }), .Some(.{ array_stride: BONES_SIZE, attributes: bones })] } else if is_copy { [.Some(.{ array_stride: CORNER_SIZE, attributes: corner }), .Some(.{ array_stride: COPY_SIZE, step_mode: .Instance, attributes: own_place })] } else { [.Some(.{ array_stride: CORNER_SIZE, attributes: corner }), .Some(.{ array_stride: THING_SIZE, step_mode: .Instance, attributes: thing })] } }
-            fragment: if k.goes_over { .Some(.{ module: p.module, entry_point: "some_dots", targets: [] }) } else { .None }
+            label: name.clone(), layout: .Some(if has_tiles { p.map_tiles_layout } else if has_bones { p.map_bones_layout } else if is_copy { p.map_copy_layout } else { p.map_layout }),
+            vertex: .{ module: p.module, entry_point: k.vertex.clone(), buffers: if has_bones || has_tiles { [.Some(.{ array_stride: CORNER_SIZE, attributes: corner }), .Some(.{ array_stride: THING_SIZE, step_mode: .Instance, attributes: thing }), .Some(.{ array_stride: own_size, attributes: own })] } else if is_copy { [.Some(.{ array_stride: CORNER_SIZE, attributes: corner }), .Some(.{ array_stride: COPY_SIZE, step_mode: .Instance, attributes: own_place })] } else { [.Some(.{ array_stride: CORNER_SIZE, attributes: corner }), .Some(.{ array_stride: THING_SIZE, step_mode: .Instance, attributes: thing })] } },
+            fragment: if k.fragment == "" { .None } else { .Some(.{ module: p.module, entry_point: k.fragment.clone(), targets: [] }) }
             primitive: side
             depth_stencil: .Some(.{ format: if k.for_ is .Lamp { .Depth16Unorm } else { .Depth32Float }, depth_write_enabled: .Some(true), depth_compare: .Some(.LessEqual), bias: if is_ahead { bgpu_types.DepthBiasState {} } else { bgpu_types.DepthBiasState { constant: 2, slope_scale: 2.0 } } }),
             multisample: .{ count: if is_ahead { SAMPLES } else { 1 } }
@@ -232,14 +237,14 @@ fn Painter.pipeline(mut p: Painter, d: bgpu.Device, k: Kind) -> bgpu.RenderPipel
         let mixed: Option<bgpu_types.BlendState> = match k.mix { .Solid => .None, .Add => .Some(blend(.SrcAlpha, .One)), .Through if k.light.surface => .Some(blend(.One, .OneMinusSrcAlpha)), _ => .Some(blend(.SrcAlpha, .OneMinusSrcAlpha)) }
         if k.held { if mixed is .Some(b) { mixed = .Some(held_blend(b)) } }
         let switches: Vec<bnaga.PipelineConstant> = if k.fragment == "flat_thing" { [] } else { [
-            switch_("HAS_HOLES", k.holes), switch_("IS_SOLID", k.mix is .Solid), switch_("HAS_FOG", !k.fogless), switch_("TWO_SIDED", k.hidden is .Nothing), switch_("HAS_SURFACE", k.light.surface)
+            switch_("HAS_HOLES", k.holes), switch_("HAS_TILES", has_tiles), switch_("IS_SOLID", k.mix is .Solid), switch_("HAS_FOG", !k.fogless), switch_("TWO_SIDED", k.hidden is .Nothing), switch_("HAS_SURFACE", k.light.surface)
             switch_("IS_GLASS", k.light.surface && k.mix is .Through), switch_("GETS_SHADOWS", k.light.shadows), switch_("HAS_AROUND", k.light.around), switch_("HAS_CURVE", k.light.curve)
             switch_("IS_FULL", k.full), switch_("HAS_HAZE", k.haze), switch_("IS_HELD", k.held), switch_("IS_SOFT", k.light.soft), switch_("HAS_BOUNCED", k.light.bounced)
             switch_("GOES_OVER", k.goes_over), bnaga.PipelineConstant { key: "TAGS", value: k.tags.to_f64() }
         ] }
         d.create_render_pipeline(
             label: name.clone(), layout: .Some(if has_bones { p.bones_layout } else if is_copy { p.copy_layout } else { p.layout }),
-            vertex: .{ module: p.module, entry_point: k.vertex.clone(), buffers: if has_bones { [.Some(.{ array_stride: CORNER_SIZE, attributes: corner }), .Some(.{ array_stride: THING_SIZE, step_mode: .Instance, attributes: thing }), .Some(.{ array_stride: BONES_SIZE, attributes: bones })] } else if is_copy { [.Some(.{ array_stride: CORNER_SIZE, attributes: corner }), .Some(.{ array_stride: COPY_SIZE, step_mode: .Instance, attributes: own_place })] } else { [.Some(.{ array_stride: CORNER_SIZE, attributes: corner }), .Some(.{ array_stride: THING_SIZE, step_mode: .Instance, attributes: thing })] } },
+            vertex: .{ module: p.module, entry_point: k.vertex.clone(), buffers: if has_bones || has_tiles { [.Some(.{ array_stride: CORNER_SIZE, attributes: corner }), .Some(.{ array_stride: THING_SIZE, step_mode: .Instance, attributes: thing }), .Some(.{ array_stride: own_size, attributes: own })] } else if is_copy { [.Some(.{ array_stride: CORNER_SIZE, attributes: corner }), .Some(.{ array_stride: COPY_SIZE, step_mode: .Instance, attributes: own_place })] } else { [.Some(.{ array_stride: CORNER_SIZE, attributes: corner }), .Some(.{ array_stride: THING_SIZE, step_mode: .Instance, attributes: thing })] } },
             fragment: .Some(.{ module: p.module, entry_point: k.fragment.clone(), constants: switches, targets: [.Some(.{ format: if k.mix is .Over { p.format.remove_srgb_suffix() } else { onto }, blend: mixed })] }),
             primitive: side,
             depth_stencil: if k.mix is .Over { .None } else { .Some(.{ format: .Depth32Float, depth_write_enabled: .Some(k.mix is .Solid | .Hide), depth_compare: .Some(.LessEqual) }) },
@@ -316,6 +321,7 @@ pub fn Painter.new(d: bgpu.Device, format: bgpu_types.TextureFormat) -> Painter 
         bones_layout: d.create_pipeline_layout(bind_group_layouts: [.Some(scene_layout), .Some(picture_layout), .Some(pose_layout)])
         map_layout: d.create_pipeline_layout(bind_group_layouts: [.Some(looker_layout)])
         map_bones_layout: d.create_pipeline_layout(bind_group_layouts: [.Some(looker_layout), .Some(nothing), .Some(pose_layout)])
+        map_tiles_layout: d.create_pipeline_layout(bind_group_layouts: [.Some(looker_layout), .Some(picture_layout)])
         copy_layout: d.create_pipeline_layout(bind_group_layouts: [.Some(scene_layout), .Some(picture_layout), .Some(common_layout)])
         map_copy_layout: d.create_pipeline_layout(bind_group_layouts: [.Some(looker_layout), .Some(nothing), .Some(common_layout)])
         scene_layout, picture_layout, looker_layout, pose_layout, common_layout, look_layout, smooth_layout, effect_layout
@@ -327,13 +333,13 @@ pub fn Painter.new(d: bgpu.Device, format: bgpu_types.TextureFormat) -> Painter 
         group: scene_group(d, scene_layout, scene, lists, shadow_sampler, maps, skies, lamps, white, empty_box, soft, white, [empty_box, empty_box, empty_box], no_mirror), scene, lists, maps, skies, lamps
         looker_group: d.create_bind_group(layout: looker_layout, entries: [.{ binding: 3, resource: .Buffer(.{ buffer: lookers, size: .Some(64) }) }]), lookers
         lamp_keys: [], sky_key: [], sky_old: [], sky_ways: [], sky_rows: []
-        shapes: Map.new(), pictures: Map.new(), painted: Map.new(), models: [], copy_files: [], laid: [], laid_count: 0, common: common_of(d, common_layout, 1), font_names: [], fonts: [], sheet: new_sheet(d)
+        shapes: Map.new(), idle: Map.new(), pictures: Map.new(), painted: Map.new(), models: [], copy_files: [], laid: [], laid_count: 0, common: common_of(d, common_layout, 1), font_names: [], fonts: [], sheet: new_sheet(d)
         things: things_buffer(d, room), room
         poses, pose_group: pose_group(d, pose_layout, poses), pose_room: POSE_SIZE
         size: (1, 1), has_around: false, samples, flat_samples, depth, nearby: (white, white), look_group: .None, smooth_group: .None, effects: .None, small: .None
         full_layout: full_layout(d), full_module: .None, fill_haze: .None, full: .None, lasting: .None, boxes: .None, before: Before { turn: 0, count: 0, which: 0, again: false, was: [], came: [] }, work: Work {}
     }
-    for name in BUILT_IN { p.add_shape(d, name, bgpu.bytes_of(corners_of(name))) }
+    for name in BUILT_IN { p.add_shape(d, name, bgpu.bytes_of(corners_of(name)), [], []) }
     p.add_picture(d, "", Image { width: 1, height: 1, pixels: [255, 255, 255, 255] })
     p.add_picture(d, systole.LETTER_PICTURE, letter_sheet())
     let sheet = d.create_view(p.sheet.texture)
@@ -376,21 +382,6 @@ fn canvases(d: bgpu.Device, format: bgpu_types.TextureFormat, width: u32, height
     d.drop(samples)
     d.drop(depth)
     out
-}
-
-fn Painter.add_shape(mut p: Painter, d: bgpu.Device, name: str, corners: [u8]) needs { Gpu } {
-    if corners.len() < CORNER_SIZE * 3 { return }
-    let clear = false
-    for i in 0..corners.len() / CORNER_SIZE { if std.f32.from_bits(std.bytes.load_u32_le(corners, i * CORNER_SIZE + 44)) < 1.0 { clear = true; break } }
-    let (low, high) = (systole.vec3(-0.5, -0.5, -0.5), systole.vec3(0.5, 0.5, 0.5))
-    if !is_built_in(name) { for i in 0..corners.len() / CORNER_SIZE {
-        let v = systole.vec3(number_at(corners, i * CORNER_SIZE), number_at(corners, i * CORNER_SIZE + 4), number_at(corners, i * CORNER_SIZE + 8))
-        low = systole.vec3(std.f64.min(low.x, v.x), std.f64.min(low.y, v.y), std.f64.min(low.z, v.z))
-        high = systole.vec3(std.f64.max(high.x, v.x), std.f64.max(high.y, v.y), std.f64.max(high.z, v.z))
-    } }
-    let made = Shape { corners: d.create_buffer_init(contents: corners, usage: bgpu_types.BufferUsages.VERTEX), count: corners.len() / CORNER_SIZE, clear, low, high }
-    if (try p.shapes.get_str(name)).ok() is .Some(old) { d.drop(old.corners) }
-    p.shapes.insert(name.clone(), made)
 }
 
 /// Puts a picture on the GPU, with smaller copies of it for when it is far away.
@@ -536,8 +527,7 @@ fn Painter.built(p: Painter, file: str) -> Option<u64> {
 pub fn Painter.forget(mut p: Painter, d: bgpu.Device) needs { Gpu } {
     let names = [k.clone() for k in p.pictures.keys()]
     for k in names { if k != "" && k != systole.LETTER_PICTURE && k != systole.FONT_PICTURE { let _gone = p.pictures.remove(k) } }
-    let made = p.known()
-    for k in made { if (try p.shapes.get_str(k)).ok() is .Some(old) { d.drop(old.corners) }; let _gone = p.shapes.remove(k) }
+    for k in p.known() { p.drop_shape(d, k) }
     for m in p.models { for x in m.pieces { d.drop(x.corners); d.drop(x.order); if x.bones is .Some(b) { d.drop(b) } } }
     p.models = []
     p.forget_copies(d)
@@ -553,9 +543,6 @@ pub fn Painter.forget(mut p: Painter, d: bgpu.Device) needs { Gpu } {
 
 /// Whether maps of the sky still show where things were before, so that another picture of the same would be better.
 pub fn Painter.is_settling(p: Painter) -> bool { (p.has_around && p.sky_old.contains(true)) || (p.full is .Some(_) && p.before.count > 0 && p.before.count < STEADY_TURNS) }
-
-/// The shapes made by the game that are here, so that they needn't be sent again.
-pub fn Painter.known(p: Painter) -> Vec<str> { [k.clone() for k in p.shapes.keys() if !is_built_in(k)] }
 
 fn unpacked(data: str) -> Vec<u8> { std.enc.base64_decode_vec(std.bytes.of_str(data), .Standard) ?? [] }
 
@@ -585,8 +572,7 @@ fn Painter.paint_in(mut p: Painter, d: bgpu.Device, s: systole.Scenery, target: 
     let full = is_full(s)
     if p.size.0 != width || p.size.1 != height || p.has_around != has_around || p.full is .Some(_) != full { p.resize(d, width, height, has_around, full) }
     let shift: (f64, f64) = if full { p.look_back(s) } else { (0.0, 0.0) }
-    for m in s.models { p.add_shape(d, m.key, unpacked(m.data)) }
-
+    for m in s.models { p.add_shape(d, m.key, unpacked(m.data), unpacked(m.order), unpacked(m.tiles)) }
 
     // One row for each thing, first those of the groups and then the models.
     let data = std.bytes.Bytes.new()
@@ -854,15 +840,15 @@ fn Painter.paint_in(mut p: Painter, d: bgpu.Device, s: systole.Scenery, target: 
         let fragment = if g.glows { "glowing" } else if g.lit { "lit" } else { "plain" }
         let own = light.on(fragment == "lit", gets(g.shadows), g.surface is .Full)
         let tags = if g.lit && !g.glows { g.tags } else { 0 }
+        let vertex = if shape.is_made() { "in_tiles" } else { "in_world" }
+        let clear = picture.clear || shape.clear
         let held = g.held && full
         pass.set_pipeline(p.pipeline(d, match s.groups[i].layer {
-            .Clear => Kind { vertex: "in_world", fragment, mix: if g.glows { .Add } else { .Through }, fogless: g.fogless, light: own, tags, full, haze, held }
-            _ => Kind { vertex: "in_world", fragment, mix: if picture.clear || shape.clear { .Hide } else { .Solid }, fogless: g.fogless, light: own, tags, full, haze, held }
+            .Clear => Kind { vertex, fragment, mix: if g.glows { .Add } else { .Through }, fogless: g.fogless, light: own, tags, full, haze, held }
+            _ => Kind { vertex, fragment, mix: if clear && !shape.is_made() { .Hide } else { .Solid }, holes: clear && shape.is_made(), fogless: g.fogless, light: own, tags, full, haze, held }
         }))
         pass.set_bind_group(1, if g.repeats { picture.repeated } else { picture.once })
-        pass.set_vertex_buffer(0, shape.corners)
-        pass.set_vertex_buffer(1, p.things, drawing.starts[i], .Some(number * THING_SIZE))
-        for (a, b) in p.ranges_in(s, drawing, i, shape, view_) { pass.draw(0..shape.count, a..b); p.work.add(.Picture, b - a, (b - a) * (shape.count / 3)) }
+        p.draw_shape(mut pass, shape, s, drawing, i, view_, .Picture)
     }
     if !shown { p.draw_models(mut pass, d, s, drawing, light, view_) }
     pass.end(mut encoder)
@@ -881,14 +867,14 @@ fn Painter.paint_in(mut p: Painter, d: bgpu.Device, s: systole.Scenery, target: 
             let .Some(picture) = (try p.pictures.get_str(if g.picture.starts_with(systole.FONT_PICTURE) { systole.FONT_PICTURE } else { g.picture })).ok() else { continue }
             if number == 0 { continue }
             over.set_bind_group(1, if g.repeats { picture.repeated } else { picture.once })
-            over.set_vertex_buffer(0, shape.corners)
-            over.set_vertex_buffer(1, p.things, drawing.starts[i], .Some(number * THING_SIZE))
-            over.draw(0..shape.count, 0..number)
+            p.draw_shape(mut over, shape, s, drawing, i, view_, .Picture)
         }
         over.end(mut encoder)
     }
     let _ = d.submit([encoder.finish()])
-    if full { p.before.was = s.eye.clone(); p.before.again = false }
+    if !p.before.again { p.tidy(d, s) }
+    p.before.again = false
+    if full { p.before.was = s.eye.clone() }
 }
 
 /// A model in the picture, or `many` of the same: which one, where its row and its joints are in their buffers, and how it is drawn.
@@ -925,13 +911,16 @@ fn Light.on(l: Light, lit: bool, shadows: bool, surface: bool) -> Light { if lit
 /// `balls` has the ball around each thing.
 struct Drawing { data: Vec<u8>, starts: Vec<u64>, stands: Vec<Stands>, balls: Vec<Ball>, groves: Vec<Grove> }
 
-/// The ball around each thing. Letters, sprites and other clear things are taken to be everywhere: they are so small that it isn't worth asking.
-/// So are models that move, because they can leave the box that they are in at rest.
+/// The ball around each thing. Letters, sprites and other clear things are taken to be everywhere: they are so small that it isn't worth asking,
+/// unless the game has made them. So are models that move, because they can leave the box that they are in at rest.
 fn Painter.balls(p: Painter, s: systole.Scenery, data: [u8], starts: Vec<u64>, stands: Vec<Stands>) -> Vec<Ball> {
     let out: Vec<Ball> = Vec.with_capacity(data.len() / THING_SIZE)
     for i in 0..s.groups.len() {
-        let shape: Option<Shape> = if s.groups[i].layer is .Solid { (try p.shapes.get_str(s.groups[i].look.shape)).ok() } else { .None }
-        for k in starts[i] / THING_SIZE..starts[i + 1] / THING_SIZE { out.push(if shape is .Some(x) { ball_at(data, k * THING_SIZE, x.low, x.high) } else { EVERYWHERE }) }
+        // The built-in shapes are all one meter across.
+        let (low, high) = (systole.vec3(-0.5, -0.5, -0.5), systole.vec3(0.5, 0.5, 0.5))
+        let made = false
+        if (try p.shapes.get_str(s.groups[i].look.shape)).ok() is .Some(x) { if x.is_made() { made = true; low = x.low; high = x.high } }
+        for k in starts[i] / THING_SIZE..starts[i + 1] / THING_SIZE { out.push(if made || s.groups[i].layer is .Solid { ball_at(data, k * THING_SIZE, low, high) } else { EVERYWHERE }) }
     }
     for x in stands {
         for k in 0..x.many { out.push(if p.models[x.built].file.joints.len() == 0 { ball_at(data, x.thing + k * THING_SIZE, p.models[x.built].file.low, p.models[x.built].file.high) } else { EVERYWHERE }) }
@@ -942,7 +931,7 @@ fn Painter.balls(p: Painter, s: systole.Scenery, data: [u8], starts: Vec<u64>, s
 /// Which things of a group are in a view, counted from its first one.
 fn Painter.ranges_in(p: Painter, s: systole.Scenery, drawing: Drawing, i: u64, shape: Shape, view_: Edges) -> Vec<(u64, u64)> {
     let (first, end) = (drawing.starts[i] / THING_SIZE, drawing.starts[i + 1] / THING_SIZE)
-    if !(s.groups[i].layer is .Solid) { return [(0, end - first)] }
+    if !(s.groups[i].layer is .Solid) && !shape.is_made() { return [(0, end - first)] }
     [(a - first, b - first) for (a, b) in view_.ranges(drawing.balls, first, end, gap_for(shape.count / 3))]
 }
 
@@ -1011,10 +1000,19 @@ fn Painter.draw_deep(mut p: Painter, d: bgpu.Device, mut pass: bgpu.RenderPass, 
         let number = (drawing.starts[k + 1] - drawing.starts[k]) / THING_SIZE
         let .Some(shape) = (try p.shapes.get_str(g.shape)).ok() else { continue }
         if number == 0 { continue }
-        if is_ahead { let .Some(picture) = (try p.pictures.get_str(g.picture)).ok() else { continue }; if picture.clear || shape.clear { continue } }
-        pass.set_vertex_buffer(0, shape.corners)
-        pass.set_vertex_buffer(1, p.things, drawing.starts[k], .Some(number * THING_SIZE))
-        for (a, b) in p.ranges_in(s, drawing, k, shape, view_) { pass.draw(0..shape.count, a..b); p.work.add(for_, b - a, (b - a) * (shape.count / 3)) }
+        if is_ahead || shape.is_made() {
+            let .Some(picture) = (try p.pictures.get_str(g.picture)).ok() else { continue }
+            if picture.clear || shape.clear {
+                if !shape.is_made() { continue }
+                // Light gets through the holes.
+                pass.set_pipeline(p.pipeline(d, Kind { vertex: "thrown_tiles", fragment: "only_holes", mix: .Hide, for_ }))
+                pass.set_bind_group(1, picture.repeated)
+                p.draw_shape(mut pass, shape, s, drawing, k, view_, for_)
+                pass.set_pipeline(p.pipeline(d, Kind { vertex: "thrown", fragment: "", mix: .Hide, for_ }))
+                continue
+            }
+        }
+        p.draw_shape(mut pass, shape, s, drawing, k, view_, for_)
     }
     for x in drawing.stands { if !x.clear && (is_ahead || throws(x.shadows)) {
         let copies = p.copies_in(drawing, x, view_)

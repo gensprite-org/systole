@@ -1,0 +1,100 @@
+/// Shapes on the GPU: the built-in ones, and those that a game has made in code.
+namespace systole_view
+
+/// The numbers of a tile: its column and row, how many of both there are, and how often it is repeated each way.
+const TILE_SIZE: u64 = 12
+/// A shape that a game has made is kept until it wasn't in so many pictures, one after the other. Half a second is enough for one that
+/// is hidden for a moment, and a mesh that changes all the time doesn't fill the memory of the GPU.
+const KEPT_PICTURES: u64 = 30
+
+/// Without corners there is nothing to draw, but it is known. `order` and `tiles` are there only for shapes that a game has made, and
+/// everything is between `low` and `high`. `clear` if some corners let light through.
+@derive(Copy) struct Shape { corners: Option<bgpu.Buffer> = .None, order: Option<bgpu.Buffer> = .None, tiles: Option<bgpu.Buffer> = .None, made: bool = false, count: u64 = 0, clear: bool = false, low: systole.Vec3 = systole.Vec3 {}, high: systole.Vec3 = systole.Vec3 {} }
+fn Shape.is_made(x: Shape) -> bool { x.made }
+
+/// Adds a shape, or puts it in the place of the one with the same name. Those that a game has made also have an `order` in which their
+/// corners make triangles, and a tile for each corner. One that doesn't fit together is as good as empty.
+fn Painter.add_shape(mut p: Painter, d: bgpu.Device, name: str, corners: [u8], order: [u8], tiles: [u8]) needs { Gpu } {
+    p.drop_shape(d, name)
+    let number = corners.len() / CORNER_SIZE
+    let x = Shape { made: name.starts_with(systole.MADE) }
+    let fits = number > 0 && (!x.made || (order.len() >= 12 && tiles.len() == number * TILE_SIZE))
+    if x.made { for i in 0..order.len() / 4 { if std.bytes.load_u32_le(order, i * 4).to_u64() >= number { fits = false; break } } }
+    if fits {
+        let (low, high) = (systole.vec3(1e30, 1e30, 1e30), systole.vec3(-1e30, -1e30, -1e30))
+        for i in 0..number {
+            let at = i * CORNER_SIZE
+            let v = systole.vec3(number_at(corners, at), number_at(corners, at + 4), number_at(corners, at + 8))
+            low = systole.vec3(std.f64.min(low.x, v.x), std.f64.min(low.y, v.y), std.f64.min(low.z, v.z))
+            high = systole.vec3(std.f64.max(high.x, v.x), std.f64.max(high.y, v.y), std.f64.max(high.z, v.z))
+            if number_at(corners, at + 44) < 1.0 { x.clear = true }
+        }
+        x.low = low
+        x.high = high
+        x.count = if x.made { order.len() / 4 } else { number }
+        x.corners = .Some(d.create_buffer_init(contents: corners, usage: bgpu_types.BufferUsages.VERTEX))
+        if x.made {
+            x.order = .Some(d.create_buffer_init(contents: order, usage: bgpu_types.BufferUsages.INDEX))
+            x.tiles = .Some(d.create_buffer_init(contents: tiles, usage: bgpu_types.BufferUsages.VERTEX))
+        }
+    }
+    p.shapes.insert(name.clone(), x)
+}
+
+fn Painter.drop_shape(mut p: Painter, d: bgpu.Device, name: str) needs { Gpu } {
+    if (try p.shapes.get_str(name)).ok() is .Some(old) { for b in [old.corners, old.order, old.tiles] { if b is .Some(x) { d.drop(x) } } }
+    let _gone = p.shapes.remove(name)
+    let _idle = p.idle.remove(name)
+}
+
+/// The shapes made by the game that are here, so that they needn't be sent again.
+pub fn Painter.known(p: Painter) -> Vec<str> { [k.clone() for k in p.shapes.keys() if !is_built_in(k)] }
+
+/// Lets go of shapes that the game doesn't use anymore. It is told what is left before it describes the next picture.
+fn Painter.tidy(mut p: Painter, d: bgpu.Device, s: systole.Scenery) needs { Gpu } {
+    let used: Set<str> = Set.new<str>()
+    for g in s.groups { if g.look.shape.starts_with(systole.MADE) { used.insert(g.look.shape.clone()) } }
+    let known = p.known()
+    for name in count_idle(mut p.idle, known, used) { p.drop_shape(d, name) }
+}
+
+/// Counts for how many pictures each of the `known` shapes hasn't been `used`, and answers which ones to let go of.
+fn count_idle(mut idle: Map<str, u64>, known: Vec<str>, used: Set<str>) -> Vec<str> {
+    let gone: Vec<str> = []
+    for name in known {
+        if used.contains(name) { let _again = idle.remove(name); continue }
+        let n = (idle.lookup(name) ?? 0) + 1
+        if n > KEPT_PICTURES { gone.push(name.clone()) }
+        idle.insert(name.clone(), n)
+    }
+    gone
+}
+
+test "a shape is let go of once it wasn't in a picture for a while" {
+    let idle: Map<str, u64> = Map.new()
+    let known: Vec<str> = ["made|a", "made|b"]
+    let (both, one): (Set<str>, Set<str>) = (Set.new<str>(), Set.new<str>())
+    for name in known { both.insert(name.clone()) }
+    one.insert("made|a")
+    assert count_idle(mut idle, known, both).len() == 0 && idle.len() == 0
+    for _ in 0..KEPT_PICTURES { assert count_idle(mut idle, known, one).len() == 0 }
+    // Used once more, it counts from the beginning.
+    assert count_idle(mut idle, known, both).len() == 0
+    for _ in 0..KEPT_PICTURES { assert count_idle(mut idle, known, one).len() == 0 }
+    assert count_idle(mut idle, known, one) == ["made|b"]
+}
+
+/// Draws the things of a group that are in the view.
+fn Painter.draw_shape(mut p: Painter, mut pass: bgpu.RenderPass, x: Shape, s: systole.Scenery, drawing: Drawing, group: u64, view_: Edges, for_: For) {
+    let .Some(corners) = x.corners else { return }
+    let seen = p.ranges_in(s, drawing, group, x, view_)
+    if seen.len() == 0 { return }
+    pass.set_vertex_buffer(0, corners)
+    pass.set_vertex_buffer(1, p.things, drawing.starts[group], .Some(drawing.starts[group + 1] - drawing.starts[group]))
+    if x.tiles is .Some(b) { pass.set_vertex_buffer(2, b) }
+    if x.order is .Some(order) { pass.set_index_buffer(order, .Uint32) }
+    for (a, b) in seen {
+        if x.order is .Some(_) { pass.draw_indexed(0..x.count, 0, a..b) } else { pass.draw(0..x.count, a..b) }
+        p.work.add(for_, b - a, (b - a) * (x.count / 3))
+    }
+}

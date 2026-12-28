@@ -65,11 +65,9 @@ fn whole(v: f64, step: f64) -> f64 { std.f64.floor(v / step) * step }
 
 fn Painter.casters(p: Painter, s: systole.Scenery, data: [u8], starts: Vec<u64>, stands: Vec<Stands>, balls: Vec<Ball>) -> Vec<Caster> {
     let out: Vec<Caster> = []
-    let half = systole.vec3(0.5, 0.5, 0.5)
     for i in 0..s.groups.len() {
         if !(s.groups[i].layer is .Solid) || !throws(s.groups[i].look.shadows) { continue }
-        let known = is_built_in(s.groups[i].look.shape)
-        for k in starts[i] / THING_SIZE..starts[i + 1] / THING_SIZE { let at = k * THING_SIZE; out.push(Caster { ball: if known { balls[k] } else { ball_at(data, at, half.times(-1.0), half) }, group: .Some(i), shown: 0, at, pose: .None }) }
+        for k in starts[i] / THING_SIZE..starts[i + 1] / THING_SIZE { out.push(Caster { ball: balls[k], group: .Some(i), at: k * THING_SIZE }) }
     }
     for x in stands { if throws(x.shadows) {
         let bones = p.models[x.built].file.joints.len()

@@ -351,7 +351,7 @@ fn Painter.draw_grove_deep(mut p: Painter, d: bgpu.Device, mut pass: bgpu.Render
         for (a, b) in r.ranges { p.work.add(for_, b - a, 0) }
         for piece in p.models[p.models_of(g, r.kind)[r.model]].pieces.clone() {
             if piece.clear || (is_ahead && piece.holes) || piece.bones is .Some(_) { continue }
-            let how = p.pipeline(d, Kind { vertex: if r.goes_over { "copy_thrown_going_over" } else { "copy_thrown" }, fragment: "", mix: .Hide, hidden: if is_ahead { p.laid[g.laid].hidden_side(piece) } else { .Nothing }, for_, goes_over: r.goes_over })
+            let how = p.pipeline(d, Kind { vertex: if r.goes_over { "copy_thrown_going_over" } else { "copy_thrown" }, fragment: if r.goes_over { "some_dots" } else { "" }, mix: .Hide, hidden: if is_ahead { p.laid[g.laid].hidden_side(piece) } else { .Nothing }, for_ })
             if r.ranges.len() == 0 { continue }
             pass.set_pipeline(how)
             p.draw_row(mut pass, g, r, piece, for_)

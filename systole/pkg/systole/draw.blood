@@ -24,9 +24,10 @@ namespace systole
 /// from far to near. Those over the picture hide everything before them.
 @derive(Copy, Eq, std.Json) @std.Json(rename_all: "snake_case") pub enum Layer { Solid, Clear, Over }
 
-/// A shape that a game made: 12 numbers for each corner of its triangles, which are the position, the direction it faces, the
-/// place on a picture and the color. Also 32 bit, in base64.
-@derive(std.Json) pub struct ModelData { key: str, corners: u64, data: str }
+/// A shape that a game made with [[Draw.made]]: 12 numbers for each of its corners, which are the position, the direction it faces, the
+/// place on its tile and the color; the numbers of three corners for each triangle; and six numbers of 16 bit for the tile of each
+/// corner, see [[Shape]]. Also in base64.
+@derive(std.Json) pub struct ModelData { key: str, corners: u64, data: str, order: str, tiles: str }
 
 /// Where light that bounces is known: at so many places each way, the first one at `low`, and `step` meters apart.
 @derive(std.Json) pub struct BouncedShown { file: str, count: Vec<u64>, low: Vec3, step: f64 }
@@ -112,8 +113,10 @@ pub struct Draw {
     shown: Vec<ModelShown>
     copies: Vec<CopiesShown>
     models: Vec<ModelData>
-    /// The models that the viewer already has.
-    known: Vec<str>
+    /// The shapes made by the game that the viewer already has, or is about to get.
+    there: Set<str>
+    /// The first thing that can't be drawn.
+    trouble: Option<Refusal>
     /// What on-screen drawing is cut to.
     cut: Option<ScreenBox>
     /// While a box with round corners is drawn: half its size, the radius, and how thick its edge is.
@@ -128,7 +131,9 @@ pub struct Draw {
 }
 
 pub fn Draw.on(move sight: Sight, width: u64, height: u64, known: Vec<str>, fonts: Vec<FontInfo> = []) -> Draw {
-    Draw { width: width.to_f64(), height: height.to_f64(), sight, solid: [], clear: [], over: [], shown: [], copies: [], models: [], known: known.clone(), cut: .None, round_box: .None, bend: .None, held: false, fonts: fonts.clone(), used_fonts: [] }
+    let there: Set<str> = Set.new<str>()
+    for name in known { there.insert(name.clone()) }
+    Draw { width: width.to_f64(), height: height.to_f64(), sight, solid: [], clear: [], over: [], shown: [], copies: [], models: [], there, trouble: .None, cut: .None, round_box: .None, bend: .None, held: false, fonts: fonts.clone(), used_fonts: [] }
 }
 
 /// Adds one thing to the world part of the picture.
@@ -473,6 +478,7 @@ pub fn World.scenery<G: std.Json + Part>(w: World<G>, width: u64, height: u64, k
     let d = Draw.on(w.sight(width, height)?, width, height, known, w.fonts)
     d.world(w)
     draw(w, mut d)
+    if d.trouble is .Some(why) { fail why.clone() }
     d.interface(w, w.interface(d.width, d.height))
     let b = color_of(d.sight.background)
     let groups = [p.sealed(.Solid) for p in d.solid]

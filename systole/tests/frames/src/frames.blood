@@ -1,12 +1,26 @@
-/// Draws the same picture again and again, and waits for the GPU each time. `PICTURES` in the environment says how often.
+/// Draws the same picture again and again, and waits for the GPU each time. `FRAMES` in the environment says how often.
 namespace frames
+
+const USUAL_TIMES: u64 = 400
 
 fn ms(ns: u64) -> str { let us = ns / 1000; let rest = "${us % 1000}"; while rest.len() < 3 { rest = "0$rest" }; "${us / 1000}.$rest ms" }
 
-fn measure(text: str, assets: str, width: u32, height: u32, times: u64) needs { systole_view.Painting, std.sys.Stdio } fails { bgpu.Error, bgpu_core.WaitIdleError, std.json.Bad } {
+fn measure(text: str, assets: str, width: u32, height: u32) needs { systole_view.Painting, std.sys.Stdio } fails { bgpu.Error, bgpu_core.WaitIdleError, std.json.Bad } {
+    let times = std.num.max(std.num.parse_u64(std.sys.Env.var("FRAMES") ?? "") ?? USUAL_TIMES, 1)
     let begin = std.perf.now_ns()
-    let s = std.json.decode<systole.Scenery>(text)?
-    say("reading the description: ${ms(std.perf.now_ns() - begin)}")
+    let first = std.json.decode<systole.Scenery>(text)?
+    let took = std.perf.now_ns() - begin
+    // Meshes that the game has made come only with the first picture.
+    let s = first.clone()
+    s.models = []
+    if first.models.len() > 0 {
+        say("reading the first description: ${ms(took)}")
+        let usual = std.json.encode(s)
+        begin = std.perf.now_ns()
+        s = std.json.decode<systole.Scenery>(usual)?
+        took = std.perf.now_ns() - begin
+    }
+    say("reading the description: ${ms(took)}")
     let instance = bgpu.Instance.from_env()
     defer instance.close()
     let adapter = instance.request_adapter()?
@@ -24,6 +38,12 @@ fn measure(text: str, assets: str, width: u32, height: u32, times: u64) needs { 
     let target = d.create_texture(size: .{ width: width, height: height }, format: format, usage: bgpu_types.TextureUsages.RENDER_ATTACHMENT, view_formats: [format.remove_srgb_suffix()])
     let view = d.create_view(target)
     let flat = d.create_view(target, format: .Some(format.remove_srgb_suffix()))
+    if first.models.len() > 0 {
+        begin = std.perf.now_ns()
+        p.paint(d, first, view, flat, width, height)
+        let _ = d.poll()?
+        say("drawing the first picture: ${ms(std.perf.now_ns() - begin)}")
+    }
     let (all, cpu): (Vec<u64>, Vec<u64>) = ([], [])
     // The first ones still make what the later ones use.
     let warm = std.num.min(times, 20)
@@ -60,5 +80,5 @@ fn start() -> u8 needs { systole_view.Painting, std.sys.Stdio } {
     let args = std.os.args()
     let text = std.text.from_utf8_lossy(std.sys.Fs.read(args[args.len() - 4]) ?? [])
     let (width, height) = (std.num.parse_u32(args[args.len() - 2]) ?? 1280, std.num.parse_u32(args[args.len() - 1]) ?? 720)
-    try { measure(text, args[args.len() - 3], width, height, std.num.max(std.num.parse_u64(std.sys.Env.var("PICTURES") ?? "") ?? 400, 1))?; 0 } catch { _ => { say("can't draw"); 1 } }
+    try { measure(text, args[args.len() - 3], width, height)?; 0 } catch { _ => { say("can't draw"); 1 } }
 }
