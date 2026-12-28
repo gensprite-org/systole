@@ -157,13 +157,15 @@ async function main() {
     check('the wheel scrolls', dragged.scrolled !== 0, dragged)
     await page.mouse.up()
 
+    // The browser takes a moment for both. While another part of this test draws without a graphics card, that can be more than 5 seconds.
+    const comes = what => page.waitForFunction(what, null, { polling: 50, timeout: 60000 }).then(() => true, () => false)
     const isHeld = () => page.evaluate(() => document.pointerLockElement !== null)
     const holds = await holdsMouse(browser)
     if (holds !== 'nothing') {
       await tap('l')
       check('nobody holds the mouse without a click', !await isHeld())
       await page.mouse.click(160, 90)
-      check('a game can hold the mouse', await page.waitForFunction(() => document.pointerLockElement !== null, null, { polling: 50, timeout: 5000 }).then(() => true, () => false))
+      check('a game can hold the mouse', await comes(() => document.pointerLockElement !== null))
       const turned = await settled(async () => (await run()).turned)
       if (holds === 'moves') { await page.mouse.move(190, 90); await page.waitForTimeout(100) }
       else {
@@ -185,7 +187,7 @@ async function main() {
 
     await tap('F11')
     // Without the game's wish, this key would be the browser's own, and it does nothing in a browser without a window.
-    check('a game can fill the screen', await page.waitForFunction(() => document.fullscreenElement !== null, null, { polling: 50, timeout: 5000 }).then(() => true, () => false))
+    check('a game can fill the screen', await comes(() => document.fullscreenElement !== null))
     await tap('q')
     check('a game can close its window', (await trouble(page)).includes('Load the page again') && !await isHeld(), await trouble(page))
 
