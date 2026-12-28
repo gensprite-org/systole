@@ -715,6 +715,8 @@ This holds for the same build on the same kind of computer. Different processors
 
 `systole start` launches a game in the background and gives it a session name. Later commands talk to it through a local socket that only the same user can open. Nothing listens on the network. The session holds a file lock for as long as it lives, so a session that was killed is noticed and its name can be used again.
 
+The sockets and locks are in the folder that `XDG_RUNTIME_DIR` or else `TMPDIR` names, on Windows `TMPDIR` or else `LOCALAPPDATA`. Sessions in different folders know nothing of each other, so they can have the same name, even in the same game: the program that `start` builds in `.systole/` has a number in its name that stands for the folder. `stop` removes the program. If the session was killed, the next `start` with its name does, from the same folder or, once that is gone, from any other.
+
 Every command prints one line of JSON:
 
 ```json
@@ -1097,7 +1099,7 @@ With Blood 0.0.22 on an M2 Pro:
 - 38 physics scenes have to go exactly as recorded, to the last bit after every one of 600 to 900 ticks: 24 flat ones and 14 in 3D. They fall, tip, slide over tiles, roll, bounce, stand as a tower and a pyramid, pass triggers, hit thin walls with up to 3,000 meters per second, touch 70 to 80 others at once, and pile up in heaps of 150 mixed things. The flat ones gave the same numbers in the C code of Box2D before it was taken out. 16 of them have new numbers since then: things turned in 2D are now found where they really are, and balls no longer catch on the edges between tiles. For the same reason and because fast things in 3D are now stopped where they really are, 4 of those in 3D have new numbers too.
 - `systole/tests/commands.sh` runs 738 commands through the real program, in parts that run at the same time: playing in 3D and flat, digging and building in a world of blocks, comparing pictures with saved ones, meshes made in code and mistakes in them, misspellings, broken scenes, code that doesn't compile, crashes, endless loops, changing code while the game runs, an interface, a player who chooses other keys, models with their clips and shadows, each effect alone and all together, and the level editor.
 - In the level editor, a coin is moved once with the mouse and once with commands. Both save the same file, with one line changed. Undoing everything gives the first file again, letter for letter. Scenes with mistakes and files outside the game's folder are refused.
-- `systole/tests/busy.sh`, which `commands.sh` also runs, sends 40 commands at once, reloads twice at the same moment while more commands arrive, kills a caller in the middle of a request, starts one session twice at the same moment, and kills a session.
+- `systole/tests/busy.sh`, which `commands.sh` also runs, sends 40 commands at once, reloads twice at the same moment while more commands arrive, kills a caller in the middle of a request, starts one session twice at the same moment, stops a session while another folder has one with the same name, and kills sessions.
 - Two commands may build the same game at the same moment. The new program replaces the old one in a single step, so a game that starts just then always finds one.
 - `systole/tests/playing.py` makes 35 checks of playing in real time, some of them in windows of other shapes.
 - `systole/tests/api.py` compares every signature in `API.md`, and the game in `README.md`, with the engine's code.
