@@ -14,10 +14,12 @@ def check(what, good, got=""):
 
 def at(x, y, z): return {"x": x, "y": y, "z": z}
 def there(name, parent, x, y, size=1, **parts): return {"id": name, "parent": parent, "transform": {"pos": at(x, y, -3), "rot": at(0, 0, 0), "scale": at(size, size, size)}, **parts}
+# One that hangs in the air. Nothing ticks here, so it says itself that it has come out.
+DOT = {"attached": True, "speed": 0, "life": 1000, "sizes": [.4], "size_varies": 0, "colors": ["red"], "dot": "round", "time": 1, "born": 1, "path": [{"time": .5, "born": 0}, {"time": .5, "born": 1}]}
 # All of them are in front of an empty sky, so that a trace can't be missed. The last one belongs to the player, who turns too.
 THINGS = [there("mesh", "camera", -2.2, 1, mesh={"shape": "cube", "size": at(.4, .4, .4), "color": "red"}), there("model", "hand", -1.2, .8, .3, model={"file": "table.gltf"}),
     there("clear-mesh", "camera", -.5, 1, mesh={"shape": "cube", "size": at(.4, .4, .4), "color": "#ff000060"}), there("sprite", "camera", .1, 1, sprite={"image": PICTURE, "width": .4, "height": .4}),
-    there("glowing-sprite", "camera", .7, 1, sprite={"image": PICTURE, "width": .4, "height": .4, "glow": True, "color": "#ff8000"}), there("text", "camera", 1.3, 1, text={"value": "TEXT", "size": .3}),
+    there("glowing-sprite", "camera", .7, 1, sprite={"image": PICTURE, "width": .4, "height": .4, "glow": True, "color": "#ff8000"}), there("text", "camera", 1.3, 1, text={"value": "TEXT", "size": .3}), there("particles", "camera", -2.75, 1, particles=DOT),
     there("not-held", "player", 2.4, 1, mesh={"shape": "cube", "size": at(.4, .4, .4), "color": "red"})]
 # A thin pane covers little of the pole behind it.
 WORLD = [{"id": "pole", "transform": {"pos": at(0, 1.6, -12)}, "mesh": {"shape": "cube", "size": at(.5, 3, .5), "color": "blue"}}]

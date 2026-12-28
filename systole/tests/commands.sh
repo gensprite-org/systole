@@ -6,7 +6,7 @@ cd "$(dirname "$0")/.." || exit 1
 S="${SYSTOLE_UNDER_TEST:-$PWD/bin/systole}"; HOME_DIR="$PWD"
 if [ -z "$1" ]; then
   mkdir -p bin && blood build systole_cli.main -o bin/systole || exit 1
-  pids=""; for part in coins meteors pictures made blocks models materials trouble files reload parts menu keys graphite words sounds prefabs editor busy; do "$0" $part & pids="$pids $!"; done
+  pids=""; for part in coins meteors particles pictures made blocks models materials trouble files reload parts menu keys graphite words sounds prefabs editor busy; do "$0" $part & pids="$pids $!"; done
   wrong=0; for p in $pids; do wait $p || wrong=1; done
   exit $wrong
 fi
@@ -14,10 +14,10 @@ fi
 T=$(mktemp -d); export TMPDIR="$T"; unset XDG_RUNTIME_DIR; bad=0; n=0
 # Without this, `ln -s` makes copies on Windows.
 export MSYS=winsymlinks:nativestrict
-trap 'for s in coins meteors trouble models materials looks beams grove made blocks menu keys graphite mouse words sounds prefabs places; do "$S" stop --session $s >/dev/null 2>&1; done; rm -rf "$T"' EXIT
+trap 'for s in coins meteors particles trouble models materials looks beams grove made blocks menu keys graphite mouse words sounds prefabs places; do "$S" stop --session $s >/dev/null 2>&1; done; rm -rf "$T"' EXIT
 # The saved pictures were made on a Mac. Drivers on Linux smooth textures a little differently, so there 1 pixel in 100 may
-# differ, instead of 1 in 1000. MOST says how many in 100 may differ on every system,
-# for a picture that is harder than others.
+# differ, instead of 1 in 1000. MOST says how many in 100 may differ on every system: 1 for pictures that were made on Linux, because
+# another version of the same driver draws edges differently too, and more for one that is harder than others.
 MOST=0
 close_enough() {
   most=$MOST; if [ $most = 0 ] && [ "$(uname -s)" = Linux ]; then most=1; fi
@@ -447,7 +447,9 @@ want 0 '' point 940,519 --release
 want 0 '"tick":' step 10
 want 1 'there is no entity `meteor-1`' expect 'exists meteor-1'
 want 0 '"points":2' get match.round
+MOST=1
 want 0 '"met":true' shot demos/meteors/checks/first-meteor.png --compare
+MOST=0
 want 0 '"same":true' replay demos/meteors/checks/first-meteor.json
 want 0 '"met":true' until 'match.round.lives == 0' --max 5000
 want 0 '"id":"again"' frame
@@ -459,6 +461,43 @@ want 0 '' stop
 # The example of its help works in the coin game.
 want 0 '"warnings":[]' start demos/coins
 want 0 '"transform.pos":{"x":4.0' list --tag coin --where 'transform.pos.x > 3' --fields transform.pos,spin
+want 0 '' stop
+}
+
+particles() {
+# Particles of every kind. A rocket is gone, but its smoke isn't, and what bursts goes when its last one has gone out.
+MOST=1
+want 0 '"warnings":[]' start tests/particles
+want 0 '"draws":"particles 0"' frame
+want 0 '"tick":150' step 150
+want 0 '"met":true' shot tests/particles/flying.png --compare
+want 0 '' snapshot flying
+want 0 '' input pop
+want 0 '' input shoot
+want 0 '"tick":164' step 14
+want 0 '"met":true' shot tests/particles/burst.png --compare
+want 0 '"draws":"particles 40"' frame
+want 1 'there is no entity `rocket`' expect 'exists rocket'
+want 0 '"met":true' expect 'exists particles-2'
+HASH=$("$S" hash)
+want 0 '' record "$T/burst.json"
+want 0 '"same":true' replay "$T/burst.json"
+# Back in time they fly the same way again.
+want 0 '"tick":150' restore flying
+want 0 '"met":true' shot tests/particles/flying.png --compare
+want 0 '' input pop
+want 0 '' input shoot
+want 0 '' step 14
+want 0 "$HASH" hash
+want 0 '"met":true' until 'missing pop-1' --max 60
+want 0 '"met":true' until 'missing particles-2' --max 120
+# An entity can get some while the game runs, and lose them.
+want 0 '"rate":30' patch middle '{"particles":{"rate":30}}'
+want 0 '"tick"' step 30
+want 0 '"count":6' list --has particles
+want 0 '' patch middle '{"particles":null}'
+want 0 '"count":5' list --has particles
+want 2 'did you mean `soft`' patch smoke '{"particles":{"dot":"sof"}}'
 want 0 '' stop
 }
 
@@ -1104,6 +1143,6 @@ want 0 '"same":true' replay "$T/places.json" --session places
 want 0 '' stop --session places
 }
 
-case "$1" in coins|meteors|pictures|made|blocks|models|materials|trouble|files|reload|parts|menu|keys|graphite|words|sounds|prefabs|editor) "$1";; busy) exec tests/busy.sh;; *) echo "parts: coins, meteors, pictures, made, blocks, models, materials, trouble, files, reload, parts, menu, keys, graphite, words, sounds, prefabs, editor, busy"; exit 2;; esac
+case "$1" in coins|meteors|particles|pictures|made|blocks|models|materials|trouble|files|reload|parts|menu|keys|graphite|words|sounds|prefabs|editor) "$1";; busy) exec tests/busy.sh;; *) echo "parts: coins, meteors, particles, pictures, made, blocks, models, materials, trouble, files, reload, parts, menu, keys, graphite, words, sounds, prefabs, editor, busy"; exit 2;; esac
 echo "$1: $n commands, $bad wrong"
 [ $bad = 0 ]

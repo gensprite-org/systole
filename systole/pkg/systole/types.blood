@@ -85,6 +85,42 @@ pub struct Animation { clip: str, time: f64 = 0.0, speed: f64 = 1.0, once: bool 
 /// A flat picture. It can turn to face the camera all by itself, and it can `glow`: add its light to what is behind it.
 @derive(std.Json, Part) @std.Json(deny_unknown_fields)
 pub struct Sprite { image: str, width: f64 = 1.0, height: f64 = 1.0, color: str = "white", columns: u32 = 1, rows: u32 = 1, frame: u32 = 0, flip_x: bool = false, faces_camera: bool = false, glow: bool = false, fogless: bool = false, @std.Json(omit_empty) material: Option<Material> = .None }
+/// What a particle without an `image` looks like: a dot with a soft edge, one with a sharp edge, or a small square.
+@derive(Copy, Eq, std.Json, Part) @std.Json(rename_all: "snake_case") pub enum Dot { Soft, Round, Square }
+/// What the cells of a particle's picture are for: a particle shows one after the other in its `life`, or a `random` one all the time.
+@derive(Copy, Eq, std.Json, Part) @std.Json(rename_all: "snake_case") pub enum Cells { Life, Random }
+/// Where particles came from at a moment, and how many there had been by then. The engine writes these, so that a trail stays where
+/// it is while the entity moves on.
+@derive(Copy, Eq, std.Json, Part) @std.Json(deny_unknown_fields)
+pub struct Birth { time: f64, born: f64, pos: Vec3 = Vec3 {}, rot: Vec3 = Vec3 {} }
+/// Many small pictures that come out of an entity, fly and fade: sparks, smoke, fire, rain. They touch nothing. `rate` is how many
+/// come out in a second, and `burst` how many at once on the next tick, which sets it back to 0. While it isn't `on`, nothing new
+/// comes out. If `stops_in` isn't 0, it counts down to that. With `once`, the whole entity goes when the last one is gone,
+/// also those of what hangs on it and is there `once`. When an entity is deleted, its particles are gone too, unless they `linger`.
+///
+/// Each lives for `life` seconds. It starts somewhere in a box of the size `area` and flies in the `direction` that the entity gives
+/// it, somewhere in a cone that is `spread` degrees wide, with `speed` meters per second. `gravity` pulls as in a [[Body]], and below 0
+/// it lifts, as with smoke. `drag` slows it down to the speed of the `wind`: with 1 a third is left after a second. It drifts up to `sway`
+/// meters to the sides. With `attached` all move along with the entity.
+///
+/// `sizes`, in meters, and `colors` are what it goes through in its life, evenly spread. On top of that each gets one of the `tints`. It
+/// starts turned by up to `rot_varies` degrees, turns by up to `spin` degrees per second, and is as much longer as it flies in `stretch`
+/// seconds, in the direction that it flies. What ends in `_varies` is how different they are: with 0.2, up to a fifth less or more.
+@derive(std.Json, Part) @std.Json(deny_unknown_fields)
+pub struct Particles {
+    rate: f64 = 0.0, burst: u32 = 0, on: bool = true, stops_in: f64 = 0.0, once: bool = false, linger: bool = false
+    life: f64 = 1.0, life_varies: f64 = 0.2
+    area: Vec3 = Vec3 {}, direction: Vec3 = Vec3 { y: 1.0 }, spread: f64 = 40.0, speed: f64 = 1.0, speed_varies: f64 = 0.2
+    gravity: f64 = 0.0, drag: f64 = 0.0, wind: Vec3 = Vec3 {}, sway: f64 = 0.0, attached: bool = false
+    sizes: Vec<f64> = [0.2], size_varies: f64 = 0.2, colors: Vec<str> = ["white", "#ffffff00"], tints: Vec<str> = []
+    dot: Dot = .Soft, image: str = "", columns: u32 = 1, rows: u32 = 1, cells: Cells = .Life
+    rot_varies: f64 = 0.0, spin: f64 = 0.0, stretch: f64 = 0.0, glow: bool = false, fogless: bool = false
+    /// What decides how they differ. With 0 it comes from the entity's ID.
+    seed: u32 = 0
+    /// How many seconds it has been there, and how many came out, which the engine counts.
+    time: f64 = 0.0, born: f64 = 0.0
+    @std.Json(omit_empty) path: Vec<Birth> = []
+}
 /// Words in the world, `size` meters high from line to line. `font` is one of the fonts in `project.json`, and `weight` is 400 for
 /// normal and 700 for bold letters, if the font has several.
 @derive(std.Json, Part) @std.Json(deny_unknown_fields)
@@ -182,6 +218,7 @@ pub struct Entity<G> {
     model: Option<Model> = .None
     animation: Option<Animation> = .None
     sprite: Option<Sprite> = .None
+    particles: Option<Particles> = .None
     text: Option<Text> = .None
     camera: Option<Camera> = .None
     effects: Option<Vec<Effect>> = .None
@@ -329,6 +366,7 @@ pub fn Entity.has<G: Part>(e: Entity<G>, component: str) -> bool {
         "model" => e.model is .Some(_)
         "animation" => e.animation is .Some(_)
         "sprite" => e.sprite is .Some(_)
+        "particles" => e.particles is .Some(_)
         "text" => e.text is .Some(_)
         "camera" => e.camera is .Some(_)
         "effects" => e.effects is .Some(_)

@@ -2,8 +2,9 @@
 namespace systole
 
 /// Things that are drawn in one go because only their places and colors differ. `data` holds 20 numbers for each: three rows
-/// of its place, its color, and which part of the picture it shows. They are 32 bit, in base64.
-@derive(std.Json) pub struct Group { layer: Layer, look: Look, count: u64, data: str }
+/// of its place, its color, and which part of the picture it shows. They are 32 bit, in base64. Particles have a `spray` instead, from
+/// which the viewer works out the numbers itself: that is much less to send.
+@derive(std.Json) pub struct Group { layer: Layer, look: Look, count: u64, data: str, @std.Json(omit_empty) spray: Option<Spray> = .None }
 
 /// What has to be the same for things to be drawn in one go: the shape, the picture on it and whether that is repeated,
 /// whether light falls on it, whether it adds its color to what is behind it, whether the fog leaves it alone, what it
@@ -107,6 +108,8 @@ pub struct Draw {
     sight: Sight
     solid: Vec<Pile>
     clear: Vec<Glass>
+    /// Particles, and how far away what they come from is.
+    sprays: Vec<(f64, Group)>
     over: Vec<Pile>
     shown: Vec<ModelShown>
     models: Vec<ModelData>
@@ -130,7 +133,7 @@ pub struct Draw {
 pub fn Draw.on(move sight: Sight, width: u64, height: u64, known: Vec<str>, fonts: Vec<FontInfo> = []) -> Draw {
     let there: Set<str> = Set.new<str>()
     for name in known { there.insert(name.clone()) }
-    Draw { width: width.to_f64(), height: height.to_f64(), sight, solid: [], clear: [], over: [], shown: [], models: [], there, trouble: .None, cut: .None, round_box: .None, bend: .None, held: false, fonts: fonts.clone(), used_fonts: [] }
+    Draw { width: width.to_f64(), height: height.to_f64(), sight, solid: [], clear: [], sprays: [], over: [], shown: [], models: [], there, trouble: .None, cut: .None, round_box: .None, bend: .None, held: false, fonts: fonts.clone(), used_fonts: [] }
 }
 
 /// Adds one thing to the world part of the picture.
@@ -142,8 +145,7 @@ fn Draw.put(mut d: Draw, look: Look, at: Place, color: Rgba, part: Part4, see_th
         return
     }
     if see_through || color.a < 1.0 {
-        let away = at.at.sub(d.sight.eye.at)
-        d.clear.push(Glass { distance: if d.sight.flat { away.dot(d.sight.eye.forward) } else { away.length() }, look: look.clone(), at, color, part })
+        d.clear.push(Glass { distance: d.sight.away(at.at), look: look.clone(), at, color, part })
         return
     }
     for i in 0..d.solid.len() { if d.solid[i].look == look { d.solid[i].add(at, color, part); return } }
@@ -284,15 +286,26 @@ pub fn Draw.world_line(mut d: Draw, from_: Vec3, to: Vec3, thick: f64, color: st
 /// Where a place in the world is on the screen, unless it is behind the camera. `z` is how far away it is.
 pub fn Draw.on_screen(d: Draw, p: Vec3) -> Option<Vec3> { d.sight.point(p) }
 
-/// The see-through things from far to near, with neighbors that match put together.
-fn Draw.sorted_glass(mut d: Draw) -> Vec<Pile> {
+/// The see-through things from far to near, with neighbors that match put together. All particles of an entity come where it is.
+fn Draw.sorted_glass(mut d: Draw) -> Vec<Group> {
+    d.sprays.sort_by { a, b => if a.0 > b.0 { .Less } else if a.0 < b.0 { .Greater } else { .Equal } }
     d.clear.sort_by { a, b => if a.distance > b.distance { .Less } else if a.distance < b.distance { .Greater } else { .Equal } }
-    let out: Vec<Pile> = []
+    let out: Vec<Group> = []
+    let pile: Option<Pile> = .None
+    let next: u64 = 0
     for g in d.clear {
-        let last = out.len()
-        if last == 0 || out[last - 1].look != g.look { out.push(Pile.of(g.look)); last += 1 }
-        out[last - 1].add(g.at, g.color, g.part)
+        while next < d.sprays.len() && d.sprays[next].0 > g.distance {
+            if pile is .Some(p) { out.push(p.sealed(.Clear)); pile = .None }
+            out.push(d.sprays[next].1.clone())
+            next += 1
+        }
+        if pile is .Some(p) { if p.look != g.look { out.push(p.sealed(.Clear)); pile = .None } }
+        let p = std.mem.take(mut pile) ?? Pile.of(g.look)
+        p.add(g.at, g.color, g.part)
+        pile = .Some(move p)
     }
+    if pile is .Some(p) { out.push(p.sealed(.Clear)) }
+    for k in next..d.sprays.len() { out.push(d.sprays[k].1.clone()) }
     out
 }
 
@@ -300,7 +313,7 @@ fn Draw.sorted_glass(mut d: Draw) -> Vec<Pile> {
 fn Draw.world<G>(mut d: Draw, w: World<G>) {
     let asked = w.light_tags()
     for i in 0..w.entities.len() {
-        let has_any = w.entities[i].mesh is .Some(_) || w.entities[i].model is .Some(_) || w.entities[i].sprite is .Some(_) || w.entities[i].text is .Some(_)
+        let has_any = w.entities[i].mesh is .Some(_) || w.entities[i].model is .Some(_) || w.entities[i].sprite is .Some(_) || w.entities[i].text is .Some(_) || w.entities[i].particles is .Some(_)
         if !has_any || !w.is_shown(i) { continue }
         let p = w.place(i)
         let tags = tag_bits(asked, w.entities[i].tags)
@@ -324,17 +337,30 @@ fn Draw.world<G>(mut d: Draw, w: World<G>) {
             d.put(look, sized(if s.faces_camera { d.sight.facing(p) } else { p }, vec3(s.width, s.height, 1.0), false), color_of(s.color), sprite_part(s), true)
         }
         if w.entities[i].text is .Some(t) { d.words(t.value, p, t.size, t.color, t.font, t.weight) }
+        if w.entities[i].particles is .Some(x) {
+            if !x.is_empty() {
+                let look = x.look()
+                // Those that aren't attached stay behind in the world when the camera moves on.
+                look.held = d.held && x.attached
+                d.sprays.push((d.sight.away(p.at), Group { layer: .Clear, look, count: 0, data: "", spray: .Some(w.spray(i, x, d.sight)) }))
+            }
+        }
     }
     d.held = false
 }
 
 fn sprite_part(s: Sprite) -> Part4 {
-    let columns = std.num.max(s.columns, 1)
-    let rows = std.num.max(s.rows, 1)
-    let (wide, high) = (1.0 / columns.to_f64(), 1.0 / rows.to_f64())
-    let left = (s.frame % columns).to_f64() * wide
-    let top = (s.frame / columns % rows).to_f64() * high
-    if s.flip_x { Part4 { left: left + wide, top, right: left, bottom: top + high } } else { Part4 { left, top, right: left + wide, bottom: top + high } }
+    let c = cell_part(s.columns, s.rows, s.frame)
+    if s.flip_x { Part4 { left: c.right, top: c.top, right: c.left, bottom: c.bottom } } else { c }
+}
+
+/// One cell of a sheet, counted along the rows from the top left.
+fn cell_part(columns: u32, rows: u32, frame: u32) -> Part4 {
+    let (across, down) = (std.num.max(columns, 1), std.num.max(rows, 1))
+    let (wide, high) = (1.0 / across.to_f64(), 1.0 / down.to_f64())
+    let left = (frame % across).to_f64() * wide
+    let top = (frame / across % down).to_f64() * high
+    Part4 { left, top, right: left + wide, bottom: top + high }
 }
 
 /// The tags that lights ask for, each once. A light shines on everything if there is no room for its tag.
@@ -481,7 +507,7 @@ pub fn World.scenery<G: std.Json + Part>(w: World<G>, width: u64, height: u64, k
     for g in d.clear { if g.look.material is .Some(_) { has_own = true } }
     for m in d.shown { if m.material is .Some(_) || m.materials.len() > 0 { has_own = true } }
     let groups = [p.sealed(.Solid) for p in d.solid]
-    for p in d.sorted_glass() { groups.push(p.sealed(.Clear)) }
+    for g in d.sorted_glass() { groups.push(g.clone()) }
     for p in d.over { groups.push(p.sealed(.Over)) }
     Scenery {
         width, height, background: [b.r, b.g, b.b, 1.0], eye: d.sight.rows(), lights: w.lights(), surroundings: w.air(), look: w.effects(), full: w.full(), bounced: w.bounces(), effects: w.camera_effects(d.sight.camera)

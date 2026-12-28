@@ -343,6 +343,7 @@ pub fn Painter.new(d: bgpu.Device, format: bgpu_types.TextureFormat) -> Painter 
     for name in BUILT_IN { p.add_shape(d, name, bgpu.bytes_of(corners_of(name)), [], []) }
     p.add_picture(d, "", Image { width: 1, height: 1, pixels: [255, 255, 255, 255] })
     p.add_picture(d, systole.LETTER_PICTURE, letter_sheet())
+    for name in [systole.SOFT_DOT, systole.ROUND_DOT] { p.add_picture(d, name, dot_picture(name == systole.SOFT_DOT)) }
     let sheet = d.create_view(p.sheet.texture)
     let letters = p.stuff(d, sheet, p.white, p.even, false, p.no_glow)
     p.pictures.insert(systole.FONT_PICTURE.clone(), Dressed { view: sheet, once: letters, repeated: letters, clear: true })
@@ -533,7 +534,8 @@ fn Painter.built(p: Painter, file: str) -> Option<u64> {
 /// Lets go of what came from the game, because its code or its files have changed.
 pub fn Painter.forget(mut p: Painter, d: bgpu.Device) needs { Gpu } {
     let names = [k.clone() for k in p.pictures.keys()]
-    for k in names { if k != "" && k != systole.LETTER_PICTURE && k != systole.FONT_PICTURE { let _gone = p.pictures.remove(k) } }
+    // Built-in ones have a name that starts with a star.
+    for k in names { if k != "" && !k.starts_with("*") { let _gone = p.pictures.remove(k) } }
     for k in p.known() { p.drop_shape(d, k) }
     for m in p.models { for x in m.pieces { d.drop(x.corners); d.drop(x.order); if x.bones is .Some(b) { d.drop(b) } } }
     p.models = []
@@ -588,6 +590,7 @@ fn Painter.paint_in(mut p: Painter, d: bgpu.Device, s: systole.Scenery, target: 
         let full = false
         for g in s.groups {
             starts.push(data.len())
+            if g.spray is .Some(x) { data.push_bytes(x.rows()); continue }
             let own = unpacked(g.data)
             // A group that doesn't hold what it says is left out.
             if own.len() != g.count * THING_SIZE { continue }

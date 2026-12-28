@@ -85,6 +85,12 @@ pub fn Commands.delete(mut c: Commands, id: str)
 pub fn Commands.load_scene(mut c: Commands, path: str)
 ```
 
+An effect that is over soon, such as sparks, is a prefab whose `particles` have a `burst` and `once`. It goes away by itself, so `cmd.spawn("sparks", pos)` is enough. For more from an entity that stays, set its `burst` again:
+
+```blood
+systole.change(mut w.entities[i].particles) { p => p.burst = 20 }
+```
+
 There are two ways to add a copy of a prefab, with everything that is in it:
 
 - **`w.spawn` adds it at once and answers its ID**, so you can set everything else right away, such as the speed or the target of a shot. It goes to the end of `w.entities`, so the places you already have stay right. `.None` as `pos` leaves it where the prefab says.
@@ -451,7 +457,7 @@ What differs from Godot:
 - `fragment` and `light` work in the space of the world, not in that of the camera.
 - There is no `render_mode`. `unlit`, `glow`, `shadows` and `surface` are fields in the scene. On something `unlit` or with `glow`, `light()` isn't used.
 
-Meshes that a game [makes in code](#meshes-made-in-code) can't have a material of this kind yet.
+Particles, and meshes that a game [makes in code](#meshes-made-in-code), can't have a material of this kind yet.
 
 A file can have 3 textures, 61 other uniforms and 8 `varying`. `systole check` reports a mistake with its file and line, and `systole reload` reads the files again while the game goes on. If one of them has a mistake, everything keeps running as before. `systole shot` reads the files each time, and draws in pink what has a shader that can't be used.
 

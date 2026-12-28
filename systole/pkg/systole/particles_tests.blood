@@ -1,0 +1,196 @@
+namespace systole
+
+fn ticks(mut w: World<TParts>, n: u64) fails { Refusal } {
+    let log: Vec<LogLine> = []
+    provide { Outside.None } { for i in 0..n { advance(mut w, mut log, 1280, 720, { mut _w, _input, mut _cmd => () })? } }
+}
+fn emitter(particles: str) -> str { scene("{\"id\":\"eye\",\"transform\":{\"pos\":{\"z\":10}},\"camera\":{}},{\"id\":\"e\",\"transform\":{\"pos\":{\"y\":1}},\"particles\":$particles}") }
+fn flecks_of(w: World<TParts>, id: str) -> Vec<Fleck> fails { Refusal } {
+    let .Some(i) = w.index_of(id) else { return [] }
+    let .Some(p) = w.entities[i].particles else { return [] }
+    let out = w.spray(i, p, w.sight(800, 600)?).flecks()
+    out.sort_by { a, b => a.n.cmp(b.n) }
+    out
+}
+
+test "a steady stream has as many particles as its rate and life say, and keeps two notes" {
+    let w = load<TParts>(emitter("{\"rate\":30,\"life\":2,\"life_varies\":0}"))?
+    ticks(mut w, 60)?
+    assert flecks_of(w, "e")?.len() == 30
+    ticks(mut w, 240)?
+    let there = flecks_of(w, "e")?
+    assert there.len() == 60 && there[0].n == 90
+    let .Some(p) = w.entities[1].particles else { assert false; return }
+    assert p.path.len() == 2 && close(p.born, 150.0)
+    // Switched off, the last ones live on.
+    change(mut w.entities[1].particles) { p => p.on = false }
+    ticks(mut w, 60)?
+    let left = flecks_of(w, "e")?
+    assert left.len() == 30 && left[29].n == 149
+    ticks(mut w, 61)?
+    assert flecks_of(w, "e")?.len() == 0
+}
+
+test "a burst comes out at once, and an entity that is there once goes with its last particle" {
+    let w = load<TParts>(emitter("{\"burst\":40,\"once\":true,\"life\":0.5,\"life_varies\":0}"))?
+    assert flecks_of(w, "e")?.len() == 0
+    ticks(mut w, 1)?
+    let there = flecks_of(w, "e")?
+    assert there.len() == 40 && there[7].at == vec3(0.0, 1.0, 0.0)
+    ticks(mut w, 29)?
+    assert w.entities.len() == 2 && flecks_of(w, "e")?.len() == 40
+    ticks(mut w, 2)?
+    assert w.entities.len() == 1
+    let some = load<TParts>(emitter("{\"rate\":60,\"once\":true,\"stops_in\":0.5,\"life\":0.25,\"life_varies\":0}"))?
+    ticks(mut some, 30)?
+    assert flecks_of(some, "e")?.len() == 15
+    ticks(mut some, 17)?
+    assert some.entities.len() == 1
+}
+
+test "a particle flies the same way whenever it is looked at, also after saving" {
+    let text = emitter("{\"rate\":50,\"speed\":3,\"gravity\":0.5,\"drag\":0.7,\"sway\":0.3,\"wind\":{\"x\":1},\"area\":{\"x\":1,\"y\":1,\"z\":1}}")
+    let straight = load<TParts>(text)?
+    ticks(mut straight, 90)?
+    let half = load<TParts>(text)?
+    ticks(mut half, 37)?
+    let again = load<TParts>(save(half)?)?
+    ticks(mut again, 53)?
+    assert fingerprint(again) == fingerprint(straight)
+    let (a, b) = (flecks_of(straight, "e")?, flecks_of(again, "e")?)
+    assert a.len() > 30 && a.len() == b.len()
+    for i in 0..a.len() { assert a[i].at == b[i].at && a[i].color == b[i].color && a[i].x == b[i].x }
+}
+
+test "a trail stays where it came out, unless it is attached" {
+    for attached in [false, true] {
+        let w = load<TParts>(emitter("{\"rate\":60,\"life\":1.001,\"life_varies\":0,\"speed\":0,\"attached\":$attached}"))?
+        for n in 0..60u64 { w.entities[1].set_pos(vec3(n.to_f64() * 0.1, std.f64.sin(n.to_f64() * 0.1), 0.0)); ticks(mut w, 1)? }
+        let there = flecks_of(w, "e")?
+        assert there.len() == 60
+        if attached { assert near_to(there[0].at, w.entities[1].pos()) && near_to(there[59].at, there[0].at) }
+        else {
+            // Where notes were put together, one may be off by a tenth of its size.
+            for f in there { let x = f.at.x; assert std.f64.abs(f.at.y - std.f64.sin(x)) < 0.02 }
+            assert there[50].at.x > there[10].at.x + 3.0
+            let .Some(p) = w.entities[1].particles else { return }
+            assert p.path.len() < 25
+        }
+    }
+}
+
+test "what lingers outlives its entity, and looks the same" {
+    let w = load<TParts>(scene("{\"id\":\"eye\",\"transform\":{\"pos\":{\"z\":10}},\"camera\":{}},{\"id\":\"up\",\"transform\":{\"pos\":{\"x\":2},\"rot\":{\"z\":90}}},{\"id\":\"e\",\"parent\":\"up\",\"transform\":{\"pos\":{\"y\":1},\"scale\":{\"x\":2,\"y\":2,\"z\":2}},\"particles\":{\"rate\":30,\"linger\":true}}"))?
+    ticks(mut w, 30)?
+    let before = flecks_of(w, "e")?
+    assert before.len() == 15 && w.delete("up") == ["up", "e"]
+    assert [e.id.clone() for e in w.entities] == ["eye", "particles-1"]
+    let after = flecks_of(w, "particles-1")?
+    assert after.len() == 15
+    for i in 0..15u64 { assert after[i].at.sub(before[i].at).length() < 0.00001 && after[i].x.sub(before[i].x).length() < 0.00001 }
+    ticks(mut w, 120)?
+    assert w.entities.len() == 1
+}
+
+test "cones, layers and falling" {
+    let luck = Luck.of(5, 1)
+    let sum = Vec3 {}
+    for _ in 0..500u64 {
+        let v = in_cone(mut luck, vec3(0.0, 2.0, 0.0), 60.0, false)
+        assert std.f64.abs(v.length() - 1.0) < 0.000001 && v.y > 0.866
+        let f = in_cone(mut luck, vec3(1.0, 0.0, 0.0), 90.0, true)
+        assert f.z == 0.0 && f.x > 0.707
+        sum = sum.add(in_cone(mut luck, vec3(1.0, 0.0, 0.0), 360.0, false))
+    }
+    assert sum.length() < 70.0
+    let (way, vel) = flown(vec3(2.0, 0.0, 0.0), vec3(0.0, -10.0, 0.0), Vec3 {}, 0.0, 2.0)
+    assert way == vec3(4.0, -20.0, 0.0) && vel == vec3(2.0, -20.0, 0.0)
+    // After a long time it is as fast as the wind, and it never matters how the time is cut.
+    let (_, late) = flown(vec3(9.0, 3.0, 0.0), Vec3 {}, vec3(1.0, 0.0, 0.0), 2.0, 30.0)
+    assert late.sub(vec3(1.0, 0.0, 0.0)).length() < 0.000001
+    let w = load<TParts>(scene("{\"id\":\"eye\",\"transform_2d\":{\"layer\":9},\"camera\":{\"kind\":\"orthographic\"}},{\"id\":\"e\",\"transform_2d\":{\"layer\":4,\"rot\":90},\"particles\":{\"rate\":60,\"spread\":20,\"speed\":2,\"speed_varies\":0}}"))?
+    ticks(mut w, 30)?
+    for f in flecks_of(w, "e")? { assert f.at.z == 4.0 && f.at.x <= 0.0 && std.f64.abs(f.at.y) <= 0.0 - f.at.x * 0.18 }
+}
+
+test "sizes, colors and cells follow a life" {
+    let w = load<TParts>(emitter("{\"rate\":60,\"life\":1.001,\"life_varies\":0,\"size_varies\":0,\"sizes\":[1,3,0],\"colors\":[\"black\",\"white\"],\"columns\":4}"))?
+    ticks(mut w, 60)?
+    let there = flecks_of(w, "e")?
+    // Number 30 is half way through its life.
+    assert std.f64.abs(there[30].x.length() - 3.0) < 0.01 && std.f32.abs(there[30].color.g - 0.5) < 0.002
+    assert there[44].x.length() < 3.0 && there[44].part.left == 0.25 && there[0].part.left == 0.75
+}
+
+test "luck is spread evenly" {
+    let low: f64 = 1.0
+    let high: f64 = 0.0
+    let sum: f64 = 0.0
+    for n in 0..4000u64 { let l = Luck.of(77, n); let x = l.unit(); low = std.f64.min(low, x); high = std.f64.max(high, x); sum += x }
+    assert low >= 0.0 && low < 0.01 && high < 1.0 && high > 0.99 && std.f64.abs(sum / 4000.0 - 0.5) < 0.02
+}
+
+test "particles are described once, sorted between glass" {
+    let pane = "\"mesh\":{\"shape\":\"cube\",\"color\":\"#ffffff80\"}"
+    let w = load<TParts>(scene("{\"id\":\"eye\",\"transform\":{\"pos\":{\"z\":10}},\"camera\":{}},{\"id\":\"front\",\"transform\":{\"pos\":{\"z\":2}},$pane},{\"id\":\"e\",\"particles\":{\"burst\":5000,\"spread\":360}},{\"id\":\"back\",\"transform\":{\"pos\":{\"z\":-2}},$pane}"))?
+    ticks(mut w, 10)?
+    let s = w.scenery(800, 600, [], { _w, mut _d => () })?
+    assert [g.spray is .Some(_) for g in s.groups] == [false, true, false]
+    let .Some(spray) = s.groups[1].spray else { return }
+    assert spray.rows().len() == 5000 * 80 && std.json.encode(s).len() < 6000
+}
+
+fn smoke_at(x: f64) -> std.json.Value fails { std.json.Bad } { std.json.decode<std.json.Value>("{\"entities\":[{\"id\":\"smoke\",\"transform\":{\"pos\":{\"x\":$x}},\"particles\":{\"rate\":30,\"burst\":5,\"once\":true,\"life\":9}}]}")? }
+
+test "in an editor particles fly on while the scene changes" {
+    let w = load<TParts>(scene("{\"id\":\"editor-eye\",\"camera\":{}}"))?
+    assert w.show_scene(smoke_at(0.0)?).len() == 0
+    ticks(mut w, 30)?
+    assert w.show_scene(smoke_at(2.0)?).len() == 0
+    ticks(mut w, 30)?
+    // 30 of the rate, and 5 of a single burst. The first ones stay where they came out.
+    let there = flecks_of(w, "smoke")?
+    assert there.len() == 35 && there[34].at.x > 1.0
+    assert w.entities.len() == 2
+}
+
+test "senseless numbers do no harm" {
+    for p in ["{\"rate\":1e300,\"life\":1e-9}", "{\"rate\":1e18,\"life\":5,\"life_varies\":9}", "{\"burst\":4294967295,\"columns\":4294967295,\"rows\":4294967295}", "{\"rate\":-5,\"life\":-1,\"once\":true}", "{\"rate\":60,\"born\":-7,\"sizes\":[],\"colors\":[],\"direction\":{},\"drag\":-3,\"spread\":-20}", "{\"burst\":9,\"life\":0,\"once\":true}"] {
+        let w = load<TParts>(emitter(p))?
+        ticks(mut w, 5)?
+        assert flecks_of(w, "e")?.len() <= MOST_PARTICLES
+        for f in flecks_of(w, "e")? { assert f.at.length() < 1000.0 }
+    }
+}
+
+fn once_for(life: str) -> str { "{\"burst\":3,\"once\":true,\"life_varies\":0,\"life\":$life}" }
+
+test "sparks wait for the smoke that hangs on them" {
+    // As a scene is written in a saved world when it is a prefab.
+    let boom = "[{\"id\":\"boom\",\"particles\":${once_for("0.2")}},{\"id\":\"smoke\",\"parent\":\"boom\",\"particles\":${once_for("1")}},{\"id\":\"dust\",\"parent\":\"smoke\",\"particles\":${once_for("0.1")}}]"
+    let w = load<TParts>("{\"version\":1,\"prefabs\":{\"boom\":$boom},\"entities\":[{\"id\":\"eye\",\"camera\":{}}]}")?
+    w.spawn("boom", .Some(vec3(1.0, 0.0, 0.0)))?
+    assert w.entities.len() == 4
+    ticks(mut w, 20)?
+    assert [e.id.clone() for e in w.entities] == ["eye", "boom-1", "boom-1/smoke"]
+    assert flecks_of(w, "boom-1")?.len() == 0 && flecks_of(w, "boom-1/smoke")?.len() == 3
+    ticks(mut w, 45)?
+    assert w.entities.len() == 1
+    let e = expand<TParts>("{\"version\":1,\"prefabs\":{\"boom\":[{\"id\":\"boom\"},{\"id\":\"smoke\",\"parent\":\"boom\",\"particles\":{}}]},\"entities\":[{\"id\":\"eye\",\"camera\":{}}]}")
+    assert ["${p.code} ${p.at}" for p in e.warnings] == ["no_effect prefabs.boom.smoke.particles"]
+}
+
+test "only attached particles are held by the camera" {
+    let w = load<TParts>(scene("{\"id\":\"eye\",\"camera\":{}},{\"id\":\"a\",\"parent\":\"eye\",\"particles\":{\"burst\":5,\"attached\":true}},{\"id\":\"b\",\"parent\":\"eye\",\"transform\":{\"pos\":{\"z\":-1}},\"particles\":{\"burst\":5}},{\"id\":\"c\",\"transform\":{\"pos\":{\"z\":-2}},\"particles\":{\"burst\":5,\"attached\":true}}"))?
+    ticks(mut w, 2)?
+    // From far to near: c, b and a.
+    assert [g.look.held for g in w.scenery(200, 100, [], { _w, mut _d => () })?.groups] == [false, false, true]
+}
+
+test "mistakes in particles are found" {
+    assert codes(emitter("{\"rate\":5,\"colors\":[\"white\",\"rde\"],\"tints\":[\"#12\"],\"dot\":\"star\"}")) == ["wrong_value e.particles.dot", "wrong_value e.particles.colors.1", "wrong_value e.particles.tints.0"]
+    let warned = [ "${p.code} ${p.at}" for p in expand<TParts>(emitter("{\"wind\":{\"x\":1},\"once\":true}")).warnings ]
+    assert warned == ["no_effect e.particles", "no_effect e.particles.wind"]
+    assert [p.at.clone() for p in expand<TParts>(emitter("{\"rate\":9000,\"life\":3,\"once\":true}")).warnings] == ["e.particles.once", "e.particles"]
+    assert expand<TParts>(emitter("{\"on\":false}")).warnings.len() == 0
+}

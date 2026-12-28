@@ -1,0 +1,20 @@
+/// Particles of every kind, for comparing with a saved picture. A comet flies in circles, and a rocket can be shot down.
+namespace particles
+
+/// Flies around the place where it started, so many meters away and so many degrees per second.
+@derive(Copy, std.Json, systole.Part) @std.Json(deny_unknown_fields) pub struct Orbit { far: f64, speed: f64, angle: f64 = 0.0 }
+@derive(std.Json, systole.Part) @std.Json(deny_unknown_fields) pub struct Parts { @std.Json(omit_empty) orbit: Option<Orbit> = .None }
+
+pub fn tick(mut w: systole.World<Parts>, input: systole.Input, mut cmd: systole.Commands) {
+    systole.physics(mut w)
+    for i in 0..w.entities.len() {
+        let .Some(o) = w.entities[i].game.orbit else { continue }
+        o.angle += o.speed * systole.TICK
+        w.entities[i].set_rot(systole.vec3(0.0, 0.0, o.angle))
+        w.entities[i].game.orbit = .Some(o)
+    }
+    if input.was_pressed("pop") { cmd.spawn("pop", systole.vec3(0.0, 2.6, 0.0)) }
+    if input.was_pressed("shoot") { cmd.delete("rocket") }
+}
+
+pub fn main() -> u8 needs { std.sys.Stdio } { systole.run<Parts>(tick) }
