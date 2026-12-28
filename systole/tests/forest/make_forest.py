@@ -139,7 +139,7 @@ def write(path, text): open(os.path.join(HERE, path), "w").write(text)
 def rows(items): return ",\n".join(json.dumps(x, separators=(",", ":")) for x in items)
 def copies(path, spots, kinds=KINDS): write("assets/" + path, '{"kinds":[\n%s\n],"places":[\n%s\n]}\n' % (rows(kinds), rows(spots)))
 def kind(*models): return {"models": [{"file": f, "until": u} for f, u in models]}
-def scene(path, things, folder="scenes/"): write(folder + path, '{"version":1,"entities":[\n%s\n]}\n' % rows(things))
+def scene(path, things, folder="scenes/", prefabs=""): write(folder + path, '{"version":1,%s"entities":[\n%s\n]}\n' % (prefabs, rows(things)))
 
 
 def around(side):
@@ -176,7 +176,7 @@ def between():
 
 
 def same():
-    """The same few plants twice: as copies that an entity moves, turns and colors, and as entities whose parent does that."""
+    """The same few plants three times: as copies that an entity moves, turns and colors, as such copies in a prefab, and as entities whose parent moves and turns them."""
     r = random.Random(5)
     spots = [[k % 3, round(r.uniform(-6, 6), 2), round(r.uniform(-0.2, 0.2), 2), round(r.uniform(-7, 3), 2), round(r.uniform(-20, 20)), round(r.uniform(0, 360)), round(r.uniform(-20, 20)), round(r.uniform(0.4, 1), 2)] for k in range(24)]
     copies("same.copies.json", spots, [kind((k["models"][0]["file"], 500)) for k in KINDS])
@@ -190,6 +190,8 @@ def same():
         {"id": "ground", "mesh": {"shape": "plane", "size": {"x": 60, "y": 1, "z": 60}, "color": "#6c6a50"}},
     ]
     scene("as-copies.json", all_ + [{"id": "plants", "tags": ["plant"], "transform": moved, "copies": {"file": "same.copies.json", **look}}])
+    scene("grove.json", [{"id": "grove", "transform": {}}, {"id": "plants", "parent": "grove", "tags": ["plant"], "copies": {"file": "same.copies.json"}}])
+    scene("as-prefab.json", all_ + [{"id": "grove", "prefab": "grove", "transform": moved, "parts": {"plants": {"copies": look}}}], prefabs='"prefabs":{"grove":"scenes/grove.json"},')
     scene("as-entities.json", all_ + [{"id": "plants", "transform": moved}] + [entity(i, row, parent="plants", tags=["plant"], look=look) for i, row in enumerate(spots)])
 
 

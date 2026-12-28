@@ -262,6 +262,11 @@ want 0 '' shot "$T/entities.png"
 want 0 '' load scenes/as-copies.json
 almost "$T/entities.png"
 want 0 '' shot "$T/copies.png"
+# So do copies in a scene that is used as a prefab.
+want 0 '' load scenes/as-prefab.json
+want 0 '"file":"same.copies.json"' get grove/plants.copies
+want 0 '"different":0' shot "$T/copies.png" --compare
+want 0 '' load scenes/as-copies.json
 for x in '{"copies":{"color":"white"}}' '{"copies":{"color":"#ffd0b0","shadows":"receive"}}' '{"copies":{"shadows":"full","surface":"simple"}}' '{"copies":{"surface":"full","fogless":false}}' '{"copies":{"fogless":true},"tags":[]}' '{"tags":["plant"],"transform":{"pos":{"x":3}}}' '{"transform":{"pos":{"x":1}},"visible":false}'; do
   want 0 '' patch plants "$x"; want 1 '"met":false' shot "$T/copies.png" --compare
 done
