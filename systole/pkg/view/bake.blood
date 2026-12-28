@@ -57,17 +57,29 @@ fn Soup.add(mut s: Soup, corners: [u8], order: Vec<u8>, count: u64, place: Vec<f
     }
 }
 
+/// A model that light falls on.
+struct Stood { file: str, place: Vec<f64>, color: Vec<f32>, hide: Vec<str> }
+
+/// Adds all copies from a file.
+fn stood_copies(c: systole.CopiesShown, f: systole.CopyFile, mut out: Vec<Stood>) {
+    let outer = place_of(c.place)
+    for x in f.spots { out.push(Stood { file: f.kinds[x.kind].models[0].file.clone(), place: outer.around(x.place()).rows(), color: c.color.clone(), hide: [] }) }
+}
+
 /// Everything in a picture that stands still and light falls on. Files named in `without` are left out, and what moves by itself.
 fn soup_of(s: systole.Scenery, assets: Vec<str>, without: Vec<str>) -> Soup needs { std.sys.Fs, std.tasks.Tasks } {
     let out = Soup { corners: [], colors: [], glows: [] }
+    // Copies count like other things, with the model for those that are near, wherever the camera is.
+    let stood: Vec<Stood> = [Stood { file: x.file.clone(), place: x.place.clone(), color: x.color.clone(), hide: x.hide.clone() } for x in s.shown if !x.held && !x.glows]
+    for c in s.copies { if !c.held && c.place.len() == 12 { stood_copies(c, copies_file(assets, c.file), mut stood) } }
     let names: Vec<str> = []
-    for m in s.shown { if !names.contains(m.file) && !without.contains(m.file) { names.push(m.file.clone()) } }
+    for m in stood { if !names.contains(m.file) && !without.contains(m.file) { names.push(m.file.clone()) } }
     for name in names {
         let m = model_file(assets, name)
         if m.joints.len() > 0 { continue }
         let means = [mean_of(i) for i in m.images]
-        for x in s.shown {
-            if x.file != name || x.held || x.glows || x.place.len() != 12 || x.color[3] < 1.0 { continue }
+        for x in stood {
+            if x.file != name || x.place.len() != 12 || x.color[3] < 1.0 { continue }
             for part in m.parts {
                 if x.hide.contains(m.materials[part.material].name) || m.materials[part.material].clear { continue }
                 let surface = m.materials[part.material].surface
@@ -227,6 +239,7 @@ fn follow_light(s: systole.Scenery, assets: Vec<str>, rays: u64, without: Vec<st
     let p = Painter.new(d, format)
     let bare = s.clone()
     bare.shown = []
+    bare.copies = []
     bare.groups = []
     bare.models = []
     bare.effects = []

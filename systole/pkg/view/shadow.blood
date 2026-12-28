@@ -59,7 +59,9 @@ fn whole(v: f64, step: f64) -> f64 { std.f64.floor(v / step) * step }
 
 /// Something that throws shadows: the ball around it, which group or model it belongs to, where its row begins, and if it has
 /// bones, where their places begin.
-@derive(Copy) struct Caster { ball: Ball, group: Option<u64>, shown: u64, at: u64, pose: Option<(u64, u64)> }
+///
+/// Copies from the same cell are one of these together. Then `patch` says which ones they are, and `ball` is around all of them.
+@derive(Copy) struct Caster { ball: Ball, group: Option<u64> = .None, shown: u64 = 0, at: u64 = 0, pose: Option<(u64, u64)> = .None, patch: Option<PatchSeen> = .None }
 
 fn Painter.casters(p: Painter, s: systole.Scenery, data: [u8], starts: Vec<u64>, stands: Vec<Stands>, balls: Vec<Ball>) -> Vec<Caster> {
     let out: Vec<Caster> = []
@@ -76,8 +78,9 @@ fn Painter.casters(p: Painter, s: systole.Scenery, data: [u8], starts: Vec<u64>,
     out
 }
 
-/// Everything about it that its shadow depends on.
-fn Caster.describe(c: Caster, mut out: Vec<u8>, s: systole.Scenery, data: [u8], poses: [u8]) {
+/// Everything about it that its shadow in the map of a lamp or of the sky depends on.
+fn Caster.describe(c: Caster, mut out: Vec<u8>, s: systole.Scenery, data: [u8], poses: [u8], for_: For) {
+    if c.patch is .Some(x) { x.describe(mut out, s, for_); return }
     for b in data[c.at..c.at + 48] { out.push(b) }
     if c.pose is .Some((at, long)) { for b in poses[at..at + long] { out.push(b) } }
     let name = if c.group is .Some(i) { s.groups[i].look.shape.clone() } else { "${s.shown[c.shown].file} ${std.text.join(s.shown[c.shown].hide, " ")}" }
@@ -101,6 +104,8 @@ fn around(casters: Vec<Caster>) -> Ball {
     let (low, top) = (systole.vec3(1000000000.0, 1000000000.0, 1000000000.0), systole.vec3(-1000000000.0, -1000000000.0, -1000000000.0))
     for c in casters {
         let b = c.ball
+        // The box around copies is smaller than the one around their ball.
+        if c.patch is .Some(x) { low = least(low, x.low); top = most_of(top, x.high); continue }
         low = systole.vec3(std.f64.min(low.x, b.at.x - b.radius), std.f64.min(low.y, b.at.y - b.radius), std.f64.min(low.z, b.at.z - b.radius))
         top = systole.vec3(std.f64.max(top.x, b.at.x + b.radius), std.f64.max(top.y, b.at.y + b.radius), std.f64.max(top.z, b.at.z + b.radius))
     }

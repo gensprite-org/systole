@@ -1,0 +1,137 @@
+namespace systole_view
+
+/// A forest of `n` trees and stones on 200 by 200 meters. A model of a tree is 2 meters wide and 8 high, and one of a stone 1 by 1.
+fn forest(n: u64) -> systole.CopyFile {
+    let spots: Vec<systole.CopySpot> = []
+    for i in 0..n { spots.push(systole.CopySpot { kind: i * 7 % 3 / 2, pos: systole.vec3((i * 7919 % 2003).to_f64() * 0.1 - 100.0, (i % 5).to_f64() * 0.1, (i * 6101 % 1999).to_f64() * 0.1 - 100.0), rot: systole.vec3(0.0, (i * 13 % 360).to_f64(), 0.0), size: 0.5 + (i % 10).to_f64() * 0.1 }) }
+    let kinds: Vec<systole.CopyKind> = [systole.CopyKind { models: [model("tree", 28.0), model("tree-far", 90.0)] }, systole.CopyKind { models: [model("stone", 20.0)] }]
+    systole.CopyFile { file: "forest", kinds, spots }
+}
+fn model(file: str, until: f64) -> systole.CopyModel { systole.CopyModel { file: file.clone(), until } }
+fn forest_boxes() -> Vec<Vec<(systole.Vec3, systole.Vec3)>> {
+    let (tree, stone) = ((systole.vec3(-1.0, 0.0, -1.0), systole.vec3(1.0, 8.0, 1.0)), (systole.vec3(-0.5, 0.0, -0.5), systole.vec3(0.5, 1.0, 0.5)))
+    [[tree, tree], [stone]]
+}
+const HERE: systole.Place = systole.Place { at: systole.Vec3 {}, x: systole.Vec3 { x: 1.0 }, y: systole.Vec3 { y: 1.0 }, z: systole.Vec3 { z: 1.0 } }
+
+test "every copy is in one patch, with others of its kind that are near" {
+    let f = forest(3000)
+    let outer = systole.Place { at: systole.vec3(5.0, 1.0, -3.0), x: systole.vec3(0.0, 0.0, 2.0), y: systole.vec3(0.0, 2.0, 0.0), z: systole.vec3(-2.0, 0.0, 0.0) }
+    let (rows, patches) = patches_of(f, outer, forest_boxes())
+    assert rows.len() == 3000 * COPY_SIZE
+    let (next, kind): (u64, u64) = (0, 0)
+    let found: Vec<str> = []
+    for x in patches {
+        // One after the other, without a gap, and first all of the first kind.
+        assert x.first == next && x.count > 0 && x.kind >= kind
+        next += x.count
+        kind = x.kind
+        assert x.far.x - x.near.x <= CELL && x.far.y - x.near.y <= CELL && x.far.z - x.near.z <= CELL
+        for i in x.first..x.first + x.count {
+            let at = i * COPY_SIZE
+            let spot = systole.vec3(number_at(rows, at + 12), number_at(rows, at + 28), number_at(rows, at + 44))
+            assert spot.sub(x.near).x > -0.001 && spot.sub(x.near).z > -0.001 && x.far.sub(spot).x > -0.001 && x.far.sub(spot).z > -0.001
+            found.push("${x.kind} ${std.f64.round(spot.x * 100.0)} ${std.f64.round(spot.z * 100.0)}")
+            // All of it is in the ball and in the box.
+            let (low, high) = forest_boxes()[x.kind][0]
+            for (a, b, c) in [(low.x, low.y, low.z), (high.x, low.y, high.z), (low.x, high.y, high.z), (high.x, high.y, low.z)] {
+                let p = systole.vec3(number_at(rows, at) * a + number_at(rows, at + 4) * b + number_at(rows, at + 8) * c, number_at(rows, at + 16) * a + number_at(rows, at + 20) * b + number_at(rows, at + 24) * c, number_at(rows, at + 32) * a + number_at(rows, at + 36) * b + number_at(rows, at + 40) * c).add(spot)
+                assert p.sub(x.ball.at).length() <= x.ball.radius + 0.001
+                assert p.x >= x.low.x - 0.001 && p.y >= x.low.y - 0.001 && p.z >= x.low.z - 0.001 && p.x <= x.high.x + 0.001 && p.y <= x.high.y + 0.001 && p.z <= x.high.z + 0.001
+            }
+        }
+    }
+    assert next == 3000
+    let wanted = [ "${s.kind} ${std.f64.round(outer.point(s.pos).x * 100.0)} ${std.f64.round(outer.point(s.pos).z * 100.0)}" for s in f.spots ]
+    found.sort()
+    wanted.sort()
+    assert found == wanted
+    // 400 by 400 meters have 25 by 25 cells, or 26 by 26 if the forest doesn't begin where a cell does. A tree is in the first layer of them.
+    assert patches.len() > 1000 && patches.len() <= 26 * 26 * 2
+}
+
+test "cells next to each other are mostly next to each other on the GPU" {
+    let f = forest(10000)
+    let (_, patches) = patches_of(f, HERE, forest_boxes())
+    let near: u64 = 0
+    for i in 1..patches.len() { if patches[i].near.sub(patches[i - 1].near).length() < CELL * 2.5 { near += 1 } }
+    assert near * 10 > patches.len() * 8
+}
+
+test "which models are drawn follows from how far away the nearest and the farthest copy are" {
+    // The first one goes from 24 to 28 meters, and the second one from 86 to 90.
+    let k = forest(0).kinds[0].clone()
+    assert k.reach(0) == [-2.0, -1.0, 24.0, 28.0] && k.reach(1) == [24.0, 28.0, 86.0, 90.0]
+    let (first, first_some, second, second_some) = (1u32, 2u32, 4u32, 8u32)
+    assert shows(k, 0.0, 20.0) == first
+    assert shows(k, 20.0, 25.0) == first_some | second_some
+    assert shows(k, 25.0, 27.0) == first_some | second_some
+    assert shows(k, 0.0, 30.0) == first_some | second_some
+    assert shows(k, 29.0, 80.0) == second
+    assert shows(k, 80.0, 95.0) == second_some
+    assert shows(k, 91.0, 99.0) == 0
+    assert !is_going_over(shows(k, 0.0, 20.0)) && !is_going_over(shows(k, 29.0, 80.0)) && is_going_over(shows(k, 25.0, 27.0))
+    assert distances(systole.vec3(0.0, 0.0, 0.0), systole.vec3(3.0, 0.0, 4.0), systole.vec3(6.0, 0.0, 8.0)) == (5.0, 10.0)
+    assert distances(systole.vec3(5.0, 1.0, 5.0), systole.vec3(0.0, 0.0, 0.0), systole.vec3(10.0, 0.0, 10.0)).0 == 1.0
+}
+
+/// Whether the first model of a kind has each of 100 dots at this distance, as the shader finds out, and how many other models have it too.
+fn has_dots(k: systole.CopyKind, away: f64) -> Vec<u64> {
+    let out: Vec<u64> = [0 for _ in 0..100u64]
+    for n in 0..k.models.len() {
+        let r = k.reach(n)
+        let (a, b) = (std.f64.clamp((away - r[0]) / (r[1] - r[0]), 0.0, 1.0), std.f64.clamp((away - r[2]) / (r[3] - r[2]), 0.0, 1.0))
+        for i in 0..100u64 { let number = i.to_f64() / 100.0; if number < a && number >= b { out[i] += 1 } }
+    }
+    out
+}
+
+test "between two models each dot shows one of them, and at the end nothing is left" {
+    let k = forest(0).kinds[0].clone()
+    for away in [0.0f64, 23.9, 24.5, 26.0, 27.9, 28.0, 60.0, 86.0] { for n in has_dots(k, away) { assert n == 1 } }
+    let half: u64 = 0
+    for n in has_dots(k, 88.0) { half += n }
+    assert half == 50
+    for n in has_dots(k, 90.0) { assert n == 0 }
+}
+
+/// A picture with nothing but a camera at this place.
+fn seen_from(x: f64) -> systole.Scenery {
+    let eye: Vec<f32> = [0.0 for _ in 0..16u64]
+    for v in [x.to_f32(), 0.0f32, 0.0, 0.0] { eye.push(v) }
+    systole.Scenery { width: 1, height: 1, background: [], eye, lights: [], surroundings: [], look: [], shown: [], groups: [], models: [], fonts: [] }
+}
+
+fn key_of(x: PatchSeen, from: f64, for_: For = .Lamp) -> Vec<u8> {
+    let out: Vec<u8> = []
+    Caster { ball: EVERYWHERE, patch: .Some(x) }.describe(mut out, seen_from(from), [], [], for_)
+    out
+}
+
+test "a shadow map is good until copies in it come or go" {
+    let whole = PatchSeen { number: 1, patch: 4, for_lamps: 4, for_sky: 4, low: systole.Vec3 {}, high: systole.Vec3 {} }
+    let some = PatchSeen { number: 1, patch: 4, for_lamps: 10, for_sky: 10, low: systole.Vec3 {}, high: systole.Vec3 {} }
+    // The camera may go anywhere if none of them goes over to another model, and otherwise only a little.
+    assert key_of(whole, 3.0) == key_of(whole, 9.0)
+    assert key_of(some, 3.0) == key_of(some, 3.2) && key_of(some, 3.0) != key_of(some, 3.3)
+    assert key_of(whole, 3.0) != key_of(some, 3.0)
+    // The maps of the sky have large dots, so they stay good for longer. What a lamp sees doesn't matter to them.
+    assert key_of(some, 3.0, .Sky) == key_of(some, 5.9, .Sky) && key_of(some, 3.0, .Sky) != key_of(some, 6.1, .Sky)
+    let near_a_lamp = whole
+    near_a_lamp.for_lamps = 10
+    assert key_of(near_a_lamp, 3.0, .Sky) == key_of(whole, 3.0, .Sky) && key_of(near_a_lamp, 3.0) != key_of(whole, 3.0)
+    // The same place in the list of others, or of the same ones after they were moved.
+    let (other, moved) = (whole, whole)
+    other.patch = 5
+    moved.number = 2
+    assert key_of(whole, 3.0) != key_of(other, 3.0) && key_of(whole, 3.0) != key_of(moved, 3.0)
+    // However many copies there are, that takes the same time.
+    assert key_of(whole, 3.0).len() == 24 && key_of(some, 3.0).len() == 36
+}
+
+test "the box around copies is not the one around their ball" {
+    let x = PatchSeen { number: 1, patch: 0, for_lamps: 1, for_sky: 1, low: systole.vec3(-8.0, 0.0, -8.0), high: systole.vec3(8.0, 2.0, 8.0) }
+    let c = Caster { ball: Ball { at: systole.vec3(0.0, 1.0, 0.0), radius: 11.4 }, patch: .Some(x) }
+    let b = around([c])
+    assert b.at == systole.vec3(0.0, 1.0, 0.0) && std.f64.abs(b.radius - systole.vec3(8.0, 1.0, 8.0).length()) < 0.0001
+}

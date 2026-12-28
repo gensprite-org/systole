@@ -134,6 +134,11 @@ struct Stuff {
 // Three rows for each joint of a model.
 @group(2) @binding(0) var<uniform> joints: array<vec4<f32>, 768>;
 
+// What copies of the same model have in common: their color; where the camera is that they are looked at from, and the number of the
+// picture; and the distances between which they come and go, see `coming`.
+struct Copies { tint: vec4<f32>, eye: vec4<f32>, reach: vec4<f32> };
+@group(2) @binding(1) var<uniform> copies: Copies;
+
 struct Corner {
     @location(0) position: vec3<f32>,
     @location(1) normal: vec3<f32>,
@@ -153,7 +158,8 @@ struct Point {
     @location(1) normal: vec3<f32>,
     @location(2) uv: vec2<f32>,
     @location(3) color: vec4<f32>,
-    // For a box with round corners on the screen: half its size, the radius, and how thick its edge is.
+    // For a box with round corners on the screen: half its size, the radius, and how thick its edge is. For a copy that goes over from one
+    // model to another, what `coming` says.
     @location(4) @interpolate(flat) round_box: vec4<f32>,
 };
 
@@ -216,6 +222,72 @@ fn placed(c: Corner) -> Point {
     out.round_box = vec4<f32>(0.0);
     return out;
 }
+
+// A corner of one of many copies, which has only its place for itself.
+struct CopyCorner {
+    @location(0) position: vec3<f32>,
+    @location(1) normal: vec3<f32>,
+    @location(2) uv: vec2<f32>,
+    @location(3) color: vec4<f32>,
+    @location(4) row_x: vec4<f32>,
+    @location(5) row_y: vec4<f32>,
+    @location(6) row_z: vec4<f32>,
+};
+fn of_copy(c: CopyCorner) -> Corner { return Corner(c.position, c.normal, c.uv, c.color, c.row_x, c.row_y, c.row_z, copies.tint, vec4<f32>(0.0, 0.0, 1.0, 1.0)); }
+
+// Which dots of a copy are drawn, by how far away it is: those whose number is less than the first one, as it comes, and not less than the
+// second one, as it goes. The model before and the one after it get the others, so both together leave no gap. The third number is that of the
+// picture.
+fn coming(c: CopyCorner) -> vec3<f32> {
+    let away = distance(copies.eye.xyz, vec3<f32>(c.row_x.w, c.row_y.w, c.row_z.w));
+    return vec3<f32>(clamp((away - copies.reach.x) / (copies.reach.y - copies.reach.x), 0.0, 1.0), clamp((away - copies.reach.z) / (copies.reach.w - copies.reach.z), 0.0, 1.0), copies.eye.w);
+}
+// A copy without any dots isn't drawn at all: all its corners are at the same place, where nobody can see them.
+fn is_gone(part: vec3<f32>) -> bool { return part.x <= 0.0 || part.y >= 1.0; }
+const NOWHERE: vec4<f32> = vec4<f32>(0.0, 0.0, 2.0, 1.0);
+
+// A number from 0 to 1 for each pixel. Those of any few neighbors are spread evenly, so together they look like glass.
+fn is_left_out(pixel: vec2<f32>, part: vec3<f32>) -> bool {
+    let number = fract(52.9829189 * fract(dot(pixel + 5.588238 * (part.z % 64.0), vec2<f32>(0.06711056, 0.00583715))));
+    return number >= part.x || number < part.y;
+}
+
+@vertex
+fn copy_in_world(c: CopyCorner) -> Point { return placed(of_copy(c)); }
+
+@vertex
+fn copy_going_over(c: CopyCorner) -> Point {
+    let part = coming(c);
+    var out = placed(of_copy(c));
+    out.round_box = vec4<f32>(part, 0.0);
+    if (is_gone(part)) { out.position = NOWHERE; }
+    return out;
+}
+
+@vertex
+fn copy_thrown(c: CopyCorner) -> @builtin(position) @invariant vec4<f32> {
+    let p = vec4<f32>(place(of_copy(c)), 1.0);
+    return vec4<f32>(dot(looker[0], p), dot(looker[1], p), dot(looker[2], p), dot(looker[3], p));
+}
+
+struct Thrown {
+    @builtin(position) @invariant position: vec4<f32>,
+    @location(0) @interpolate(flat) part: vec3<f32>,
+};
+
+@vertex
+fn copy_thrown_going_over(c: CopyCorner) -> Thrown {
+    let p = vec4<f32>(place(of_copy(c)), 1.0);
+    var out: Thrown;
+    out.part = coming(c);
+    out.position = vec4<f32>(dot(looker[0], p), dot(looker[1], p), dot(looker[2], p), dot(looker[3], p));
+    if (is_gone(out.part)) { out.position = NOWHERE; }
+    return out;
+}
+
+// There is nothing to draw but the depth, which only needs to know where there is none.
+@fragment
+fn some_dots(t: Thrown) { if (is_left_out(t.position.xy, t.part)) { discard; } }
 
 @vertex
 fn on_screen(c: Corner) -> Point {
@@ -332,7 +404,11 @@ fn fog_at(world: vec3<f32>) -> f32 {
     return smoothstep(scene.fog_reach.x, max(scene.fog_reach.y, scene.fog_reach.x + 0.001), away);
 }
 
+// Whether this is a copy that goes over from one model to another.
+override GOES_OVER: bool = false;
+
 fn seen_dot(p: Point) -> vec4<f32> {
+    if (GOES_OVER && is_left_out(p.position.xy, p.round_box.xyz)) { discard; }
     let color = p.color * look_up(p.uv);
     if (HAS_HOLES && color.a < stuff.glow.w) { discard; }
     return vec4<f32>(color.rgb, select(color.a, 1.0, IS_SOLID));

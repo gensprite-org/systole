@@ -1,0 +1,360 @@
+/// Copies of models that stand still. Their places are read once and stay on the GPU, sorted into cells. Before each picture and each
+/// shadow map only the cells are looked at: which of them can be seen from there, and which model is for their distance from the camera.
+namespace systole_view
+
+/// How many meters a cell is wide, long and high.
+const CELL: f64 = 16.0
+/// What a copy takes on the GPU: three rows.
+const COPY_SIZE: u64 = 48
+/// What copies of the same model have in common, see `Copies` in the shader. Each begins at a multiple of 256 bytes.
+const COMMON_SIZE: u64 = 48
+/// Shadow maps that are kept for a while are drawn as if the camera moved in steps of so many meters: first those of lamps, then those of the
+/// sky, whose dots are large. Otherwise a walk past some plants that come or go would draw them again for every picture.
+const KEPT_STEPS: [f64; 2] = [0.5, 4.0]
+/// Distances are taken to be up to this much shorter or longer, because the GPU rounds other numbers than we do.
+const NEARLY: f64 = 0.01
+
+/// Copies of one kind in one cell, whose rows are next to each other: the ball and the box around all of them, and the box around the places
+/// that they stand at, which their distance is measured from.
+@derive(Copy) struct Patch { kind: u64, first: u64, count: u64, ball: Ball, low: systole.Vec3, high: systole.Vec3, near: systole.Vec3, far: systole.Vec3 }
+
+/// The places of a file on the GPU, seen from `place`. They have a new `number` whenever they change.
+/// `is_drawn` once they were in a picture, so that everything that they can need to be drawn is ready.
+struct Laid { file: str, place: Vec<f64>, rows: bgpu.Buffer, patches: Vec<Patch>, mirrored: bool, number: u64, is_drawn: bool = false }
+
+/// What copies have in common, for all of them, and whether that is on the GPU already.
+struct Common { buffer: bgpu.Buffer, room: u64, group: bgpu.BindGroup, sent: Vec<u8> }
+
+/// The copies of one entity in one picture. `seen` says for each patch which models are drawn of it, see [[shows]]: first for the picture, then for
+/// the maps of lamps, and then for those of the sky, as [[place_for]] numbers them. `common` is where the first model of each kind has its
+/// numbers for the picture. Those for the maps of lamps are `step` places farther on, and those for the sky as many again.
+struct Grove { shown: u64, laid: u64, seen: Vec<Vec<u32>>, common: Vec<u64>, step: u64, throws: bool, clear: bool }
+
+/// The place of the camera that counts for what is drawn: the real one, or one of those in steps.
+fn place_for(for_: For) -> u64 { match for_ { .Lamp => 1, .Sky => 2, _ => 0 } }
+
+/// A patch for shadow maps that are kept: which one it is, and what is drawn of it for lamps and for the sky.
+@derive(Copy) struct PatchSeen { number: u64, patch: u64, for_lamps: u32, for_sky: u32, low: systole.Vec3, high: systole.Vec3 }
+
+/// Copies of a model that are drawn in one go. Those that go over to another model take more work, so they are apart.
+struct Row { kind: u64, model: u64, goes_over: bool, ranges: Vec<(u64, u64)> }
+
+fn least(a: systole.Vec3, b: systole.Vec3) -> systole.Vec3 { systole.vec3(std.f64.min(a.x, b.x), std.f64.min(a.y, b.y), std.f64.min(a.z, b.z)) }
+fn most_of(a: systole.Vec3, b: systole.Vec3) -> systole.Vec3 { systole.vec3(std.f64.max(a.x, b.x), std.f64.max(a.y, b.y), std.f64.max(a.z, b.z)) }
+
+/// Reads the places of copies from the first folder that has them. If they can't be used, there are none.
+pub fn copies_file(folders: Vec<str>, name: str) -> systole.CopyFile needs { std.sys.Fs } {
+    for folder in folders { if (try std.sys.Fs.read_text(std.path.join(folder, name))).ok() is .Some(text) { return copies_of(text) } }
+    systole.CopyFile { file: "" }
+}
+
+/// The same from the text of the file.
+pub fn copies_of(text: str) -> systole.CopyFile { (try systole.read_copies(text)).ok() ?? systole.CopyFile { file: "" } }
+
+/// The files with places of copies that a description names and that aren't here yet.
+pub fn Painter.wanted_copies(p: Painter, s: systole.Scenery) -> Vec<str> {
+    let out: Vec<str> = []
+    for c in s.copies { if p.copy_file(c.file) is .None && !out.contains(c.file) { out.push(c.file.clone()) } }
+    out
+}
+
+/// Adds them under the name of their file. The next [[Painter.wanted_models]] then has their models, too.
+pub fn Painter.add_copies(mut p: Painter, name: str, move f: systole.CopyFile) { f.file = name.clone(); p.copy_files.push(move f) }
+
+fn Painter.copy_file(p: Painter, file: str) -> Option<u64> {
+    for i in 0..p.copy_files.len() { if p.copy_files[i].file == file { return .Some(i) } }
+    .None
+}
+
+/// The models of the copies in a description.
+fn Painter.copied_models(p: Painter, s: systole.Scenery) -> Vec<str> {
+    let out: Vec<str> = []
+    for c in s.copies { if p.copy_file(c.file) is .Some(f) { for k in p.copy_files[f].kinds { for m in k.models { if !out.contains(m.file) { out.push(m.file.clone()) } } } } }
+    out
+}
+
+fn Painter.forget_copies(mut p: Painter, d: bgpu.Device) needs { Gpu } {
+    for x in p.laid { d.drop(x.rows) }
+    p.laid = []
+    p.copy_files = []
+}
+
+fn common_of(d: bgpu.Device, layout: bgpu.BindGroupLayout, count: u64) -> Common needs { Gpu } {
+    let room = count * 256
+    let buffer = d.create_buffer(size: room, usage: bgpu_types.BufferUsages.UNIFORM | bgpu_types.BufferUsages.COPY_DST)
+    Common { buffer, room, group: d.create_bind_group(layout: layout, entries: [.{ binding: 1, resource: .Buffer(.{ buffer: buffer, size: .Some(COMMON_SIZE) }) }]), sent: [] }
+}
+
+/// The bits of `x`, each with two free ones after it.
+fn spread(x: u64) -> u64 {
+    let out: u64 = 0
+    for i in 0..20u32 { out |= ((x >> i) & 1) << (i * 3) }
+    out
+}
+
+/// A number for the cell of a place. Cells that are near each other mostly have numbers that are, too, so that they can be drawn together.
+fn cell_of(at: systole.Vec3, low: systole.Vec3) -> u64 {
+    let n = [std.num.min(std.f64.max(std.f64.floor(x / CELL) - std.f64.floor(from / CELL), 0.0).to_u64(), 1048575) for (x, from) in [(at.x, low.x), (at.y, low.y), (at.z, low.z)]]
+    spread(n[0]) | (spread(n[1]) << 1) | (spread(n[2]) << 2)
+}
+
+/// A place from its three rows.
+fn place_of(m: Vec<f64>) -> systole.Place { systole.Place { at: systole.vec3(m[3], m[7], m[11]), x: systole.vec3(m[0], m[4], m[8]), y: systole.vec3(m[1], m[5], m[9]), z: systole.vec3(m[2], m[6], m[10]) } }
+
+/// Sorts copies into cells: their rows as the GPU gets them, and a patch for each kind in each cell. `boxes` has the box around each model of
+/// each kind.
+fn patches_of(f: systole.CopyFile, outer: systole.Place, boxes: Vec<Vec<(systole.Vec3, systole.Vec3)>>) -> (Vec<u8>, Vec<Patch>) {
+    let places = [outer.around(x.place()) for x in f.spots]
+    let low = EVERY_END
+    for x in places { low = least(low, x.at) }
+    let cells = [cell_of(x.at, low) for x in places]
+    let order = [i for i in 0..places.len()]
+    order.sort_by { a, b => let by = f.spots[a].kind.cmp(f.spots[b].kind); let next = cells[a].cmp(cells[b]); if !(by is .Equal) { by } else if !(next is .Equal) { next } else { a.cmp(b) } }
+    let rows: Vec<u8> = Vec.with_capacity(places.len() * COPY_SIZE)
+    let out: Vec<Patch> = []
+    // The balls of those that are in the patch so far.
+    let balls: Vec<Ball> = []
+    for n in 0..order.len() {
+        let i = order[n]
+        let x = places[i]
+        let kind = f.spots[i].kind
+        let from = rows.len()
+        for v in x.rows() { rows.push_u32_le(v.to_f32().to_bits()) }
+        if n == 0 || f.spots[order[n - 1]].kind != kind || cells[order[n - 1]] != cells[i] {
+            out.push(Patch { kind, first: n, count: 0, ball: Ball { at: x.at, radius: 0.0 }, low: EVERY_END, high: EVERY_END.times(-1.0), near: x.at, far: x.at })
+            balls.clear()
+        }
+        let p = out[out.len() - 1]
+        p.count += 1
+        p.near = least(p.near, x.at)
+        p.far = most_of(p.far, x.at)
+        for (a, b) in boxes[kind] {
+            let own = ball_at(rows, from, a, b)
+            let r = systole.vec3(own.radius, own.radius, own.radius)
+            p.low = least(p.low, own.at.sub(r))
+            p.high = most_of(p.high, own.at.add(r))
+            balls.push(own)
+        }
+        // The ball around them has its middle in that of the box.
+        p.ball = Ball { at: p.low.add(p.high).times(0.5), radius: 0.0 }
+        for b in balls { p.ball.radius = std.f64.max(p.ball.radius, b.at.sub(p.ball.at).length() + b.radius) }
+        out[out.len() - 1] = p
+    }
+    (rows, out)
+}
+
+/// Farther away than anything.
+const EVERY_END: systole.Vec3 = systole.Vec3 { x: 1000000000.0, y: 1000000000.0, z: 1000000000.0 }
+
+/// How far away the nearest and the farthest place in a box are.
+fn distances(eye: systole.Vec3, near: systole.Vec3, far: systole.Vec3) -> (f64, f64) {
+    let (least_, most) = ([0.0f64, 0.0, 0.0], [0.0f64, 0.0, 0.0])
+    let axes = [(eye.x, near.x, far.x), (eye.y, near.y, far.y), (eye.z, near.z, far.z)]
+    for i in 0..3u64 { let (e, a, b) = axes[i]; least_[i] = std.f64.max(std.f64.max(a - e, e - b), 0.0); most[i] = std.f64.max(std.f64.abs(a - e), std.f64.abs(b - e)) }
+    (systole.vec3(least_[0], least_[1], least_[2]).length(), systole.vec3(most[0], most[1], most[2]).length())
+}
+
+/// What is drawn of copies of this kind that are between `near` and `far` meters away. Each model has two bits, those of the first one are the
+/// lowest: 0 if none of them shows it, 1 if all of them show all of it, and 2 if some of them may show some of it.
+fn shows(kind: systole.CopyKind, near: f64, far: f64) -> u32 {
+    let out: u32 = 0
+    for n in 0..kind.models.len() {
+        let r = kind.reach(n)
+        if far <= r[0] - NEARLY || near >= r[3] + NEARLY { continue }
+        out |= (if near >= r[1] + NEARLY && far <= r[2] - NEARLY { 1u32 } else { 2 }) << (n * 2).to_u32()
+    }
+    out
+}
+
+/// Whether some of these copies go over from one model to another, so that what they look like changes with every step of the camera.
+fn is_going_over(shows: u32) -> bool { shows & 0xaaaaaaaa != 0 }
+
+/// Where the camera is for what is drawn.
+fn eye_for(s: systole.Scenery, for_: For) -> systole.Vec3 {
+    let eye = systole.vec3(s.eye[16].to_f64(), s.eye[17].to_f64(), s.eye[18].to_f64())
+    let n = place_for(for_)
+    if n == 0 { return eye }
+    let step = KEPT_STEPS[n - 1]
+    systole.vec3(std.f64.round(eye.x / step) * step, std.f64.round(eye.y / step) * step, std.f64.round(eye.z / step) * step)
+}
+
+/// Everything about these copies that their shadow depends on.
+fn PatchSeen.describe(x: PatchSeen, mut out: Vec<u8>, s: systole.Scenery, for_: For) {
+    let which = if for_ is .Lamp { x.for_lamps } else { x.for_sky }
+    for n in [x.number, x.patch, which.to_u64()] { out.push_u64_le(n) }
+    if is_going_over(which) { let eye = eye_for(s, for_); for v in [eye.x, eye.y, eye.z] { out.push_u32_le(v.to_f32().to_bits()) } }
+}
+
+/// The places of a file, seen from `place`, on the GPU. They are only brought there if they aren't there yet, or if the place is another
+/// one. Then they take the room of some that no longer show, which are all but those that are `taken`.
+fn Painter.ready_laid(mut p: Painter, d: bgpu.Device, c: systole.CopiesShown, taken: Vec<u64>) -> Option<u64> needs { Gpu } {
+    for i in 0..p.laid.len() { if p.laid[i].file == c.file && p.laid[i].place == c.place { return .Some(i) } }
+    let .Some(f) = p.copy_file(c.file) else { return .None }
+    if p.copy_files[f].spots.len() == 0 || c.place.len() != 12 { return .None }
+    let boxes: Vec<Vec<(systole.Vec3, systole.Vec3)>> = []
+    for k in p.copy_files[f].kinds {
+        let own: Vec<(systole.Vec3, systole.Vec3)> = []
+        for m in k.models { let .Some(b) = p.built(m.file) else { return .None }; own.push((p.models[b].file.low, p.models[b].file.high)) }
+        boxes.push(own)
+    }
+    let m = c.place
+    let (rows, patches) = patches_of(p.copy_files[f], place_of(m), boxes)
+    p.laid_count += 1
+    for i in 0..p.laid.len() { if p.laid[i].file == c.file && !taken.contains(i) {
+        d.write_buffer(p.laid[i].rows, 0, rows)
+        p.laid[i] = Laid { file: c.file.clone(), place: c.place.clone(), rows: p.laid[i].rows, patches, mirrored: is_mirrored(m), number: p.laid_count }
+        return .Some(i)
+    } }
+    p.laid.push(Laid { file: c.file.clone(), place: c.place.clone(), rows: d.create_buffer_init(contents: rows, usage: bgpu_types.BufferUsages.VERTEX | bgpu_types.BufferUsages.COPY_DST), patches, mirrored: is_mirrored(m), number: p.laid_count })
+    .Some(p.laid.len() - 1)
+}
+
+/// The copies that a description shows, with what is drawn of them for this place of the camera.
+fn Painter.groves(mut p: Painter, d: bgpu.Device, s: systole.Scenery) -> Vec<Grove> needs { Gpu } {
+    let out: Vec<Grove> = []
+    if s.copies.len() == 0 { return out }
+    let taken: Vec<u64> = []
+    for i in 0..p.laid.len() { for c in s.copies { if p.laid[i].file == c.file && p.laid[i].place == c.place { taken.push(i); break } } }
+    let eyes = [eye_for(s, for_) for for_ in [For.Picture, .Lamp, .Sky]]
+    // Pictures that are put together each leave out other dots. All others leave out the same ones, or things would flicker.
+    let turn: f32 = if is_full(s) && is_steady(s) { (p.before.turn % 1024).to_f32() } else { 0.0 }
+    let common: Vec<u8> = []
+    for n in 0..s.copies.len() {
+        let c = s.copies[n].clone()
+        if c.color.len() != 4 { continue }
+        let .Some(at) = p.ready_laid(d, c, taken) else { continue }
+        if !taken.contains(at) { taken.push(at) }
+        let .Some(f) = p.copy_file(c.file) else { continue }
+        let g = Grove { shown: n, laid: at, seen: [], common: [], step: 0, throws: throws(c.shadows) && c.color[3] >= 1.0, clear: c.color[3] < 1.0 }
+        for eye in eyes {
+            let which: Vec<u32> = []
+            for x in p.laid[at].patches { let (near, far) = distances(eye, x.near, x.far); which.push(shows(p.copy_files[f].kinds[x.kind], near, far)) }
+            g.seen.push(which)
+        }
+        for i in 0..eyes.len() { for k in p.copy_files[f].kinds {
+            if i == 0 { g.common.push(common.len() / 256); g.step += k.models.len() }
+            for m in 0..k.models.len() {
+                for x in c.color { common.push_u32_le(x.to_bits()) }
+                for x in [eyes[i].x.to_f32(), eyes[i].y.to_f32(), eyes[i].z.to_f32(), if i == 0 { turn } else { 0.0f32 }] { common.push_u32_le(x.to_bits()) }
+                for x in k.reach(m) { common.push_u32_le(x.to_f32().to_bits()) }
+                while common.len() % 256 != 0 { common.push(0) }
+            }
+        } }
+        out.push(g)
+    }
+    if common.len() > p.common.room { d.drop(p.common.buffer); p.common = common_of(d, p.common_layout, common.len() / 256) }
+    if common != p.common.sent { d.write_buffer(p.common.buffer, 0, common); p.common.sent = common }
+    out
+}
+
+/// Adds what throws shadows, which is each patch as a whole.
+fn Painter.add_casters(p: Painter, mut out: Vec<Caster>, g: Grove) {
+    if !g.throws { return }
+    let l = p.laid[g.laid].number
+    for i in 0..g.seen[0].len() {
+        if g.seen[0][i] == 0 && g.seen[1][i] == 0 && g.seen[2][i] == 0 { continue }
+        let x = p.laid[g.laid].patches[i]
+        out.push(Caster { ball: x.ball, patch: .Some(PatchSeen { number: l, patch: i, for_lamps: g.seen[1][i], for_sky: g.seen[2][i], low: x.low, high: x.high }) })
+    }
+}
+
+/// How many triangles they have in a map of the sky that shows all of them.
+fn Painter.thrown_work(p: Painter, g: Grove) -> u64 {
+    if !g.throws { return 0 }
+    let sum: u64 = 0
+    for i in 0..g.seen[2].len() {
+        let x = p.laid[g.laid].patches[i]
+        let models = p.models_of(g, x.kind)
+        for n in 0..models.len() { if (g.seen[2][i] >> (n * 2).to_u32()) & 3 != 0 { sum += p.models[models[n]].triangles * x.count } }
+    }
+    sum
+}
+
+/// The models of a kind, by their places in `p.models`.
+fn Painter.models_of(p: Painter, g: Grove, kind: u64) -> Vec<u64> {
+    let .Some(f) = p.copy_file(p.laid[g.laid].file) else { return [] }
+    [p.built(m.file) ?? 0 for m in p.copy_files[f].kinds[kind].models]
+}
+
+/// What is drawn of some copies in a view. There is an entry for every model, also if nothing of it is in sight.
+fn Painter.rows_in(p: Painter, g: Grove, for_: For, view_: Edges) -> Vec<Row> {
+    let out: Vec<Row> = []
+    // Where the first model of each kind is in the list.
+    let first: Vec<u64> = []
+    for kind in 0..g.common.len() {
+        first.push(out.len())
+        for n in 0..p.models_of(g, kind).len() { for over in [false, true] { out.push(Row { kind, model: n, goes_over: over, ranges: [] }) } }
+    }
+    let seen = g.seen[place_for(for_)].clone()
+    for i in 0..seen.len() {
+        let which = seen[i]
+        if which == 0 { continue }
+        let x = p.laid[g.laid].patches[i]
+        if !view_.sees(x.ball) { continue }
+        for n in 0..MAX_SHOWN {
+            let how = (which >> (n * 2).to_u32()) & 3
+            if how == 0 { continue }
+            let at = first[x.kind] + n * 2 + how.to_u64() - 1
+            let last = out[at].ranges.len()
+            // Cells next to each other are drawn together.
+            if last > 0 && out[at].ranges[last - 1].1 == x.first { out[at].ranges[last - 1] = (out[at].ranges[last - 1].0, x.first + x.count) } else { out[at].ranges.push((x.first, x.first + x.count)) }
+        }
+    }
+    out
+}
+
+/// How many models of a kind fit into the bits of [[shows]].
+const MAX_SHOWN: u64 = 16
+
+fn Laid.hidden_side(l: Laid, piece: Piece) -> Hidden { if piece.two_sided { .Nothing } else if l.mirrored { .Front } else { .Back } }
+
+/// Draws a piece of copies in the cells that can be seen.
+fn Painter.draw_row(mut p: Painter, mut pass: bgpu.RenderPass, g: Grove, r: Row, piece: Piece, for_: For) {
+    pass.set_bind_group(2, p.common.group, [((g.common[r.kind] + r.model + g.step * place_for(for_)) * 256).to_u32()])
+    pass.set_vertex_buffer(0, piece.corners)
+    pass.set_vertex_buffer(1, p.laid[g.laid].rows)
+    pass.set_index_buffer(piece.order, .Uint32)
+    for (a, b) in r.ranges { pass.draw_indexed(0..piece.count, 0, a..b); p.work.add(for_, 0, (b - a) * (piece.count / 3)) }
+}
+
+/// Draws copies for the picture: first those parts that are solid, and later those that are `clear`.
+fn Painter.draw_grove(mut p: Painter, d: bgpu.Device, mut pass: bgpu.RenderPass, s: systole.Scenery, g: Grove, light: Light, view_: Edges, clear: bool) needs { Gpu } {
+    let c = s.copies[g.shown].clone()
+    let full = is_full(s)
+    for r in p.rows_in(g, .Picture, view_) {
+        if r.ranges.len() == 0 && p.laid[g.laid].is_drawn { continue }
+        if !clear { for (a, b) in r.ranges { p.work.add(.Picture, b - a, 0) } }
+        for piece in p.models[p.models_of(g, r.kind)[r.model]].pieces.clone() {
+            // Without its bones a model that moves would only be a heap of pieces.
+            if (piece.clear || g.clear) != clear || piece.bones is .Some(_) { continue }
+            let fragment = if piece.lit { "lit" } else { "plain" }
+            let how = p.pipeline(d, Kind {
+                vertex: if r.goes_over { "copy_going_over" } else { "copy_in_world" }, fragment: fragment.clone(), light: light.on(piece.lit, gets(c.shadows), c.surface is .Full)
+                mix: if clear { .Through } else { .Solid }, holes: piece.holes, fogless: c.fogless, hidden: p.laid[g.laid].hidden_side(piece), tags: if piece.lit { c.tags } else { 0 }
+                full, haze: full && has_haze(s), held: c.held && full, goes_over: r.goes_over
+            })
+            if r.ranges.len() == 0 { continue }
+            pass.set_pipeline(how)
+            pass.set_bind_group(1, piece.stuff)
+            p.draw_row(mut pass, g, r, piece, .Picture)
+        }
+    }
+    if clear { p.laid[g.laid].is_drawn = true }
+}
+
+/// Draws only how deep they are, for a shadow map or before the picture.
+fn Painter.draw_grove_deep(mut p: Painter, d: bgpu.Device, mut pass: bgpu.RenderPass, g: Grove, for_: For, view_: Edges) needs { Gpu } {
+    let is_ahead = for_ is .Ahead
+    if g.clear || (!is_ahead && !g.throws) { return }
+    for r in p.rows_in(g, for_, view_) {
+        if r.ranges.len() == 0 && p.laid[g.laid].is_drawn { continue }
+        for (a, b) in r.ranges { p.work.add(for_, b - a, 0) }
+        for piece in p.models[p.models_of(g, r.kind)[r.model]].pieces.clone() {
+            if piece.clear || (is_ahead && piece.holes) || piece.bones is .Some(_) { continue }
+            let how = p.pipeline(d, Kind { vertex: if r.goes_over { "copy_thrown_going_over" } else { "copy_thrown" }, fragment: "", mix: .Hide, hidden: if is_ahead { p.laid[g.laid].hidden_side(piece) } else { .Nothing }, for_, goes_over: r.goes_over })
+            if r.ranges.len() == 0 { continue }
+            pass.set_pipeline(how)
+            p.draw_row(mut pass, g, r, piece, for_)
+        }
+    }
+}

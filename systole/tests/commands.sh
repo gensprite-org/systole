@@ -6,7 +6,7 @@ cd "$(dirname "$0")/.." || exit 1
 S="${SYSTOLE_UNDER_TEST:-$PWD/bin/systole}"; HOME_DIR="$PWD"
 if [ -z "$1" ]; then
   mkdir -p bin && blood build systole_cli.main -o bin/systole || exit 1
-  pids=""; for part in coins meteors pictures models trouble files reload parts menu graphite words sounds editor busy; do "$0" $part & pids="$pids $!"; done
+  pids=""; for part in coins meteors pictures models copies trouble files reload parts menu graphite words sounds editor busy; do "$0" $part & pids="$pids $!"; done
   wrong=0; for p in $pids; do wait $p || wrong=1; done
   exit $wrong
 fi
@@ -14,11 +14,12 @@ fi
 T=$(mktemp -d); export TMPDIR="$T"; unset XDG_RUNTIME_DIR; bad=0; n=0
 # Without this, `ln -s` makes copies on Windows.
 export MSYS=winsymlinks:nativestrict
-trap 'for s in coins meteors trouble models looks menu graphite mouse words sounds; do "$S" stop --session $s >/dev/null 2>&1; done; rm -rf "$T"' EXIT
+trap 'for s in coins meteors trouble models looks forest menu graphite mouse words sounds; do "$S" stop --session $s >/dev/null 2>&1; done; rm -rf "$T"' EXIT
 # The saved pictures were made on a Mac. Drivers on Linux smooth textures a little differently, so there 1 pixel in 100 may
-# differ, instead of 1 in 1000.
+# differ, instead of 1 in 1000. Those of the forest were made on Linux, so for them the same holds everywhere else.
+MADE_ON_LINUX=""
 close_enough() {
-  [ "$(uname -s)" = Linux ] || return 1
+  [ "$(uname -s)" = Linux ] || [ -n "$MADE_ON_LINUX" ] || return 1
   set -- $(printf %s "$1" | sed -n 's/.*"different":\([0-9]*\),"pixels":\([0-9]*\),"new":"\([^"]*\)".*/\1 \2 \3/p')
   [ $# = 3 ] && [ $(($1 * 100)) -le "$2" ] && rm -f "$3"
 }
@@ -226,6 +227,102 @@ for x in corners sky_shadows lamp_shadows surfaces tones sky bloom; do
   want 0 '' input $x; want 0 '' step 2; want 1 '"met":false' shot demos/courtyard/checks/evening.png --compare
   want 0 '' input $x; want 0 '' step 2; want 0 '"met":true' shot demos/courtyard/checks/evening.png --compare
 done
+want 0 '' stop
+}
+
+# almost FILE: the picture must be the same as this one, but for one pixel in ten thousand.
+almost() {
+  n=$((n+1)); out=$("$S" shot "$1" --compare 2>&1); set -- "$1" $(printf %s "$out" | sed -n 's/.*"different":\([0-9]*\),"pixels":\([0-9]*\).*/\1 \2/p')
+  if [ $# != 3 ] || [ $(($2 * 10000)) -gt "$3" ]; then bad=$((bad+1)); echo "WRONG: the picture should be almost the same as $1"; echo "  got: $out" | cut -c1-300; fi
+}
+
+copies() {
+# Many copies from one file. The world only has the name of that.
+want 0 '"entities":6' start tests/forest
+want 0 '"draws":"copies fern.glb","color":"white","copies":103,' frame
+want 0 '"draws":"copies spruce-far.glb"' frame
+want 0 '{"file":"many.copies.json","color":"white","fogless":false,"shadows":"full","surface":"simple"}' get undergrowth.copies
+want 0 '"count":1,' list --has copies
+want 0 '"copies"' schema
+want 2 'there is no field `hide`' patch undergrowth '{"copies":{"hide":["bark"]}}'
+want 2 'is not a color' patch undergrowth '{"copies":{"color":"leafy"}}'
+want 2 'the scene has 10 problems' check tests/forest/checks/broken.json
+want 2 '`places.1`: a place has 8 numbers, not 7' check tests/forest/checks/broken.json
+want 2 '`places.3`: there is no kind 5' check tests/forest/checks/broken.json
+want 2 '`places.5`: its size must be more than 0' check tests/forest/checks/broken.json
+want 2 '`kinds.1.models.1.until`' check tests/forest/checks/broken.json
+want 2 'did you mean `fern.glb`' check tests/forest/checks/broken.json
+want 2 'the model `mill.glb` has a skeleton or clips' check tests/forest/checks/broken.json
+want 2 '`line 2, column 16`: this isn'"'"'t valid JSON' check tests/forest/checks/broken.json
+want 2 'there is no file `assets/gone.copies.json`' check tests/forest/checks/broken.json
+want 0 '"warnings":[]' check tests/forest/scenes/few.json
+# Copies that an entity moves, turns and colors look like entities whose parent does that.
+want 0 '' load scenes/as-entities.json
+want 0 '' shot "$T/entities.png"
+want 0 '' load scenes/as-copies.json
+almost "$T/entities.png"
+want 0 '' shot "$T/copies.png"
+for x in '{"copies":{"color":"white"}}' '{"copies":{"color":"#ffd0b0","shadows":"receive"}}' '{"copies":{"shadows":"full","surface":"simple"}}' '{"copies":{"surface":"full","fogless":false}}' '{"copies":{"fogless":true},"tags":[]}' '{"tags":["plant"],"transform":{"pos":{"x":3}}}' '{"transform":{"pos":{"x":1}},"visible":false}'; do
+  want 0 '' patch plants "$x"; want 1 '"met":false' shot "$T/copies.png" --compare
+done
+want 0 '' patch plants '{"visible":true}'
+want 0 '"different":0' shot "$T/copies.png" --compare
+# Some that are between two models, or about to vanish. Every picture leaves out the same dots.
+MADE_ON_LINUX=yes
+want 0 '' load scenes/between.json
+want 0 '"met":true' shot tests/forest/checks/between.png --compare
+want 0 '' shot "$T/between.png"
+want 0 '"different":0' shot "$T/between.png" --compare
+want 0 '' patch camera '{"transform":{"pos":{"z":-1}}}'
+want 1 '"met":false' shot "$T/between.png" --compare
+want 0 '' patch camera '{"transform":{"pos":{"z":0}},"effects":[{"kind":"steady"}]}'
+want 0 '' patch air '{"tones":{"curve":"camera"}}'
+want 0 '' shot "$T/steady.png"
+want 0 '"different":0' shot "$T/steady.png" --compare
+# A small forest with a lamp and light from the sky. The game knows how many plants are near.
+want 0 '' load scenes/few.json
+want 0 '"met":true' shot tests/forest/checks/few.png --compare
+want 0 '"tick":1' step
+want 0 '"kinds":[2,3,16]' get ranger
+want 0 '' snapshot here
+want 0 '' patch camera '{"transform":{"pos":{"x":9}}}'
+want 0 '' step 2
+want 1 '"met":false' expect 'ranger.nearby.kinds.2 == 16'
+want 0 '' record "$T/run.json"
+want 0 '"same":true' replay "$T/run.json"
+want 0 '"tick":1' restore here
+want 0 '"tick":2' step
+want 0 '"kinds":[2,3,16]' get ranger
+want 0 '' stop
+
+# Another file with the same name counts after a reload. This changes files, so it is done in a copy.
+mkdir -p "$T/w/pkg" "$T/w/tests/forest" && cp -R pkg/systole pkg/box pkg/bbox3d "$T/w/pkg/" && cp -R tests/forest/* "$T/w/tests/forest/" && cd "$T/w" || exit 1
+echo 'Workspace { members: ["pkg/*", "tests/*"] }' > workspace.blood; B=tests/forest
+sed -i.bak 's/many.json/few.json/' $B/project.json
+want 0 '"entities":7' start $B
+want 0 '' step
+want 0 '"kinds":[2,3,16]' get ranger
+want 0 '' shot "$T/before.png"
+# Without most of its places: the first five lines are about the kinds.
+sed 25q $B/assets/few.copies.json | sed '$s/,$//' > "$T/less.json"; echo ']}' >> "$T/less.json"; cp $B/assets/few.copies.json "$T/all.json"; cp "$T/less.json" $B/assets/few.copies.json
+want 0 '"tick":1' reload
+want 0 '"tick":2' step
+want 1 '"met":false' expect 'ranger.nearby.kinds.2 == 16'
+want 1 '"met":false' shot "$T/before.png" --compare
+cp "$T/all.json" $B/assets/few.copies.json
+want 0 '"tick":2' reload
+want 0 '"tick":3' step
+want 0 '"kinds":[2,3,16]' get ranger
+want 0 '"different":0' shot "$T/before.png" --compare
+# Light that bounces also bounces off copies.
+want 0 '' patch air '{"tones":{"curve":"camera"},"bounced":{"file":"test.light","size":{"x":12,"y":6,"z":12},"step":2}}'
+want 0 '"places":108' bake --rays 32
+cp $B/assets/test.light "$T/with.light"
+want 0 '"places":108' bake --rays 32
+n=$((n+1)); cmp -s $B/assets/test.light "$T/with.light" || { bad=$((bad+1)); echo "WRONG: the same scene should give the same light"; }
+want 0 '' patch undergrowth '{"visible":false}'
+want 0 '"places":108' bake --rays 32
+n=$((n+1)); if cmp -s $B/assets/test.light "$T/with.light"; then bad=$((bad+1)); echo "WRONG: light should bounce off copies"; fi
 want 0 '' stop
 }
 
@@ -734,6 +831,6 @@ want 2 'did you mean `beep.wav`' step
 want 0 '' stop
 }
 
-case "$1" in coins|meteors|pictures|models|trouble|files|reload|parts|menu|graphite|words|sounds|editor) "$1";; busy) exec tests/busy.sh;; *) echo "parts: coins, meteors, pictures, models, trouble, files, reload, parts, menu, graphite, words, sounds, editor, busy"; exit 2;; esac
+case "$1" in coins|meteors|pictures|models|copies|trouble|files|reload|parts|menu|graphite|words|sounds|editor) "$1";; busy) exec tests/busy.sh;; *) echo "parts: coins, meteors, pictures, models, copies, trouble, files, reload, parts, menu, graphite, words, sounds, editor, busy"; exit 2;; esac
 echo "$1: $n commands, $bad wrong"
 [ $bad = 0 ]

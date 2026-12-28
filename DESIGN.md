@@ -150,7 +150,7 @@ In version 1 a prefab describes a single entity and can't be based on another pr
 - an entity that is in 2D and in 3D, and a component of the game with a name that the engine uses
 - anything in the form from before step 6 of section 12, such as `state` or a `pos` outside `transform`, with how to write it now
 - duplicate IDs, unknown prefabs, `parent` or `look_at` that points nowhere, parent loops
-- picture files that don't exist
+- picture files that don't exist, and mistakes in a file with places for `copies`, with the row
 - in interfaces: unknown Tailwind classes, conditions and paths that lead nowhere, and controls without a name
 - no camera (a warning, because a game can run without one). A scene with only an interface needs none.
 
@@ -202,7 +202,7 @@ An entity has one of these, or neither:
 - Positions, turns and sizes are relative to the parent. What is left out is 0, and 1 for `scale`.
 - Godot also has nodes without a transform, with a 2D one and with a 3D one. Bevy has one optional transform for both, and uses its z for the drawing order in 2D. Two kinds are clearer in a scene file, and a mistake such as tilting a 2D sprite around x can be reported.
 - Both kinds live in the same world, so a 2D label can hang in a 3D scene.
-- Something that has to be somewhere, which is a `mesh`, `model`, `sprite`, `text`, `camera`, `light`, `collider` or `body`, gets a `transform` with the defaults if it has neither. That also holds for what a tick adds.
+- Something that has to be somewhere, which is a `mesh`, `model`, `copies`, `sprite`, `text`, `camera`, `light`, `collider` or `body`, gets a `transform` with the defaults if it has neither. That also holds for what a tick adds.
 - A `parent` without a transform moves nothing; its children stay where they are. It can still hide and delete them.
 - `physics` moves things with a `transform`, and `physics_2d` those with a `transform_2d`. They don't feel each other.
 
@@ -248,6 +248,35 @@ A score or a setting is a component on an ordinary entity:
 | `turns` | none | Bones that are turned on top of what the clip does, such as a head that looks up: `[{ "bone": "Head", "rot": { "x": 20 } }]`, in degrees around the bone's own axes |
 
 glTF is the only format, because Blender and most other programs can write it. Read are shapes, their colors and PNG pictures, bumps, roughness, metal, glass, glow, clear and cut-out parts, skeletons, and clips that move, turn or size things. A file with something that can't be drawn, such as compressed shapes, JPEG pictures or bare lines, is refused when the scene is checked, with the reason.
+
+**`copies`: many copies of models that stand still**, such as the plants and stones of a forest
+
+| Field | Default | Meaning |
+|---|---|---|
+| `file` | required | A JSON file in `assets/` with the models and the places, such as `forest.copies.json` |
+| `color`, `fogless`, `shadows`, `surface` | `white`, false, `full`, `simple` | As for a `model`, for all copies |
+
+```json
+{ "id": "undergrowth", "copies": { "file": "forest.copies.json", "shadows": "receive" } }
+```
+
+The world only has this component, never the places. So 10,000 copies cost a tick, a snapshot, a fingerprint and the description of a picture no more than 10 do. The entity's transform moves all of them together, and lights with `only_on` and `not_on` go by its tags. The file is made for scripts to write:
+
+```json
+{ "kinds": [
+    { "models": [{ "file": "spruce.glb", "until": 28 }, { "file": "spruce-far.glb", "until": 90 }] },
+    { "models": [{ "file": "fern.glb", "until": 26 }] } ],
+  "places": [
+    [0, 1.5, 0.2, -8, 0, 140, 0, 1.1],
+    [1, 3, 0, -6.5, 0, 20, 0, 0.8] ] }
+```
+
+- **A place is a row of 8 numbers:** which kind it is, counted from 0; x, y and z; how it is turned around x, y and z, in degrees and in the same order as `rot`; and its size, where 1 is that of the model. Messages about a row count from 0 too: `places.17` is the 18th.
+- **The `models` of a kind go from near to far.** Each is for copies that are less than `until` meters away from the camera. Farther away than the last `until`, a copy isn't drawn and throws no shadow. A kind has 1 to 8 of them. Models for far away aren't made automatically.
+- **Nothing pops.** For the last 4 meters before an `until`, a copy is shown partly as the one model and partly as the next one, dot by dot, and so is its shadow. If a model is for less than 8 meters, half of its way is used for that. With `steady` in the camera's `effects` the dots blend into each other.
+- **Copies have no colliders,** so everything goes through them. What somebody can bump into stays an entity, or gets a few entities with only a `collider`. Game code can [read the places](API.md#copies) for rules of its own, such as which berries are near the player.
+- **One copy can't be changed by itself,** and `pick` doesn't find any. Something that moves, is picked up or falls over is an entity with a `model`. So is everything with a skeleton or clips: `systole check` refuses such a model here.
+- `systole reload` reads a changed file again. `systole bake` counts copies as part of the scene, always with their first model.
 
 **`animation`: what a model is doing**
 
@@ -535,7 +564,7 @@ One thing differs from a browser: the outermost elements are always placed on th
 
 ### Later
 
-Tile maps and particles. Better light and effects have their own plan in section 10. Tile maps and particles will each be one component that holds many items, because an entity per tile or particle would be wasteful.
+Tile maps and particles. Better light and effects have their own plan in section 10. Tile maps and particles will each be one component that holds many items, as `copies` already is for plants and stones, because an entity per tile or particle would be wasteful.
 
 ## 6. Game code
 
@@ -731,9 +760,9 @@ Use `--session NAME` when more than one game is running. `systole help COMMAND` 
 |---|---|
 | `systole get PATH` | One entity, component or value: `player`, `player.transform.pos.x`, `match.score` |
 | `systole list [filters]` | Entities matching all filters: `--has mesh`, `--tag coin`, `--near player 5`, `--where "health.hp < 5"`. Each comes with its position, tags and component names; `--fields health.hp,tags` picks others. |
-| `systole frame` | What would be drawn, as text: each object, its color, distance and box on the screen, nearest first, and every element of the interface. What the game's `draw` function adds is only in `systole shot`. |
+| `systole frame` | What would be drawn, as text: each object, its color, distance and box on the screen, nearest first, and every element of the interface. Of `copies` it says how many of each model are in sight, not each one. What the game's `draw` function adds is only in `systole shot`. |
 | `systole shot FILE` | Saves a PNG. `--window 2560x1080` draws what a window of that size would show. `--compare` compares with that file instead, and exits with 1 if more than one pixel in a thousand differs. |
-| `systole bake [--rays N] [--without FILE,FILE]` | Follows light through the scene as it is now, for its `bounced` light, and saves it. `--without` leaves out models that move. It needs a GPU. |
+| `systole bake [--rays N] [--without FILE,FILE]` | Follows light through the scene as it is now, `copies` included, for its `bounced` light, and saves it. `--without` leaves out models that move. It needs a GPU. |
 | `systole log` | Messages from the game since the last call |
 | `systole schema` | Every component and field, including the game's own |
 
@@ -876,6 +905,8 @@ The viewer supports the components in section 5 and nothing more: light with sha
 
 **What can't be seen isn't drawn.** Around each thing there is a ball, and before the picture and before each shadow map it is looked up which balls are in what the camera or the light sees. The others are left out, so a thing behind the camera costs nothing in the picture, but still throws its shadow into it. Those next to each other in the list are drawn together. Of large parts of a model, with more than 10,000 triangles, only the pieces that can be seen are drawn. Models that move are always drawn, because they can leave the ball that they are in at rest.
 
+**`copies` are looked at by the cell.** The viewer sorts the places of a file by kind and by cell, with cells that are near each other mostly next to each other, and puts them into a buffer. It is only written again when the entity is moved, or when `systole reload` has read the file again. Which models are drawn of a cell follows from how far away its nearest and its farthest copy are. The GPU works out the rest: a copy that goes over from one model to another leaves out a part of its dots, by its own distance from the camera, and the other model draws exactly those. Shadow maps go by the distance from the camera, too, not from the light. Those of a lamp and of the sky are kept as long as the same cells show the same models. Only while copies within their reach are going over they are drawn again: those of a lamp whenever the camera has moved half a meter, and those of the sky every 4 meters, because their dots are large.
+
 A light with shadows first draws what it sees into a map of 2,048 by 2,048 dots. A spot sees its cone. A sun sees what the camera sees, up to 60 meters away. If there is more behind that, the first sun has a second map with larger dots, for up to 400 meters. Edges are softened a little. The game itself only knows the time of each clip; the viewer works out where the bones are.
 
 **Effects are separate, and off until a scene adds them,** as in Godot's `Environment`. A scene without any has colors, lights and the shadows it asks for.
@@ -893,6 +924,7 @@ A light with shadows first draws what it sees into a map of 2,048 by 2,048 dots.
 | A real sky | `real` in `sky` | Light is followed through the air and through clouds once, into a picture of the whole sky. It is made again when the sun or the clouds change. |
 | Beams of light in the air | `haze` | The space before the camera is a box of 160 by 90 by 64 cells, up to 220 meters deep. Each learns how much light of the sun gets there. |
 | Light that bounces | `bounced` | `systole bake` follows light on the GPU, up to five surfaces far, from every place of a grid. The file has how much light gets there from which side, 24 bytes for each place, and small pictures of all directions about every 24 meters for reflections. |
+| Thousands of plants and stones | `copies` | Their places are read from a file once and stay on the GPU, sorted into cells of 16 by 16 by 16 meters. For the picture and for each shadow map, whole cells are left out: those that can't be seen from there, and those that are too far away. |
 | Glowing lamps and signs | `bloom` in the `effects` of the camera | What is bright is drawn into smaller and smaller pictures, up to 8 of them, and added again from all of them: strong nearby, faint far away |
 
 ```json
@@ -1054,7 +1086,7 @@ Animation and generated shapes used to be a step here. They were taken out on 24
 | Bounced light is hard to get both fast and free of flicker | It comes last, stays optional, and is dropped if it can't meet its test |
 | Large drawing features make the engine hard to follow | Each one is separate. A game without effects runs the same few steps as before there were any. |
 | bbox3d is at version 0.1.0 and young | Keep a fixed copy, with its 155 tests. It gave the same results bit for bit as the Box3D version it was made from: see section 14. |
-| Every entity reserves room for every component | Fine for thousands. Tile maps and particles are single components. |
+| Every entity reserves room for every component | Fine for thousands. `copies` are a single component, and tile maps and particles will be. |
 | Rebuild time grows with the engine | About 2 seconds for the coin game today, also with `--opt 1`, up from 1 before physics and interfaces. Measure again after each step. |
 
 ## 14. What has been tested
@@ -1064,7 +1096,8 @@ With Blood 0.0.22 on an M2 Pro:
 - The player of the coin game falls, lands, walks and reaches a score of 3 at tick 113, using commands only. Replaying it, and going back to a snapshot and playing on, both give the same fingerprint. The recording is `systole/demos/coins/checks/three-coins.json`.
 - 90 tests of the libraries cover fonts, also damaged ones, sound files, mixing, sounds in the world, glTF files, clips, shadow maps, surfaces, what can be seen from where, scenes, transforms in 2D and 3D, data that exists once and is kept, messages about the old form, checking, saving, random numbers, the camera math, physics, pictures, Tailwind classes, layout, controls, undo and editing scenes.
 - 38 physics scenes have to go exactly as recorded, to the last bit after every one of 600 to 900 ticks: 24 flat ones and 14 in 3D. They fall, tip, slide over tiles, roll, bounce, stand as a tower and a pyramid, pass triggers, hit thin walls with up to 3,000 meters per second, touch 70 to 80 others at once, and pile up in heaps of 150 mixed things. The flat ones gave the same numbers in the C code of Box2D before it was taken out. 16 of them have new numbers since then: things turned in 2D are now found where they really are, and balls no longer catch on the edges between tiles. For the same reason and because fast things in 3D are now stopped where they really are, 4 of those in 3D have new numbers too.
-- `systole/tests/commands.sh` runs 617 commands through the real program, in parts that run at the same time: playing in 3D and flat, comparing pictures with saved ones, misspellings, broken scenes, code that doesn't compile, crashes, endless loops, changing code while the game runs, an interface, models with their clips and shadows, each effect alone and all together, and the level editor.
+- `systole/tests/commands.sh` runs 705 commands through the real program, in parts that run at the same time: playing in 3D and flat, comparing pictures with saved ones, misspellings, broken scenes, code that doesn't compile, crashes, endless loops, changing code while the game runs, an interface, models with their clips and shadows, copies, each effect alone and all together, and the level editor.
+- `systole/tests/forest` has what is tested about `copies`: plants that an entity moves, turns and colors look the same as entities whose parent does that; plants in the middle of going over from one model to another match a saved picture, and the same ones leave out the same dots every time; every mistake in a file is told with its row; a changed file counts after `systole reload`; light bounces off copies; and the game code finds them. 13 tests of the libraries check that the world and the description of a picture are as large with 5,000 copies as with three, that every copy is in one cell, that no dot is missing or drawn twice between two models, and when a shadow map is still good.
 - In the level editor, a coin is moved once with the mouse and once with commands. Both save the same file, with one line changed. Undoing everything gives the first file again, letter for letter. Scenes with mistakes and files outside the game's folder are refused.
 - `systole/tests/busy.sh`, which `commands.sh` also runs, sends 40 commands at once, reloads twice at the same moment while more commands arrive, kills a caller in the middle of a request, starts one session twice at the same moment, and kills a session.
 - Two commands may build the same game at the same moment. The new program replaces the old one in a single step, so a game that starts just then always finds one.
@@ -1072,10 +1105,10 @@ With Blood 0.0.22 on an M2 Pro:
 - `systole/tests/api.py` compares every signature in `API.md`, and the game in `README.md`, with the engine's code.
 - `systole/tests/installing.sh` makes a release of a copy of this repository, installs it into an empty home folder and plays a new game with it, in 35 checks. Damaged downloads, installing twice, and an update while a game is running are among them. `installing.ps1` does the same on Windows, in 12 checks.
 - `systole/tests/window.ps1` opens a window on Windows, presses keys in it, and fills the screen and goes back with F11.
-- `systole/tests/exporting.py` exports a game, moves it to another folder and plays it there with an empty home folder and without Blood, in 22 checks: that it has all files and licenses, goes to another scene, remembers something for the next run, closes itself, and leaves a reason when it crashes.
+- `systole/tests/exporting.py` exports a game, moves it to another folder and plays it there with an empty home folder and without Blood, in 24 checks: that it has all files and licenses, also the models that only a file with copies names, goes to another scene, remembers something for the next run, closes itself, and leaves a reason when it crashes.
 - `systole/tests/pages.py` exports a game as a page, in 39 checks: that it has all files and licenses, and the code of other packages that the game uses, and that `--serve` gives a browser those files and no others.
-- `systole/tests/browser.cjs` plays exported pages in Chromium, in 53 checks: keys, the mouse and holding it, typing, a page of another shape, sound, files that a game saves and opens, what it remembers for the next visit, full screen, models, a game that ends itself, and what the page says when something goes wrong.
-- `systole/tests/tab.cjs` does in Chromium what a player does with the tab of `systole start --web`, in 58 checks: keys, typing, the mouse and holding it, a tab of another shape, a browser that fails to send, a game that hangs, loading the page again, and closing the tab while the game plays. It also compares pictures with models and baked light with those of `systole shot`, and listens to what the page plays.
+- `systole/tests/browser.cjs` plays exported pages in Chromium, in 56 checks: keys, the mouse and holding it, typing, a page of another shape, sound, files that a game saves and opens, what it remembers for the next visit, full screen, models, 10,000 copies, a game that ends itself, and what the page says when something goes wrong.
+- `systole/tests/tab.cjs` does in Chromium what a player does with the tab of `systole start --web`, in 63 checks: keys, typing, the mouse and holding it, a tab of another shape, a browser that fails to send, a game that hangs, loading the page again, and closing the tab while the game plays. It also compares pictures with models and baked light with those of `systole shot`, and copies with entities, and listens to what the page plays.
 - `systole/tests/in-tabs.cjs` runs another test with its games in tabs. All parts of `tests/commands.sh` pass that way, and so does `tests/busy.sh`.
 - `systole/tests/blurring.py` turns a camera and compares pictures with and without motion blur, in 31 checks: the world and what the player carries get a trace, and a mesh, a model, glass, sprites and words attached to the camera get none.
 - `systole/tests/hearing.py` opens a window for three seconds and listens to a recording of what it plays: a loop, a different tone on each side, and a short beep. Reading Ogg Vorbis was compared with ffmpeg on 12 pieces of music, and no number was off by more than 2 of 32,768. `hum.ogg` was made with `oggenc`: ffmpeg's own Vorbis encoder lets tones falter, and its fast decoder can differ from the format's description, which `-cpuflags 0` avoids.
@@ -1098,7 +1131,7 @@ The spotlight is where they differ. Godot's simplest renderer, which the game us
 | Systole, describing the picture and reading that description | 1.0 |
 | Systole, one tick, asked for from outside | 1.0, 60 times a second |
 
-`systole/tests/frames.py FOLDER` measures this for any game.
+`systole/tests/frames.py FOLDER` measures this for any game, and counts the triangles that the GPU gets to draw.
 
 **Intel's Sponza**, a courtyard with 3.7 million triangles and 28 surfaces that is made for comparing renderers. `systole/demos/sponza` shows it. The average difference from Intel's own pictures, out of 255, where theirs have light that really bounces:
 
@@ -1150,6 +1183,25 @@ Speed, with 5,000 coins that all turn:
 | `systole frame` | about 0.02 seconds |
 | `systole shot` | about 0.2 seconds |
 
+**A forest** of spruces, stones and ferns on 200 by 200 meters, in `systole/tests/forest`, with a sun, a lamp and the sky throwing shadows. Once each plant was an entity with a `model`, and once all of them were one entity with `copies`. The times are from a computer in a data center without a graphics card:
+
+| What | 100 entities | 100 copies | 10,000 entities | 10,000 copies |
+|---|---|---|---|---|
+| One tick, asked for from outside | 1.1 milliseconds | 0.2 | 72 | 0.2 |
+| Describing the picture | 1.2 milliseconds | 0.1 | 94 | 0.1 |
+| The size of that description | 39 KB | 1.3 | 3,834 | 1.3 |
+
+What the GPU gets to draw for one picture was counted, because nobody has measured yet how long that takes. The first picture draws all 32 shadow maps, and later ones only the 2 of the sun, as long as nothing moves. In thousands of triangles:
+
+| For | 10,000 entities, all drawn | without those out of sight | 10,000 copies |
+|---|---|---|---|
+| The picture | 1,964 | 556 | 104 |
+| Its depth, which corners and `sky_shadows` need | 1,432 | 392 | 75 |
+| The 2 maps of the sun | 3,928 | 3,350 | 438 |
+| All 32 maps | 62,843 | 23,467 | 5,758 |
+
+With only 100 plants, copies are no better in this: whole cells are drawn, so 21,054 triangles are in the picture, and 11,138 with entities. `python3 systole/tests/frames.py systole/tests/forest 2560 1440` repeats the measurement. After `python3 systole/tests/forest/make_forest.py entities` it can do the same for `scenes/many-entities.json`, which is named at the end of that command.
+
 Flat physics with 1,000 bodies, for one tick, by `systole/tests/speed`:
 
 | What | Box2D in C | In Blood, `--release` | In Blood, `--dev --opt 1` | In Blood, `--dev` |
@@ -1180,7 +1232,7 @@ Typical time for one tick with 1,000 bodies, in milliseconds. At 60 ticks per se
 
 **In a browser**, `tests/browser.cjs` plays the coin game in Chromium without a graphics card, with a clock that it holds itself. At ticks 0 and 113 the picture differs from the saved one, made on a Mac, in 488 and 1,069 of its 921,600 pixels. The courtyard, with models and followed light, looks the same as its saved picture too.
 
-Not tested: browsers with a graphics card, Firefox and Safari, and Windows with a graphics card or speakers. The workflow `test` on GitHub runs all tests on macOS, Linux and Windows for every pull request. On Windows, `playing.py` hung once and `hearing.py` once got no recording from its window. Neither happened again in more than 100 repetitions each, and we don't know why they did. Both tests now say more if it happens again. The saved pictures of `models` were made on a Mac. On Linux, 1 pixel in 100 may differ from them instead of 1 in 1,000, because drivers there smooth textures a little differently.
+Not tested: how fast copies are drawn, browsers with a graphics card, Firefox and Safari, and Windows with a graphics card or speakers. The workflow `test` on GitHub runs all tests on macOS, Linux and Windows for every pull request. On Windows, `playing.py` hung once and `hearing.py` once got no recording from its window. Neither happened again in more than 100 repetitions each, and we don't know why they did. Both tests now say more if it happens again. The saved pictures of `models` were made on a Mac. On Linux, 1 pixel in 100 may differ from them instead of 1 in 1,000, because drivers there smooth textures a little differently. Those of `forest` were made on Linux, so for them the same holds on the other systems.
 
 To run the tests, with `blood` on the PATH and from the `systole/` folder: `tests/commands.sh`, then `blood test pkg/box pkg/bbox3d pkg/systole pkg/view pkg/type pkg/sound pkg/web pkg/printed`, `python3 tests/playing.py`, `python3 tests/hearing.py`, `python3 tests/blurring.py`, `python3 tests/exporting.py`, `python3 tests/pages.py`, `python3 tests/api.py` and `tests/installing.sh`. Together they take about two minutes, building included. `node tests/browser.cjs`, `node tests/tab.cjs` and `node tests/in-tabs.cjs tests/commands.sh coins` need Playwright with its Chromium.
 

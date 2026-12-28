@@ -523,7 +523,10 @@ fn read_shapes(path: str) -> Bare needs { std.sys.Fs } fails { Trouble } {
 }
 
 /// What the engine has to know about a model.
-pub fn ModelFile.info(m: ModelFile, file: str) -> systole.ModelInfo { systole.ModelInfo { file: file.clone(), low: m.low, high: m.high, clips: [systole.ClipInfo { name: c.name.clone(), seconds: c.seconds } for c in m.clips], parts: m.parts_to_hide() } }
+pub fn ModelFile.info(m: ModelFile, file: str) -> systole.ModelInfo { systole.ModelInfo { file: file.clone(), low: m.low, high: m.high, clips: [systole.ClipInfo { name: c.name.clone(), seconds: c.seconds } for c in m.clips], parts: m.parts_to_hide(), can_move: m.can_move() } }
+
+/// Whether it has a skeleton, or clips that move its parts.
+pub fn ModelFile.can_move(m: ModelFile) -> bool { m.joints.len() > 0 }
 
 /// The names of what can be left out: the materials, and if the model can move, the nodes that move something.
 pub fn ModelFile.parts_to_hide(m: ModelFile) -> Vec<str> {

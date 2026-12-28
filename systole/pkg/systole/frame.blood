@@ -8,7 +8,9 @@ namespace systole
     id: str
     draws: str
     color: str
-    /// How far from the camera, in meters.
+    /// How many copies of it there are, if they are from the same `copies`.
+    @std.Json(omit_empty) copies: Option<u64> = .None
+    /// How far from the camera, in meters. Of several copies it is the nearest.
     distance: f64
     box: ScreenBox
     /// What is wrong with it, for example that its model has no such clip.
@@ -124,6 +126,26 @@ fn Sight.cut_line(s: Sight, from_: Vec3, to: Vec3) -> Option<(Vec3, Vec3)> {
     .Some((s.pixel(a), s.pixel(b)))
 }
 
+/// The pixels that something shows on: the left upper corner and the right lower one, with the smallest and largest distance. Nothing if it
+/// is out of the picture. `half` is half the size of the box around it, whose middle is at `p`.
+fn Sight.span(s: Sight, p: Place, half: Vec3) -> Option<(Vec3, Vec3)> {
+    let points = visible_points(p, half, s)
+    let low = vec3(1000000000.0, 1000000000.0, 1000000000.0)
+    let top = low.times(-1.0)
+    for v in points {
+        let on = s.pixel(v)
+        low = vec3(std.f64.min(low.x, on.x), std.f64.min(low.y, on.y), std.f64.min(low.z, v.z))
+        top = vec3(std.f64.max(top.x, on.x), std.f64.max(top.y, on.y), std.f64.max(top.z, v.z))
+    }
+    if points.len() == 0 || low.x >= s.width || top.x <= 0.0 || low.y >= s.height || top.y <= 0.0 || low.z > s.far { .None } else { .Some((low, top)) }
+}
+
+/// The part of a box that is in the picture.
+fn Sight.seen_box(s: Sight, low: Vec3, top: Vec3) -> ScreenBox {
+    let (left, upper) = (std.f64.max(low.x, 0.0), std.f64.max(low.y, 0.0))
+    ScreenBox { x: round(left, 1.0), y: round(upper, 1.0), width: round(std.f64.min(top.x, s.width) - left, 1.0), height: round(std.f64.min(top.y, s.height) - upper, 1.0) }
+}
+
 /// A line from the camera through a pixel: where it starts and its direction.
 @derive(Copy) pub struct Ray { from_: Vec3, along: Vec3 }
 
@@ -167,27 +189,26 @@ pub fn World.frame<G: std.Json + Part>(w: World<G>, width: u64, height: u64, lim
         if w.entities[i].mesh is .Some(m) { things.push(("mesh ${wire_name(m.shape)}", m.color.clone(), if m.shape is .Plane { vec3(m.size.x, 0.0, m.size.z) } else { m.size })) }
         if w.entities[i].sprite is .Some(s) { things.push(("sprite ${s.image}", s.color.clone(), vec3(s.width, s.height, 0.0))) }
         if w.entities[i].text is .Some(t) { things.push(("text ${t.value}", t.color.clone(), size_of_words(w.fonts, t))) }
-        if things.len() == 0 || !w.is_shown(i) { continue }
+        let has_copies = w.entities[i].copies is .Some(_)
+        if (things.len() == 0 && !has_copies) || !w.is_shown(i) { continue }
+        if w.entities[i].copies is .Some(c) {
+            let id = w.entities[i].id.clone()
+            let at = w.copy_file(c.file)
+            let problem = w.copy_problem(c.file)
+            let seen: Vec<CopiesInSight> = if at is .Some(n) { w.copies_in_sight(i, w.copy_files[n], sight) } else { [] }
+            for x in seen { items.push(FrameItem { id: id.clone(), draws: "copies ${x.file}", color: c.color.clone(), copies: .Some(x.count), distance: round(x.distance, 100.0), box: sight.seen_box(x.low, x.top) }) }
+            if problem != "" { items.push(FrameItem { id: id.clone(), draws: "copies", color: c.color.clone(), copies: .Some(0), distance: 0.0, box: ScreenBox { x: 0.0, y: 0.0, width: 0.0, height: 0.0 }, problem }) } else if seen.len() == 0 { off.push(id) }
+        }
         let p = w.place(i)
         for thing in things {
             let middle = p
             if thing.0.starts_with("model ") { if w.box_of(i) is .Some((at, _)) { middle = at } }
             if thing.0.starts_with("sprite ") { if w.entities[i].sprite is .Some(s) { if s.faces_camera { middle = sight.facing(p) } } }
-            let points = visible_points(middle, thing.2.times(0.5), sight)
-            let low = vec3(1000000000.0, 1000000000.0, 1000000000.0)
-            let top = low.times(-1.0)
-            for v in points {
-                let on = sight.pixel(v)
-                low = vec3(std.f64.min(low.x, on.x), std.f64.min(low.y, on.y), std.f64.min(low.z, v.z))
-                top = vec3(std.f64.max(top.x, on.x), std.f64.max(top.y, on.y), std.f64.max(top.z, v.z))
-            }
-            if points.len() == 0 || low.x >= wide || top.x <= 0.0 || low.y >= high || top.y <= 0.0 || low.z > sight.far { off.push(w.entities[i].id.clone()); continue }
-            let left = std.f64.max(low.x, 0.0)
-            let upper = std.f64.max(low.y, 0.0)
+            let .Some((low, top)) = sight.span(middle, thing.2.times(0.5)) else { off.push(w.entities[i].id.clone()); continue }
             items.push(FrameItem {
                 id: w.entities[i].id.clone(), draws: thing.0.clone(), color: thing.1.clone()
                 distance: round(p.at.sub(sight.eye.at).length(), 100.0)
-                box: ScreenBox { x: round(left, 1.0), y: round(upper, 1.0), width: round(std.f64.min(top.x, wide) - left, 1.0), height: round(std.f64.min(top.y, high) - upper, 1.0) }
+                box: sight.seen_box(low, top)
                 problem: if thing.0.starts_with("model ") { wrong.clone() } else { "" }
             })
         }

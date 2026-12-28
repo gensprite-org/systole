@@ -1,0 +1,140 @@
+namespace systole
+
+const TWO_KINDS: str = "\"kinds\":[{\"models\":[{\"file\":\"tree.glb\",\"until\":20},{\"file\":\"tree-far.glb\",\"until\":60}]},{\"models\":[{\"file\":\"fern.glb\",\"until\":5}]}]"
+
+fn plants(places: str) -> str { "{$TWO_KINDS,\"places\":[$places]}" }
+fn many(n: u64) -> str { plants(std.text.join([ "[${i % 2},${i % 100},0,${i / 100},0,${i % 360},0,1.5]" for i in 0..n], ",")) }
+
+/// The game's folder has a file with three places, one with 5,000, and one with a mistake.
+layer Outside.Plants: Outside {
+    fn open(path: str) -> str fails { Refusal } { fail Refusal { code: "no_file", message: "no files here" } }
+    fn save(path: str, text: str) fails { Refusal } {}
+    fn remember(name: str, text: str) fails { Refusal } {}
+    fn recall(name: str) -> str fails { Refusal } { "null" }
+    fn wish(what: str) {}
+    fn reached(tick: u64) {}
+    fn read(path: str) -> str fails { Refusal } {
+        match path {
+            "assets/a.json" => plants("[0,0,0,0,0,0,0,1],[1,2,0,0,0,90,0,2],[0,30,0,0,0,0,0,1]")
+            "assets/b.json" => many(5000)
+            "assets/c.json" => plants("[7,0,0,0,0,0,0,1]")
+            _ => fail Refusal { code: "no_file", at: path.clone(), message: "there is no such file" }
+        }
+    }
+}
+
+fn mistakes(text: str) -> Vec<str> { match try read_copies(text) { .Ok(_) => [], .Err(why) => if why.problems.len() == 0 { ["${why.code} ${why.at}"] } else { [ "${p.code} ${p.at}" for p in why.problems ] } } }
+
+test "a file with places is read" {
+    let f = read_copies(plants("[0,1,2,3,4,5,6,0.5],[1,-1.5,0,2e1,0,0,0,1]"))?
+    assert f.kinds.len() == 2 && f.kinds[0].models[1].file == "tree-far.glb" && f.kinds[0].models[1].until == 60.0
+    assert f.spots == [CopySpot { kind: 0, pos: vec3(1.0, 2.0, 3.0), rot: vec3(4.0, 5.0, 6.0), size: 0.5 }, CopySpot { kind: 1, pos: vec3(-1.5, 0.0, 20.0), rot: Vec3 {}, size: 1.0 }]
+    assert read_copies(plants(""))?.spots.len() == 0
+}
+
+test "every mistake in a file with places is told, with its row" {
+    let good = "[0,0,0,0,0,0,0,1]"
+    assert mistakes(plants("$good,[0,0,0,0,0,0,1],$good,[2,0,0,0,0,0,0,1],[-1,0,0,0,0,0,0,1],[0.5,0,0,0,0,0,0,1],[0,0,0,0,0,0,0,0],[]")) == ["wrong_place places.1", "wrong_place places.3", "wrong_place places.4", "wrong_place places.5", "wrong_place places.6", "wrong_place places.7"]
+    assert mistakes(plants("$good,[0,0,\"x\",0,0,0,0,1],5")) == ["wrong_type places.1.2", "wrong_type places.2"]
+    assert mistakes("{\"kinds\":[],\"places\":[]}") == ["wrong_value kinds"]
+    assert mistakes("{\"kinds\":[{\"models\":[]}],\"places\":[]}") == ["wrong_value kinds.0.models"]
+    assert mistakes("{\"kinds\":[{\"models\":[{\"file\":\"a.glb\",\"until\":0}]},{\"models\":[{\"file\":\"a.glb\",\"until\":9},{\"file\":\"b.glb\",\"until\":9}]}],\"places\":[]}") == ["wrong_value kinds.0.models.0.until", "wrong_value kinds.1.models.1.until"]
+    assert mistakes("{\"kinds\":[{\"models\":[{\"flie\":\"a.glb\"}]}],\"place\":[]}") == ["unknown_field kinds.0.models.0.flie", "unknown_field place", "missing_field kinds.0.models.0.file", "missing_field kinds.0.models.0.until", "missing_field places"]
+    assert mistakes("[") == ["not_json line 1, column 2"]
+    // After many of the same they are only counted.
+    let wrong = mistakes(plants(std.text.join(["[0]" for _ in 0..500u64], ",")))
+    assert wrong.len() == 21 && wrong[19] == "wrong_place places.19" && wrong[20] == "wrong_place places"
+    if (try read_copies(plants("[2,0,0,0,0,0,0,1]"))) is .Err(why) { assert why.message == "there is no kind 2" && why.hint == "the kinds of this file go from 0 to 1" } else { assert false }
+}
+
+test "a model goes over to the next one within a few meters, and a short way is shared evenly" {
+    let k = CopyKind { models: [CopyModel { file: "a", until: 20.0 }, CopyModel { file: "b", until: 23.0 }, CopyModel { file: "c", until: 60.0 }] }
+    assert k.reach(0) == [-2.0, -1.0, 16.0, 20.0]
+    assert k.reach(1) == [16.0, 20.0, 21.5, 23.0]
+    assert k.reach(2) == [21.5, 23.0, 56.0, 60.0]
+}
+
+/// A camera at 0, 0, 10 that looks toward -z, and copies on an entity that is moved and twice as large.
+fn grove(file: str) -> World<TParts> fails { Refusal } {
+    let w = load<TParts>(scene("{\"id\":\"eye\",\"transform\":{\"pos\":{\"z\":10}},\"camera\":{}},{\"id\":\"grove\",\"transform\":{\"pos\":{\"x\":1},\"scale\":{\"x\":2,\"y\":2,\"z\":2}},\"copies\":{\"file\":\"$file\"}}"))?
+    for name in ["tree.glb", "tree-far.glb", "fern.glb"] { w.models.push(ModelInfo { file: name.clone(), low: vec3(-0.5, 0.0, -0.5), high: vec3(0.5, 2.0, 0.5), clips: [] }) }
+    w
+}
+
+fn still(mut w: World<TParts>, input: Input, mut cmd: Commands) {}
+
+test "the world and its picture are as large with 5,000 copies as with three" {
+    let texts: Vec<(str, str, u64)> = []
+    for file in ["a.json", "b.json"] {
+        let w = grove(file)?
+        let log: Vec<LogLine> = []
+        provide { Outside.Plants } { for _ in 0..3u64 { advance(mut w, mut log, 1280, 720, still)? } }
+        let picture = std.json.encode(w.scenery(1280, 720, [], { _w, _d => () })?)
+        texts.push((w.text_of().replace(file, ""), picture.replace(file, ""), w.copies(1).len()))
+        assert save(w)?.contains("\"copies\":{\"file\":\"$file\"")
+    }
+    assert texts[0].0 == texts[1].0 && texts[0].1 == texts[1].1
+    assert texts[0].2 == 3 && texts[1].2 == 5000
+    assert texts[0].1.contains("\"copies\":[{\"file\":\"\",\"place\":[2.0,0.0,0.0,1.0,")
+}
+
+test "game code finds copies where they are in the world" {
+    let w = grove("a.json")?
+    provide { Outside.Plants } { w.read_copies() }
+    let all = w.copies(1)
+    assert [c.number for c in all] == [0, 1, 2] && [c.kind for c in all] == [0, 1, 0]
+    // The entity moves them by 1 and makes everything twice as large. The second one is turned to the left, and twice as large by itself.
+    assert near_to(all[1].place.at, vec3(5.0, 0.0, 0.0)) && near_to(all[1].place.x, vec3(0.0, 0.0, -4.0))
+    assert [c.number for c in w.copies(1, vec3(4.0, 0.0, 0.0), 1.5)] == [1]
+    assert [c.number for c in w.copies(1, vec3(4.0, 0.0, 0.0), 3.0)] == [0, 1]
+    assert w.copies(0).len() == 0
+}
+
+test "the text of a frame counts copies by what is shown of them" {
+    let w = grove("a.json")?
+    provide { Outside.Plants } { w.read_copies() }
+    let f = w.frame(1280, 720, 50)?
+    // One tree is near, the fern is too far away for a fern, and the other tree is out of the picture.
+    assert [ "${i.id} ${i.draws} ${i.copies ?? 0}" for i in f.items ] == ["grove copies tree.glb 1"] && f.items[0].distance > 10.0 && f.items[0].distance < 10.1
+    w.entities[0].set_pos(vec3(30.0, 0.0, 45.0))
+    let far = w.frame(1280, 720, 50)?
+    assert [ "${i.draws} ${i.copies ?? 0}" for i in far.items ] == ["copies tree-far.glb 2"]
+    w.entities[0].set_pos(vec3(0.0, 0.0, 200.0))
+    let none = w.frame(1280, 720, 50)?
+    assert none.items.len() == 0 && none.off_screen == ["grove"]
+    // A model that can't stand still is told.
+    w.models[2].can_move = true
+    let moving = w.frame(1280, 720, 50)?
+    assert moving.items.len() == 1 && moving.items[0].copies == .Some(0) && moving.items[0].problem.contains("`fern.glb` has a skeleton or clips")
+    // A file that can't be used says so.
+    for (file, why) in [("c.json", "places.0: there is no kind 7"), ("gone.json", "there is no file `assets/gone.json`")] {
+        let w = grove(file)?
+        provide { Outside.Plants } { w.read_copies() }
+        let f = w.frame(1280, 720, 50)?
+        assert f.items.len() == 1 && f.items[0].problem.contains(why)
+    }
+}
+
+fn breaks(mut w: World<TParts>, input: Input, mut cmd: Commands) {
+    if input.is_held("fail") { cmd.spawn("nothing", Vec3 {}) }
+    if w.copies(1).len() != 3 { cmd.spawn("nothing either", Vec3 {}) }
+}
+
+test "a game knows its copies in every tick, also after one that failed" {
+    let r = Running.new<TParts>()
+    provide { Outside.Plants } {
+        r.answer(.Open { actions: ["fail"], width: 1280, height: 720 }, breaks, { _w, _d => () })?
+        r.answer(.Load { scene: grove("a.json")?.text_of() }, breaks, { _w, _d => () })?
+        r.answer(.Step { ticks: 3 }, breaks, { _w, _d => () })?
+        r.answer(.Input { action: "fail" }, breaks, { _w, _d => () })?
+        assert (try r.answer(.Step { ticks: 1 }, breaks, { _w, _d => () })) is .Err(_)
+        r.answer(.Input { action: "fail", ticks: 0 }, breaks, { _w, _d => () })?
+        r.answer(.Step { ticks: 1 }, breaks, { _w, _d => () })?
+        // `draw` knows them too, and another file is read as soon as somebody names it.
+        let seen = r.picture([], { w, mut d => if w.copies(1).len() == 3 { d.label("three", 0.0, 0.0) } })?
+        assert seen.groups.len() == 1 && seen.copies.len() == 1
+        let change = std.json.decode<std.json.Value>("{\"copies\":{\"file\":\"b.json\"}}")?
+        r.answer(.Patch { id: "grove", change }, breaks, { _w, _d => () })?
+        assert r.copy_files.len() == 2 && r.copy_files[1].spots.len() == 5000
+    }
+}

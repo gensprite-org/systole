@@ -28,6 +28,10 @@ try:
     # Blood wants each name only once in a repository.
     for f in ("package.blood", "src/exported.blood"): write(f"{G}/{f}", read(f"{G}/{f}").replace("exported", "paged"))
     write(G + "/assets/.hidden", "x"); write(G + "/assets/deep/er/Übung 1.txt", "Übung")
+    # Copies name their models in a file of their own.
+    plants = {"assets/" + f for f in ("few.copies.json", "spruce.glb", "spruce-far.glb", "rock.glb", "rock-far.glb", "fern.glb")}
+    for f in plants: shutil.copy(f"tests/forest/{f}", f"{G}/{f}")
+    write(G + "/scenes/plants.json", '{ "version": 1, "entities": [{ "id": "eye", "camera": {} }, { "id": "plants", "copies": { "file": "few.copies.json" } }] }')
     short = os.path.basename(G); dist = os.path.join(G, "dist"); folder = os.path.join(dist, short + "-web")
 
     code, d = export(G, "--serve"); check("only a page can be served", code == 2 and d["code"] == "bad_request", d)
@@ -54,7 +58,7 @@ try:
     # Each script names the others that it needs.
     for f in sorted(f for f in has if f.endswith((".js", ".html"))):
         needs = set(re.findall(r"""(?:from|src=|new Worker\(|addModule\() ?['"]\.?/?([\w.]+)['"]""", read(f"{folder}/{f}"))); check(f"{f} has what it needs", needs <= has and (needs or f != "index.html"), needs - has)
-    check("the game's files are in it, and no others", files == {"scenes/main.json", "scenes/two.json", "data/words.json", "assets/ship.png", "assets/beep.wav", "assets/deep/er/Übung 1.txt"}, files)
+    check("the game's files are in it, and no others", files == {"scenes/main.json", "scenes/two.json", "data/words.json", "assets/ship.png", "assets/beep.wav", "assets/deep/er/Übung 1.txt", "scenes/plants.json"} | plants, files)
     about = json.loads(read(folder + "/game.json")); size = lambda path: os.path.getsize(os.path.join(folder, path))
     check("the page knows them, and how large they are", {f["path"]: f["bytes"] for f in about["files"]} == {f: size("files/" + f) for f in files} and about["program"] == size("game.wasm"), about)
     check("it knows the game", (about["name"], about["width"], about["scene"], about["actions"]) == ("Salz & Übung: the test", 320, "scenes/main.json", [{"name": "crash", "keys": ["c"]}]), about)
