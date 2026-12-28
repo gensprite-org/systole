@@ -57,6 +57,24 @@ fn Soup.add(mut s: Soup, corners: [u8], order: Vec<u8>, count: u64, place: Vec<f
     }
 }
 
+/// The corners of a shape that a game has made, with their colors multiplied by the mean color of their tiles.
+fn tinted(move corners: Vec<u8>, tiles: Vec<u8>, image: Image) -> Vec<u8> {
+    let means: Map<str, [f64; 3]> = Map.new()
+    for n in 0..std.num.min(corners.len() / CORNER_SIZE, tiles.len() / TILE_SIZE) {
+        let t = [std.bytes.load_u16_le(tiles, n * TILE_SIZE + k * 2).to_u64() for k in 0..4u64]
+        let name = "${t[0]} ${t[1]} ${t[2]} ${t[3]}"
+        let c = if means.lookup(name) is .Some(known) { known } else {
+            let part = Image { width: std.num.max(image.width / t[2], 1), height: std.num.max(image.height / t[3], 1), pixels: [] }
+            for y in 0..part.height { for x in 0..part.width { let at = (std.num.min(t[1] * part.height + y, image.height - 1) * image.width + std.num.min(t[0] * part.width + x, image.width - 1)) * 4; if image.pixels[at + 3] >= 128 { for k in 0..4u64 { part.pixels.push(image.pixels[at + k]) } } } }
+            let found = mean_of(part)
+            means.insert(name, found)
+            found
+        }
+        for k in 0..3u64 { let at = n * CORNER_SIZE + 32 + k * 4; let bits = (number_at(corners, at) * c[k]).to_f32().to_bits(); for b in 0..4u64 { corners[at + b] = (bits >> (b * 8).to_u32() & 255).to_u8() } }
+    }
+    corners
+}
+
 /// Everything in a picture that stands still and light falls on. Files named in `without` are left out, and what moves by itself.
 fn soup_of(s: systole.Scenery, assets: Vec<str>, without: Vec<str>) -> Soup needs { std.sys.Fs, std.tasks.Tasks } {
     let out = Soup { corners: [], colors: [], glows: [] }
@@ -79,18 +97,20 @@ fn soup_of(s: systole.Scenery, assets: Vec<str>, without: Vec<str>) -> Soup need
             }
         }
     }
-    let none: Vec<u8> = []
     for g in s.groups {
         if !(g.layer is .Solid) || !g.look.lit || g.look.glows || g.look.held { continue }
         let shape: Vec<u8> = if is_built_in(g.look.shape) { [b for b in bgpu.bytes_of(corners_of(g.look.shape))] } else { [] }
-        for m in s.models { if m.key == g.look.shape { shape = unpacked(m.data) } }
+        let order: Vec<u8> = []
+        let image = if g.look.picture == "" { Image { width: 1, height: 1, pixels: [255, 255, 255, 255] } } else { picture_file(assets, g.look.picture) }
+        let c: [f64; 3] = mean_of(image)
+        for m in s.models { if m.key == g.look.shape { shape = tinted(unpacked(m.data), unpacked(m.tiles), image); order = unpacked(m.order); c = [1.0, 1.0, 1.0] } }
         if shape.len() < CORNER_SIZE * 3 { continue }
-        let c = if g.look.picture == "" { [1.0f64, 1.0, 1.0] } else { mean_of(picture_file(assets, g.look.picture)) }
+        let count = if order.len() > 0 { order.len() / 4 } else { shape.len() / CORNER_SIZE }
         let rows = unpacked(g.data)
         for i in 0..rows.len() / THING_SIZE {
             let at = i * THING_SIZE
             let place = [number_at(rows, at + k * 4) for k in 0..12u64]
-            out.add(shape, none, shape.len() / CORNER_SIZE, place, [number_at(rows, at + 48) * c[0], number_at(rows, at + 52) * c[1], number_at(rows, at + 56) * c[2]], [0.0, 0.0, 0.0])
+            out.add(shape, order, count, place, [number_at(rows, at + 48) * c[0], number_at(rows, at + 52) * c[1], number_at(rows, at + 56) * c[2]], [0.0, 0.0, 0.0])
         }
     }
     out

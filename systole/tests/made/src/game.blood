@@ -1,0 +1,74 @@
+/// Meshes that are made in code, for comparing with a saved picture, and mistakes in them.
+namespace made
+
+/// `blocks` is how many blocks the wall is long. `wrong` is a mistake to make.
+@derive(std.Json, systole.Part) @std.Json(deny_unknown_fields) pub struct Meshes { blocks: u64, wrong: str = "" }
+@derive(std.Json, systole.Part) @std.Json(deny_unknown_fields) pub struct Parts { @std.Json(omit_empty) meshes: Option<Meshes> = .None }
+
+pub fn tick(mut w: systole.World<Parts>, input: systole.Input, mut cmd: systole.Commands) {}
+
+const STONE: u64 = 5
+const GRASS: u64 = 7
+const PLANT: u64 = 8
+
+/// Blocks next to each other, each with its own tile. Sides between two of them are left out.
+fn wall(blocks: u64, mut s: systole.Shape) {
+    s.tile(STONE, 4, 4)
+    for x in 0..blocks { for y in 0..2u64 {
+        let low = systole.vec3(x.to_f64(), y.to_f64(), 0.0)
+        for side in systole.SIDES {
+            let (nx, ny) = (low.x + side.way().x, low.y + side.way().y)
+            if side.way().z == 0.0 && nx >= 0.0 && nx < blocks.to_f64() && ny >= 0.0 && ny < 2.0 { continue }
+            s.side(side, low, low.add(systole.vec3(1.0, 1.0, 1.0)))
+        }
+    } }
+}
+
+/// A round hill without a texture, whose corners get their directions by themselves.
+fn hill(mut s: systole.Shape) {
+    for z in 0..13u64 { for x in 0..13u64 {
+        let (a, b) = (x.to_f64() / 6.0 - 1.0, z.to_f64() / 6.0 - 1.0)
+        let high = std.f64.max(1.0 - a * a - b * b, 0.0) * 1.5
+        s.paint(if high > 1.0 { "white" } else { "brown" })
+        let _n = s.corner(systole.vec3(a * 2.0, high, b * 2.0))
+    } }
+    for z in 0..12u64 { for x in 0..12u64 {
+        let n = z * 13 + x
+        s.triangle(n, n + 13, n + 14)
+        s.triangle(n, n + 14, n + 1)
+    } }
+}
+
+pub fn draw(w: systole.World<Parts>, mut d: systole.Draw) {
+    let .Some(m) = w.entities[w.only("meshes")].game.meshes else { return }
+    d.made("ground", systole.place_at(systole.vec3(0.0, 0.0, 0.0)), texture: "tiles.png") { s =>
+        // One quad with 40 by 40 tiles, up to where a pixel shows more than one of them.
+        s.tile(GRASS, 4, 4)
+        s.repeat(40.0, 40.0)
+        s.side(.Top, systole.vec3(-20.0, -1.0, -32.0), systole.vec3(20.0, 0.0, 8.0))
+    }
+    d.made("wall ${m.blocks}", systole.place_at(systole.vec3(-5.0, 0.0, 0.0)), texture: "tiles.png") { s => wall(m.blocks, mut s) }
+    // Nothing lies exactly in the ground, because each graphics card would show something else there.
+    d.made("hill", systole.place_at(systole.vec3(4.5, -0.05, -1.0))) { s => hill(mut s) }
+    // The same mesh twice, with one of them turned.
+    let turned = systole.turned(systole.vec3(0.0, 45.0, 0.0))
+    turned.at = systole.vec3(0.4, 0.0, 4.0)
+    for at in [systole.place_at(systole.vec3(-1.0, 0.0, 4.5)), turned] {
+        d.made("plant", at, texture: "tiles.png") { s =>
+            s.tile(PLANT, 4, 4)
+            for z in [-0.5f64, 0.5] { s.quad([systole.vec3(-0.5, 0.0, z), systole.vec3(0.5, 0.0, 0.0 - z), systole.vec3(0.5, 1.0, 0.0 - z), systole.vec3(-0.5, 1.0, z)]) }
+        }
+    }
+    d.made("water", systole.place_at(systole.vec3(-4.0, 0.05, 3.0)), color: "#3e82f7a0") { s => s.box(systole.vec3(0.0, 0.0, 0.0), systole.vec3(2.0, 0.4, 2.0)) }
+    d.made("dark corner", systole.place_at(systole.vec3(2.2, 0.0, 3.0))) { s =>
+        for (x, dark) in [(0.0f64, 0u64), (1.1, 1), (2.2, 2), (3.3, 3)] {
+            let shade: [f64; 4] = [1.0, 1.0, 1.0, 1.0]
+            shade[dark] = 0.2
+            s.side(.Top, systole.vec3(x, 0.0, 0.0), systole.vec3(x + 1.0, 0.1, 1.0), shade)
+        }
+    }
+    d.made("empty", systole.place_at(systole.vec3(0.0, 0.0, 0.0))) { _s => {} }
+    if m.wrong != "" { d.made("mistake", systole.place_at(systole.vec3(0.0, 0.0, 0.0))) { s => if m.wrong == "tile" { s.tile(16, 4, 4) } else { s.triangle(0, 1, 2) } } }
+}
+
+pub fn main() -> u8 needs { std.sys.Stdio } { systole.run_drawn<Parts>(tick, draw) }

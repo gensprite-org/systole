@@ -542,7 +542,7 @@ One thing differs from a browser: the outermost elements are always placed on th
 
 ### Later
 
-Tile maps and particles. Better light and effects have their own plan in section 10. Tile maps and particles will each be one component that holds many items, because an entity per tile or particle would be wasteful.
+Tile maps and particles. Better light and effects have their own plan in section 10. Tile maps and particles will each be one component that holds many items, because an entity per tile or particle would be wasteful. Until then, a game can draw either with a [mesh that it makes itself](#meshes-made-in-code).
 
 ## 6. Game code
 
@@ -631,6 +631,22 @@ pub fn main() -> u8 needs { std.sys.Stdio } { systole.run_drawn<Parts>(tick, dra
 `d` has `box`, `rounded`, `frame`, `picture`, `label`, `text` and `line` for the screen, `write` and `width_of` for words in one of the project's fonts, and `shape`, `words` and `world_line` for the world.
 
 `draw` can't change the world, so looking at a game never affects it.
+
+### Meshes made in code
+
+A game can also make shapes of its own, such as the ground of a world of blocks. [API.md](API.md#meshes-made-in-code) has the functions, and `demos/blocks` is a game that is made of them:
+
+```blood
+d.made("rock ${r.seed}", w.place(i), texture: "stone.png") { s => fill(r, mut s) }
+```
+
+**A mesh isn't data of the world; it follows from it.** The world only has what the mesh is made from, here a seed. So snapshots and recordings stay small, `reload` shows what new code makes of the same world, and an agent can change a mesh with `systole patch`. In `demos/blocks` the land follows from a seed too, and a component has the list of blocks that somebody has changed.
+
+**The name is what keeps it fast.** The window tells the game with each picture which meshes it has, and `made` calls `fill` only for others. That works without any state in the game, so `systole shot`, which has none, gets all of them and draws the same picture. It is why a mesh that has changed needs another name. The viewer lets go of a mesh that wasn't in 30 pictures, one after the other.
+
+A mesh may use one tile of a picture for each corner. The shader keeps to that tile, whatever the distance and the angle, so tiles need no edges between them.
+
+Not built: colliders in the shape of a mesh. bbox3d has none, and all colliders are handed to it anew in every tick, which would be slow for thousands of triangles.
 
 ### Windows of other shapes
 
@@ -894,7 +910,7 @@ The program of the coin game is 2.6 MB, and 1.0 MB as a server sends it with gzi
 
 ## 10. Rendering
 
-The viewer supports the components in section 5 and nothing more: light with shadows and fog, models with skeletons, textures, transparency sorted by distance, sprites and text. Shaders are written once in WGSL, and bgpu translates them for each system. Objects with the same shape and picture are drawn together, so "20 coins" is one draw. The same holds for copies of a model without a skeleton.
+The viewer supports the components in section 5 and nothing more: light with shadows and fog, models with skeletons, textures, transparency sorted by distance, sprites and text. Shaders are written once in WGSL, and bgpu translates them for each system. Objects with the same shape and picture are drawn together, so "20 coins" is one draw. The same holds for copies of a model without a skeleton, and of a mesh that the game has made. Of those meshes, only the ones in sight of the camera or of a light with shadows are drawn.
 
 A light with shadows first draws what it sees into a map of 2,048 by 2,048 dots. A spot sees its cone. A sun sees what the camera sees, up to 60 meters away. If there is more behind that, the first sun has a second map with larger dots, for up to 400 meters. Edges are softened a little. The game itself only knows the time of each clip; the viewer works out where the bones are.
 
@@ -1075,7 +1091,7 @@ Each step ends with something an agent can check.
 14. **Browser. Built, but nobody has played in it.** `systole start --web` works on a game in a tab with every command, and `systole export --web` makes a page that plays it. Both have all that a game has on a computer. *Done when* `systole export --web` makes a page in which the coin game and the meteors play as in a window, and somebody has played them on a graphics card.
 15. **The rest of the "later" list** in section 5, starting with whichever a real game needs first.
 
-Animation and generated shapes used to be a step here. They were taken out on 24 December 2026, because they were only examples of what the editor parts are for.
+Animation and generated shapes used to be a step here. They were taken out on 24 December 2026, because they were only examples of what the editor parts are for. Since 28 December 2026 games can make meshes in code, which worlds of blocks need: see [section 6](#meshes-made-in-code).
 
 ## 13. Risks
 
@@ -1095,9 +1111,9 @@ Animation and generated shapes used to be a step here. They were taken out on 24
 With Blood 0.0.22 on an M2 Pro:
 
 - The player of the coin game falls, lands, walks and reaches a score of 3 at tick 113, using commands only. Replaying it, and going back to a snapshot and playing on, both give the same fingerprint. The recording is `systole/demos/coins/checks/three-coins.json`.
-- 153 tests of the libraries cover fonts, also damaged ones, sound files, mixing, sounds in the world, glTF files, clips, shadow maps, surfaces, shaders of a game, what can be seen from where, scenes, transforms in 2D and 3D, data that exists once and is kept, messages about the old form, checking, saving, random numbers, the camera math, physics, pictures, Tailwind classes, layout, controls, undo and editing scenes.
+- 161 tests of the libraries cover meshes made in code, fonts, also damaged ones, sound files, mixing, sounds in the world, glTF files, clips, shadow maps, surfaces, shaders of a game, what can be seen from where, scenes, transforms in 2D and 3D, data that exists once and is kept, messages about the old form, checking, saving, random numbers, the camera math, physics, pictures, Tailwind classes, layout, controls, undo and editing scenes.
 - 38 physics scenes have to go exactly as recorded, to the last bit after every one of 600 to 900 ticks: 24 flat ones and 14 in 3D. They fall, tip, slide over tiles, roll, bounce, stand as a tower and a pyramid, pass triggers, hit thin walls with up to 3,000 meters per second, touch 70 to 80 others at once, and pile up in heaps of 150 mixed things. The flat ones gave the same numbers in the C code of Box2D before it was taken out. 16 of them have new numbers since then: things turned in 2D are now found where they really are, and balls no longer catch on the edges between tiles. For the same reason and because fast things in 3D are now stopped where they really are, 4 of those in 3D have new numbers too.
-- `systole/tests/commands.sh` runs 755 commands through the real program, in parts that run at the same time: playing in 3D and flat, comparing pictures with saved ones, misspellings, broken scenes, code that doesn't compile, crashes, endless loops, changing code while the game runs, an interface, a player who chooses other keys, models with their clips and shadows, each effect alone and all together, shaders that a game wrote, also changed or broken while it runs, and the level editor.
+- `systole/tests/commands.sh` runs 800 commands through the real program, in parts that run at the same time: playing in 3D and flat, digging and building in a world of blocks, comparing pictures with saved ones, meshes made in code and mistakes in them, misspellings, broken scenes, code that doesn't compile, crashes, endless loops, changing code while the game runs, an interface, a player who chooses other keys, models with their clips and shadows, each effect alone and all together, shaders that a game wrote, also changed or broken while it runs, and the level editor.
 - In the level editor, a coin is moved once with the mouse and once with commands. Both save the same file, with one line changed. Undoing everything gives the first file again, letter for letter. Scenes with mistakes and files outside the game's folder are refused.
 - `systole/tests/busy.sh`, which `commands.sh` also runs, sends 40 commands at once, reloads twice at the same moment while more commands arrive, kills a caller in the middle of a request, starts one session twice at the same moment, and kills a session.
 - Two commands may build the same game at the same moment. The new program replaces the old one in a single step, so a game that starts just then always finds one.
@@ -1108,7 +1124,7 @@ With Blood 0.0.22 on an M2 Pro:
 - `systole/tests/exporting.py` exports a game, moves it to another folder and plays it there with an empty home folder and without Blood, in 22 checks: that it has all files and licenses, goes to another scene, remembers something for the next run, closes itself, and leaves a reason when it crashes.
 - `systole/tests/pages.py` exports a game as a page, in 40 checks: that it has all files and licenses, and the code of other packages that the game uses, and that `--serve` gives a browser those files and no others.
 - `systole/tests/browser.cjs` plays exported pages in Chromium, in 72 checks: keys, choosing other keys, also ones that the browser has a use for, the mouse and holding it, typing, a page of another shape, sound, files that a game saves and opens, what it remembers for the next visit, full screen, models, shaders of a game, a game that ends itself, and what the page says when something goes wrong.
-- `systole/tests/tab.cjs` does in Chromium what a player does with the tab of `systole start --web`, in 65 checks: keys, typing, the mouse and holding it, a tab of another shape, a browser that fails to send, a game that hangs, loading the page again, and closing the tab while the game plays. It also compares pictures with models, baked light and shaders that are changed meanwhile with those of `systole shot`, and listens to what the page plays.
+- `systole/tests/tab.cjs` does in Chromium what a player does with the tab of `systole start --web`, in 71 checks: keys, typing, the mouse and holding it, a tab of another shape, a browser that fails to send, a game that hangs, loading the page again, and closing the tab while the game plays. It also compares pictures with models, meshes made in code, baked light and shaders that are changed meanwhile with those of `systole shot`, and listens to what the page plays.
 - `systole/tests/in-tabs.cjs` runs another test with its games in tabs. All parts of `tests/commands.sh` pass that way, and so does `tests/busy.sh`.
 - `systole/tests/blurring.py` turns a camera and compares pictures with and without motion blur, in 47 checks: the world and what the player carries get a trace, and a mesh, a model, glass, sprites, words and things with shaders of a game get none if they are attached to the camera.
 - `systole/tests/hearing.py` opens a window for three seconds and listens to a recording of what it plays: a loop, a different tone on each side, and a short beep. Reading Ogg Vorbis was compared with ffmpeg on 12 pieces of music, and no number was off by more than 2 of 32,768. `hum.ogg` was made with `oggenc`: ffmpeg's own Vorbis encoder lets tones falter, and its fast decoder can differ from the format's description, which `-cpuflags 0` avoids.
@@ -1182,6 +1198,16 @@ Speed, with 5,000 coins that all turn:
 | Loading the scene | about 1.2 seconds; 0.8 before all data became components |
 | `systole frame` | about 0.02 seconds |
 | `systole shot` | about 0.2 seconds |
+
+A world of blocks, `demos/blocks`, with everything up to 104 meters away: about 250 meshes with 270,000 triangles. Measured on 28 December 2026 on a rented Linux computer with 4 cores and no graphics card, so what a graphics card needs for it isn't known yet:
+
+| What | Time |
+|---|---|
+| One tick, with the land around the player worked out from its seed | less than 0.1 milliseconds |
+| Describing a picture, while no mesh is new | 1.5 milliseconds |
+| Reading that description, and getting ready to draw | 0.2 and 1.2 |
+| Making a new piece of 16 by 16 columns and sending it, which happens every few meters of a walk | about 3 |
+| Making all of them for the first picture | about half a second |
 
 Flat physics with 1,000 bodies, for one tick, by `systole/tests/speed`:
 

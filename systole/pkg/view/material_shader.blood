@@ -9,6 +9,8 @@ const MOST_UNIFORMS: u64 = OWN_ROOM - OWN_FIRST
 /// The scene, its maps and the pictures of the thing itself need the other 13 of the 16 that every GPU has.
 const MOST_OWN_PICTURES: u64 = 3
 const MOST_VARYINGS: u64 = 8
+/// The engine's own `Point` has the ones before it.
+const FIRST_VARYING: u64 = 7
 
 /// Each name that a material can use, its type, and where: `v`, `f` and `l` are for the three functions.
 const BUILT_INS: [(str, str, str); 30] = [
@@ -32,7 +34,7 @@ const PLAIN_MADE_FLAT: str = "fn made_flat(p: Point, color: vec4<f32>) -> vec4<f
 /// Whether a dot lets light through is decided after the material had its say.
 const PLAIN_SEEN: str = "return vec4<f32>(color.rgb, select(color.a, 1.0, IS_SOLID));"
 const PLAIN_POINT: str = "    @location(4) @interpolate(flat) round_box: vec4<f32>,\n"
-const PLAIN_SENT: str = "    out.round_box = vec4<f32>(0.0);\n"
+const PLAIN_SENT: str = "    out.round_box = vec4<f32>(0.0);\n    out.tile = vec4<f32>(0.0, 0.0, 1.0, 1.0);\n"
 const PLAIN_SIDE: str = "        if (nl <= 0.0 || strength <= 0.0) { continue; }
         // Bumps can't catch light that comes from behind the surface.
         if (HAS_SURFACE) { strength *= smoothstep(-0.05, 0.1, dot(flat_n, way)); }

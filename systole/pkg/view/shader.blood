@@ -155,6 +155,16 @@ struct Point {
     @location(3) color: vec4<f32>,
     // For a box with round corners on the screen: half its size, the radius, and how thick its edge is.
     @location(4) @interpolate(flat) round_box: vec4<f32>,
+    // For a mesh that the game has made: the part of the picture that its tile fills, first where it begins and then its size, and how
+    // often the tile is repeated each way, or 0 if there is no end to it.
+    @location(5) @interpolate(flat) tile: vec4<f32>,
+    @location(6) @interpolate(flat) times: vec2<f32>,
+};
+
+struct TileOf {
+    // The column and the row, and how many of both there are.
+    @location(11) which: vec4<u32>,
+    @location(12) times: vec2<u32>,
 };
 
 struct Bones {
@@ -206,6 +216,34 @@ fn thrown_bones(c: Corner, b: Bones) -> @builtin(position) @invariant vec4<f32> 
 fn in_world(c: Corner) -> Point { return placed(moved(c)); }
 
 @vertex
+fn in_tiles(c: Corner, t: TileOf) -> Point { return tiled(placed(moved(c)), t); }
+
+fn tiled(p: Point, t: TileOf) -> Point {
+    var out = p;
+    let all = vec2<f32>(t.which.zw);
+    out.tile = vec4<f32>(vec2<f32>(t.which.xy) / all, 1.0 / all);
+    out.times = vec2<f32>(t.times);
+    return out;
+}
+
+// For shadow maps, where nobody needs to know more than where the holes are.
+@vertex
+fn thrown_tiles(c: Corner, t: TileOf) -> Point {
+    var out: Point;
+    out.world = place(c);
+    let p = vec4<f32>(out.world, 1.0);
+    out.position = vec4<f32>(dot(looker[0], p), dot(looker[1], p), dot(looker[2], p), dot(looker[3], p));
+    out.normal = c.normal;
+    out.uv = c.uv;
+    out.color = c.color * c.tint;
+    out.round_box = vec4<f32>(0.0);
+    return tiled(out, t);
+}
+
+@fragment
+fn only_holes(p: Point) { if (p.color.a * look_up_tile(p).a < 0.5) { discard; } }
+
+@vertex
 fn with_bones(c: Corner, b: Bones) -> Point { return placed(moved(bent(c, b))); }
 
 fn placed(c: Corner) -> Point {
@@ -217,6 +255,8 @@ fn placed(c: Corner) -> Point {
     out.uv = mix(c.part.xy, c.part.zw, c.uv);
     out.color = c.color * c.tint;
     out.round_box = vec4<f32>(0.0);
+    out.tile = vec4<f32>(0.0, 0.0, 1.0, 1.0);
+    out.times = vec2<f32>(0.0);
     return out;
 }
 
@@ -229,6 +269,8 @@ fn on_screen(c: Corner) -> Point {
     out.uv = mix(c.part.xy, c.part.zw, c.uv);
     out.color = c.color * c.tint;
     out.round_box = vec4<f32>(c.row_x.z, c.row_y.z, c.row_z.z, c.row_z.w);
+    out.tile = vec4<f32>(0.0, 0.0, 1.0, 1.0);
+    out.times = vec2<f32>(0.0);
     return out;
 }
 
@@ -244,10 +286,47 @@ fn look_up(uv: vec2<f32>) -> vec4<f32> {
     return textureSampleGrad(picture, picture_sampler, sharp, dx, dy);
 }
 
+// The same on a tile, without a trace of the tiles next to it: neither from smaller copies of the picture nor at the edges, where the
+// middle of a pixel may already be outside. What a pixel covers can be long, as on the ground far away. Then it is looked at in several
+// places, because the sampler would look at the neighbors too.
+fn look_up_tile(p: Point) -> vec4<f32> {
+    let size = vec2<f32>(textureDimensions(picture));
+    let wide = p.tile.zw * size;
+    let x = dpdx(p.uv);
+    let y = dpdy(p.uv);
+    let long_x = length(x * wide);
+    let long_y = length(y * wide);
+    let long = max(long_x, long_y);
+    let along = select(y, x, long_x > long_y);
+    let looks = clamp(ceil(long / max(min(long_x, long_y), 1.0)), 1.0, 8.0);
+    // In a smaller copy each dot must still be of one tile only.
+    let halves = vec2<f32>(firstTrailingBit(vec2<u32>(wide + 0.5)));
+    let top = select(min(halves.x, halves.y), 16.0, all(p.tile.zw >= vec2<f32>(1.0)));
+    let level = clamp(log2(max(long / looks, 1.0)), 0.0, top);
+    let edge = min(vec2<f32>(0.5 * exp2(ceil(level))), wide * 0.5);
+    let step = clamp((abs(x) + abs(y)) * wide / looks, vec2<f32>(0.0001), vec2<f32>(1.0));
+    // A picture that is all one tile goes on without a seam where it is repeated.
+    let goes_on = (p.tile.zw >= vec2<f32>(1.0)) & (p.times != vec2<f32>(1.0));
+    var sum = vec4<f32>(0.0);
+    for (var i = 0.0; i < looks; i += 1.0) {
+        let uv = p.uv + along * ((i + 0.5) / looks - 0.5);
+        let turn = floor(uv);
+        let first = select(turn, clamp(turn, vec2<f32>(0.0), p.times - 1.0), p.times > vec2<f32>(0.0));
+        let at = (uv - first) * wide;
+        let seam = floor(at + 0.5);
+        let sharp = seam + clamp((at - seam) / step, vec2<f32>(-0.5), vec2<f32>(0.5));
+        let spot = p.tile.xy + select(clamp(sharp, edge, wide - edge), sharp, goes_on) / size;
+        sum += textureSampleLevel(picture, picture_sampler, spot, level);
+    }
+    return sum / looks;
+}
+
 // Not everything gets lost in the fog.
 override HAS_FOG: bool = true;
 // Leaving out dots and mixing colors both keep the GPU from skipping what is hidden, so only things that need it do it.
 override HAS_HOLES: bool = false;
+// Whether it is a mesh that the game has made, with a tile for each corner.
+override HAS_TILES: bool = false;
 override IS_SOLID: bool = false;
 // Whether the back of a surface is drawn too.
 override TWO_SIDED: bool = false;
@@ -336,8 +415,9 @@ fn fog_at(world: vec3<f32>) -> f32 {
 }
 
 fn seen_dot(p: Point) -> vec4<f32> {
-    let color = p.color * look_up(p.uv);
-    if (HAS_HOLES && color.a < stuff.glow.w) { discard; }
+    var color = p.color;
+    if (HAS_TILES) { color *= look_up_tile(p); } else { color *= look_up(p.uv); }
+    if (HAS_HOLES && color.a < select(stuff.glow.w, 0.5, HAS_TILES)) { discard; }
     return vec4<f32>(color.rgb, select(color.a, 1.0, IS_SOLID));
 }
 

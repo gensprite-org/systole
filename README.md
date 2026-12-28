@@ -11,7 +11,7 @@ A small 2D and 3D game engine in [Blood](https://blood-lang.org), built for codi
 | `systole/pkg` | The engine: `systole` (scenes, ticks, interfaces), `box` and `bbox3d` (physics), `view` (pictures), `type` (fonts), `sound`, `web` and `printed` (browsers), `cli` (the command) |
 | `systole/bgpu` | A fixed copy of [bgpu](https://github.com/Joseluk/bgpu), which draws |
 | `systole/web` | What makes a page for browsers out of a game |
-| `systole/demos` | The coin game, a flat game with meteors to shoot, a small level editor, a courtyard with every effect on to start from, trees and grass in the wind with shaders of their own, and Intel's Sponza |
+| `systole/demos` | The coin game, a flat game with meteors to shoot, a world of blocks to dig and build in, a small level editor, a courtyard with every effect on to start from, trees and grass in the wind with shaders of their own, and Intel's Sponza |
 | `systole/tests` | Tests that use the real command, and `frames.py`, which measures how fast a game is drawn |
 
 ## Getting started
@@ -121,7 +121,7 @@ This makes a folder in `my-game/dist` that people can play without installing an
 
 After an update of Systole, change the engine's `tag` in `package.blood` and in the links of `AGENTS.md` to the version that `systole --version` shows, and run `blood pkg lock` in the game's folder.
 
-`systole schema` lists every component and field. The [API](API.md) lists the functions, and sections 4 to 6 of the [design](DESIGN.md) explain scenes, components and game code. Two slightly larger games to copy from are `systole/demos/coins`, in 3D with physics, and `systole/demos/meteors`, which is flat and uses the mouse.
+`systole schema` lists every component and field. The [API](API.md) lists the functions, and sections 4 to 6 of the [design](DESIGN.md) explain scenes, components and game code. Three slightly larger games to copy from are `systole/demos/coins`, in 3D with physics, `systole/demos/meteors`, which is flat and uses the mouse, and `systole/demos/blocks`, a world of blocks in the first person whose [meshes are made in code](API.md#meshes-made-in-code).
 
 ## In a browser
 
