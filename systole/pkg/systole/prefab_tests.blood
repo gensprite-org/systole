@@ -256,3 +256,12 @@ test "files are read while a scene is loaded" {
         assert wrongs(bad) == ["no_file prefabs.nobody"]
     }
 }
+
+test "a flashlight in a scene of its own shines in the haze of the scene that has it" {
+    let torch = "{\"version\":1,\"entities\":[{\"id\":\"torch\",\"transform\":{}},{\"id\":\"bulb\",\"parent\":\"torch\",\"transform\":{},\"light\":{\"kind\":\"spot\",\"in_haze\":1}}]}"
+    let air = "{\"id\":\"air\",\"haze\":{},\"tones\":{\"curve\":\"camera\"}}"
+    let e = expand<TGame>(using("torch", "$EYE,$air,{\"id\":\"mine\",\"prefab\":\"torch\"}"), [file("scenes/torch.json", torch)])
+    assert wrongs(e).len() == 0 && e.warnings.len() == 0
+    let clear = expand<TGame>(using("torch", "$EYE,{\"id\":\"mine\",\"prefab\":\"torch\"}"), [file("scenes/torch.json", torch)])
+    assert ["${p.at} ${p.hint}" for p in clear.warnings] == ["mine/bulb.light.in_haze add \"tones\": { \"curve\": \"camera\" } to an entity", "mine/bulb.light.in_haze add \"haze\": {} to an entity"]
+}

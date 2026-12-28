@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
-"""How fast a game's first scene is: tests/frames.py FOLDER [WIDTH HEIGHT]. Needs `bin/systole` and `blood` on the PATH.
+"""How fast a game's first scene is: tests/frames.py FOLDER [WIDTH HEIGHT [INPUT...]]. Each INPUT is pressed once before, for example to
+turn something off. Needs `bin/systole` and `blood` on the PATH.
 FRAMES says how often the picture is drawn. Without a graphics card, 40 is plenty."""
 import json, os, subprocess, sys, tempfile, time
 import wire
@@ -10,6 +11,8 @@ with tempfile.TemporaryDirectory() as tmp:
     env = {**os.environ, "TMPDIR": tmp}; env.pop("XDG_RUNTIME_DIR", None)
     run = lambda *a: json.loads(subprocess.run([S, *a], capture_output=True, text=True, env=env).stdout)
     name = run("start", folder)["data"]["session"]
+    for pressed in sys.argv[4:]:
+        if not run("input", pressed)["ok"] or not run("step", "2")["ok"]: sys.exit(f"can't press {pressed}")
     def ask(what):
         c = wire.connect(tmp, name); c.sendall((json.dumps(what) + "\n").encode()); data = [c.recv(1 << 20)]
         while not data[-1].endswith(b"\n"): data.append(c.recv(1 << 20))

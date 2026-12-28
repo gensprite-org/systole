@@ -14,6 +14,8 @@ const FULL_SHADER: str = "
 // Bright light that has spread.
 @group(0) @binding(19) var spread_light: texture_2d<f32>;
 @group(0) @binding(20) var haze_out: texture_storage_3d<rgba16float, write>;
+// See `lamp_haze`.
+@group(0) @binding(28) var lamp_haze_out: texture_storage_3d<rgba16float, write>;
 
 struct Spot { @builtin(position) position: vec4<f32>, @location(0) uv: vec2<f32> };
 @vertex
@@ -45,6 +47,140 @@ fn sun_in_air(world: vec3<f32>, turned: f32) -> f32 {
     return 1.0;
 }
 
+// How often it is looked what a lamp does on its way through a cell, and each time how often whether something is in between.
+const LAMP_LOOKS: u32 = 4u;
+const SHADOW_LOOKS: u32 = 6u;
+// How soft the edge of a beam is at least, in halves of a cell.
+const EDGE_CELLS: f32 = 1.5;
+
+// The part of a way that is inside of a cone, from where it goes in to where it comes out, in meters from the place on it that is
+// nearest to the tip. `gap` leads from the tip to that place. At its tip the cone is `thick` meters wide to each side.
+fn through_cone(gap: vec3<f32>, way: vec3<f32>, cone: vec4<f32>, thick: f32) -> vec2<f32> {
+    let along = dot(way, cone.xyz);
+    let ahead = dot(gap, cone.xyz);
+    // Only what is in front of the lamp.
+    var part = vec2<f32>(-1000000.0, 1000000.0);
+    if (along > 0.00001) { part.x = -ahead / along; } else if (along < -0.00001) { part.y = -ahead / along; } else if (ahead <= 0.0) { return vec2<f32>(1.0, -1.0); }
+    // It is inside where a * x * x + 2 * b * x + c is above zero.
+    let wide = cone.w * cone.w;
+    var a = along * along - wide;
+    if (abs(a) < 0.00001) { a = select(-0.00001, 0.00001, a > 0.0); }
+    let b = ahead * along;
+    let inner = b * b - a * (ahead * ahead - wide * (dot(gap, gap) - thick * thick));
+    if (a < 0.0) {
+        if (inner <= 0.0) { return vec2<f32>(1.0, -1.0); }
+        let to_edge = sqrt(inner) / -a;
+        return vec2<f32>(max(part.x, -b / a - to_edge), min(part.y, -b / a + to_edge));
+    }
+    if (inner <= 0.0) { return part; }
+    // It goes along the cone, so it stays in there. Close to the tip it may also begin inside and be out for a while.
+    let to_edge = sqrt(inner) / a;
+    if (along > 0.0) { if (-b / a - to_edge <= part.x) { part.x = max(part.x, -b / a + to_edge); } }
+    else if (-b / a + to_edge >= part.y) { part.y = min(part.y, -b / a - to_edge); }
+    return part;
+}
+
+// The other way around than `sinh`.
+fn from_sinh(x: f32) -> f32 { return sign(x) * log(abs(x) + sqrt(x * x + 1.0)); }
+
+// The same as `in_cone` for a place that is `v` away from a spot, for eyes that can't see anything smaller than `fine`. Where a cone
+// is thinner than that, some cells would show it and others miss it. So there it is wider and its edge softer, and as much weaker.
+fn wide_cone(v: vec3<f32>, cone: vec4<f32>, more: vec4<f32>, fine: f32) -> f32 {
+    let ahead = max(dot(v, cone.xyz), 0.0);
+    let real = ahead * sqrt(max(1.0 - cone.w * cone.w, 0.000001)) / cone.w;
+    let shown = sqrt(real * real + fine * fine);
+    let thinner = real / shown;
+    let edge = max(more.y, min(EDGE_CELLS * fine / shown, 1.0));
+    let way = normalize(cone.xyz * ahead + (v - cone.xyz * ahead) * thinner + cone.xyz * 0.000001);
+    return in_cone(way, cone, vec4<f32>(more.x, edge, more.zw)) * thinner * thinner * (1.0 + edge) / (1.0 + more.y);
+}
+
+// The light of lamps that the air of a cell sends to the camera. It begins and ends so many meters away in front of the camera.
+//
+// Cells are long, and beams can be thin. So this only looks where the way through the cell is inside of the light, and closer to
+// each other where the lamp is near. The places are always the same ones, so that nothing flickers.
+fn lamps_in_air(pixel: vec2<f32>, cell: vec2<f32>, start: f32, end: f32) -> vec3<f32> {
+    let words = u32(scene.lamps.x);
+    let eye = world_of(pixel, 0.0);
+    let ray = world_of(pixel, 1.0) - eye;
+    let long = length(ray);
+    let way = ray / long;
+    let first = start * long;
+    let last = end * long;
+    // How large the cell is to the right and down, and how small a thing can be that is still seen.
+    let middle = (start + end) * 0.5;
+    let place = world_of(pixel, middle);
+    let right = world_of(pixel + vec2<f32>(cell.x, 0.0), middle) - place;
+    let down = world_of(pixel + vec2<f32>(0.0, cell.y), middle) - place;
+    let fine = max(length(right), length(down)) * 0.5;
+    // Near the camera a cell can be in several layers of blocks.
+    let near_block = block_of(pixel, start);
+    let far_block = block_of(pixel, end);
+    var light = vec3<f32>(0.0);
+    for (var word = 0u; word < words; word += 1u) {
+        var rest = 0u;
+        for (var block = near_block; block <= far_block; block += 144u) { rest |= near_lights[block * words + word]; }
+        while (rest != 0u) {
+            let i = word * 32u + firstTrailingBit(rest);
+            rest &= rest - 1u;
+            let from_ = lights[i * 4u];
+            let color = lights[i * 4u + 1u];
+            let cone = lights[i * 4u + 2u];
+            let more = lights[i * 4u + 3u];
+            let kind = kind_of(from_.w);
+            // The place on the way that is nearest to the lamp, and how much of the way is within its reach.
+            let nearest = dot(from_.xyz - eye, way);
+            let gap = eye + way * nearest - from_.xyz;
+            let inner = color.w * color.w - dot(gap, gap);
+            if (inner <= 0.0) { continue; }
+            var low = max(first, nearest - sqrt(inner));
+            var high = min(last, nearest + sqrt(inner));
+            if (kind == 2u) {
+                let part = through_cone(gap, way, cone, fine);
+                low = max(low, nearest + part.x);
+                high = min(high, nearest + part.y);
+            }
+            if (low >= high) { continue; }
+            let close = sqrt(dot(gap, gap) + fine * fine);
+            let begin = from_sinh((low - nearest) / close);
+            let step = (from_sinh((high - nearest) / close) - begin) / f32(LAMP_LOOKS);
+            var sum = 0.0;
+            for (var n = 0u; n < LAMP_LOOKS; n += 1u) {
+                // Each look stands for `share` meters of the way.
+                let by = exp(begin + step * (f32(n) + 0.5));
+                let away = nearest + close * 0.5 * (by - 1.0 / by);
+                let share = close * 0.5 * (by + 1.0 / by) * step;
+                let world = eye + way * away;
+                let to_light = from_.xyz - world;
+                let distance = sqrt(dot(to_light, to_light) + fine * fine);
+                var strength = lamp_at(distance, color.w, more) * toward_light(dot(way, to_light) / distance) * share;
+                if (kind == 2u) { strength *= wide_cone(-to_light, cone, more, fine); }
+                if (strength <= 0.0) { continue; }
+                if (more.z > 0.5) {
+                    var open = 0.0;
+                    for (var k = 0u; k < SHADOW_LOOKS; k += 1u) {
+                        let spot = fract(f32(n * SHADOW_LOOKS + k) * vec2<f32>(0.7548777, 0.5698403) + 0.25) - 0.5;
+                        let there = world + way * share * ((f32(k) + 0.5) / f32(SHADOW_LOOKS) - 0.5) + right * spot.x + down * spot.y;
+                        if (kind == 1u) {
+                            let at = in_lamp_maps(there - from_.xyz, color.w);
+                            open += textureSampleCompareLevel(lamp_maps, shadow_sampler, at.xy, (u32(more.z) - 1u) * 6u + u32(at.w), at.z);
+                        } else {
+                            let at = in_map(u32(more.z) - 1u, there);
+                            if (at.w < 0.5) { open += 1.0; continue; }
+                            open += textureSampleCompareLevel(shadow_maps, shadow_sampler, at.xy, u32(more.z) - 1u, at.z);
+                        }
+                    }
+                    strength *= open / f32(SHADOW_LOOKS);
+                }
+                sum += strength;
+            }
+            light += color.rgb * sum / (last - first);
+        }
+    }
+    // The box can't hold numbers without end, which there would be right at a strong lamp.
+    return min(light * 3.14159265 * scene.haze_color.rgb, vec3<f32>(30000.0));
+}
+
 // Fills the box with haze, from the camera away, one slice after the other.
 @compute @workgroup_size(8, 8, 1)
 fn fill_haze(@builtin(global_invocation_id) id: vec3<u32>) {
@@ -59,6 +195,7 @@ fn fill_haze(@builtin(global_invocation_id) id: vec3<u32>) {
     let sky_shine = haze_shine(0.0, way);
     let has_bounced = scene.bounced_count.w > 0.5;
     var light = vec3<f32>(0.0);
+    var all_lamps = vec3<f32>(0.0);
     var left = 1.0;
     var start = 0.0;
     for (var k = 0u; k < size.z; k += 1u) {
@@ -74,11 +211,17 @@ fn fill_haze(@builtin(global_invocation_id) id: vec3<u32>) {
             let around = bounced_at(scene.camera.xyz + ray * mix(start, end, turned), vec3<f32>(0.0));
             from_all = mix(sky_shine, vec3<f32>(around.red.x, around.green.x, around.blue.x) * scene.haze_color.rgb, around.share);
         }
+        if (HAS_LAMPS) {
+            let from_lamps = lamps_in_air(pixel, scene.frame.zw / vec2<f32>(size.xy), start, end);
+            all_lamps += left * (1.0 - clear) * from_lamps;
+            from_all += from_lamps;
+        }
         light += left * (1.0 - clear) * (sun_shine * sun / 3.0 + from_all);
         left *= clear;
         textureStore(haze_out, vec3<i32>(vec3<u32>(id.xy, k)), vec4<f32>(light, left));
         start = end;
     }
+    if (HAS_LAMPS) { textureStore(lamp_haze_out, vec3<i32>(vec3<u32>(id.xy, 0u)), vec4<f32>(all_lamps, 1.0)); }
 }
 
 // ---- A real sky ----

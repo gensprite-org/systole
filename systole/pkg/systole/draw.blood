@@ -38,7 +38,7 @@ namespace systole
     /// Sixteen numbers each: the direction to a sun or the place of a light, and 0 for a sun, 1 for a point, 2 for a spot,
     /// with 4 times the number of the tag that it shines on and 64 times that of the tag it leaves out, counted from 1;
     /// the color, and the reach; the way a spot shines, and the cosine of half its angle; its falloff, its edge, and 1 if it
-    /// throws shadows, then the size of a sun in degrees.
+    /// throws shadows, then the size of a sun in degrees, or how much a point or a spot shows in haze.
     lights: Vec<f32>
     /// The light from above and from below, and the fog's color with 1 if there is any, then where it starts and ends.
     surroundings: Vec<f32>
@@ -363,7 +363,7 @@ fn World.lights<G>(w: World<G>) -> Vec<f32> {
         let along = p.z.unit().times(-1.0)
         let kind = match l.kind { .Sun => 0.0, .Point => 1.0, .Spot => 2.0 } + tag_number(asked, l.only_on) * 4.0 + tag_number(asked, l.not_on) * 64.0
         for v in [from.x, from.y, from.z, kind, c.r.to_f64() * l.strength, c.g.to_f64() * l.strength, c.b.to_f64() * l.strength, l.range] { out.push(v.to_f32()) }
-        for v in [along.x, along.y, along.z, std.f64.cos(std.f64.clamp(l.angle, 1.0, 179.0) * 0.5 * 0.017453292519943295), l.falloff, std.f64.clamp(l.edge, 0.001, 1.0), if l.shadows { 1.0 } else { 0.0 }, if l.kind is .Sun { std.f64.clamp(l.size ?? 0.0, 0.0, 20.0) } else { 0.0 }] { out.push(v.to_f32()) }
+        for v in [along.x, along.y, along.z, std.f64.cos(std.f64.clamp(l.angle, 1.0, 179.0) * 0.5 * 0.017453292519943295), l.falloff, std.f64.clamp(l.edge, 0.001, 1.0), if l.shadows { 1.0 } else { 0.0 }, if l.kind is .Sun { std.f64.clamp(l.size ?? 0.0, 0.0, 20.0) } else { std.f64.max(l.in_haze ?? 0.0, 0.0) }] { out.push(v.to_f32()) }
     }
     if out.len() == 0 { for v in [0.35f32, 0.8, 0.5, 0.0, 1.0, 1.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0] { out.push(v) } }
     out
