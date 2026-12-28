@@ -6,7 +6,7 @@ cd "$(dirname "$0")/.." || exit 1
 S="${SYSTOLE_UNDER_TEST:-$PWD/bin/systole}"; HOME_DIR="$PWD"
 if [ -z "$1" ]; then
   mkdir -p bin && blood build systole_cli.main -o bin/systole || exit 1
-  pids=""; for part in coins meteors pictures made blocks models trouble files reload parts menu graphite words sounds editor busy; do "$0" $part & pids="$pids $!"; done
+  pids=""; for part in coins meteors pictures made blocks models trouble files reload parts menu keys graphite words sounds editor busy; do "$0" $part & pids="$pids $!"; done
   wrong=0; for p in $pids; do wait $p || wrong=1; done
   exit $wrong
 fi
@@ -14,7 +14,7 @@ fi
 T=$(mktemp -d); export TMPDIR="$T"; unset XDG_RUNTIME_DIR; bad=0; n=0
 # Without this, `ln -s` makes copies on Windows.
 export MSYS=winsymlinks:nativestrict
-trap 'for s in coins meteors trouble models looks made blocks menu graphite mouse words sounds; do "$S" stop --session $s >/dev/null 2>&1; done; rm -rf "$T"' EXIT
+trap 'for s in coins meteors trouble models looks made blocks menu keys graphite mouse words sounds; do "$S" stop --session $s >/dev/null 2>&1; done; rm -rf "$T"' EXIT
 # The saved pictures were made on a Mac. Drivers on Linux smooth textures a little differently, so there 1 pixel in 100 may
 # differ, instead of 1 in 1000.
 close_enough() {
@@ -626,6 +626,96 @@ want 0 '"same":true' replay "$T/menu.json"
 want 0 '' stop
 }
 
+keys() {
+# Keys and mouse buttons for actions, and a player who chooses others. It gets a copy, because project.json is changed.
+mkdir -p "$T/w/pkg" "$T/w/tests/keys" && cp -R pkg/systole pkg/box pkg/bbox3d "$T/w/pkg/" && cp -R tests/keys/* "$T/w/tests/keys/" && cd "$T/w" || exit 1
+echo 'Workspace { members: ["pkg/*", "tests/*"] }' > workspace.blood; K=tests/keys; GOOD="$HOME_DIR/tests/keys"
+want 0 '"entities":3' start $K
+want 2 'did you mean `space`' press spcae
+want 2 'letters are lowercase' press A
+want 0 '{"actions":["up"]}' press w --ticks 10
+want 0 '{"actions":["right"]}' press d --ticks 10
+want 0 '{"actions":[]}' press k
+want 0 '' step 10
+# Going diagonally isn't faster: 10 ticks of 0.1, times the root of a half.
+want 0 '"x":0.707106' get ship.transform_2d
+want 0 '' press space --ticks 3
+want 0 '' step 3
+want 0 '"jumps":1,"landings":0' get ship.play
+want 0 '' step
+want 0 '"jumps":1,"landings":1' get ship.play
+want 0 '' point 10,10 --click --scroll 1
+want 0 '' step
+want 0 '"shots":1,"zooms":1' get ship.play
+# The menu: a click on a control, and then the next key, which does nothing else.
+want 0 '' press escape
+want 0 '' step
+want 0 '"value":["space"]' frame
+want 0 '' point 470,315 --click
+want 0 '' step
+want 0 '"listening":"jump"' status
+want 0 '"shots":1' get ship.play
+want 0 '"met":true' shot "$GOOD/menu.png" --compare
+want 0 '{"actions":["jump"]}' press w
+want 0 '' step
+want 0 '"rebound":[{"name":"jump","keys":["w"]}]' status
+want 0 '"jumps":1' get ship.play
+want 0 'W is for up and jump' get ship.play.note
+want 0 '{"actions":["up","jump"]}' press w
+want 0 '' step
+want 0 '"jumps":2' get ship.play
+# Escape leaves everything as it is.
+want 0 '' point 470,315 --click
+want 0 '' step
+want 0 '' press escape
+want 0 '' step
+want 0 'Nothing changed' get ship.play.note
+want 0 '"is_open":true' get ship.play
+# By name, as an agent does it.
+want 2 'did you mean `mouse_middle`' act key-jump mouse_midle
+want 0 '' act key-jump mouse_middle
+want 0 '' step
+# Over the menu, a button of the mouse is no action.
+want 0 '{"actions":["jump"]}' press mouse_middle
+want 0 '' step
+want 0 '"jumps":2' get ship.play
+want 0 '' point 10,10
+want 0 '' press mouse_middle
+want 0 '' step
+want 0 '"jumps":3' get ship.play
+want 0 '' record "$T/keys.json"
+want 0 '"same":true' replay "$T/keys.json"
+# The keys are there again the next time.
+want 0 '' stop
+want 0 '' start $K
+want 0 '' step
+want 0 '"rebound":[{"name":"jump","keys":["mouse_middle"]}]' status
+# A recording still means the same when project.json has other keys. Here `left` and `jump` have others.
+sed 's/"left": \["left", "a"\]/"left": ["j"]/; s/"space"/"enter"/' "$GOOD/project.json" > "$K/project.json"
+want 0 '' stop
+want 0 '' start $K
+want 0 '{"actions":["left"]}' press j
+want 0 '"same":true' replay "$T/keys.json"
+want 0 '' press escape
+want 0 '' step
+want 0 '' act reset
+want 0 '' step 2
+want 0 '{"actions":["jump"]}' press enter
+want 0 '' stop
+want 0 '' start $K
+want 0 '' step
+want 0 '{"actions":["jump"]}' press enter
+want 0 '' stop
+# Mistakes are found before the game starts.
+sed 's/"space"/"spaec"/' "$GOOD/project.json" > "$K/project.json"
+want 2 'did you mean `space`' start $K
+cp "$GOOD/project.json" "$K/project.json"
+sed 's/"action": "{item}"/"action": "jmup"/' "$GOOD/scenes/main.json" > "$K/scenes/main.json"
+want 2 'did you mean `jump`' start $K
+sed 's/, "action": "{item}"//' "$GOOD/scenes/main.json" > "$K/scenes/main.json"
+want 2 'a key needs an `action`' start $K
+}
+
 graphite() {
 # The same controls as the theme has them: drawn, open, and a slider that is as wide as it looks.
 want 0 '"entities":4' start tests/graphite
@@ -790,6 +880,6 @@ want 2 'did you mean `beep.wav`' step
 want 0 '' stop
 }
 
-case "$1" in coins|meteors|pictures|made|blocks|models|trouble|files|reload|parts|menu|graphite|words|sounds|editor) "$1";; busy) exec tests/busy.sh;; *) echo "parts: coins, meteors, pictures, made, blocks, models, trouble, files, reload, parts, menu, graphite, words, sounds, editor, busy"; exit 2;; esac
+case "$1" in coins|meteors|pictures|made|blocks|models|trouble|files|reload|parts|menu|keys|graphite|words|sounds|editor) "$1";; busy) exec tests/busy.sh;; *) echo "parts: coins, meteors, pictures, made, blocks, models, trouble, files, reload, parts, menu, keys, graphite, words, sounds, editor, busy"; exit 2;; esac
 echo "$1: $n commands, $bad wrong"
 [ $bad = 0 ]

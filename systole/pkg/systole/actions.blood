@@ -1,0 +1,217 @@
+/// Actions, the keys for them, and how a player changes those. The world turns keys into actions by itself, so a window, a tab, an
+/// exported page and `systole press` all do the same, and a snapshot knows which keys the player has chosen.
+namespace systole
+
+/// Something that the player can do, and the keys and mouse buttons for it.
+@derive(Eq, std.Json, Part) @std.Json(deny_unknown_fields) pub struct Action { name: str, keys: Vec<str> }
+
+/// A key or a mouse button that is down for the next `ticks` ticks. `fresh` until its first tick has run.
+@derive(std.Json, Part) @std.Json(deny_unknown_fields)
+pub struct KeyDown { key: str, ticks: u64, fresh: bool = false }
+
+/// The next key is for `action`, and does nothing else. `key` is the one that was pressed, until a tick has heard of it.
+@derive(std.Json, Part) @std.Json(deny_unknown_fields)
+pub struct Listening { action: str, @std.Json(omit_empty) key: str = "" }
+
+/// The names of keys besides letters, digits and [[SIGNS]]. Those that text can be written with come first.
+const KEYS: [str; 35] = [
+    "enter", "backspace", "tab", "escape", "left", "right", "up", "down", "space"
+    "shift", "control", "alt", "home", "end", "page_up", "page_down", "insert", "delete"
+    "f1", "f2", "f3", "f4", "f5", "f6", "f7", "f8", "f9", "f10", "f11", "f12"
+    "mouse_left", "mouse_right", "mouse_middle", "wheel_up", "wheel_down"
+]
+const SIGNS: str = ",./-=;'[]\\`"
+/// The keys with a name that `input.typed` has. A space is typed as the letter that it is.
+const TYPED: [str; 8] = ["enter", "backspace", "tab", "escape", "left", "right", "up", "down"]
+
+/// Whether an action can have this key or mouse button.
+pub fn is_key(name: str) -> bool {
+    for k in KEYS { if k == name { return true } }
+    if name.len() != 1 { return false }
+    let c = std.text.byte(name, 0)
+    std.text.is_ascii_lower(c) || std.text.is_ascii_digit(c) || SIGNS.contains(name)
+}
+
+/// Whether this is a key with a name that text can be written with, such as `enter`.
+pub fn is_typed(name: str) -> bool { for k in TYPED { if k == name { return true } }; false }
+
+/// What to say about a key that there isn't.
+pub fn key_hint(name: str) -> str { hint_for(name, [k.clone() for k in KEYS]).concat("; letters are lowercase, like `a`") }
+
+fn is_function_key(key: str) -> bool { key.len() > 1 && std.text.byte(key, 0) == 'f' && is_key(key) }
+
+fn is_on_mouse(key: str) -> bool { key.starts_with("mouse_") || key.starts_with("wheel_") }
+
+/// A key as people read it: `Space`, `W`, `Page up`, `Mouse left`.
+pub fn key_label(key: str) -> str {
+    if !is_key(key) { return key.clone() }
+    let out = ""
+    for c in std.bytes.of_str(key) { if out == "" { out.push_byte(std.text.ascii_upper(c)) } else { out.push_byte(if c == '_' { ' ' } else { c }) } }
+    out
+}
+
+/// Several keys as people read them: `Right / D`.
+fn keys_label(keys: Vec<str>) -> str { std.text.join([key_label(k) for k in keys], " / ") }
+
+/// The keys for an action right now: those that the player has chosen, or else those in project.json.
+pub fn World.keys_of<G>(w: World<G>, action: str) -> Vec<str> {
+    for a in w.rebound { if a.name == action { return a.keys.clone() } }
+    for a in w.actions { if a.name == action { return a.keys.clone() } }
+    []
+}
+
+/// The actions that have this key. There is more than one if they share it.
+pub fn World.actions_on<G>(w: World<G>, key: str) -> Vec<str> { [a.name.clone() for a in w.actions if w.keys_of(a.name).contains(key)] }
+
+/// The function keys that some action has, or all of them while the player is to press a key.
+fn World.function_keys<G>(w: World<G>) -> Vec<str> {
+    if w.listening is .Some(_) { return [k.clone() for k in KEYS if is_function_key(k)] }
+    let out: Vec<str> = []
+    for a in w.actions { for k in w.keys_of(a.name) { if is_function_key(k) && !out.contains(k) { out.push(k.clone()) } } }
+    out
+}
+
+/// Refuses an action that isn't in project.json.
+pub fn check_action(actions: Vec<Action>, action: str) fails { Refusal } {
+    let names = [a.name.clone() for a in actions]
+    if !names.contains(action) { fail Refusal { code: "unknown_action", at: action.clone(), message: "there is no action `$action`", hint: if names.len() == 0 { "add it to `actions` in project.json" } else { hint_for(action, names) } } }
+}
+
+/// Refuses a key that there isn't.
+pub fn check_key(key: str) fails { Refusal } {
+    if !is_key(key) { fail Refusal { code: "unknown_key", at: key.clone(), message: "there is no key `$key`", hint: key_hint(key) } }
+}
+
+/// Gives an action other keys. Those of project.json aren't a change, so they aren't kept as one.
+fn World.bind<G>(mut w: World<G>, action: str, keys: Vec<str>) fails { Refusal } {
+    check_action(w.actions, action)?
+    let once: Vec<str> = []
+    for k in keys { check_key(k)?; if !once.contains(k) { once.push(k.clone()) } }
+    w.rebound.retain { a => a.name != action }
+    if w.keys_of(action) != once { w.rebound.push(Action { name: action.clone(), keys: once }) }
+    w.forget_keys()
+}
+
+/// Gives an action, or all of them, the keys of project.json again.
+fn World.reset_keys<G>(mut w: World<G>, action: str) fails { Refusal } {
+    if action == "" { w.rebound = [] } else { check_action(w.actions, action)?; w.rebound.retain { a => a.name != action } }
+    w.forget_keys()
+}
+
+/// Keys that nothing uses any more aren't down either: nobody would notice when they go up.
+fn World.forget_keys<G>(mut w: World<G>) {
+    let used: Vec<str> = []
+    for a in w.actions { for k in w.keys_of(a.name) { used.push(k.clone()) } }
+    w.keys_down.retain { k => used.contains(k.key) }
+}
+
+/// Where [[Commands.save_keys]] keeps the player's keys.
+const KEPT_KEYS: str = "systole-keys"
+
+/// Takes over keys that were kept. The game may have changed since, so what it no longer knows is left out.
+fn World.take_keys<G>(mut w: World<G>, kept: str) {
+    w.rebound = []
+    for a in std.json.decode<Vec<Action>>(kept) ?? [] {
+        let keys = [k.clone() for k in a.keys if is_key(k)]
+        if keys.len() > 0 || a.keys.len() == 0 { let _known = try w.bind(a.name, keys) }
+    }
+    w.forget_keys()
+}
+
+/// Makes the next key that goes down the one for an action.
+fn World.listen<G>(mut w: World<G>, action: str) fails { Refusal } {
+    check_action(w.actions, action)?
+    w.listening = .Some(Listening { action: action.clone() })
+}
+
+/// Has the next tick hear that the player chose a key, or none.
+fn World.tell_bound<G>(mut w: World<G>, action: str, key: str) {
+    let u = w.ui.clone() ?? UiState {}
+    let v = with_field(with_field(empty_object(), "action", text_value(action)), "key", if key == "" { .Null } else { text_value(key) })
+    u.acts.push(Act { id: "bound", value: v })
+    w.ui = .Some(u)
+}
+
+/// Gives the action that waits for a key the one that was pressed. Nothing else hears of that key, nor of any while it waits.
+fn World.hear_key<G>(mut w: World<G>) {
+    let .Some(l) = w.listening.clone() else { return }
+    w.typed = []
+    if l.key == "" { return }
+    w.listening = .None
+    if is_on_mouse(l.key) && w.pointer is .Some(_) {
+        let p = w.pointer ?? Pointer {}
+        p.pressed = false
+        p.released = false
+        p.scroll = 0.0
+        w.pointer = .Some(p)
+    }
+    let is_taken = if l.key == "escape" { false } else { (try w.bind(l.action, [l.key.clone()])).is_ok() }
+    w.tell_bound(l.action, if is_taken { l.key } else { "" })
+}
+
+/// Holds a key or a mouse button down for the next `ticks` ticks, and 0 lets go. Each call is a new press. One that is let go of
+/// before a tick has seen it stays down for that tick, so that a short press isn't lost. Keys that no action has do nothing.
+pub fn World.press_key<G>(mut w: World<G>, key: str, ticks: u64) {
+    if ticks == 0 {
+        for i in 0..w.keys_down.len() { if w.keys_down[i].key == key && w.keys_down[i].fresh { w.keys_down[i].ticks = 1; return } }
+        let before = w.seen_actions()
+        w.keys_down.retain { k => k.key != key }
+        w.let_go_since(before)
+        return
+    }
+    if w.listening is .Some(l) { if l.key == "" { w.listening = .Some(Listening { action: l.action.clone(), key: key.clone() }) }; return }
+    if w.actions_on(key).len() == 0 { return }
+    w.keys_down.retain { k => k.key != key }
+    w.keys_down.push(KeyDown { key: key.clone(), ticks, fresh: true })
+}
+
+/// A turn of the wheel is down for two ticks, so that one that goes on and on, as on a trackpad, is one press and not many.
+const TURN: u64 = 2
+
+fn World.turn_wheel<G>(mut w: World<G>, key: str) {
+    for i in 0..w.keys_down.len() { if w.keys_down[i].key == key { w.keys_down[i].ticks = TURN; return } }
+    w.press_key(key, TURN)
+}
+
+/// Holds an action down for the next `ticks` ticks. Each call is a new press, and 0 ticks lets go.
+pub fn World.hold<G>(mut w: World<G>, action: str, ticks: u64) {
+    let before = w.seen_actions()
+    w.held.retain { h => h.action != action }
+    if ticks > 0 { w.held.push(Hold { action: action.clone(), ticks, fresh: true }) }
+    w.let_go_since(before)
+}
+
+/// Every action that is down, by its name or by one of its keys, with how long it still is. It is `fresh` if any of them is.
+fn World.holds<G>(w: World<G>) -> Vec<Hold> {
+    let out = [h.clone() for h in w.held]
+    for k in w.keys_down { for name in w.actions_on(k.key) {
+        let i: u64 = 0
+        while i < out.len() && out[i].action != name { i += 1 }
+        if i == out.len() { out.push(Hold { action: name.clone(), ticks: k.ticks, fresh: k.fresh }); continue }
+        out[i].ticks = std.num.max(out[i].ticks, k.ticks)
+        out[i].fresh = out[i].fresh || k.fresh
+    } }
+    out
+}
+
+/// The actions that were down in the last tick already and still are.
+fn World.seen_actions<G>(w: World<G>) -> Vec<str> {
+    let out = [h.action.clone() for h in w.held if !h.fresh]
+    for k in w.keys_down { if !k.fresh { for name in w.actions_on(k.key) { if !out.contains(name) { out.push(name.clone()) } } } }
+    out
+}
+
+/// Remembers which of the actions that were down no longer are, for the next tick to hear of.
+fn World.let_go_since<G>(mut w: World<G>, before: Vec<str>) {
+    let now = [h.action.clone() for h in w.holds()]
+    for name in before { if !now.contains(name) && !w.let_go.contains(name) { w.let_go.push(name.clone()) } }
+}
+
+/// Drops what the mouse has just begun to press, because it was meant for the interface.
+fn World.drop_clicks<G>(mut w: World<G>) { w.keys_down.retain { k => !(k.fresh && is_on_mouse(k.key)) } }
+
+/// What is still down after a tick that saw it.
+fn World.after_tick<G>(mut w: World<G>) {
+    w.held = [Hold { action: h.action.clone(), ticks: h.ticks - 1, fresh: false } for h in w.held if h.ticks > 1]
+    w.keys_down = [KeyDown { key: k.key.clone(), ticks: k.ticks - 1, fresh: false } for k in w.keys_down if k.ticks > 1]
+}
