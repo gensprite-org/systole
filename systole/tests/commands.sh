@@ -16,10 +16,11 @@ T=$(mktemp -d); export TMPDIR="$T"; unset XDG_RUNTIME_DIR; bad=0; n=0
 export MSYS=winsymlinks:nativestrict
 trap 'for s in coins meteors trouble models materials looks grove menu graphite mouse words sounds; do "$S" stop --session $s >/dev/null 2>&1; done; rm -rf "$T"' EXIT
 # The saved pictures were made on a Mac. Drivers on Linux smooth textures a little differently, so there 1 pixel in 100 may
-# differ, instead of 1 in 1000. ELSEWHERE says how many in 100 may differ on other systems.
-ELSEWHERE=0
+# differ, instead of 1 in 1000. MOST says how many in 100 may differ on every system,
+# for a picture that is harder than others.
+MOST=0
 close_enough() {
-  most=$ELSEWHERE; [ "$(uname -s)" != Linux ] || most=1
+  most=$MOST; if [ $most = 0 ] && [ "$(uname -s)" = Linux ]; then most=1; fi
   [ $most != 0 ] || return 1
   set -- $(printf %s "$1" | sed -n 's/.*"different":\([0-9]*\),"pixels":\([0-9]*\),"new":"\([^"]*\)".*/\1 \2 \3/p')
   [ $# = 3 ] && [ $(($1 * 100)) -le $(($2 * most)) ] && rm -f "$3"
@@ -298,16 +299,16 @@ cd "$HOME_DIR" || exit 1
 # The example: trees, grass and a pond in a wind that the game can turn up.
 want 0 '"warnings":[]' start demos/grove
 want 0 '' step 60
-# This picture was made on Linux. It is full of thin blades and leaves, whose edges every driver draws a little differently: two of them
+# This picture is full of thin blades and leaves, whose edges every driver draws a little differently: two of them
 # on the same computer disagree about 4 pixels in 100, also without any shader of the game. One tick of wind changes 10 in 100.
-ELSEWHERE=5
+MOST=5
 want 0 '"met":true' shot demos/grove/checks/windy.png --compare
 want 0 '' input stormier --ticks 50
 want 0 '' step 50
 want 0 '"strength":2' get tree-1.model.materials.0.uniforms
 want 1 '"met":false' shot demos/grove/checks/windy.png --compare
 if close_enough "$out"; then bad=$((bad+1)); echo "WRONG: a stronger wind hardly changes the picture: $out"; fi
-ELSEWHERE=0
+MOST=0
 want 0 '' stop
 }
 
