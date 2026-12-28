@@ -53,6 +53,7 @@ want 2 'can'"'"'t fetch the engine' in_shell "$H" SYSTOLE_ENGINE=file:///nowhere
 want 0 'systole start my-game --window' in_shell "$H" systole new my-game
 want 0 "tag: \"v$VERSION\"" cat "$H/my-game/package.blood"
 want 0 "$COMMIT" cat "$H/my-game/package.lock"
+want 0 "https://raw.githubusercontent.com/gensprite-org/systole/v$VERSION/API.md" cat "$H/my-game/AGENTS.md"
 want 2 '"already_there"' in_shell "$H" systole new my-game
 want 0 '"entities":4' in_shell "$H/my-game" systole start .
 want 0 '' in_shell "$H/my-game" systole input right --ticks 60
@@ -70,9 +71,10 @@ want 0 'Installed systole' clean ./install.sh --archive "$A" --checksums "$C"
 want 0 '"tick":61' in_shell "$H/my-game" systole step
 want 0 '' in_shell "$H/my-game" systole stop
 # A folder with other files in it is fine, and they stay.
-mkdir "$H/other"; echo mine > "$H/other/.gitignore"
-want 0 '"My other"' in_shell "$H/other" "mkdir my-other; cp .gitignore my-other/; systole new my-other >/dev/null; cat my-other/project.json"
+mkdir "$H/other"; echo mine > "$H/other/.gitignore"; echo ours > "$H/other/AGENTS.md"
+want 0 '"My other"' in_shell "$H/other" "mkdir my-other; cp .gitignore AGENTS.md my-other/; systole new my-other >/dev/null; cat my-other/project.json"
 want 0 'mine' cat "$H/other/my-other/.gitignore"
+is "an AGENTS.md that was there" ours "$(cat "$H/other/my-other/AGENTS.md")"
 
 new_home
 want 0 "Add this to your shell's settings" clean SYSTOLE_HOME="$H/else where" ./install.sh --no-path --archive "$A" --checksums "$C"
