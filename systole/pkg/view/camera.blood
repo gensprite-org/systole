@@ -53,6 +53,10 @@ struct Full {
 /// What lasts from picture to picture, whatever their size is.
 struct Lasting {
     haze: bgpu.TextureView
+    /// Only what lamps add to it.
+    lamp_haze: bgpu.TextureView
+    /// The lamps that show in it, and which of them get to which block.
+    lamps: (bgpu.Buffer, bgpu.Buffer)
     haze_group: bgpu.BindGroup
     sky: bgpu.TextureView
     /// The sun and the clouds that the picture of the sky shows.
@@ -101,8 +105,11 @@ fn haze_layout(d: bgpu.Device) -> bgpu.BindGroupLayout needs { Gpu } {
         uniform(0, compute, SCENE_SIZE, false)
         .{ binding: 1, visibility: compute, ty: .Texture { sample_type: .Depth, view_dimension: .D2Array, multisampled: false } }
         .{ binding: 2, visibility: compute, ty: .Sampler(.Comparison) }
+        .{ binding: 5, visibility: compute, ty: .Texture { sample_type: .Depth, view_dimension: .D2Array, multisampled: false } }
         .{ binding: 20, visibility: compute, ty: .StorageTexture { access: .WriteOnly, format: FULL_FORMAT, view_dimension: .D3 } }
         .{ binding: 21, visibility: compute, ty: BOX_TYPE }, .{ binding: 22, visibility: compute, ty: BOX_TYPE }, .{ binding: 23, visibility: compute, ty: BOX_TYPE }
+        .{ binding: 25, visibility: compute, ty: LIST_TYPE }, .{ binding: 26, visibility: compute, ty: LIST_TYPE }
+        .{ binding: 28, visibility: compute, ty: .StorageTexture { access: .WriteOnly, format: FULL_FORMAT, view_dimension: .D3 } }
     ])
 }
 
@@ -159,16 +166,22 @@ fn Full.release(f: Full, d: bgpu.Device) needs { Gpu } {
 fn Painter.join_lasting(mut p: Painter, d: bgpu.Device) needs { Gpu } {
     if p.full is .None && p.lasting is .None { return }
     let layout = haze_layout(d)
-    let module = p.full_module ?? p.module
-    if p.fill_haze is .None { p.fill_haze = .Some(d.create_compute_pipeline(label: "fill_haze", layout: .Some(d.create_pipeline_layout(bind_group_layouts: [.Some(layout)])), module: module, entry_point: "fill_haze")) }
+    if p.fill_haze is .None { p.fill_haze = .Some(p.haze_filler(d, false)) }
     let key: Vec<f32> = if p.lasting is .Some(x) { x.sky_key.clone() } else { [] }
     let (haze, sky) = if p.lasting is .Some(x) { (x.haze, x.sky) } else { (box_texture(d, HAZE_WIDE, HAZE_HIGH, HAZE_DEEP, bgpu_types.TextureUsages.STORAGE_BINDING), target_view(d, sky_size(d), sky_size(d))) }
+    let (lamp_haze, lamps) = if p.lasting is .Some(x) { (x.lamp_haze, x.lamps) } else { (box_texture(d, HAZE_WIDE, HAZE_HIGH, 1, bgpu_types.TextureUsages.STORAGE_BINDING), light_lists(d)) }
     let boxes = p.bounced_boxes()
     let group = d.create_bind_group(layout: layout, entries: [
-        .{ binding: 0, resource: p.scene.as_entire_binding() }, .{ binding: 1, resource: .TextureView(p.maps.all) }, .{ binding: 2, resource: .Sampler(p.shadow_sampler) }, .{ binding: 20, resource: .TextureView(haze) }
+        .{ binding: 0, resource: p.scene.as_entire_binding() }, .{ binding: 1, resource: .TextureView(p.maps.all) }, .{ binding: 2, resource: .Sampler(p.shadow_sampler) }, .{ binding: 5, resource: .TextureView(p.lamps.all) }, .{ binding: 20, resource: .TextureView(haze) }
         .{ binding: 21, resource: .TextureView(boxes[0]) }, .{ binding: 22, resource: .TextureView(boxes[1]) }, .{ binding: 23, resource: .TextureView(boxes[2]) }
+        .{ binding: 25, resource: lamps.0.as_entire_binding() }, .{ binding: 26, resource: lamps.1.as_entire_binding() }, .{ binding: 28, resource: .TextureView(lamp_haze) }
     ])
-    p.lasting = .Some(Lasting { haze, haze_group: group, sky, sky_key: key })
+    p.lasting = .Some(Lasting { haze, lamp_haze, lamps, haze_group: group, sky, sky_key: key })
+}
+
+/// What fills the box of haze. Without lamps that show in it, nothing about them is in there.
+fn Painter.haze_filler(p: Painter, d: bgpu.Device, lamps: bool) -> bgpu.ComputePipeline needs { Gpu } {
+    d.create_compute_pipeline(label: "fill_haze", layout: .Some(d.create_pipeline_layout(bind_group_layouts: [.Some(haze_layout(d))])), module: p.full_module ?? p.module, entry_point: "fill_haze", constants: [switch_("HAS_LAMPS", lamps)])
 }
 
 /// The files with light that a picture needs and that aren't here yet.
@@ -214,6 +227,12 @@ fn Painter.has_bounced(p: Painter, s: systole.Scenery) -> bool {
 /// Whether a scene wants its pictures finished like this.
 fn is_full(s: systole.Scenery) -> bool { s.full.len() == 14 && s.look.len() == 16 && s.surroundings.len() == 12 }
 fn has_haze(s: systole.Scenery) -> bool { is_full(s) && s.full[6] > 0.0 }
+/// Whether any lamp shows in it.
+fn has_hazy_lamps(s: systole.Scenery) -> bool {
+    if !has_haze(s) { return false }
+    for i in 0..std.num.min(s.lights.len() / LIGHT_NUMBERS, MAX_LIGHTS) { if s.lights[i * LIGHT_NUMBERS + 15] > 0.0 && s.lights[i * LIGHT_NUMBERS + 3].to_u32() % 4 != 0 { return true } }
+    false
+}
 
 /// The strength of an effect of the camera, or 0 if it has none of this kind.
 fn strength_of(s: systole.Scenery, kind: systole.EffectKind) -> f32 {
@@ -260,7 +279,8 @@ fn shifted(eye: Vec<f32>, by: (f64, f64), size: (f64, f64)) -> Vec<f32> {
 }
 
 /// The numbers at the end of the shader's `Scene`.
-fn Painter.full_numbers(p: Painter, s: systole.Scenery, shift: (f64, f64), mut out: Vec<f32>) {
+/// `lamps` is how many of them show in haze.
+fn Painter.full_numbers(p: Painter, s: systole.Scenery, shift: (f64, f64), lamps: u64, mut out: Vec<f32>) {
     let f = s.full
     for i in 0..16u64 { out.push(p.before.was[i]) }
     for i in 0..16u64 { out.push(p.before.came[i]) }
@@ -276,6 +296,7 @@ fn Painter.full_numbers(p: Painter, s: systole.Scenery, shift: (f64, f64), mut o
     let (glare, from, reach) = (0.0f32, 1.0f32, 0.6f32)
     for e in s.effects { if e.kind is .Bloom { glare = std.f64.max(e.strength, 0.0).to_f32(); from = std.f64.max(e.from, 0.0).to_f32(); reach = std.f64.clamp(e.reach, 0.0, 1.0).to_f32(); break } }
     for x in [glare, from, reach, f[5]] { out.push(x) }
+    for x in [words_for(lamps).to_f32(), 0.0, 0.0, 0.0] { out.push(x) }
     if p.has_bounced(s) { if p.boxes is .Some(b) {
         for x in [b.low.x, b.low.y, b.low.z, 1.0 / b.step, b.count.0.to_f64(), b.count.1.to_f64(), b.count.2.to_f64(), 1.0, b.mirrors.0.to_f64(), b.mirrors.1.to_f64(), 0.0, 0.0] { out.push(x.to_f32()) }
     } }
@@ -300,8 +321,8 @@ fn Painter.step(mut p: Painter, d: bgpu.Device, mut encoder: bgpu.CommandEncoder
     pass.end(mut encoder)
 }
 
-/// Draws the sky and fills the box with haze, before the world is drawn.
-fn Painter.prepare_full(mut p: Painter, d: bgpu.Device, mut encoder: bgpu.CommandEncoder, s: systole.Scenery) needs { Gpu } {
+/// Draws the sky and fills the box with haze, before the world is drawn. `lamps` is how many of them show in haze.
+fn Painter.prepare_full(mut p: Painter, d: bgpu.Device, mut encoder: bgpu.CommandEncoder, s: systole.Scenery, lamps: u64) needs { Gpu } {
     let (sky, haze_group, old) = if p.lasting is .Some(x) { (x.sky, x.haze_group, x.sky_key.clone()) } else { return }
     let gather = if p.full is .Some(f) { f.gather } else { return }
     if s.full[4] > 0.5 {
@@ -309,7 +330,7 @@ fn Painter.prepare_full(mut p: Painter, d: bgpu.Device, mut encoder: bgpu.Comman
         let f = first_sun(s)
         let key: Vec<f32> = [f[0], f[1], f[2], f[4], f[5], f[6], s.full[5]]
         if key != old {
-            p.lasting = if p.lasting is .Some(x) { .Some(Lasting { haze: x.haze, haze_group, sky, sky_key: key }) } else { .None }
+            p.lasting = if p.lasting is .Some(x) { .Some(Lasting { haze: x.haze, lamp_haze: x.lamp_haze, lamps: x.lamps, haze_group, sky, sky_key: key }) } else { .None }
             // In strips, each of them work of its own for the GPU, so that a slow one doesn't seem to be stuck.
             let wide = sky_size(d).to_f64()
             let high = wide / SKY_STRIPS.to_f64()
@@ -321,7 +342,8 @@ fn Painter.prepare_full(mut p: Painter, d: bgpu.Device, mut encoder: bgpu.Comman
         }
     }
     if !has_haze(s) { return }
-    let .Some(fill) = p.fill_haze else { return }
+    if lamps > 0 && p.fill_haze_lamps is .None { p.fill_haze_lamps = .Some(p.haze_filler(d, true)) }
+    let .Some(fill) = (if lamps > 0 { p.fill_haze_lamps } else { p.fill_haze }) else { return }
     let pass = encoder.begin_compute_pass()
     pass.set_pipeline(fill)
     pass.set_bind_group(0, haze_group)

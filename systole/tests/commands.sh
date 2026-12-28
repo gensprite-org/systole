@@ -14,7 +14,7 @@ fi
 T=$(mktemp -d); export TMPDIR="$T"; unset XDG_RUNTIME_DIR; bad=0; n=0
 # Without this, `ln -s` makes copies on Windows.
 export MSYS=winsymlinks:nativestrict
-trap 'for s in coins meteors trouble models looks menu graphite mouse words sounds; do "$S" stop --session $s >/dev/null 2>&1; done; rm -rf "$T"' EXIT
+trap 'for s in coins meteors trouble models looks beams menu graphite mouse words sounds; do "$S" stop --session $s >/dev/null 2>&1; done; rm -rf "$T"' EXIT
 # The saved pictures were made on a Mac. Drivers on Linux smooth textures a little differently, so there 1 pixel in 100 may
 # differ, instead of 1 in 1000.
 close_enough() {
@@ -266,6 +266,28 @@ want 0 '"different":0' shot "$T/c.png" --compare
 want 2 "can't hold light" patch ball '{"bounced":{"file":"../../API.md"}}'
 want 0 '' stop
 rm -f tests/looks/assets/baked-by-a-test.light
+# Lamps that show in haze: a beam that a pillar cuts, a bulb, and a lamp that lights only things.
+want 0 '"warnings":[]' start tests/beams
+want 0 '"entities":7,"warnings":[]' load scenes/pillar.json
+want 0 '"met":true' shot tests/beams/checks/pillar.png --compare
+want 0 '' shot "$T/beams.png"
+want 0 '"different":0' shot "$T/beams.png" --compare
+want 0 '' patch plain-lamp '{"light":{"in_haze":1}}'
+want 1 '"met":false' shot "$T/beams.png" --compare
+want 0 '' patch plain-lamp '{"light":{"in_haze":0}}'
+want 0 '"different":0' shot "$T/beams.png" --compare
+want 0 '' patch beam '{"light":{"shadows":false}}'
+want 1 '"met":false' shot "$T/beams.png" --compare
+want 2 'this must be a number' patch beam '{"light":{"in_haze":"much"}}'
+# A street with eight of them, with pictures put together, is the same every time too. A key turns their beams off.
+want 0 '"entities":' load scenes/main.json
+want 0 '' shot "$T/street.png"
+want 0 '"different":0' shot "$T/street.png" --compare
+want 0 '' input beams
+want 0 '' step 2
+want 0 '"in_haze":0.0' get flashlight.light
+want 1 '"met":false' shot "$T/street.png" --compare
+want 0 '' stop
 }
 
 meteors() {

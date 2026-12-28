@@ -327,8 +327,9 @@ For `motion_blur`, `strength` is the part of the time between two pictures for w
 | `angle` | 60 | How wide the cone of a `spot` is, in degrees |
 | `edge` | 0.2 | How much of the cone is its soft edge, 0 to 1 |
 | `size` | none | For a `sun`, in degrees: its shadows are sharp near what throws them, and get softer farther away. The real sun is half a degree wide. |
+| `in_haze` | 0 | For `point` and `spot`: how much the light shows in the scene's `haze`, like the beam of a flashlight in fog. With 1 it is as strong next to the haze in the sun as in nature. With `shadows`, things cut dark streaks into it. |
 | `shadows` | false | Throws shadows. At most 4 of the kinds `sun` and `spot` at once, and 24 of the kind `point`. The others shine without. |
-| `only_on` | none | A tag. The light shines only on entities that have it, like a lamp that only the actors on a stage need. |
+| `only_on` | none | A tag. The light shines only on entities that have it, like a lamp that only the actors on a stage need. It makes no difference for `in_haze`. |
 | `not_on` | none | A tag. The light leaves out entities that have it. A scene can use 15 tags for this and for `only_on`. |
 
 **`surroundings`: light from everywhere.** One entity has it for the whole scene.
@@ -375,13 +376,13 @@ For `motion_blur`, `strength` is the part of the time between two pictures for w
 | `color` | `#a9c1d6` | The same as the camera's `background` by default, so that far things fade into it |
 | `near`, `far` | 10, 50 | Where it starts, and where nothing can be seen any more, in meters |
 
-**`haze`: air that isn't quite clear.** One entity has it for the whole scene. It shines in the light of the first sun, so beams can be seen between shadows. It needs the `camera` curve of `tones`.
+**`haze`: air that isn't quite clear.** One entity has it for the whole scene. It shines in the light of the first sun, and in that of lamps with `in_haze`, so beams can be seen between shadows. It needs the `camera` curve of `tones`.
 
 | Field | Default | Meaning |
 |---|---|---|
 | `amount` | 0.2 | The part of the light that it takes away over 100 meters, 0 to 1 |
 | `ground`, `height` | 0, 40 | It is thickest at `ground`, and has a third of that `height` meters farther up |
-| `glow` | 0.7 | How much more it shines when looking toward the sun, 0 to 0.95 |
+| `glow` | 0.7 | How much more it shines when looking toward the sun or a lamp, 0 to 0.95 |
 | `color` | `#ffffff` | |
 
 **`bounced`: light that bounces from surface to surface.** One entity has it for the whole scene. A red wall makes the shade next to it a little red, and smooth surfaces show what is around them. It needs the `camera` curve too.
@@ -889,7 +890,7 @@ A light with shadows first draws what it sees into a map of 2,048 by 2,048 dots.
 | A picture as from a camera | `"curve": "camera"` in `tones` | The world is drawn with all its brightness. Then come, as far as the scene asks for them: smooth edges from the last pictures, exposure, motion blur, bloom, darker edges, colors, the film's curve and grain. The interface is drawn on top as always. |
 | Soft shadows of the sun | `size` in its `light`, with the `camera` curve | Four maps, for 13, 42, 130 and 420 meters. Each pixel first looks how far away what throws the shadow is, then how much of the sun it hides. |
 | A real sky | `real` in `sky` | Light is followed through the air and through clouds once, into a picture of the whole sky. It is made again when the sun or the clouds change. |
-| Beams of light in the air | `haze` | The space before the camera is a box of 160 by 90 by 64 cells, up to 220 meters deep. Each learns how much light of the sun gets there. |
+| Beams of light in the air | `haze` | The space before the camera is a box of 160 by 90 by 64 cells, up to 220 meters deep. Each learns how much light of the sun gets there, and of the lamps with `in_haze` whose light gets to its block, as described below. A cell is longer than most beams are wide, so it is worked out where the way through it is inside of a beam. In front of the camera's `background`, or of a `sky` that isn't `real`, only the light of lamps can be seen, not the haze itself. |
 | Light that bounces | `bounced` | `systole bake` follows light on the GPU, up to five surfaces far, from every place of a grid. The file has how much light gets there from which side, 24 bytes for each place, and small pictures of all directions about every 24 meters for reflections. |
 | Glowing lamps and signs | `bloom` in the `effects` of the camera | What is bright is drawn into smaller and smaller pictures, up to 8 of them, and added again from all of them: strong nearby, faint far away |
 
@@ -901,7 +902,7 @@ A light with shadows first draws what it sees into a map of 2,048 by 2,048 dots.
   "tones": { "exposure": 1.2, "curve": "film" } }
 ```
 
-**Many lights.** A scene can have 256 lights; the first ones in it are used if there are more. What the camera sees is cut into 16 by 9 by 24 blocks, and before each picture it is worked out which lights may get to which block. Each pixel looks only at those of its own block, so a lamp costs time only where it shines. This is called clustered forward rendering, or Forward+. Few lights with a short `range` in the same place are fast; many large ones that overlap are not. Lamps don't light up `haze`, which only shines in the first sun.
+**Many lights.** A scene can have 256 lights; the first ones in it are used if there are more. What the camera sees is cut into 16 by 9 by 24 blocks, and before each picture it is worked out which lights may get to which block. Each pixel looks only at those of its own block, so a lamp costs time only where it shines. This is called clustered forward rendering, or Forward+. Few lights with a short `range` in the same place are fast; many large ones that overlap are not. The haze has blocks of its own with only the lamps that have `in_haze`, so the others cost it nothing.
 
 There is one shader for light. What a scene doesn't use is left out of it when it is made ready for the GPU, and steps that nothing needs aren't drawn, so an effect that is off costs no time in a picture. `corners` and `sky_shadows` share a step that first draws how deep everything is. A model's pictures of bumps and roughness are loaded even if its `surface` is `simple`, because the same model can be in a scene in both ways.
 
@@ -1060,9 +1061,9 @@ Animation and generated shapes used to be a step here. They were taken out on 24
 With Blood 0.0.22 on an M2 Pro:
 
 - The player of the coin game falls, lands, walks and reaches a score of 3 at tick 113, using commands only. Replaying it, and going back to a snapshot and playing on, both give the same fingerprint. The recording is `systole/demos/coins/checks/three-coins.json`.
-- 90 tests of the libraries cover fonts, also damaged ones, sound files, mixing, sounds in the world, glTF files, clips, shadow maps, surfaces, what can be seen from where, scenes, transforms in 2D and 3D, data that exists once and is kept, messages about the old form, checking, saving, random numbers, the camera math, physics, pictures, Tailwind classes, layout, controls, undo and editing scenes.
+- 90 tests of the libraries cover fonts, also damaged ones, sound files, mixing, sounds in the world, glTF files, clips, shadow maps, surfaces, what can be seen from where, which lamps show in haze, scenes, transforms in 2D and 3D, data that exists once and is kept, messages about the old form, checking, saving, random numbers, the camera math, physics, pictures, Tailwind classes, layout, controls, undo and editing scenes.
 - 38 physics scenes have to go exactly as recorded, to the last bit after every one of 600 to 900 ticks: 24 flat ones and 14 in 3D. They fall, tip, slide over tiles, roll, bounce, stand as a tower and a pyramid, pass triggers, hit thin walls with up to 3,000 meters per second, touch 70 to 80 others at once, and pile up in heaps of 150 mixed things. The flat ones gave the same numbers in the C code of Box2D before it was taken out. 16 of them have new numbers since then: things turned in 2D are now found where they really are, and balls no longer catch on the edges between tiles. For the same reason and because fast things in 3D are now stopped where they really are, 4 of those in 3D have new numbers too.
-- `systole/tests/commands.sh` runs 617 commands through the real program, in parts that run at the same time: playing in 3D and flat, comparing pictures with saved ones, misspellings, broken scenes, code that doesn't compile, crashes, endless loops, changing code while the game runs, an interface, models with their clips and shadows, each effect alone and all together, and the level editor.
+- `systole/tests/commands.sh` runs 642 commands through the real program, in parts that run at the same time: playing in 3D and flat, comparing pictures with saved ones, misspellings, broken scenes, code that doesn't compile, crashes, endless loops, changing code while the game runs, an interface, models with their clips and shadows, each effect alone and all together, lamps that shine through haze past a pillar, and the level editor.
 - In the level editor, a coin is moved once with the mouse and once with commands. Both save the same file, with one line changed. Undoing everything gives the first file again, letter for letter. Scenes with mistakes and files outside the game's folder are refused.
 - `systole/tests/busy.sh`, which `commands.sh` also runs, sends 40 commands at once, reloads twice at the same moment while more commands arrive, kills a caller in the middle of a request, starts one session twice at the same moment, and kills a session.
 - Two commands may build the same game at the same moment. The new program replaces the old one in a single step, so a game that starts just then always finds one.
@@ -1096,7 +1097,7 @@ The spotlight is where they differ. Godot's simplest renderer, which the game us
 | Systole, describing the picture and reading that description | 1.0 |
 | Systole, one tick, asked for from outside | 1.0, 60 times a second |
 
-`systole/tests/frames.py FOLDER` measures this for any game.
+`systole/tests/frames.py FOLDER` measures this for any game. `systole/tests/beams` is a street with 8 lamps that shine through haze, 3 of them with shadows. `tests/frames.py tests/beams 2560 1440` measures it, and with `beams` at the end the same without their light in the haze. That hasn't been done on a graphics card yet.
 
 **Intel's Sponza**, a courtyard with 3.7 million triangles and 28 surfaces that is made for comparing renderers. `systole/demos/sponza` shows it. The average difference from Intel's own pictures, out of 255, where theirs have light that really bounces:
 
