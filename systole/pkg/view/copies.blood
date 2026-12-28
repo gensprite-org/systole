@@ -320,7 +320,7 @@ fn Painter.draw_row(mut p: Painter, mut pass: bgpu.RenderPass, g: Grove, r: Row,
 /// Draws copies for the picture: first those parts that are solid, and later those that are `clear`.
 fn Painter.draw_grove(mut p: Painter, d: bgpu.Device, mut pass: bgpu.RenderPass, s: systole.Scenery, g: Grove, light: Light, view_: Edges, clear: bool) needs { Gpu } {
     let c = s.copies[g.shown].clone()
-    let full = is_full(s)
+    let (full, lamps) = (is_full(s), has_hazy_lamps(s))
     for r in p.rows_in(g, .Picture, view_) {
         if r.ranges.len() == 0 && p.laid[g.laid].is_drawn { continue }
         if !clear { for (a, b) in r.ranges { p.work.add(.Picture, b - a, 0) } }
@@ -331,7 +331,7 @@ fn Painter.draw_grove(mut p: Painter, d: bgpu.Device, mut pass: bgpu.RenderPass,
             let how = p.pipeline(d, Kind {
                 vertex: if r.goes_over { "copy_going_over" } else { "copy_in_world" }, fragment: fragment.clone(), light: light.on(piece.lit, gets(c.shadows), c.surface is .Full)
                 mix: if clear { .Through } else { .Solid }, holes: piece.holes, fogless: c.fogless, hidden: p.laid[g.laid].hidden_side(piece), tags: if piece.lit { c.tags } else { 0 }
-                full, haze: full && has_haze(s), held: c.held && full, goes_over: r.goes_over
+                full, haze: full && has_haze(s), lamps, held: c.held && full, goes_over: r.goes_over
             })
             if r.ranges.len() == 0 { continue }
             pass.set_pipeline(how)

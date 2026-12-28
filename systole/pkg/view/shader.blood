@@ -72,6 +72,8 @@ struct Scene {
     develop: vec4<f32>,
     finish: vec4<f32>,
     glare: vec4<f32>,
+    // How many numbers each block has for the lamps that show in haze.
+    lamps: vec4<f32>,
     // The first dot of the box of light that bounces, and how many steps there are in a meter; then how many dots it has each way.
     bounced_low: vec4<f32>,
     bounced_count: vec4<f32>,
@@ -82,7 +84,8 @@ struct Scene {
 // Four rows each: place or direction and kind; color and reach; the way it shines and the cosine of half its angle;
 // falloff, edge, the number of its shadow map counted from 1, and how large a dot of that map is. A sun has the number and the dots
 // of its map for what is far away instead of falloff and edge. One with a size has the tangent of half of it instead of the
-// cosine, and how many maps it has, one after the other, instead of the falloff.
+// cosine, and how many maps it has, one after the other, instead of the falloff. What fills the box of haze gets lists of its own,
+// with nothing but the lamps that show in it.
 @group(0) @binding(25) var<storage, read> lights: array<vec4<f32>>;
 // For each block a bit for each light that may get there.
 @group(0) @binding(26) var<storage, read> near_lights: array<u32>;
@@ -97,6 +100,8 @@ struct Scene {
 // The haze between the camera and what is in front of it: the light that it adds, and the part of what is behind it that is left.
 @group(0) @binding(12) var haze_box: texture_3d<f32>;
 @group(0) @binding(13) var smooth_sampler: sampler;
+// Of all the light that haze adds up to the end of the box, only that of lamps.
+@group(0) @binding(27) var lamp_haze: texture_3d<f32>;
 // All of a real sky, see `sky_spot`.
 @group(0) @binding(14) var sky_picture: texture_2d<f32>;
 // Light that bounces, for each color: the mean of all of it that gets to a dot, and where more of it comes from. The mean has a
@@ -412,9 +417,10 @@ fn leaves_out(number: f32) -> bool {
     return not_on > 0u && ((TAGS >> (not_on - 1u)) & 1u) == 1u;
 }
 
-// Whether the picture keeps the brightness of everything until it is finished, and whether there is haze.
+// Whether the picture keeps the brightness of everything until it is finished, whether there is haze, and whether lamps show in it.
 override IS_FULL: bool = false;
 override HAS_HAZE: bool = false;
+override HAS_LAMPS: bool = false;
 // What the camera holds moves with it. A mark in the picture, where others keep how clear a color is, says how much of a pixel is
 // the world: 1 is all of it, and 0 is only what the camera holds. What is clear, or has soft edges, is mixed into it.
 override IS_HELD: bool = false;
@@ -425,15 +431,15 @@ fn speckle(pixel: vec2<f32>) -> f32 {
     return fract(52.9829189 * fract(dot(pixel + 5.588238 * (scene.turn.x % 64.0), vec2<f32>(0.06711056, 0.00583715))));
 }
 
-// How strongly haze shines in a direction that is this near to the sun's. All directions together make 1.
-fn toward_sun(near: f32) -> f32 {
+// How strongly haze shines in a direction that is this near to where its light comes from. All directions together make 1.
+fn toward_light(near: f32) -> f32 {
     let g = scene.haze.w;
     let sharp = (1.0 - g * g) / pow(max(1.0 + g * g - 2.0 * g * near, 0.0001), 1.5);
     return (sharp * 0.75 + 0.25) * 0.0795775;
 }
 // Light in the units of this shader is what a white surface gives off. All that falls on it is pi times as much.
 fn haze_shine(sun_part: f32, way: vec3<f32>) -> vec3<f32> {
-    return (scene.sun_light.rgb * sun_part * 3.14159265 * toward_sun(dot(way, scene.sun.xyz)) + (scene.top.rgb + scene.bottom.rgb) * 0.5) * scene.haze_color.rgb;
+    return (scene.sun_light.rgb * sun_part * 3.14159265 * toward_light(dot(way, scene.sun.xyz)) + (scene.top.rgb + scene.bottom.rgb) * 0.5) * scene.haze_color.rgb;
 }
 // How much haze is between two places, the second one `long` meters away.
 fn haze_between(from_: vec3<f32>, way: vec3<f32>, long: f32) -> f32 {
@@ -442,6 +448,25 @@ fn haze_between(from_: vec3<f32>, way: vec3<f32>, long: f32) -> f32 {
     let part = select((1.0 - exp(-max(climb * long, -20.0))) / climb, long, abs(climb * long) < 0.001);
     return scene.haze.x * exp(-high) * min(part, long * 8.0);
 }
+// What is in a box of haze at a place, whose numbers go from 0 to 1. Across and down it follows smooth curves from dot to dot. On
+// straight lines the edges of beams would have steps, and a lamp's glow would have corners.
+fn smooth_haze(box: texture_3d<f32>, at: vec3<f32>) -> vec4<f32> {
+    let size = vec2<f32>(textureDimensions(box).xy);
+    let first = floor(at.xy * size - 0.5);
+    let f = at.xy * size - 0.5 - first;
+    let g = 1.0 - f;
+    // How much each of four dots in a row counts. Two of them at a time are looked up at once.
+    let w0 = g * g * g / 6.0;
+    let w1 = 2.0 / 3.0 - f * f * (1.0 - f * 0.5);
+    let w3 = f * f * f / 6.0;
+    let low = w0 + w1;
+    let high = 1.0 - low;
+    let a = (first - 0.5 + w1 / low) / size;
+    let b = (first + 1.5 + w3 / high) / size;
+    let above = textureSampleLevel(box, smooth_sampler, vec3<f32>(a, at.z), 0.0) * low.x + textureSampleLevel(box, smooth_sampler, vec3<f32>(b.x, a.y, at.z), 0.0) * high.x;
+    let below = textureSampleLevel(box, smooth_sampler, vec3<f32>(a.x, b.y, at.z), 0.0) * low.x + textureSampleLevel(box, smooth_sampler, vec3<f32>(b, at.z), 0.0) * high.x;
+    return above * low.y + below * high.y;
+}
 // What haze does to a color `away` meters in front of the camera.
 fn through_haze(color: vec3<f32>, pixel: vec2<f32>, world: vec3<f32>, away: f32) -> vec3<f32> {
     if (!HAS_HAZE) { return color; }
@@ -449,7 +474,9 @@ fn through_haze(color: vec3<f32>, pixel: vec2<f32>, world: vec3<f32>, away: f32)
     let deep_ = f32(textureDimensions(haze_box).z);
     let slice = sqrt(clamp(away / end, 0.0, 1.0));
     let spot = (pixel - scene.frame.xy) / scene.frame.zw;
-    let near = textureSampleLevel(haze_box, smooth_sampler, vec3<f32>(spot, slice - 0.5 / deep_), 0.0);
+    let at = vec3<f32>(spot, slice - 0.5 / deep_);
+    var near: vec4<f32>;
+    if (HAS_LAMPS) { near = smooth_haze(haze_box, at); } else { near = textureSampleLevel(haze_box, smooth_sampler, at, 0.0); }
     let air = mix(vec4<f32>(0.0, 0.0, 0.0, 1.0), near, min(slice * deep_, 1.0));
     var out = color;
     if (away > end) {
@@ -537,16 +564,22 @@ fn flat_thing(p: Point) -> @location(0) vec4<f32> {
     return vec4<f32>(as_stored(p.color.rgb), p.color.a * cover);
 }
 
+// Where a place is in a shadow map: across, down and how deep, and 1 if the map shows it.
+fn in_map(map: u32, world: vec3<f32>) -> vec4<f32> {
+    let p = vec4<f32>(world, 1.0);
+    let row = map * 4u;
+    let w = dot(scene.maps[row + 3u], p);
+    if (w <= 0.0) { return vec4<f32>(0.0); }
+    let at = vec3<f32>(dot(scene.maps[row], p), dot(scene.maps[row + 1u], p), dot(scene.maps[row + 2u], p)) / w;
+    if (abs(at.x) >= 1.0 || abs(at.y) >= 1.0 || at.z >= 1.0) { return vec4<f32>(0.0); }
+    return vec4<f32>(at.x * 0.5 + 0.5, 0.5 - at.y * 0.5, at.z, 1.0);
+}
 // How much of a light gets to a place: 1 if nothing is in between.
 fn let_through(map: u32, world: vec3<f32>, normal: vec3<f32>, dot_size: f32, distance: f32) -> f32 {
     // A step away from the surface, so that it doesn't throw a shadow on itself.
-    let p = vec4<f32>(world + normal * dot_size * distance * 1.5, 1.0);
-    let row = map * 4u;
-    let w = dot(scene.maps[row + 3u], p);
-    if (w <= 0.0) { return 1.0; }
-    let at = vec3<f32>(dot(scene.maps[row], p), dot(scene.maps[row + 1u], p), dot(scene.maps[row + 2u], p)) / w;
-    if (abs(at.x) >= 1.0 || abs(at.y) >= 1.0 || at.z >= 1.0) { return 1.0; }
-    let uv = vec2<f32>(at.x * 0.5 + 0.5, 0.5 - at.y * 0.5);
+    let at = in_map(map, world + normal * dot_size * distance * 1.5);
+    if (at.w < 0.5) { return 1.0; }
+    let uv = at.xy;
     let step = 1.0 / vec2<f32>(textureDimensions(shadow_maps));
     var sum = 0.0;
     for (var y = -1; y <= 1; y += 1) { for (var x = -1; x <= 1; x += 1) {
@@ -629,9 +662,9 @@ fn beside(along: vec3<f32>) -> vec3<f32> {
     return normalize(cross(along, vec3<f32>(0.0, 1.0, 0.0)));
 }
 
-// How much of a lamp's light gets to a place. Its six maps look along x, -x, y, -y, z and -z.
-fn lamp_through(lamp: u32, from_: vec3<f32>, range: f32, world: vec3<f32>, normal: vec3<f32>, dot_size: f32, distance: f32) -> f32 {
-    let v = world + normal * dot_size * distance * 2.0 - from_;
+// Where a place that is `v` away from a lamp is in its maps: across, down, how deep, and in which of the six. They look along x,
+// -x, y, -y, z and -z.
+fn in_lamp_maps(v: vec3<f32>, range: f32) -> vec4<f32> {
     let a = abs(v);
     var along = vec3<f32>(sign(v.x), 0.0, 0.0);
     var side = select(0u, 1u, v.x < 0.0);
@@ -644,15 +677,35 @@ fn lamp_through(lamp: u32, from_: vec3<f32>, range: f32, world: vec3<f32>, norma
     let depth = range / (range - near) * (1.0 - near / w);
     // The maps see a little more than their side, so that edges can be soft across the seams.
     let uv = vec2<f32>(dot(v, right), -dot(v, up)) / (w * LAMP_WIDE * 2.0) + 0.5;
+    return vec4<f32>(uv, depth, f32(side));
+}
+// How much of a lamp's light gets to a place.
+fn lamp_through(lamp: u32, from_: vec3<f32>, range: f32, world: vec3<f32>, normal: vec3<f32>, dot_size: f32, distance: f32) -> f32 {
+    let at = in_lamp_maps(world + normal * dot_size * distance * 2.0 - from_, range);
     let step = 0.75 / vec2<f32>(textureDimensions(lamp_maps));
     var sum = 0.0;
     for (var i = 0u; i < 4u; i += 1u) {
         let by = vec2<f32>(select(-1.0, 1.0, (i & 1u) == 1u), select(-1.0, 1.0, i > 1u));
-        sum += textureSampleCompareLevel(lamp_maps, shadow_sampler, uv + by * step, lamp * 6u + side, depth);
+        sum += textureSampleCompareLevel(lamp_maps, shadow_sampler, at.xy + by * step, lamp * 6u + u32(at.w), at.z);
     }
     return sum * 0.25;
 }
 const LAMP_WIDE: f32 = 1.02;
+
+// How strongly a point or a spot still shines so many meters away, and 0 where its light ends. `more` is its last row.
+fn lamp_at(distance: f32, reach: f32, more: vec4<f32>) -> f32 {
+    let part = distance / max(reach, 0.0001);
+    if (part >= 1.0) { return 0.0; }
+    if (more.x <= 0.0) { return (1.0 - part) * (1.0 - part); }
+    let end = 1.0 - part * part * part * part;
+    return end * end * pow(distance, -more.x);
+}
+// How much of a spot's light goes in a direction: none outside of its cone, and less at the edge of that.
+fn in_cone(way: vec3<f32>, cone: vec4<f32>, more: vec4<f32>) -> f32 {
+    let middle = dot(way, cone.xyz);
+    if (middle <= cone.w) { return 0.0; }
+    return 1.0 - pow(max((1.0 - middle) / (1.0 - cone.w), 0.0001), 1.0 / more.y);
+}
 
 // How much of the sky gets to a place: as the surface faces, and from everywhere. `turn` moves where the maps are looked at.
 fn sky_at(world: vec3<f32>, n: vec3<f32>, turn: vec2<f32>, first: u32, by: u32) -> vec2<f32> {
@@ -874,6 +927,13 @@ fn sky_behind(@builtin(position) at: vec4<f32>) -> @location(0) vec4<f32> {
     return vec4<f32>(color, 1.0);
 }
 
+// The background and a sky that isn't a real one keep the colors that a scene gives them, as if they had no haze before them. But the
+// light of lamps in the haze can be seen there too.
+@fragment
+fn lamps_behind(@builtin(position) at: vec4<f32>) -> @location(0) vec4<f32> {
+    return vec4<f32>(smooth_haze(lamp_haze, vec3<f32>((at.xy - scene.frame.xy) / scene.frame.zw, 0.5)).rgb, 1.0);
+}
+
 // Brings colors of any brightness to what a screen can show, as film does: up to 0.8 nothing changes, and brighter ones get
 // closer and closer to white, until those as bright as `look.y` are there. This is the upper part of the neutral tone mapper of
 // Khronos, who made glTF, which never gets there.
@@ -1075,18 +1135,8 @@ fn lit(p: Point) -> @location(0) vec4<f32> {
             let to_light = from_.xyz - p.world;
             distance = max(length(to_light), 0.0001);
             way = to_light / distance;
-            let part = distance / max(color.w, 0.0001);
-            if (part >= 1.0) { continue; }
-            strength = (1.0 - part) * (1.0 - part);
-            if (more.x > 0.0) {
-                let end = 1.0 - part * part * part * part;
-                strength = end * end * pow(distance, -more.x);
-            }
-            if (kind == 2u) {
-                let middle = dot(-way, cone.xyz);
-                if (middle <= cone.w) { continue; }
-                strength *= 1.0 - pow(max((1.0 - middle) / (1.0 - cone.w), 0.0001), 1.0 / more.y);
-            }
+            strength = lamp_at(distance, color.w, more);
+            if (kind == 2u) { strength *= in_cone(-way, cone, more); }
         }
         let nl = dot(n, way);
         if (nl <= 0.0 || strength <= 0.0) { continue; }
