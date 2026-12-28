@@ -38,6 +38,7 @@ An entity `e` has `id`, `parent`, `tags`, `visible`, `keep`, and each component 
 
 ```blood
 pub fn World.index_of<G>(w: World<G>, id: str) -> Option<u64>
+pub fn World.part<G>(w: World<G>, index: u64, name: str) -> Option<u64>
 pub fn World.tagged<G>(w: World<G>, tag: str) -> Vec<u64>
 pub fn World.only<G: Part>(w: World<G>, component: str) -> u64
 pub fn World.find_only<G: Part>(w: World<G>, component: str) -> u64 fails { Refusal }
@@ -46,6 +47,20 @@ pub fn Entity.has_tag<G>(e: Entity<G>, tag: str) -> bool
 ```
 
 They answer places in `w.entities`, not entities. `only` is for what exists once, such as a score. If there is none or more than one, it stops the tick with a message, and `find_only` leaves that to you.
+
+`part` finds something in the same copy of a prefab. For `guard-1`, and for everything in it, `w.part(i, "lamp")` is `guard-1/lamp`. While the prefab's own scene is played by itself, it is `lamp`, so the same code works in both.
+
+A component that leads to another entity holds its ID in a `systole.Id`:
+
+```blood
+pub struct Id { id: str = "" }
+```
+
+```blood
+if w.entities[i].game.bell is .Some(b) && w.index_of(b.lifts.id) is .Some(lamp) { w.entities[lamp].visible = true }
+```
+
+In a scene it is written like any text. In a copy of a prefab, it leads to what is in the same copy, which a plain `str` doesn't: [DESIGN.md](DESIGN.md#prefabs) says more.
 
 ### Changing things
 
@@ -76,7 +91,7 @@ An effect that is over soon, such as sparks, is a prefab whose `particles` have 
 systole.change(mut w.entities[i].particles) { p => p.burst = 20 }
 ```
 
-There are two ways to add a copy of a prefab:
+There are two ways to add a copy of a prefab, with everything that is in it:
 
 - **`w.spawn` adds it at once and answers its ID**, so you can set everything else right away, such as the speed or the target of a shot. It goes to the end of `w.entities`, so the places you already have stay right. `.None` as `pos` leaves it where the prefab says.
 - **`cmd.spawn` adds it when the tick is over.** It is shorter, but takes only a place and answers nothing. A wrong name undoes the whole tick and is reported by the command that ran it.
@@ -87,7 +102,7 @@ if (try w.spawn("shot", .Some(from_))).ok() is .Some(id) && w.index_of(id) is .S
 }
 ```
 
-An ID is the prefab's name and a number, such as `shot-12`. The number counts everything that was spawned, whatever its prefab, and skips IDs that are taken.
+The name is the one in the scene's `prefabs`, whether that is a single entity or the path of another scene. An ID is this name and a number, such as `shot-12`. The number counts everything that was spawned, whatever its prefab, and skips IDs that are taken.
 
 `cmd.delete` also removes children, and asking twice is fine. Like `cmd.load_scene`, it waits until the tick is over, so it can be used inside a loop over `w.entities`. Entities with `"keep": true` survive `load_scene`.
 

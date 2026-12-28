@@ -114,7 +114,14 @@ fn World.sprinkle<G: std.Json + Part>(mut w: World<G>) {
         if p.once && !p.goes_on() && p.is_empty() { over.push(w.entities[i].id.clone()) }
         w.entities[i].particles = .Some(p)
     }
-    for id in over { let _gone = w.delete(id) }
+    // What hangs on one of them and goes by itself, too, may take longer: the smoke of sparks.
+    for id in over { if !w.waits_for_more(id, over) { let _gone = w.delete(id) } }
+}
+
+/// Whether something that hangs on this has particles that are there `once` and aren't over.
+fn World.waits_for_more<G>(w: World<G>, id: str, over: Vec<str>) -> bool {
+    for i in 0..w.entities.len() { if w.entities[i].particles is .Some(p) { if p.once && !over.contains(w.entities[i].id) && w.is_held(i, id) { return true } } }
+    false
 }
 
 /// What is still in the air when an entity goes whose particles linger: an entity of its own, until the last one is gone.
@@ -319,7 +326,11 @@ pub fn Spray.rows(s: Spray) -> Vec<u8> {
 fn warn_about_particles(prefabs: std.json.Value, entities: Vec<std.json.Value>, ids: Vec<str>, mut warnings: Vec<Problem>) {
     let seen: Vec<str> = []
     let all: Vec<(str, std.json.Value)> = []
-    if prefabs is .Object { keys, values } { for i in 0..keys.len() { if field(values[i], "particles") is .Some(v) { all.push(("prefabs.${keys[i]}", v.clone())) } } }
+    if prefabs is .Object { keys, values } { for i in 0..keys.len() {
+        if field(values[i], "particles") is .Some(v) { all.push(("prefabs.${keys[i]}", v.clone())) }
+        // One that is a scene has several entities.
+        if values[i] is .List { items } { for k in 0..items.len() { if field(items[k], "particles") is .Some(v) { all.push(("prefabs.${keys[i]}.${text_field(items[k], "id")}", v.clone())) } } }
+    } }
     for i in 0..entities.len() { if field(entities[i], "particles") is .Some(v) { all.push((ids[i].clone(), v.clone())) } }
     for (id, v) in all {
         let text = std.json.encode(v)

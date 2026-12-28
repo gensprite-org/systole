@@ -53,10 +53,12 @@ pub fn World.pick<G>(w: World<G>, sight: Sight, x: f64, y: f64, tag: str) -> Opt
     let best: Option<u64> = .None
     let nearest = 1000000000000.0
     for i in 0..w.entities.len() {
-        if tag != "" && !w.entities[i].tags.contains(tag) { continue }
+        // What is in the copy of a prefab stands for the whole copy.
+        let owner: Option<u64> = if tag == "" || w.entities[i].tags.contains(tag) { .Some(i) } else if tag == SHOWN && w.entities[i].tags.contains(SHOWN_PART) { w.index_of((w.entities[i].id.split_once("/") ?? std.text.Pair { before: "", after: "" }).before) } else { .None }
+        let .Some(meant) = owner else { continue }
         if !w.entities[i].is_somewhere() || !w.is_shown(i) { continue }
         let .Some((at, size)) = w.box_of(i) else { continue }
-        if r.into_box(at, size) is .Some(d) { if d < nearest { nearest = d; best = .Some(i) } }
+        if r.into_box(at, size) is .Some(d) { if d < nearest { nearest = d; best = .Some(meant) } }
     }
     best
 }

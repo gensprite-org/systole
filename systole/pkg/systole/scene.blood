@@ -29,29 +29,165 @@ fn check_copies(own: std.json.Value, whole: std.json.Value, at: str, mut out: Ve
     }
 }
 
-/// Reads a scene, or a saved world, which is the same format with nothing left out.
-pub fn expand<G: Part>(text: str) -> Expanded {
+/// Scenes that are read because others have them as prefabs. Each is only checked once, however often it is used.
+struct Reading { files: Vec<SceneFile>, done: Vec<(str, Option<Prefab>)>, open: Vec<str>, first: str }
+
+/// What `prefab` can stand for. There is `Nothing` if the prefab has mistakes, which were told where they are.
+enum Template { One { entity: std.json.Value }, Several { prefab: Prefab }, Nothing }
+
+/// Reads a scene, or a saved world, which is the same format with nothing left out. `files` are the scenes that it needs for its
+/// prefabs, from [[scene_files]].
+pub fn expand<G: Part>(text: str, files: Vec<SceneFile> = []) -> Expanded {
+    let r = Reading { files: files.clone(), done: [], open: [], first: text.clone() }
+    let e = expand_text<G>(text, false, mut r)
+    if e.problems.len() == 0 && !is_saved(e.world) { warn_about_ids(entity_outline<G>(), e.world, mut e.warnings) }
+    e
+}
+
+/// Whether this is a world that was saved, and not a scene that somebody wrote.
+fn is_saved(doc: std.json.Value) -> bool { field(doc, "next_id") is .Some(_) }
+
+fn nothing_expanded(move problems: Vec<Problem>) -> Expanded { Expanded { world: .Null, problems, warnings: [], pictures: [] } }
+
+/// `inner` is for a scene that is a prefab in another one.
+fn expand_text<G: Part>(text: str, inner: bool, mut r: Reading) -> Expanded {
+    match try std.json.decode<std.json.Value>(text) {
+        .Ok(doc) => expand_doc<G>(doc, inner, mut r)
+        .Err(b) => {
+            let where = b.location(std.bytes.of_str(text))
+            nothing_expanded([problem("not_json", "line ${where.line}, column ${where.column}", "this isn't valid JSON: expected ${b.expected}", "look for a missing or extra comma, quote or bracket just before it")])
+        }
+    }
+}
+
+/// Where a mistake is that was found in another file. One from a file that this file needs says already where it is.
+fn in_file(path: str, at: str) -> str { if at == "" { path.clone() } else if at.starts_with("scenes/") { at.clone() } else { "$path: $at" } }
+
+/// A scene as a prefab. If it can't be one, the reasons are in `problems`, but only the first time.
+fn Reading.prefab<G: Part>(mut r: Reading, path: str, at: str, mut problems: Vec<Problem>, mut pictures: Vec<Picture>) -> Option<Prefab> {
+    if !is_scene_path(path) {
+        problems.push(problem("bad_path", at, "`$path` isn't the path of a scene", "a prefab is an object with components, or a scene in `scenes/`, like \"scenes/guard.json\""))
+        return .None
+    }
+    for (known, made) in r.done { if known == path { return made.clone() } }
+    let text: Option<str> = .None
+    let why = Refusal { code: "no_file", message: "can't read `$path`" }
+    for f in r.files { if f.path == path { if f.why is .Some(w) { why = w.clone() } else { text = .Some(f.text.clone()) } } }
+    // Nobody says what the first scene is called. But a file with the same text has itself as a prefab, whatever its name is.
+    let is_first = if text is .Some(t) { t == r.first } else { false }
+    if r.open.contains(path) || is_first {
+        let way = r.open.clone()
+        if !way.contains(path) { let around: Vec<str> = [path.clone()]; for p in way { around.push(p.clone()) }; way = around }
+        problems.push(problem("prefab_loop", at, "`$path` would be inside of itself: ${std.text.join(way, " has ")} has $path", "take one of these prefabs away"))
+        return .None
+    }
+    let made: Option<Prefab> = .None
+    if text is .Some(t) {
+        r.open.push(path.clone())
+        let e = expand_text<G>(t, true, mut r)
+        r.open.truncate(r.open.len() - 1)
+        for p in e.problems { let told = p.clone(); told.at = in_file(path, p.at); problems.push(told) }
+        for p in e.pictures { let named = p.clone(); named.at = in_file(path, p.at); pictures.push(named) }
+        made = settled_prefab(e, at, "`$path`", mut problems)
+    } else { problems.push(problem(why.code, at, why.message, why.hint)) }
+    r.done.push((path.clone(), made.clone()))
+    made
+}
+
+fn settled_prefab(e: Expanded, at: str, what: str, mut problems: Vec<Problem>) -> Option<Prefab> {
+    if e.problems.len() > 0 { return .None }
+    let entities: Vec<std.json.Value> = []
+    if field(e.world, "entities") is .Some(.List { items }) { for i in 0..items.len() { entities.push(items[i].clone()) } }
+    match prefab_of(entities) {
+        .Ok(p) => .Some(p)
+        .Err((message, hint)) => { problems.push(problem("bad_prefab", at, "$what can't be a prefab: $message", hint)); .None }
+    }
+}
+
+/// Whether one of the pictures was already asked for, wherever that was.
+fn is_known(pictures: Vec<Picture>, p: Picture) -> bool {
+    for k in pictures { if k.file == p.file && k.clip == p.clip && k.part == p.part && k.font == p.font && k.action == p.action { return true } }
+    false
+}
+
+/// What is wrong with an entity that has everything from its prefab, and the files that it needs.
+fn check_entity<G: Part>(whole: std.json.Value, at: str, with_ui: bool, mut problems: Vec<Problem>, mut pictures: Vec<Picture>) {
+    check_together(whole, at, mut problems)
+    if field(whole, "animation") is .Some(a) { if field(whole, "model") is .Some(m) {
+        let (file, clip) = (text_field(m, "file"), text_field(a, "clip"))
+        if file != "" && clip != "" { pictures.push(Picture { at: "$at.animation.clip", file, clip }) }
+    } }
+    if field(whole, "model") is .Some(m) { if field(m, "hide") is .Some(.List { items }) {
+        let file = text_field(m, "file")
+        for i in 0..items.len() { if items[i] is .Str { value } { if file != "" && value != "" { pictures.push(Picture { at: "$at.model.hide.$i", file: file.clone(), part: value.clone() }) } } }
+    } }
+    // The names of materials and bones, and the pictures.
+    if field(whole, "model") is .Some(m) { for (list, name) in [("paint", "material"), ("turns", "bone")] { if field(m, list) is .Some(.List { items }) {
+        let file = text_field(m, "file")
+        for i in 0..items.len() {
+            let (part, picture) = (text_field(items[i], name), text_field(items[i], "picture"))
+            if file != "" && part != "" { pictures.push(Picture { at: "$at.model.$list.$i.$name", file: file.clone(), part }) }
+            if picture != "" { pictures.push(Picture { at: "$at.model.$list.$i.picture", file: picture }) }
+        }
+    } } }
+    for part in ["mesh.texture", "sprite.image", "particles.image", "model.file", "sound.file", "bounced.file"] {
+        let names = part.split_once(".") ?? std.text.Pair { before: "", after: "" }
+        if field(whole, names.before) is .Some(v) {
+            let file = text_field(v, names.after)
+            if file != "" { pictures.push(Picture { at: "$at.$part", file }) }
+        }
+    }
+    if field(whole, "text") is .Some(v) {
+        let font = text_field(v, "font")
+        if font != "" && font != "sans" { pictures.push(Picture { at: "$at.text.font", file: "", font }) }
+    }
+    if with_ui { if field(whole, "ui") is .Some(v) {
+        if (try std.json.decode<Ui>(std.json.encode(v))) is .Ok(u) { check_ui<G>(u, "$at.ui", false, mut problems, mut pictures) }
+    } }
+}
+
+/// Checks `parts`, which says what is different inside of one copy.
+fn check_changes(p: Prefab, changes: std.json.Value, at: str, entity: Outline, mut problems: Vec<Problem>) {
+    let .Object { keys, values } = changes else { problems.push(problem("wrong_type", at, "this must be an object, not ${describe(changes)}", "write what is different by the names in the prefab, like { \"lamp\": { \"light\": { \"color\": \"red\" } } }")); return }
+    let names: Vec<str> = []
+    for i in 1..p.ids.len() { names.push(p.short(p.ids[i])) }
+    for i in 0..keys.len() {
+        let here = "$at.${keys[i]}"
+        if !names.contains(keys[i]) {
+            let hint = if keys[i] == p.ids[0] { "it is the copy itself, so write its components next to `parts`" } else if names.len() == 0 { "it has nothing but its root" } else { hint_for(keys[i], names) }
+            problems.push(problem("unknown_entity", here, "there is no `${keys[i]}` in the prefab", hint))
+            continue
+        }
+        if values[i] is .Null { continue }
+        let change = values[i].clone()
+        for name in ["id", "at", "prefab", "parts"] {
+            if field(change, name) is .Some(_) { problems.push(problem("unknown_field", "$here.$name", "a part of a copy can't get a `$name`", "it has components, `parent`, `tags`, `visible` and `keep`")); change = without_field(change, name) }
+        }
+        change = without_moved(entity, change, here, mut problems)
+        check_fields(entity, change, here, true, mut problems)
+        check_colors(change, here, mut problems)
+    }
+}
+
+/// Why this ID can't be used, and what to do about it. In a saved world there are copies of prefabs, whose IDs have several names.
+fn check_id(id: str, saved: bool) -> Option<(str, str)> {
+    if saved { for name in id.split("/") { if bad_id(name) is .Some(why) { return .Some((why, "")) } }; return .None }
+    if bad_id(id) is .Some(why) { .Some((why, if id.contains("/") { "`/` is for what is in the copy of a prefab, which `parts` changes; to add something, use another ID and give it a `parent`" } else { "" })) } else { .None }
+}
+
+fn expand_doc<G: Part>(whole_doc: std.json.Value, inner: bool, mut r: Reading) -> Expanded {
+    let doc = whole_doc.clone()
     let problems: Vec<Problem> = []
     let warnings: Vec<Problem> = []
     let pictures: Vec<Picture> = []
-    let doc = match try std.json.decode<std.json.Value>(text) {
-        .Ok(v) => v
-        .Err(b) => {
-            let where = b.location(std.bytes.of_str(text))
-            problems.push(problem("not_json", "line ${where.line}, column ${where.column}", "this isn't valid JSON: expected ${b.expected}", "look for a missing or extra comma, quote or bracket just before it"))
-            return Expanded { world: .Null, problems, warnings, pictures }
-        }
-    }
-    if !(doc is .Object { .. }) {
-        problems.push(problem("wrong_type", "", "a scene must be an object, not ${describe(doc)}", "start with { \"version\": 1, \"entities\": [] }"))
-        return Expanded { world: .Null, problems, warnings, pictures }
-    }
+    if !(doc is .Object { .. }) { return nothing_expanded([problem("wrong_type", "", "a scene must be an object, not ${describe(doc)}", "start with { \"version\": 1, \"entities\": [] }")]) }
+    let saved = is_saved(doc)
 
     if field(doc, "state") is .Some(_) {
         problems.push(problem("unknown_field", "state", NO_STATE, INSTEAD_OF_STATE))
         doc = without_field(doc, "state")
     }
-    for name in taken_names<G>() { problems.push(problem("name_taken", "Parts.$name", "the game has a component called `$name`, but the engine already uses that name", "give the field another name in the game's code")) }
+    if !inner { for name in taken_names<G>() { problems.push(problem("name_taken", "Parts.$name", "the game has a component called `$name`, but the engine already uses that name", "give the field another name in the game's code")) } }
     check_fields(head_outline(), doc, "", false, mut problems)
     if field(doc, "version") is .Some(v) {
         if v is .Number { value } { if value.text != "$VERSION" { problems.push(problem("wrong_version", "version", "this engine reads version $VERSION, not ${value.text}", "")) } }
@@ -60,28 +196,54 @@ pub fn expand<G: Part>(text: str) -> Expanded {
     let entity: Outline = entity_outline<G>()
     let prefabs = field(doc, "prefabs") ?? empty_object()
     let prefab_names: Vec<str> = []
+    let templates: Vec<Template> = []
+    // The same, but with what is in the scenes that it names.
+    let filled = prefabs.clone()
     if prefabs is .Object { keys, values } {
         for i in 0..keys.len() {
             let at = "prefabs.${keys[i]}"
             if prefab_names.contains(keys[i]) { problems.push(problem("duplicate_id", at, "there are two prefabs called `${keys[i]}`", "")) }
             prefab_names.push(keys[i].clone())
             if bad_id(keys[i]) is .Some(why) { problems.push(problem("bad_id", at, "`${keys[i]}` can't be a prefab name: $why", "")) }
-            for name in ["id", "at", "prefab"] {
-                if field(values[i], name) is .Some(_) {
-                    let hint = if name == "prefab" { "a prefab can't be based on another prefab" } else { "write `$name` on the entity that uses the prefab" }
-                    problems.push(problem("unknown_field", "$at.$name", "a prefab can't have `$name`", hint))
+            let several: Option<Prefab> = .None
+            match values[i] {
+                .Str { value: path } => { several = r.prefab<G>(path, at, mut problems, mut pictures) }
+                // How a scene is written in a saved world, so that it needs no other file.
+                .List { .. } => {
+                    let own = with_field(with_field(empty_object(), "version", field(doc, "version") ?? .Null), "entities", values[i].clone())
+                    let e = expand_doc<G>(if saved { with_field(own, "next_id", number_value(1.0)) } else { own }, true, mut r)
+                    for p in e.problems { let told = p.clone(); told.at = inside(at, p.at); problems.push(told) }
+                    for p in e.pictures { let named = p.clone(); named.at = inside(at, p.at); pictures.push(named) }
+                    several = settled_prefab(e, at, "this list", mut problems)
                 }
+                .Object { .. } => {
+                    for name in ["id", "at", "prefab", "parts"] {
+                        if field(values[i], name) is .Some(_) {
+                            let hint = if name == "prefab" { "a prefab that is based on another one, or has several entities, needs a scene of its own: \"${keys[i]}\": \"scenes/${keys[i]}.json\"" } else { "write `$name` on the entity that uses the prefab" }
+                            problems.push(problem("unknown_field", "$at.$name", "a prefab can't have `$name`", hint))
+                        }
+                    }
+                    let own = without_moved(entity, without_field(without_field(without_field(without_field(values[i], "id"), "at"), "prefab"), "parts"), at, mut problems)
+                    settled(own, at, mut problems)
+                    check_fields(entity, own, at, true, mut problems)
+                    check_colors(own, at, mut problems)
+                    templates.push(.One { entity: values[i].clone() })
+                    continue
+                }
+                _ => { problems.push(problem("wrong_type", at, "this must be an object or the path of a scene, not ${describe(values[i])}", "")) }
             }
-            let own = without_moved(entity, without_field(without_field(without_field(values[i], "id"), "at"), "prefab"), at, mut problems)
-            settled(own, at, mut problems)
-            check_fields(entity, own, at, true, mut problems)
-            check_colors(own, at, mut problems)
+            if several is .Some(p) {
+                filled = with_field(filled, keys[i], .List { items: p.entities.clone().items })
+                templates.push(.Several { prefab: p.clone() })
+            } else { templates.push(.Nothing) }
         }
     } else { problems.push(problem("wrong_type", "prefabs", "this must be an object, not ${describe(prefabs)}", "")) }
 
     let has_ui = false
     let made: Vec<std.json.Value> = []
     let ids: Vec<str> = []
+    // Copies whose parts aren't known, because their prefab has mistakes.
+    let unsure: Vec<str> = []
     let entities = field(doc, "entities")
     if entities is .None { problems.push(problem("missing_field", "entities", "`entities` is required", "add \"entities\": []")) }
     if entities is .Some(list) {
@@ -94,92 +256,121 @@ pub fn expand<G: Part>(text: str) -> Expanded {
                 if field(own, "id") is .Some(given) {
                     if given is .Str { value } {
                         id = value.clone()
-                        if bad_id(id) is .Some(why) { problems.push(problem("bad_id", at, "`$id` can't be an ID: $why", "")) } else { at = id.clone() }
+                        if check_id(id, saved) is .Some((why, hint)) { problems.push(problem("bad_id", at, "`$id` can't be an ID: $why", hint)) } else { at = id.clone() }
                     } else { problems.push(problem("wrong_type", "$at.id", "this must be text, not ${describe(given)}", "")) }
                 } else { problems.push(problem("missing_field", "$at.id", "every entity needs an `id`", "")) }
 
-                let template = empty_object()
+                let template = Template.One { entity: empty_object() }
                 if field(own, "prefab") is .Some(p) {
                     if p is .Str { value } {
-                        if field(prefabs, value) is .Some(t) { template = t }
-                        else { problems.push(problem("unknown_prefab", "$at.prefab", "there is no prefab `$value`", hint_for(value, prefab_names))) }
+                        let found = false
+                        for k in 0..templates.len() { if prefab_names[k] == value { template = templates[k].clone(); found = true; break } }
+                        if !found { problems.push(problem("unknown_prefab", "$at.prefab", "there is no prefab `$value`", if is_scene_path(value) { "name the scene in `prefabs`, like \"guard\": \"$value\", and use that name here" } else { hint_for(value, prefab_names) })) }
                     } else { problems.push(problem("wrong_type", "$at.prefab", "this must be the name of a prefab, not ${describe(p)}", "")) }
                 }
                 let places = field(own, "at")
+                let changes = field(own, "parts")
                 let wrote = own.clone()
-                own = without_moved(entity, without_field(without_field(own, "prefab"), "at"), at, mut problems)
+                own = without_moved(entity, without_field(without_field(without_field(own, "prefab"), "at"), "parts"), at, mut problems)
                 check_fields(entity, without_field(own, "id"), at, true, mut problems)
                 check_colors(own, at, mut problems)
+                let spots: Vec<std.json.Value> = []
+                let copies: Vec<str> = []
+                if places is .Some(.List { items: given }) { for n in 0..given.len() { spots.push(given[n].clone()); copies.push("$id-${n + 1}") } } else { copies.push(id.clone()) }
 
-                let whole = merge(template, own)
-                check_copies(wrote, whole, at, mut problems)
-                // What is wrong with the prefab by itself has been said already.
-                let known: Vec<Problem> = []
-                settled(template, at, mut known)
-                whole = if known.len() > 0 { settled(whole, at, mut known) } else { settled(whole, at, mut problems) }
-                if id != "" { check_missing(entity, whole, at, mut problems) }
-                check_together(whole, at, mut problems)
-                if field(whole, "animation") is .Some(a) { if field(whole, "model") is .Some(m) {
-                    let (file, clip) = (text_field(m, "file"), text_field(a, "clip"))
-                    if file != "" && clip != "" { pictures.push(Picture { at: "$at.animation.clip", file, clip }) }
-                } }
-                if field(whole, "model") is .Some(m) { if field(m, "hide") is .Some(.List { items }) {
-                    let file = text_field(m, "file")
-                    for i in 0..items.len() { if items[i] is .Str { value } { if file != "" && value != "" { pictures.push(Picture { at: "$at.model.hide.$i", file: file.clone(), part: value.clone() }) } } }
-                } }
-                // The names of materials and bones, and the pictures.
-                if field(whole, "model") is .Some(m) { for (list, name) in [("paint", "material"), ("turns", "bone")] { if field(m, list) is .Some(.List { items }) {
-                    let file = text_field(m, "file")
-                    for i in 0..items.len() {
-                        let (part, picture) = (text_field(items[i], name), text_field(items[i], "picture"))
-                        if file != "" && part != "" { pictures.push(Picture { at: "$at.model.$list.$i.$name", file: file.clone(), part }) }
-                        if picture != "" { pictures.push(Picture { at: "$at.model.$list.$i.picture", file: picture }) }
+                match template {
+                    .One { entity: base } => {
+                        if changes is .Some(_) { problems.push(problem("unknown_field", "$at.parts", "`parts` is for the copy of a scene, and this has no parts", if field(wrote, "prefab") is .Some(_) { "a prefab with several entities is a scene of its own, like \"guard\": \"scenes/guard.json\"" } else { "" })) }
+                        let whole = merge(base, own)
+                        check_copies(wrote, whole, at, mut problems)
+                        // What is wrong with the prefab by itself has been said already.
+                        let known: Vec<Problem> = []
+                        settled(base, at, mut known)
+                        whole = if known.len() > 0 { settled(whole, at, mut known) } else { settled(whole, at, mut problems) }
+                        if id != "" { check_missing(entity, whole, at, mut problems) }
+                        check_entity<G>(whole, at, true, mut problems, mut pictures)
+                        if field(whole, "ui") is .Some(_) { has_ui = true }
+                        for n in 0..copies.len() {
+                            ids.push(copies[n].clone())
+                            made.push(if spots.len() > 0 { placed_at(with_field(whole, "id", text_value(copies[n])), spots[n]) } else { whole.clone() })
+                        }
                     }
-                } } }
-                for part in ["mesh.texture", "sprite.image", "particles.image", "model.file", "sound.file", "bounced.file"] {
-                    let names = part.split_once(".") ?? std.text.Pair { before: "", after: "" }
-                    if field(whole, names.before) is .Some(v) {
-                        let file = text_field(v, names.after)
-                        if file != "" { pictures.push(Picture { at: "$at.$part", file }) }
+                    .Several { prefab: p } => {
+                        if changes is .Some(c) { check_changes(p, c, "$at.parts", entity, mut problems) }
+                        let change = changes ?? empty_object()
+                        // All copies are alike, so one of them is looked at closely, even if there are none in the end.
+                        let first = p.copied(if copies.len() > 0 { copies[0].clone() } else { id.clone() }, own, change, entity)
+                        check_copies(wrote, first[0], at, mut problems)
+                        let needs: Vec<Picture> = []
+                        for k in 0..first.len() {
+                            let called = if k == 0 { at.clone() } else { text_field(first[k], "id") }
+                            let whole = settled(first[k], called, mut problems)
+                            let is_changed = k == 0 || field(change, called.strip_prefix("${text_field(first[0], "id")}/") ?? "") is .Some(_)
+                            if field(whole, "ui") is .Some(_) { has_ui = true }
+                            // Everything else is as it is in the prefab, which was checked.
+                            if !is_changed { continue }
+                            check_missing(entity, whole, called, mut problems)
+                            let own_ui = k > 0 || field(own, "ui") is .Some(_)
+                            check_entity<G>(whole, called, own_ui, mut problems, mut needs)
+                        }
+                        for x in needs { if !is_known(pictures, x) { pictures.push(x.clone()) } }
+                        for n in 0..copies.len() {
+                            let all = if n == 0 { first.clone() } else { p.copied(copies[n], own, change, entity) }
+                            for k in 0..all.len() {
+                                let said: Vec<Problem> = []
+                                let whole = settled(all[k], at, mut said)
+                                if k == 0 && spots.len() > 0 { whole = placed_at(whole, spots[n]) }
+                                ids.push(text_field(whole, "id"))
+                                made.push(whole)
+                            }
+                        }
+                    }
+                    .Nothing => {
+                        for c in copies { ids.push(c.clone()); unsure.push("$c/"); made.push(with_field(own, "id", text_value(c))) }
                     }
                 }
-                if field(whole, "text") is .Some(v) {
-                    let font = text_field(v, "font")
-                    if font != "" && font != "sans" { pictures.push(Picture { at: "$at.text.font", file: "", font }) }
-                }
-                if field(whole, "ui") is .Some(v) {
-                    if (try std.json.decode<Ui>(std.json.encode(v))) is .Ok(u) { check_ui<G>(u, "$at.ui", false, mut problems, mut pictures) }
-                    has_ui = true
-                }
-                if places is .Some(.List { items: spots }) {
-                    for n in 0..spots.len() {
-                        let copy_id = "$id-${n + 1}"
-                        ids.push(copy_id.clone())
-                        made.push(placed_at(with_field(whole, "id", text_value(copy_id)), spots[n]))
-                    }
-                } else { ids.push(id); made.push(whole) }
             }
         } else { problems.push(problem("wrong_type", "entities", "this must be a list, not ${describe(list)}", "")) }
     }
-    check_links(made, ids, mut problems)
+    check_links(made, ids, unsure, mut problems)
 
-    let cameras: u64 = 0
-    for e in made {
-        if field(e, "camera") is .Some(_) { if !(field(e, "visible") is .Some(.Bool { value: false })) { cameras += 1 } }
+    if !inner {
+        let cameras: u64 = 0
+        for e in made {
+            if field(e, "camera") is .Some(_) { if !(field(e, "visible") is .Some(.Bool { value: false })) { cameras += 1 } }
+        }
+        if cameras == 0 && !has_ui { warnings.push(problem("no_camera", "entities", "nothing has a visible `camera`, so there is nothing to look through", "add { \"id\": \"camera\", \"transform\": { \"pos\": { \"z\": 10 } }, \"camera\": {} }")) }
+        warn_without_camera_curve(made, ids, mut warnings)
+        warn_about_particles(filled, made, ids, mut warnings)
     }
-    if cameras == 0 && !has_ui { warnings.push(problem("no_camera", "entities", "nothing has a visible `camera`, so there is nothing to look through", "add { \"id\": \"camera\", \"transform\": { \"pos\": { \"z\": 10 } }, \"camera\": {} }")) }
-
-    warn_without_camera_curve(made, ids, mut warnings)
-    warn_about_particles(prefabs, made, ids, mut warnings)
 
     let world = doc
-    world = with_field(world, "prefabs", prefabs)
+    world = with_field(world, "prefabs", filled)
     world = with_field(world, "entities", .List { items: made.items })
     Expanded { world, problems, warnings, pictures }
 }
 
-/// Checks IDs against each other: no duplicates, and every `parent` and `look_at` leads somewhere.
-fn check_links(made: Vec<std.json.Value>, ids: Vec<str>, mut out: Vec<Problem>) {
+/// Says which [[Id]]s lead nowhere. That may be meant, because the entity can come later, so it is no mistake.
+fn warn_about_ids(entity: Outline, world: std.json.Value, mut warnings: Vec<Problem>) {
+    let .Some(.List { items }) = field(world, "entities") else { return }
+    let ids: Vec<str> = []
+    let found: Vec<(str, str)> = []
+    for i in 0..items.len() { let id = text_field(items[i], "id"); find_ids(entity, items[i], id, mut found); ids.push(id) }
+    if found.len() == 0 { return }
+    let there: Set<str> = Set.new()
+    for id in ids { there.insert(id.clone()) }
+    let told: Vec<str> = []
+    for (at, id) in found {
+        // Many copies can have the same one.
+        if there.contains(id) || told.contains(id) { continue }
+        told.push(id.clone())
+        warnings.push(problem("unknown_entity", at, "there is no entity `$id` in this scene", hint_for(id, ids)))
+    }
+}
+
+/// Checks IDs against each other: no duplicates, and every `parent` and `look_at` leads somewhere. What starts like one of `unsure`
+/// may be there or not.
+fn check_links(made: Vec<std.json.Value>, ids: Vec<str>, unsure: Vec<str>, mut out: Vec<Problem>) {
     let seen: Map<str, u64> = Map.new()
     for i in 0..ids.len() {
         if ids[i] == "" { continue }
@@ -192,13 +383,13 @@ fn check_links(made: Vec<std.json.Value>, ids: Vec<str>, mut out: Vec<Problem>) 
         let up: Option<u64> = .None
         if parent != "" {
             up = (try seen.get(parent)).ok()
-            if up is .None { out.push(problem("unknown_entity", "${ids[i]}.parent", "there is no entity `$parent`", hint_for(parent, ids))) }
+            if up is .None && !is_unsure(parent, unsure) { out.push(problem("unknown_entity", "${ids[i]}.parent", "there is no entity `$parent`", hint_for(parent, ids))) }
             if field(made[i], "body") is .Some(_) { out.push(problem("conflict", ids[i], "an entity with a `body` can't have a `parent`", "remove one of them")) }
         }
         parents.push(up)
         if field(made[i], "camera") is .Some(camera) {
             let target = text_field(camera, "look_at")
-            if target != "" && !seen.contains(target) { out.push(problem("unknown_entity", "${ids[i]}.camera.look_at", "there is no entity `$target`", hint_for(target, ids))) }
+            if target != "" && !seen.contains(target) && !is_unsure(target, unsure) { out.push(problem("unknown_entity", "${ids[i]}.camera.look_at", "there is no entity `$target`", hint_for(target, ids))) }
         }
     }
     for i in 0..parents.len() {
@@ -213,6 +404,8 @@ fn check_links(made: Vec<std.json.Value>, ids: Vec<str>, mut out: Vec<Problem>) 
     }
 }
 
+fn is_unsure(id: str, unsure: Vec<str>) -> bool { for u in unsure { if id.starts_with(u) { return true } }; false }
+
 /// The checked world as the game's own types.
 pub fn build<G: std.Json>(e: Expanded) -> World<G> fails { Refusal } {
     if e.problems.len() > 0 { fail Refusal.of_all("bad_scene", "the scene", e.problems.clone()) }
@@ -224,6 +417,8 @@ pub fn build<G: std.Json>(e: Expanded) -> World<G> fails { Refusal } {
             let counted = field(e.world, "next_id") is .Some(_)
             for made in w.entities {
                 if counted { break }
+                // What is inside of a copy never gets a number.
+                if made.id.contains("/") { continue }
                 let last = made.id.rsplit_once("-") ?? std.text.Pair { before: "", after: "" }
                 let n: Option<u64> = try std.num.parse_u64(last.after)
                 if n is .Some(k) { if k >= w.next_id && k < 1000000000 { w.next_id = k + 1 } }
@@ -243,7 +438,14 @@ pub fn without_unknown<G: Part>(text: str) -> Dropped {
     let entity: Outline = entity_outline<G>()
     if field(doc, "prefabs") is .Some(.Object { keys, values }) {
         let kept = empty_object()
-        for i in 0..keys.len() { kept = with_field(kept, keys[i], keep_known(entity, values[i], "prefabs.${keys[i]}", mut dropped)) }
+        for i in 0..keys.len() {
+            let at = "prefabs.${keys[i]}"
+            if values[i] is .List { items } {
+                let all: Vec<std.json.Value> = []
+                for k in 0..items.len() { all.push(keep_known(entity, items[k], inside(at, text_field(items[k], "id")), mut dropped)) }
+                kept = with_field(kept, keys[i], .List { items: all.items })
+            } else { kept = with_field(kept, keys[i], keep_known(entity, values[i], at, mut dropped)) }
+        }
         doc = with_field(doc, "prefabs", kept)
     }
     if field(doc, "entities") is .Some(.List { items }) {

@@ -163,6 +163,23 @@ test "senseless numbers do no harm" {
     }
 }
 
+fn once_for(life: str) -> str { "{\"burst\":3,\"once\":true,\"life_varies\":0,\"life\":$life}" }
+
+test "sparks wait for the smoke that hangs on them" {
+    // As a scene is written in a saved world when it is a prefab.
+    let boom = "[{\"id\":\"boom\",\"particles\":${once_for("0.2")}},{\"id\":\"smoke\",\"parent\":\"boom\",\"particles\":${once_for("1")}},{\"id\":\"dust\",\"parent\":\"smoke\",\"particles\":${once_for("0.1")}}]"
+    let w = load<TParts>("{\"version\":1,\"prefabs\":{\"boom\":$boom},\"entities\":[{\"id\":\"eye\",\"camera\":{}}]}")?
+    w.spawn("boom", .Some(vec3(1.0, 0.0, 0.0)))?
+    assert w.entities.len() == 4
+    ticks(mut w, 20)?
+    assert [e.id.clone() for e in w.entities] == ["eye", "boom-1", "boom-1/smoke"]
+    assert flecks_of(w, "boom-1")?.len() == 0 && flecks_of(w, "boom-1/smoke")?.len() == 3
+    ticks(mut w, 45)?
+    assert w.entities.len() == 1
+    let e = expand<TParts>("{\"version\":1,\"prefabs\":{\"boom\":[{\"id\":\"boom\"},{\"id\":\"smoke\",\"parent\":\"boom\",\"particles\":{}}]},\"entities\":[{\"id\":\"eye\",\"camera\":{}}]}")
+    assert ["${p.code} ${p.at}" for p in e.warnings] == ["no_effect prefabs.boom.smoke.particles"]
+}
+
 test "only attached particles are held by the camera" {
     let w = load<TParts>(scene("{\"id\":\"eye\",\"camera\":{}},{\"id\":\"a\",\"parent\":\"eye\",\"particles\":{\"burst\":5,\"attached\":true}},{\"id\":\"b\",\"parent\":\"eye\",\"transform\":{\"pos\":{\"z\":-1}},\"particles\":{\"burst\":5}},{\"id\":\"c\",\"transform\":{\"pos\":{\"z\":-2}},\"particles\":{\"burst\":5,\"attached\":true}}"))?
     ticks(mut w, 2)?

@@ -30,6 +30,7 @@ pub fn Outline.accepts(o: Outline) -> str {
         .Number => "a number"
         .Integer { signed } => if signed { "a whole number" } else { "a whole number, 0 or more" }
         .Text => "text"
+        .Id => "the ID of an entity"
         .Choice { options } => {
             let list = ""
             for i in 0..options.len() { if i > 0 { list = list.concat(", ") }; list = list.concat("`${options[i]}`") }
@@ -72,7 +73,7 @@ pub fn check_fields(o: Outline, v: std.json.Value, at: str, patching: bool, mut 
             let .Str { value } = v else { wrong_type(o, v, at, mut out); return }
             if !options.contains(value) { out.push(problem("wrong_value", at, "`$value` is not ${o.accepts()}", hint_for(value, options))) }
         }
-        .Text => { if !(v is .Str { .. }) { wrong_type(o, v, at, mut out) } }
+        .Text | .Id => { if !(v is .Str { .. }) { wrong_type(o, v, at, mut out) } }
         .Bool => { if !(v is .Bool { .. }) { wrong_type(o, v, at, mut out) } }
         .Number => {
             let .Number { value } = v else { wrong_type(o, v, at, mut out); return }

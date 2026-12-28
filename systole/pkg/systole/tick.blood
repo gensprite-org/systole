@@ -69,7 +69,15 @@ fn carry_out<G: std.Json + Part + std.Clone>(mut w: World<G>, mut log: Vec<LogLi
         .Delete { id } => { let _gone = w.delete(id) }
         .PlaySound { file, volume, pitch } => w.play_sound(file, volume, pitch)?
         .Log { text } => log.push(LogLine { tick: w.tick, text: text.clone() })
-        .OpenFile { path } => w.tell_file(path, "opened", try Outside.open(path))
+        .OpenFile { path } => {
+            let result = try Outside.open(path)
+            // An editor shows what is in the prefabs, too.
+            let scenes = empty_object()
+            if result is .Ok(text) && path.starts_with("scenes/") {
+                for f in scene_files(text, true) { if (try std.json.decode<std.json.Value>(f.text)) is .Ok(v) { scenes = with_field(scenes, f.path, v) } }
+            }
+            w.tell_file(path, "opened", result, scenes)
+        }
         .SaveFile { path, text } => {
             let result: Result<str, Refusal> = match try Outside.save(path, text) { .Ok(_) => .Ok(""), .Err(why) => .Err(why) }
             w.tell_file(path, "saved", result)
@@ -96,7 +104,8 @@ fn carry_out<G: std.Json + Part + std.Clone>(mut w: World<G>, mut log: Vec<LogLi
         .SaveKeys => Outside.remember(KEPT_KEYS, std.json.encode(w.rebound))?
         .LoadKeys => w.take_keys(Outside.recall(KEPT_KEYS)?)
         .LoadScene { path } => {
-            let e = expand<G>(Outside.read(path)?)
+            let text = Outside.read(path)?
+            let e = expand<G>(text, scene_files(text))
             let next = build<G>(e)?
             w.keep_in(mut next)?
             next.held = w.held.clone()
@@ -116,10 +125,15 @@ fn carry_out<G: std.Json + Part + std.Clone>(mut w: World<G>, mut log: Vec<LogLi
     }
 }
 
-/// Takes what is to `keep` along into another scene, in front of what that has. If the scene has the same ID, its own wins.
+/// Takes what is to `keep` along into another scene, in front of what that has. If the scene has the same ID, its own wins. The copy
+/// of a prefab stays whole.
 fn World.keep_in<G: std.Clone>(w: World<G>, mut next: World<G>) fails { Refusal } {
     let kept: Vec<Entity<G>> = []
-    for e in w.entities { if e.keep && next.index_of(e.id) is .None { kept.push(e.clone()) } }
+    for e in w.entities {
+        let stays = e.keep
+        if !stays && (try e.id.split_once("/")).ok() is .Some(cut) { if w.index_of(cut.before) is .Some(i) { stays = w.entities[i].keep && next.index_of(cut.before) is .None } }
+        if stays && next.index_of(e.id) is .None { kept.push(e.clone()) }
+    }
     let new = next.entities.len()
     let ids = [e.id.clone() for e in kept]
     for e in next.entities { kept.push(e.clone()) }
@@ -134,11 +148,14 @@ fn World.keep_in<G: std.Clone>(w: World<G>, mut next: World<G>) fails { Refusal 
 }
 
 /// Has the next tick hear what became of a file.
-fn World.tell_file<G>(mut w: World<G>, path: str, done: str, result: Result<str, Refusal>) {
+fn World.tell_file<G>(mut w: World<G>, path: str, done: str, result: Result<str, Refusal>, scenes: std.json.Value = .Null) {
     let v = with_field(empty_object(), "path", text_value(path))
     let id = done.clone()
     match result {
-        .Ok(text) => { if done == "opened" { v = with_field(v, "value", std.json.decode<std.json.Value>(text) ?? .Null) } }
+        .Ok(text) => {
+            if done == "opened" { v = with_field(v, "value", std.json.decode<std.json.Value>(text) ?? .Null) }
+            if field_names(scenes).len() > 0 { v = with_field(v, "scenes", scenes.clone()) }
+        }
         .Err(why) => {
             id = "refused"
             let list = why.message.clone()
@@ -177,8 +194,8 @@ fn check_places<G>(w: World<G>) fails { Refusal } {
     }
 }
 
-/// Adds a copy of a prefab and answers its new ID. Without `pos` it goes where the prefab says. In a flat
-/// game only x and y count, and the layer is the prefab's.
+/// Adds a copy of a prefab, with everything that is in it, and answers its new ID. Without `pos` it goes where the prefab says. In
+/// a flat game only x and y count, and the layer is the prefab's.
 pub fn World.spawn<G: std.Json + Part>(mut w: World<G>, prefab: str, pos: Option<Vec3>) -> str fails { Refusal } {
     let .Some(template) = field(w.prefabs, prefab) else {
         fail Refusal { code: "unknown_prefab", at: prefab.clone(), message: "there is no prefab `$prefab`", hint: hint_for(prefab, field_names(w.prefabs)) }
@@ -188,11 +205,14 @@ pub fn World.spawn<G: std.Json + Part>(mut w: World<G>, prefab: str, pos: Option
         w.next_id += 1
         id = "$prefab-${w.next_id}"
     }
-    let whole = with_field(merge(empty_object(), template), "id", text_value(id))
-    if pos is .Some(p) { whole = placed_at(whole, if is_flat_value(whole) { to_value(Vec2 { x: p.x, y: p.y }) } else { to_value(p) }) }
-    let e = entity_from<G>(whole, id)?
-    check_entity_links(w, e)?
-    w.entities.push(e)
+    let all: Vec<std.json.Value> = if Prefab.loaded(template) is .Some(several) { several.copied(id, empty_object(), empty_object(), entity_outline<G>()) } else { [with_field(merge(empty_object(), template), "id", text_value(id))] }
+    if pos is .Some(p) { all[0] = placed_at(all[0], if is_flat_value(all[0]) { to_value(Vec2 { x: p.x, y: p.y }) } else { to_value(p) }) }
+    // They can lead to each other, so all of them have to be there before that is checked. If anything fails, none of them stays.
+    let before = w.entities.len()
+    for whole in all {
+        match try entity_from<G>(whole, text_field(whole, "id")) { .Ok(e) => w.entities.push(e), .Err(why) => { w.entities.truncate(before); fail why } }
+    }
+    for i in before..w.entities.len() { if (try check_entity_links(w, w.entities[i])) is .Err(why) { let told = why.clone(); w.entities.truncate(before); fail told } }
     w.next_id += 1
     id
 }
