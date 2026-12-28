@@ -226,7 +226,16 @@ pub struct World<G> {
     /// The number the next spawned entity gets.
     next_id: u64 = 1
     random: Random = Random {}
+    /// Actions that are held down by name, as `systole input` does it.
     held: Vec<Hold> = []
+    /// Keys and mouse buttons that are down, if an action has them.
+    keys_down: Vec<KeyDown> = []
+    /// Actions that were down in the last tick and no longer are.
+    let_go: Vec<str> = []
+    /// The actions for which the player has chosen other keys than those in project.json.
+    rebound: Vec<Action> = []
+    /// While the player is to press a key for an action.
+    listening: Option<Listening> = .None
     pointer: Option<Pointer> = .None
     /// Letters and keys typed since the last tick.
     typed: Vec<str> = []
@@ -237,6 +246,8 @@ pub struct World<G> {
     canvas: Option<Canvas> = .None
     prefabs: std.json.Value
     entities: Vec<Entity<G>>
+    /// The actions in project.json with the keys that they have there. They aren't saved, because they are in a file already.
+    actions: Vec<Action> = []
     /// The model files in `assets/`. These aren't saved, because they are files already.
     models: Vec<ModelInfo> = []
     /// The same for the fonts of the project, and for its sounds.

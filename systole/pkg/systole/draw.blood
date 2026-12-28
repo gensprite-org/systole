@@ -67,6 +67,8 @@ namespace systole
     sounds: Vec<SoundShown> = []
     /// Whether the game holds the mouse.
     holds_mouse: bool = false
+    /// The function keys that the game has a use for. A browser keeps the others, which reload the page and the like.
+    @std.Json(omit_empty) function_keys: Vec<str> = []
     /// How it fits a window, unless that is as usual.
     @std.Json(omit_empty) stretch: Option<Stretch> = .None
 }
@@ -480,6 +482,7 @@ pub fn World.scenery<G: std.Json + Part>(w: World<G>, width: u64, height: u64, k
         width, height, background: [b.r, b.g, b.b, 1.0], eye: d.sight.rows(), lights: w.lights(), surroundings: w.air(), look: w.effects(), full: w.full(), bounced: w.bounces(), effects: w.camera_effects(d.sight.camera)
         shown: d.shown, copies: d.copies, groups, models: d.models, fonts: [FontFiles { name: d.fonts[i].name.clone(), files: d.fonts[i].files.clone() } for i in d.used_fonts], sounds: w.heard()
         holds_mouse: if w.pointer is .Some(p) { p.held is .Some(_) } else { false }
+        function_keys: w.function_keys()
     }
 }
 

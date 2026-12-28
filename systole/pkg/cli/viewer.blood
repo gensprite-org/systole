@@ -13,37 +13,50 @@ fn key_name(key: bgpu_window.Key) -> str {
 
 /// By the numbers that macOS gives the places of keys.
 fn macos_key(code: u32) -> str {
-    match code { 43 => ",", 47 | 65 => ".", 44 => "/", 27 | 78 => "-", 24 => "=", 103 => "f11", _ => "" }
+    match code {
+        43 => ",", 47 | 65 => ".", 44 => "/", 27 | 78 => "-", 24 => "=", 41 => ";", 39 => "'", 33 => "[", 30 => "]", 42 => "\\", 50 => "`"
+        122 => "f1", 120 => "f2", 99 => "f3", 118 => "f4", 96 => "f5", 97 => "f6", 98 => "f7", 100 => "f8", 101 => "f9", 109 => "f10", 103 => "f11", 111 => "f12"
+        115 => "home", 119 => "end", 116 => "page_up", 121 => "page_down", 114 => "insert", 117 => "delete", _ => ""
+    }
 }
 
 /// By the numbers that X11 and Wayland give what keys write, which for signs are those of ASCII.
 fn linux_key(code: u32) -> str {
+    if code >= 0xFFBE && code <= 0xFFC9 { return "f${code - 0xFFBE + 1}" }
     // The second minus is that of the keypad.
-    match code { 0x2C => ",", 0x2E => ".", 0x2F => "/", 0x2D | 0xFFAD => "-", 0x3D => "=", 0xFFC8 => "f11", _ => "" }
+    match code {
+        0x2C => ",", 0x2E => ".", 0x2F => "/", 0x2D | 0xFFAD => "-", 0x3D => "=", 0x3B => ";", 0x27 => "'", 0x5B => "[", 0x5D => "]", 0x5C => "\\", 0x60 => "`"
+        0xFF50 => "home", 0xFF57 => "end", 0xFF55 => "page_up", 0xFF56 => "page_down", 0xFF63 => "insert", 0xFFFF => "delete", _ => ""
+    }
 }
 
-/// By the numbers that Windows gives keys, on a keyboard with the American layout. The last three are on the keypad.
+/// By the numbers that Windows gives keys, on a keyboard with the American layout. 0x6D to 0x6F are on the keypad.
 fn windows_key(code: u32) -> str {
-    match code { 0xBC => ",", 0xBE | 0x6E => ".", 0xBF | 0x6F => "/", 0xBD | 0x6D => "-", 0xBB => "=", 0x7A => "f11", _ => "" }
+    if code >= 0x70 && code <= 0x7B { return "f${code - 0x70 + 1}" }
+    match code {
+        0xBC => ",", 0xBE | 0x6E => ".", 0xBF | 0x6F => "/", 0xBD | 0x6D => "-", 0xBB => "=", 0xBA => ";", 0xDE => "'", 0xDB => "[", 0xDD => "]", 0xDC => "\\", 0xC0 => "`"
+        0x24 => "home", 0x23 => "end", 0x21 => "page_up", 0x22 => "page_down", 0x2D => "insert", 0x2E => "delete", _ => ""
+    }
 }
 
-test "signs and F11 have the same names everywhere" {
-    let names = [",", ".", "/", "-", "=", "f11"]
-    assert [macos_key(c) for c in [43u32, 47, 44, 27, 24, 103]] == names
-    assert [linux_key(c) for c in [0x2Cu32, 0x2E, 0x2F, 0x2D, 0x3D, 0xFFC8]] == names
-    assert [windows_key(c) for c in [0xBCu32, 0xBE, 0xBF, 0xBD, 0xBB, 0x7A]] == names
+test "signs, function keys and those above the arrows have the same names everywhere" {
+    let names = [",", ".", "/", "-", "=", ";", "'", "[", "]", "\\", "`", "f1", "f2", "f3", "f4", "f5", "f6", "f7", "f8", "f9", "f10", "f11", "f12", "home", "end", "page_up", "page_down", "insert", "delete"]
+    assert [macos_key(c) for c in [43u32, 47, 44, 27, 24, 41, 39, 33, 30, 42, 50, 122, 120, 99, 118, 96, 97, 98, 100, 101, 109, 103, 111, 115, 119, 116, 121, 114, 117]] == names
+    assert [linux_key(c) for c in [0x2Cu32, 0x2E, 0x2F, 0x2D, 0x3D, 0x3B, 0x27, 0x5B, 0x5D, 0x5C, 0x60, 0xFFBE, 0xFFBF, 0xFFC0, 0xFFC1, 0xFFC2, 0xFFC3, 0xFFC4, 0xFFC5, 0xFFC6, 0xFFC7, 0xFFC8, 0xFFC9, 0xFF50, 0xFF57, 0xFF55, 0xFF56, 0xFF63, 0xFFFF]] == names
+    assert [windows_key(c) for c in [0xBCu32, 0xBE, 0xBF, 0xBD, 0xBB, 0xBA, 0xDE, 0xDB, 0xDD, 0xDC, 0xC0, 0x70, 0x71, 0x72, 0x73, 0x74, 0x75, 0x76, 0x77, 0x78, 0x79, 0x7A, 0x7B, 0x24, 0x23, 0x21, 0x22, 0x2D, 0x2E]] == names
+    for n in names { assert systole.is_key(n) }
     assert linux_key(43) == "" && macos_key(0x2E) == ""
 }
 
 /// What a key types, on a keyboard with the American layout.
 fn typed_by(name: str, shift: bool) -> str {
     match name {
-        "" | "shift" | "control" | "alt" | "f11" => ""
         "space" => " "
         _ => {
-            if name.len() > 1 || !shift { return name.clone() }
-            let plain = "1234567890,./-="
-            let shifted = "!@#$%^&*()<>?_+"
+            if name.len() != 1 { return if systole.is_typed(name) { name.clone() } else { "" } }
+            if !shift { return name.clone() }
+            let plain = "1234567890,./-=;'[]\\`"
+            let shifted = "!@#$%^&*()<>?_+:\"{}|~"
             for i in 0..plain.len() { if std.text.byte(plain, i) == std.text.byte(name, 0) { let out = ""; out.push_byte(std.text.byte(shifted, i)); return out } }
             let out = ""
             out.push_byte(std.text.ascii_upper(std.text.byte(name, 0)))
@@ -53,7 +66,21 @@ fn typed_by(name: str, shift: bool) -> str {
 }
 
 /// Collects what happens in the window until it is sent.
-struct Gathered { pressed: Vec<str> = [], released: Vec<str> = [], typed: Vec<str> = [], down: Vec<str> = [], point: systole.Moved, moved: bool = false, resized: bool = false }
+struct Gathered { pressed: Vec<str> = [], released: Vec<str> = [], typed: Vec<str> = [], down: Vec<str> = [], point: systole.Moved, right_pressed: bool = false, moved: bool = false, resized: bool = false }
+
+fn Gathered.button(mut g: Gathered, button: bgpu_window.MouseButton, pressed: bool) {
+    match button {
+        .Left => if pressed { g.point.press = true } else { g.point.release = true }
+        .Right => {
+            // The game is only told whether it is down at the end, so a quick click has to be said in another way.
+            if !pressed && g.right_pressed { g.pressed.push("mouse_right"); g.released.push("mouse_right") }
+            g.right_pressed = pressed
+            g.point.right = pressed
+        }
+        .Middle => if pressed { g.pressed.push("mouse_middle") } else { g.released.push("mouse_middle") }
+    }
+    g.moved = true
+}
 
 fn Gathered.key(mut g: Gathered, key: bgpu_window.Key, pressed: bool) {
     let name = key_name(key)
@@ -69,11 +96,26 @@ fn Gathered.key(mut g: Gathered, key: bgpu_window.Key, pressed: bool) {
     }
 }
 
+test "a quick click of any button is told" {
+    let g = Gathered { point: systole.Moved { x: 0.0, y: 0.0, press: false, release: false, right: false, scroll: 0.0 } }
+    for button in [bgpu_window.MouseButton.Left, .Middle, .Right] { g.button(button, true); g.button(button, false) }
+    let b = g.take(0, [], (1, 1))
+    let .Some(p) = b.point else { assert false; return }
+    assert p.press && p.release && !p.right && b.pressed == ["mouse_middle", "mouse_right"] && b.released == b.pressed
+    // One that stays down is no click, and neither is one that went down before.
+    g.button(.Right, true)
+    let b = g.take(0, [], (1, 1))
+    assert b.pressed.len() == 0 && b.point is .Some(_)
+    g.button(.Right, false)
+    assert g.take(0, [], (1, 1)).pressed.len() == 0
+}
+
 fn Gathered.take(mut g: Gathered, seen: u64, known: Vec<str>, window: (u32, u32)) -> systole.Beat {
     let b = systole.Beat { seen, known: known.clone(), pressed: g.pressed.clone(), released: g.released.clone(), point: if g.moved { .Some(g.point) } else { .None }, typed: g.typed.clone(), window: .Some(systole.WindowSize { width: window.0.to_f64(), height: window.1.to_f64() }) }
     g.pressed = []
     g.released = []
     g.typed = []
+    g.right_pressed = false
     g.moved = false
     g.point.press = false
     g.point.release = false
@@ -244,11 +286,7 @@ fn show_pictures(mut behind: Behind, project: Project, proof: str, deck: std.syn
                     g.point.dy += y.to_f64()
                     g.moved = true
                 }
-                .MouseButton { button, pressed } => {
-                    if button is .Left { if pressed { g.point.press = true } else { g.point.release = true } }
-                    if button is .Right { g.point.right = pressed }
-                    g.moved = true
-                }
+                .MouseButton { button, pressed } => g.button(button, pressed)
                 .Scrolled(lines) => { g.point.scroll += lines.to_f64(); g.moved = true }
                 _ => {}
             }

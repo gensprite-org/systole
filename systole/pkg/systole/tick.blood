@@ -24,12 +24,16 @@ pub struct LogLine { tick: u64, text: str }
 /// Runs one tick: what was done to the interface, your function, then what it asked for, then the clock.
 pub fn advance<G: std.Json + Part + std.Clone + std.Storable>(mut w: World<G>, mut log: Vec<LogLine>, width: u64, height: u64, tick: (mut World<G>, Input, mut Commands) -> ()) needs { Outside } fails { Refusal } {
     w.read_copies()
+    w.hear_key()
     let used = w.use_interface(width.to_f64(), height.to_f64())
     let pointer = w.pointer ?? Pointer {}
-    if used.on_ui { pointer.pressed = false; pointer.scroll = 0.0 }
+    if used.on_ui { pointer.pressed = false; pointer.scroll = 0.0; w.drop_clicks() }
+    let holds = w.holds()
+    let held = [h.action.clone() for h in holds]
     let input = Input {
-        held: [h.action.clone() for h in w.held]
-        pressed: [h.action.clone() for h in w.held if h.fresh]
+        held: held.clone()
+        pressed: [h.action.clone() for h in holds if h.fresh]
+        released: [name.clone() for name in w.let_go if !held.contains(name)]
         pointer
         typed: if used.typing { [] } else { w.typed.clone() }
         acts: used.acts.clone()
@@ -39,9 +43,8 @@ pub fn advance<G: std.Json + Part + std.Clone + std.Storable>(mut w: World<G>, m
     Outside.reached(w.tick)
     tick(mut w, input, mut cmd)
 
-    let still: Vec<Hold> = []
-    for h in w.held { if h.ticks > 1 { still.push(Hold { action: h.action.clone(), ticks: h.ticks - 1, fresh: false }) } }
-    w.held = still
+    w.after_tick()
+    w.let_go = []
     w.typed = []
     if w.pointer is .Some(p) { w.pointer = .Some(Pointer { x: p.x, y: p.y, down: p.down, right: p.right, held: if p.held is .Some(_) { .Some(Vec2 { x: 0.0, y: 0.0 }) } else { .None } }) }
 
@@ -52,6 +55,7 @@ pub fn advance<G: std.Json + Part + std.Clone + std.Storable>(mut w: World<G>, m
             fail told
         }
     }
+    w.let_go_since(held)
     w.animate()
     w.hear()
     w.tick += 1
@@ -86,11 +90,19 @@ fn carry_out<G: std.Json + Part + std.Clone>(mut w: World<G>, mut log: Vec<LogLi
             if !on { p.held = .None } else if p.held is .None { p.held = .Some(Vec2 { x: 0.0, y: 0.0 }) }
             w.pointer = .Some(p)
         }
+        .Bind { action, keys } => w.bind(action, keys)?
+        .ResetKeys { action } => w.reset_keys(action)?
+        .Listen { action } => w.listen(action)?
+        .SaveKeys => Outside.remember(KEPT_KEYS, std.json.encode(w.rebound))?
+        .LoadKeys => w.take_keys(Outside.recall(KEPT_KEYS)?)
         .LoadScene { path } => {
             let e = expand<G>(Outside.read(path)?)
             let next = build<G>(e)?
             w.keep_in(mut next)?
             next.held = w.held.clone()
+            next.keys_down = w.keys_down.clone()
+            next.rebound = w.rebound.clone()
+            next.actions = w.actions.clone()
             next.pointer = w.pointer
             next.ui = w.ui.clone()
             next.tick = w.tick
@@ -235,22 +247,21 @@ pub fn check_entity_links<G>(w: World<G>, e: Entity<G>) fails { Refusal } {
     }
 }
 
-/// Holds an action down for the next `ticks` ticks. Each call is a new press, and 0 ticks lets go.
-pub fn World.hold<G>(mut w: World<G>, action: str, ticks: u64) {
-    w.held.retain { h => h.action != action }
-    if ticks > 0 { w.held.push(Hold { action: action.clone(), ticks, fresh: true }) }
-}
-
 /// Moves the mouse, and presses or lets go of its button. A press and a release before the same tick are a click. While the game
-/// holds the mouse, only `by` counts, which adds up until the tick.
+/// holds the mouse, only `by` counts, which adds up until the tick. Actions that have a mouse button or the wheel hear of them.
 pub fn World.point<G>(mut w: World<G>, x: f64, y: f64, press: bool, release: bool, right: bool, scroll: f64, by: Vec2 = Vec2 { x: 0.0, y: 0.0 }) {
     let p = w.pointer ?? Pointer {}
     if p.held is .Some(h) { p.held = .Some(Vec2 { x: h.x + by.x, y: h.y + by.y }) } else { p.x = x; p.y = y }
+    let (was_down, was_right) = (p.down, p.right)
     if press && !p.down { p.pressed = true; p.down = true }
     if release && p.down { p.released = true; p.down = false }
     p.right = right
     p.scroll += scroll
     w.pointer = .Some(p)
+    if press && !was_down { w.press_key("mouse_left", FOR_LONG) }
+    if release { w.press_key("mouse_left", 0) }
+    if right != was_right { w.press_key("mouse_right", if right { FOR_LONG } else { 0 }) }
+    if scroll != 0.0 { w.turn_wheel(if scroll > 0.0 { "wheel_up" } else { "wheel_down" }) }
 }
 
 /// The world as text. Refused if the game put something in it that can't be written down.

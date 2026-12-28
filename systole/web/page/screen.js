@@ -5,9 +5,9 @@ import { Input } from './input.js'
 import { openProgram, toBytes } from './program.js'
 import { Sound } from './sound.js'
 
-// Opens what is on `canvas`. `imports` are for the program besides those that are needed here. `left` are keys for the browser, and
-// `sounds` the sound files, by their names in `assets/`, if they are here already.
-export async function openScreen({ gpu, module, canvas, hint, imports = {}, left, sounds }) {
+// Opens what is on `canvas`. `imports` are for the program besides those that are needed here, and `sounds` the sound files, by their
+// names in `assets/`, if they are here already.
+export async function openScreen({ gpu, module, canvas, hint, imports = {}, sounds }) {
   const s = new Screen(gpu, canvas)
   s.program = await openProgram(module, {
     ...gpuImports(gpu, canvas.getContext('webgpu'), () => s.program.memory),
@@ -17,7 +17,7 @@ export async function openScreen({ gpu, module, canvas, hint, imports = {}, left
   })
   s.viewer = s.program.exports.systole_viewer()
   s.sound = new Sound(module, hint, sounds)
-  s.input = new Input(canvas, left)
+  s.input = new Input(canvas)
   return s
 }
 
@@ -38,6 +38,8 @@ class Screen {
     this.tried.clear()
     this.program.call('systole_heard', this.viewer)
     this.isHolding = this.program.exports.systole_holds(this.viewer) === 1
+    this.program.call('systole_name', this.viewer, [], 2)
+    this.input.functionKeys = this.names
     this.play(playing)
   }
 

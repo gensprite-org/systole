@@ -43,6 +43,10 @@ struct Head {
     next_id: u64 = 1
     random: Random = Random {}
     @std.Json(omit_empty) held: Vec<Hold> = []
+    @std.Json(omit_empty) keys_down: Vec<KeyDown> = []
+    @std.Json(omit_empty) let_go: Vec<str> = []
+    @std.Json(omit_empty) rebound: Vec<Action> = []
+    @std.Json(omit_empty) listening: Option<Listening> = .None
     @std.Json(omit_empty) pointer: Option<Pointer> = .None
     @std.Json(omit_empty) typed: Vec<str> = []
     @std.Json(omit_empty) ui: Option<UiState> = .None
@@ -92,6 +96,7 @@ fn entity_of<G: std.Json>(v: std.json.Value) -> Entity<G> fails { std.json.Bad }
 pub fn World.text_of<G: std.Json>(w: World<G>) -> str {
     let head = Head {
         version: w.version, tick: w.tick, seed: w.seed, next_id: w.next_id, random: w.random, held: w.held.clone(), pointer: w.pointer
+        keys_down: w.keys_down.clone(), let_go: w.let_go.clone(), rebound: w.rebound.clone(), listening: w.listening.clone()
         typed: w.typed.clone(), ui: w.ui.clone(), contacts: w.contacts.clone(), canvas: w.canvas
     }
     let entities = std.text.join([e.text_of() for e in w.entities], ",")
@@ -105,6 +110,7 @@ fn world_of<G: std.Json>(v: std.json.Value) -> World<G> fails { std.json.Bad } {
     if field(v, "entities") is .Some(.List { items }) { for i in 0..items.len() { entities.push(entity_of<G>(items[i])?) } }
     World {
         version: h.version, tick: h.tick, seed: h.seed, next_id: h.next_id, random: h.random, held: h.held.clone(), pointer: h.pointer
+        keys_down: h.keys_down.clone(), let_go: h.let_go.clone(), rebound: h.rebound.clone(), listening: h.listening.clone()
         typed: h.typed.clone(), ui: h.ui.clone(), contacts: h.contacts.clone(), canvas: h.canvas, prefabs: field(v, "prefabs") ?? empty_object(), entities
     }
 }

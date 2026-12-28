@@ -19,6 +19,7 @@ fn verbs() -> Vec<Verb> {
         Verb { name: "step", usage: "step [N]", about: "Runs N ticks, or 1. There are 60 ticks in a second.", example: "systole step 60", min: 0, max: 1 }
         Verb { name: "until", usage: "until CONDITION --max N", about: "Runs ticks until the condition is true. Exits with 1 if it isn't after N ticks. A condition is PATH, then ==, !=, <, <=, > or >=, then a value; or `exists ID`; or `missing ID`.", example: "systole until \"match.score.points >= 1\" --max 300", min: 1, max: 1, options: ["max"] }
         Verb { name: "input", usage: "input ACTION [--ticks N]", about: "Presses an action of project.json and holds it for the next N ticks, or 1. Follow it with step or until. --ticks 0 lets go of it.", example: "systole input right --ticks 60", min: 1, max: 1, options: ["ticks"] }
+        Verb { name: "press", usage: "press KEY [--ticks N]", about: "Presses a key such as space, w or mouse_right and holds it for the next N ticks, or 1, for whatever actions it has now. After `listen` it is the new key of the action. --ticks 0 lets go of it.", example: "systole press space --ticks 10", min: 1, max: 1, options: ["ticks"] }
         Verb { name: "point", usage: "point X,Y [--press] [--release] [--click] [--right] [--scroll N] [--by X,Y]", about: "Moves the mouse to a pixel of the picture, as `systole frame` gives them, for the next tick. In a game that holds the mouse, only --by moves it, by so many pixels to the right and down. --press and --release are for the left button, --click is both within one tick, and --right holds the right button down.", example: "systole point 640,360 --click", min: 1, max: 1, options: ["scroll", "by"], flags: ["press", "release", "click", "right"] }
         Verb { name: "type", usage: "type TEXT [--key KEY]", about: "Types letters, or a key such as enter, backspace, left or tab, for the next tick.", example: "systole type hello --key enter", min: 0, max: 1, options: ["key"] }
         Verb { name: "act", usage: "act CONTROL [VALUE]", about: "Uses a control of the interface, as if by hand: presses a button, moves a slider, picks an option. `systole frame` lists the controls. The next tick hears of it.", example: "systole act volume 0.5", min: 1, max: 2 }
@@ -157,6 +158,7 @@ fn ask_for(v: Verb, a: Args) -> Ask needs { std.sys.Fs } fails { systole.Refusal
             .Game { request: .Until { condition: first, max: whole_number(v, max, "`--max`")? } }
         }
         "input" => .Game { request: .Input { action: first, ticks: whole_number(v, a.last("ticks") ?? "1", "`--ticks`")? } }
+        "press" => .Game { request: .Key { key: first, ticks: whole_number(v, a.last("ticks") ?? "1", "`--ticks`")? } }
         "point" => {
             let parts = first.split(",")
             if parts.len() != 2 { fail bad_use(v, "this needs two numbers with a comma between them, like 640,360") }
@@ -172,7 +174,7 @@ fn ask_for(v: Verb, a: Args) -> Ask needs { std.sys.Fs } fails { systole.Refusal
         "type" => {
             let keys: Vec<str> = []
             for c in std.bytes.of_str(first) { if c < 32 || c > 126 { fail bad_use(v, "only the letters of an American keyboard can be typed") }; let one = ""; one.push_byte(c); keys.push(one) }
-            for k in a.all("key") { if k.len() < 2 || !is_key(k) { fail bad_use(v, "`$k` isn't a key such as enter, backspace, tab, escape, left, right, up or down") }; keys.push(k.clone()) }
+            for k in a.all("key") { if !systole.is_typed(k) { fail bad_use(v, "`$k` isn't a key such as enter, backspace, tab, escape, left, right, up or down") }; keys.push(k.clone()) }
             if keys.len() == 0 { fail bad_use(v, "there is nothing to type") }
             .Game { request: .Type { keys } }
         }
