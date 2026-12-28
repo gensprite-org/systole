@@ -133,7 +133,7 @@ fn parse_condition(text: str, kinds: Shapes) -> Condition fails { Refusal } {
             if ordered || (rest != "true" && rest != "false") { fail Refusal { code: "bad_condition", at: path, message: "`$path` is true or false, so use `== true` or `== false`", hint: how } }
             .Bool { value: rest == "true" }
         }
-        .Text | .Choice { .. } => {
+        .Text | .Id | .Choice { .. } => {
             if ordered { fail Refusal { code: "bad_condition", at: path, message: "`$path` is text, so use `==` or `!=`", hint: how } }
             if o is .Choice { options } { if !options.contains(bare) { fail Refusal { code: "bad_condition", at: path, message: "`$bare` is not ${o.accepts()}", hint: hint_for(bare, options) } } }
             .Str { value: bare }
