@@ -1,0 +1,33 @@
+/// Guards that swing an arm and ring a bell. Each of them is a copy of `scenes/guard.json`.
+namespace prefabs
+
+/// Turns its own `arm`, by this many degrees in a second.
+@derive(Copy, std.Json, systole.Part) @std.Json(deny_unknown_fields) pub struct Guard { swing: f64 = 90.0 }
+/// While `ring` is held, what this leads to goes up.
+@derive(std.Json, systole.Part) @std.Json(deny_unknown_fields) pub struct Bell { lifts: systole.Id = systole.Id {} }
+@derive(std.Json, systole.Part) @std.Json(deny_unknown_fields) pub struct Parts { @std.Json(omit_empty) guard: Option<Guard> = .None, @std.Json(omit_empty) bell: Option<Bell> = .None }
+
+pub fn tick(mut w: systole.World<Parts>, input: systole.Input, mut cmd: systole.Commands) {
+    for i in 0..w.entities.len() {
+        if w.entities[i].game.guard is .Some(g) && w.part(i, "arm") is .Some(arm) {
+            let rot = w.entities[arm].rot()
+            rot.z += g.swing / 60.0
+            w.entities[arm].set_rot(rot)
+        }
+        if input.is_held("ring") && w.entities[i].game.bell is .Some(b) && w.index_of(b.lifts.id) is .Some(k) {
+            w.entities[k].set_pos(w.entities[k].pos().add(systole.vec3(0.0, 0.1, 0.0)))
+        }
+    }
+    if input.was_pressed("call") { cmd.spawn("guard", systole.vec3(0.0, 0.5, 3.0)) }
+    if input.was_pressed("alarm") {
+        if (try w.spawn("guard", .Some(systole.vec3(5.0, 0.5, 0.0)))).ok() is .Some(id) && w.index_of(id) is .Some(i) {
+            systole.change(mut w.entities[i].game.guard) { g => g.swing = 0.0 }
+            if w.part(i, "bulb") is .None { cmd.log("the bulb of $id is in its lamp") }
+            if w.part(i, "lamp/bulb") is .Some(bulb) { cmd.log("found ${w.entities[bulb].id}") }
+        }
+    }
+    if input.was_pressed("leave") { cmd.load_scene("scenes/two.json") }
+    for _hit in systole.physics(mut w) {}
+}
+
+pub fn main() -> u8 needs { std.sys.Stdio } { systole.run<Parts>(tick) }

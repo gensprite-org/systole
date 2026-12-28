@@ -1,0 +1,238 @@
+/// Scenes that are used as prefabs of others.
+///
+/// Such a scene becomes the list of its entities, with the one that has no parent in front. A copy has all of them: the first one
+/// gets the copy's ID, and the others get theirs behind it, as in `guard-1/lamp`. What they say about each other is renamed, too.
+namespace systole
+
+/// The ID of an entity, for components of a game: `opens: systole.Id = systole.Id {}`. In a scene it is written like any text.
+/// Because the engine knows what it is, it leads to the right entity in every copy of a prefab, which a plain text can't.
+@derive(Eq, std.Json) @std.Json(transparent)
+pub struct Id { id: str = "" }
+
+impl Part for Id { fn outline() -> Outline { .Id } fn has(x: Id, name: str) -> bool { false } fn is_there(x: Id) -> bool { true } fn say(words: str) -> str { words.clone() } }
+
+/// The text of a scene that another one has as a prefab, or why it can't be read.
+pub struct SceneFile { path: str, text: str = "", why: Option<Refusal> = .None }
+
+/// Whether `prefabs` can name a file like this. Only `scenes/` is sure to be in an exported game.
+fn is_scene_path(path: str) -> bool { path.starts_with("scenes/") && path.ends_with(".json") && !path.contains("..") && !path.contains("\\") && !path.contains(":") }
+
+/// The scenes that `prefabs` names.
+fn scenes_named(doc: std.json.Value) -> Vec<str> {
+    let out: Vec<str> = []
+    if field(doc, "prefabs") is .Some(.Object { values, .. }) {
+        for i in 0..values.len() { if values[i] is .Str { value } { if is_scene_path(value) && !out.contains(value) { out.push(value.clone()) } } }
+    }
+    out
+}
+
+/// Reads every scene that this one needs for its prefabs, and those that they need. With `edited` they are files of the game that
+/// is being edited.
+pub fn scene_files(text: str, edited: bool = false) -> Vec<SceneFile> needs { Outside } {
+    let found: Vec<SceneFile> = []
+    let left = scenes_named(std.json.decode<std.json.Value>(text) ?? .Null)
+    let next: u64 = 0
+    while next < left.len() {
+        let path = left[next].clone()
+        next += 1
+        match if edited { try Outside.open(path) } else { try Outside.read(path) } {
+            .Ok(inner) => {
+                for more in scenes_named(std.json.decode<std.json.Value>(inner) ?? .Null) { if !left.contains(more) { left.push(more.clone()) } }
+                found.push(SceneFile { path, text: inner })
+            }
+            .Err(why) => found.push(SceneFile { path, why: .Some(why) })
+        }
+    }
+    found
+}
+
+/// A prefab with several entities. The first one is its root.
+struct Prefab { entities: Vec<std.json.Value>, ids: Vec<str> }
+
+/// Makes a prefab out of all entities of a scene, or says in words why it can't be one, with a hint.
+fn prefab_of(entities: Vec<std.json.Value>) -> Result<Prefab, (str, str)> {
+    let roots: Vec<str> = []
+    let first: u64 = 0
+    for i in 0..entities.len() { if text_field(entities[i], "parent") == "" { if roots.len() == 0 { first = i }; roots.push("`${text_field(entities[i], "id")}`") } }
+    if roots.len() == 0 { return .Err(("it has no entities", "add the one that the others belong to")) }
+    if roots.len() > 1 {
+        let some = if roots.len() > 6 { "${std.text.join(roots.slice(0, 6), ", ")} and ${roots.len() - 6} more" } else { std.text.join(roots, ", ") }
+        return .Err(("a prefab needs exactly one entity without a `parent`, and this scene has ${roots.len()}: $some", "add one for the others to belong to, like { \"id\": \"room\" }, and give them \"parent\": \"room\""))
+    }
+    let p = Prefab { entities: [], ids: [] }
+    // The root has to be somewhere if what is in it is, because that is how a copy gets its place.
+    let (solid, flat) = (false, false)
+    for i in 0..entities.len() { if i != first && has_place(entities[i]) { if is_flat_value(entities[i]) { flat = true } else { solid = true } } }
+    let root = entities[first].clone()
+    if !has_place(root) && (solid || flat) { root = with_field(root, if solid { "transform" } else { "transform_2d" }, empty_object()) }
+    p.ids.push(text_field(root, "id"))
+    p.entities.push(root)
+    for i in 0..entities.len() { if i != first { p.ids.push(text_field(entities[i], "id")); p.entities.push(entities[i].clone()) } }
+    .Ok(p)
+}
+
+/// The prefab in a loaded world, if it is one with several entities.
+fn Prefab.loaded(v: std.json.Value) -> Option<Prefab> {
+    let .List { items } = v else { return .None }
+    let p = Prefab { entities: [], ids: [] }
+    for i in 0..items.len() { p.ids.push(text_field(items[i], "id")); p.entities.push(items[i].clone()) }
+    if p.ids.len() == 0 { .None } else { .Some(p) }
+}
+
+/// What an entity is called inside a copy. If the root is a copy of another prefab itself, what is in that one is directly in this one.
+fn Prefab.short(p: Prefab, id: str) -> str { id.strip_prefix("${p.ids[0]}/") ?? id }
+
+/// The IDs of what isn't in a copy, because `changes` has `null` for it or for something that it belongs to.
+fn Prefab.left_out(p: Prefab, changes: std.json.Value) -> Vec<str> {
+    let gone: Vec<str> = []
+    for i in 1..p.ids.len() { if field(changes, p.short(p.ids[i])) is .Some(.Null) { gone.push(p.ids[i].clone()) } }
+    let next: u64 = 0
+    while next < gone.len() {
+        for i in 1..p.ids.len() { if text_field(p.entities[i], "parent") == gone[next] && !gone.contains(p.ids[i]) { gone.push(p.ids[i].clone()) } }
+        next += 1
+    }
+    gone
+}
+
+/// One copy: the root with `own` on top, and then what is in it with `changes` on top, by their names. What `own` and `changes` say
+/// about other entities is about those of the scene that has the copy, so it stays as it is.
+fn Prefab.copied(p: Prefab, id: str, own: std.json.Value, changes: std.json.Value, shape: Outline) -> Vec<std.json.Value> {
+    let gone = p.left_out(changes)
+    let n = Naming { prefab: p.clone(), copy: id.clone() }
+    let out: Vec<std.json.Value> = [with_field(merge(n.entity(p.entities[0], shape), own), "id", text_value(id))]
+    for i in 1..p.entities.len() {
+        if gone.contains(p.ids[i]) { continue }
+        let e = n.entity(p.entities[i], shape)
+        if field(changes, p.short(p.ids[i])) is .Some(change) { e = merge(e, change) }
+        out.push(e)
+    }
+    out
+}
+
+/// How the entities of a prefab are called in one of its copies.
+struct Naming { prefab: Prefab, copy: str }
+
+fn Naming.id(n: Naming, id: str) -> str {
+    if !n.prefab.ids.contains(id) { return id.clone() }
+    if id == n.prefab.ids[0] { n.copy.clone() } else { "${n.copy}/${n.prefab.short(id)}" }
+}
+
+fn Naming.entity(n: Naming, e: std.json.Value, shape: Outline) -> std.json.Value {
+    let out = with_field(n.value(e, shape), "id", text_value(n.id(text_field(e, "id"))))
+    let parent = text_field(e, "parent")
+    if parent != "" { out = with_field(out, "parent", text_value(n.id(parent))) }
+    if field(e, "camera") is .Some(camera) {
+        let target = text_field(camera, "look_at")
+        if target != "" { out = with_field(out, "camera", with_field(camera, "look_at", text_value(n.id(target)))) }
+    }
+    out
+}
+
+/// `v` with every [[Id]] in it renamed, and everything that an interface shows and changes.
+fn Naming.value(n: Naming, v: std.json.Value, shape: Outline) -> std.json.Value {
+    match shape {
+        .Id => if v is .Str { value } { text_value(n.id(value)) } else { v.clone() }
+        .Element => n.element(v, false)
+        .Maybe { inner } => n.value(v, inner[0])
+        .List { item } => {
+            let .List { items } = v else { return v.clone() }
+            let out: Vec<std.json.Value> = []
+            for i in 0..items.len() { out.push(n.value(items[i], item[0])) }
+            .List { items: out.items }
+        }
+        .Object { name: _, fields } => {
+            let .Object { keys, values } = v else { return v.clone() }
+            let out: Vec<std.json.Value> = []
+            for i in 0..keys.len() {
+                let new = values[i].clone()
+                for f in fields { if f.name == keys[i] { new = n.value(values[i], f.outline); break } }
+                out.push(new)
+            }
+            .Object { keys: keys.clone(), values: out.items }
+        }
+        _ => v.clone()
+    }
+}
+
+/// An element of an interface. In what is `repeated`, `item` is the thing that it is repeated for, not an entity.
+fn Naming.element(n: Naming, v: std.json.Value, repeated: bool) -> std.json.Value {
+    let .Object { keys, values } = v else { return v.clone() }
+    let inside_each = repeated || text_field(v, "each") != ""
+    let out: Vec<std.json.Value> = []
+    for i in 0..keys.len() {
+        let new = values[i].clone()
+        if values[i] is .Str { value } {
+            match keys[i] {
+                "value" | "options_from" | "length_from" | "marks" | "each" | "show" => { new = text_value(n.path(n.words(value, repeated), repeated)) }
+                // What can be picked has a tag, and the other tools work on an entity.
+                "target" => { let words = n.words(value, repeated); new = text_value(if text_field(v, "kind") == "pick" { words } else { n.id(words) }) }
+                "text" | "id" | "class" | "reveal" | "image" | "mode" => { new = text_value(n.words(value, repeated)) }
+                _ => {}
+            }
+        }
+        if keys[i] == "items" { if values[i] is .List { items } {
+            let inner: Vec<std.json.Value> = []
+            for k in 0..items.len() { inner.push(n.element(items[k], inside_each)) }
+            new = .List { items: inner.items }
+        } }
+        out.push(new)
+    }
+    .Object { keys: keys.clone(), values: out.items }
+}
+
+/// A path, or a condition, which starts with a path or with `exists` or `missing`.
+fn Naming.path(n: Naming, path: str, repeated: bool) -> str {
+    for word in ["exists ", "missing "] { if (try path.trim().strip_prefix(word)).ok() is .Some(id) { return "$word${n.id(id.trim())}" } }
+    let cut = path.split_once(".") ?? std.text.Pair { before: path.clone(), after: "" }
+    let id = cut.before.trim()
+    if (repeated && id == "item") || !n.prefab.ids.contains(id) { return path.clone() }
+    if cut.after == "" { n.id(id) } else { "${n.id(id)}.${cut.after}" }
+}
+
+/// A text with the paths in `{...}` renamed.
+fn Naming.words(n: Naming, text: str, repeated: bool) -> str {
+    let out = ""
+    let rest = text.clone()
+    while (try rest.split_once("{")).ok() is .Some(p) {
+        let .Some(q) = (try p.after.split_once("}")).ok() else { break }
+        out = out.concat("${p.before}{${n.path(q.before, repeated)}}")
+        rest = q.after.clone()
+    }
+    out.concat(rest)
+}
+
+/// Where the entity called `name` is that belongs to the same copy of a prefab as the one at `index`. For `guard-1`, and for
+/// `guard-1/arm`, the `head` is `guard-1/head`. While the prefab's own scene is played by itself, it is `head`, so code that
+/// uses this works in both.
+pub fn World.part<G>(w: World<G>, index: u64, name: str) -> Option<u64> {
+    let within = w.entities[index].id.clone()
+    loop {
+        if w.index_of("$within/$name") is .Some(i) { return .Some(i) }
+        let .Some(up) = (try within.rsplit_once("/")).ok() else { break }
+        within = up.before.clone()
+    }
+    let .Some(i) = w.index_of(name) else { return .None }
+    // Something else with that name isn't meant.
+    if w.top_of(i) == w.top_of(index) { .Some(i) } else { .None }
+}
+
+/// The entity that this one belongs to in the end: itself if it has no parent.
+fn World.top_of<G>(w: World<G>, index: u64) -> u64 {
+    let at = index
+    for step in 0..w.entities.len() {
+        let .Some(up) = w.index_of(w.entities[at].parent) else { break }
+        at = up
+    }
+    at
+}
+
+/// Every [[Id]] in `v` that isn't empty, with the path to it.
+fn find_ids(shape: Outline, v: std.json.Value, at: str, mut out: Vec<(str, str)>) {
+    match shape {
+        .Id => { if v is .Str { value } { if value != "" { out.push((at.clone(), value.clone())) } } }
+        .Maybe { inner } => find_ids(inner[0], v, at, mut out)
+        .List { item } => { if v is .List { items } { for i in 0..items.len() { find_ids(item[0], items[i], "$at.$i", mut out) } } }
+        .Object { name: _, fields } => { if v is .Object { keys, values } { for i in 0..keys.len() { for f in fields { if f.name == keys[i] { find_ids(f.outline, values[i], inside(at, keys[i]), mut out) } } } } }
+        _ => {}
+    }
+}

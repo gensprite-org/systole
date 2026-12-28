@@ -121,6 +121,8 @@ This makes a folder in `my-game/dist` that people can play without installing an
 
 After an update of Systole, change the engine's `tag` in `package.blood` and in the links of `AGENTS.md` to the version that `systole --version` shows, and run `blood pkg lock` in the game's folder.
 
+Every scene can also be a prefab in others, as in Godot: name its file in `prefabs`, and use it as often as you like. [Prefabs](DESIGN.md#prefabs) in the design shows how.
+
 `systole schema` lists every component and field. The [API](API.md) lists the functions, and sections 4 to 6 of the [design](DESIGN.md) explain scenes, components and game code. Two slightly larger games to copy from are `systole/demos/coins`, in 3D with physics, and `systole/demos/meteors`, which is flat and uses the mouse.
 
 ## In a browser

@@ -6,7 +6,7 @@ cd "$(dirname "$0")/.." || exit 1
 S="${SYSTOLE_UNDER_TEST:-$PWD/bin/systole}"; HOME_DIR="$PWD"
 if [ -z "$1" ]; then
   mkdir -p bin && blood build systole_cli.main -o bin/systole || exit 1
-  pids=""; for part in coins meteors pictures models trouble files reload parts menu graphite words sounds editor busy; do "$0" $part & pids="$pids $!"; done
+  pids=""; for part in coins meteors pictures models trouble files reload parts menu graphite words sounds prefabs editor busy; do "$0" $part & pids="$pids $!"; done
   wrong=0; for p in $pids; do wait $p || wrong=1; done
   exit $wrong
 fi
@@ -14,7 +14,7 @@ fi
 T=$(mktemp -d); export TMPDIR="$T"; unset XDG_RUNTIME_DIR; bad=0; n=0
 # Without this, `ln -s` makes copies on Windows.
 export MSYS=winsymlinks:nativestrict
-trap 'for s in coins meteors trouble models looks menu graphite mouse words sounds; do "$S" stop --session $s >/dev/null 2>&1; done; rm -rf "$T"' EXIT
+trap 'for s in coins meteors trouble models looks menu graphite mouse words sounds prefabs places; do "$S" stop --session $s >/dev/null 2>&1; done; rm -rf "$T"' EXIT
 # The saved pictures were made on a Mac. Drivers on Linux smooth textures a little differently, so there 1 pixel in 100 may
 # differ, instead of 1 in 1000.
 close_enough() {
@@ -734,6 +734,118 @@ want 2 'did you mean `beep.wav`' step
 want 0 '' stop
 }
 
-case "$1" in coins|meteors|pictures|models|trouble|files|reload|parts|menu|graphite|words|sounds|editor) "$1";; busy) exec tests/busy.sh;; *) echo "parts: coins, meteors, pictures, models, trouble, files, reload, parts, menu, graphite, words, sounds, editor, busy"; exit 2;; esac
+prefabs() {
+# Scenes that are used as prefabs. The guards of this game have an arm with a lamp, which is a scene again, and a bell.
+want 0 '"entities":17,"warnings":[]' check tests/prefabs/scenes/main.json
+want 0 '"no_camera"' check tests/prefabs/scenes/guard.json
+# Every mistake is told once, in this file and in others.
+want 2 'this scene has 6: `camera`, `sun`, `floor`, `guard-1`, `guard-2`, `boss`' check tests/prefabs/scenes/wrong.json
+want 2 'the scene has 4 problems' check tests/prefabs/scenes/wrong.json
+want 2 '"no_file","at":"prefabs.gone"' check tests/prefabs/scenes/wrong.json
+want 2 '`scenes/wrong.json` would be inside of itself' check tests/prefabs/scenes/wrong.json
+want 2 '"at":"guard.parts.bel","message":"there is no `bel` in the prefab","hint":"did you mean `bell`?"' check tests/prefabs/scenes/wrong.json
+
+want 0 '"entities":17' start tests/prefabs
+want 0 '"parent":"guard-1/arm"' get guard-1/lamp
+want 0 '"red"' get boss/lamp/bulb.mesh.color
+want 0 '"yellow"' get guard-2/lamp/bulb.mesh.color
+want 0 '"met":true' expect 'missing boss/bell'
+want 0 '"tick":30' step 30
+want 0 '45.0' get guard-1/arm.transform.rot.z
+want 0 '"data":0.0' get boss/arm.transform.rot.z
+# Each bell lifts the lamp of its own guard.
+want 0 '' patch guard-2/bell '{"bell":null}'
+want 0 '' input ring --ticks 10
+want 0 '' step 10
+want 0 '"met":true' expect 'guard-1/lamp.transform.pos.y > 0.9'
+want 0 '"met":true' expect 'guard-2/lamp.transform.pos.y == 0'
+want 0 '' snapshot before
+HASH=$("$S" hash)
+want 0 '"id":"guard-3"' spawn guard --pos 0,0.5,3
+want 0 '"entities":22' status
+want 0 '"deleted":["guard-3","guard-3/arm","guard-3/bell","guard-3/lamp","guard-3/lamp/bulb"]' delete guard-3
+want 0 '' input call
+want 0 '' input alarm
+want 0 '' step
+want 0 'found guard-4/lamp/bulb' log
+want 0 '"data":"guard-5/lamp"' get guard-5/bell.bell.lifts
+want 0 '' restore before
+want 0 "$HASH" hash
+want 2 '"unknown_field"' patch guard-1/lamp '{"parts":{}}'
+want 0 '' input leave
+want 0 '' step
+want 0 '"met":true' expect 'exists last/lamp/bulb'
+want 0 '' step 20
+want 0 '' record "$T/prefabs.json"
+want 0 '"same":true' replay "$T/prefabs.json"
+want 0 '' stop
+
+# In a copy, a prefab and the code change while the game runs.
+mkdir -p "$T/w/pkg" "$T/w/demos/prefabs" "$T/w/demos/level-editor" && cp -R pkg/systole pkg/box pkg/bbox3d "$T/w/pkg/" && cp -R tests/prefabs/* "$T/w/demos/prefabs/" && cp -R demos/level-editor/* "$T/w/demos/level-editor/"
+cd "$T/w" || exit 1
+echo 'Workspace { members: ["pkg/*", "demos/*"] }' > workspace.blood; P=demos/prefabs
+want 0 '"entities":17' start $P
+want 0 '' step 5
+sed -i.bak 's/"yellow"/"green"/' $P/scenes/lamp.json
+# What runs stays as it is until the scene is loaded again.
+want 0 '"tick":5' reload
+want 0 '"yellow"' get guard-1/lamp/bulb.mesh.color
+want 0 '' load scenes/main.json
+want 0 '"green"' get guard-1/lamp/bulb.mesh.color
+want 0 '"red"' get boss/lamp/bulb.mesh.color
+sed -i.bak 's/swing: f64 = 90.0/turn: f64 = 90.0/; s/g\.swing/g.turn/g' $P/src/prefabs.blood
+want 2 '"boss.guard.swing"' reload
+want 0 '"dropped":["guard-1.guard.swing","guard-2.guard.swing","boss.guard.swing"]' reload --drop
+want 0 '' step
+want 0 '"met":true' expect 'guard-1/arm.transform.rot.z == 1.5'
+echo '{ "version": 1, "entities": [{ "id": "pole", "transfrom": {} }] }' > $P/scenes/lamp.json
+want 2 '"at":"scenes/lamp.json: pole.transfrom"' check $P/scenes/two.json
+want 2 '"at":"scenes/lamp.json: pole.transfrom"' load scenes/two.json
+want 0 '"met":true' expect 'exists guard-1/lamp/bulb'
+want 0 '' stop
+for f in $P/scenes/lamp.json $P/src/prefabs.blood; do cp "$HOME_DIR/tests/prefabs/${f#$P/}" $f; done
+
+# In the level editor, a click on something in a copy means the whole copy, and moving it changes one line.
+want 0 '' start demos/level-editor --session places --edit $P
+p() { code=$1; text=$2; shift 2; want "$code" "$text" "$@" --session places; }
+p 0 '' step 2
+p 0 '["camera","sun","floor","guard-1","guard-2","boss"]' get editor.work.things
+p 0 '"shown-part"' get guard-2/lamp/bulb
+p 0 '' act pick guard-2
+p 0 '' step
+p 2 "can't be picked" act pick guard-2/lamp
+p 0 '' act x 0.5
+p 0 '' step
+p 0 '' act pick boss
+p 0 '' step
+p 0 '' act add
+p 0 '' step
+p 0 '"guard-new"' get editor.work.selected
+p 0 '' get guard-new/bell
+p 0 '' act save
+p 0 '' step 2
+p 0 '"Saved"' get editor.work.note
+n=$((n+1)); if [ "$(diff "$HOME_DIR/tests/prefabs/scenes/main.json" $P/scenes/main.json | grep -c '^>')" != 3 ]; then bad=$((bad+1)); echo "WRONG: more than the guards changed"; diff "$HOME_DIR/tests/prefabs/scenes/main.json" $P/scenes/main.json; fi
+want 0 '"entities":22' check $P/scenes/main.json
+# A prefab can be edited by itself. Then the others show the change.
+p 0 '' act file scenes/lamp.json
+p 0 '' act open
+p 0 '' step 2
+p 0 '' act pick bulb
+p 0 '' step
+p 0 '' act y 2
+p 0 '' step
+p 0 '' act save
+p 0 '' step 2
+p 0 '' act file scenes/main.json
+p 0 '' act open
+p 0 '' step 2
+p 0 '"y":2.0' get boss/lamp/bulb.transform.pos
+want 0 '' record "$T/places.json" --session places
+want 0 '"same":true' replay "$T/places.json" --session places
+want 0 '' stop --session places
+}
+
+case "$1" in coins|meteors|pictures|models|trouble|files|reload|parts|menu|graphite|words|sounds|prefabs|editor) "$1";; busy) exec tests/busy.sh;; *) echo "parts: coins, meteors, pictures, models, trouble, files, reload, parts, menu, graphite, words, sounds, prefabs, editor, busy"; exit 2;; esac
 echo "$1: $n commands, $bad wrong"
 [ $bad = 0 ]

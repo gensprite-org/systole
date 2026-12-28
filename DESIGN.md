@@ -111,17 +111,33 @@ For that to work, `workspace.blood` is at the top of the engine's repository. Bl
 |---|---|
 | `version` | Format version. Required. The engine refuses versions it doesn't know. |
 | `seed` | Optional. Starting point for `w.random`, 1 by default. The same seed gives the same "random" results in every run, which `replay` depends on. Change it to get a different run. A game that uses no random numbers doesn't need it. |
-| `prefabs` | Named entity templates. |
+| `prefabs` | What can be copied, by name: another scene, or a single entity written right here. |
 | `entities` | Everything in the level, in order, and also data that isn't a thing, such as the score. Order is kept and is part of the result. |
 
 ### IDs
 
-- Every entity needs an `id`. It may use lowercase letters, digits, `-` and `_`.
+- Every entity needs an `id`. It may use lowercase letters, digits, `-` and `_`. What is inside the copy of a prefab has the copy's ID in front, as in `guard-1/lamp`, and only copies have a `/`.
 - IDs are unique within the world. A duplicate is an error.
 - Entities spawned while running get `<prefab>-<number>`. The number comes from one counter that is saved with the world and skips IDs already in use, so an ID is never given to a second entity. It starts above the highest number in the scene: after `coin-3`, the first spawned coin is `coin-4`, even if `coin-3` is gone.
-- `parent`, `look_at` and your own references all hold an ID.
+- `parent`, `look_at` and your own references all hold an ID. In your own components, use the type `systole.Id` for them: see "IDs in a copy" below.
 
 ### Prefabs
+
+As in Godot, **every scene can be a prefab**, and there is no other kind of file for them. Something that is a single entity can also be written right into `prefabs`, like the coin above:
+
+```json
+{
+  "version": 1,
+  "prefabs": {
+    "guard": "scenes/guard.json",
+    "coin": { "mesh": { "shape": "sphere", "color": "gold" } }
+  },
+  "entities": [
+    { "id": "guard", "prefab": "guard", "at": [{ "x": -4 }, { "x": -1 }] },
+    { "id": "boss", "prefab": "guard", "mesh": { "color": "red" }, "parts": { "lamp": { "light": { "color": "red" } }, "bell": null } }
+  ]
+}
+```
 
 `"prefab": "coin"` starts from the template, then merges the entity's own fields over it:
 
@@ -133,7 +149,36 @@ This is the standard JSON Merge Patch rule (RFC 7386). The `systole patch` comma
 
 `at` makes one copy per position. Above, it creates `coin-1`, `coin-2` and `coin-3`. `at` fills in the position of whichever transform the entity has, so an entity can't have both `at` and a `pos`.
 
-In version 1 a prefab describes a single entity and can't be based on another prefab.
+**A scene as a prefab.** `scenes/guard.json` is an ordinary scene. It can be loaded, played and checked by itself:
+
+```json
+{
+  "version": 1,
+  "entities": [
+    { "id": "guard", "transform": {}, "mesh": { "shape": "cube" }, "collider": {}, "body": {}, "health": { "hp": 3 } },
+    { "id": "lamp", "parent": "guard", "transform": { "pos": { "x": 0.9 } }, "light": { "kind": "point" } },
+    { "id": "bell", "parent": "guard", "transform": { "pos": { "y": 0.7 } }, "mesh": { "shape": "sphere" } }
+  ]
+}
+```
+
+- Exactly one of its entities has no `parent`. That is the root, as in Godot. A copy is this root, so `boss` above has the health, and its own fields go over those of the root. A level usually has many entities without a `parent`. To use it as a prefab, add one that the others belong to, such as `{ "id": "room" }`.
+- Everything else comes along: `guard-1`, `guard-1/lamp`, `guard-1/bell`, `guard-2`, and so on. Commands and conditions use these names like any others: `guard-1/lamp.light.color`.
+- `parts` says what is different inside of one copy, by the names in the prefab and with the same rule for merging. `null` leaves something out, together with what belongs to it. To add something, write an entity with `"parent": "boss"`.
+- A copy with `"keep": true` is kept with everything in it when another scene is loaded.
+- Deleting a copy deletes all of it, because everything in it has the root as a parent, or something else in the copy.
+- A scene that is a prefab can have prefabs itself. The lamp of a guard is then `guard-1/lamp`, and its bulb `guard-1/lamp/bulb`. If the root has a `prefab`, the scene is that one with something added or changed, as with an inherited scene in Godot.
+- Only the file's `prefabs` and `entities` count. A copy doesn't bring the `seed`, and game code can only spawn what is in the `prefabs` of the scene that it runs in.
+- The files have to be in `scenes/`. If one changes, `systole load` uses the new one. What is in the world already stays as it is, also after `systole reload`.
+- An entity with a `body` can't have a parent, so only the root of a prefab can have one. A pile of loose crates can't be a prefab yet.
+
+**IDs in a copy.** In a copy, whatever leads to something in the prefab leads to the same thing in the copy: `parent`, `look_at`, everything an interface shows, changes or works on, and each `systole.Id` in your own components. What leads to something that isn't in the prefab stays as it is. A plain text also stays, because the engine can't know that it is an ID:
+
+```blood
+pub struct Bell { lifts: systole.Id = systole.Id {} }
+```
+
+In a scene this is written like any text: `"bell": { "lifts": "lamp" }`. If there is no such entity, `check` gives a warning, not a mistake, because it may come later. What a scene writes on a copy or in its `parts` is about its own entities, so there it says `"guard-1/lamp"`.
 
 ### Units and directions
 
@@ -150,6 +195,7 @@ In version 1 a prefab describes a single entity and can't be based on another pr
 - an entity that is in 2D and in 3D, and a component of the game with a name that the engine uses
 - anything in the form from before step 6 of section 12, such as `state` or a `pos` outside `transform`, with how to write it now
 - duplicate IDs, unknown prefabs, `parent` or `look_at` that points nowhere, parent loops
+- prefabs whose scene isn't there, has several roots, or is inside of itself
 - picture files that don't exist
 - in interfaces: unknown Tailwind classes, conditions and paths that lead nowhere, and controls without a name
 - no camera (a warning, because a game can run without one). A scene with only an interface needs none.
@@ -160,9 +206,11 @@ Each problem names the entity and field:
 { "code": "unknown_field", "at": "player.healht", "message": "there is no field `healht`", "hint": "did you mean `health`?" }
 ```
 
+If it is in a scene that is used as a prefab, that comes first, as in `scenes/guard.json: lamp.lihgt`. Then it is listed once, not again for every copy.
+
 ### Snapshots
 
-A snapshot is the same format with everything filled in, plus `tick`, `next_id`, the random number state, the actions being held, what the interface is in the middle of, and how things press on each other. Prefab copies are written out in full, and the prefabs themselves are kept so that spawning still works. Snapshots live in the session's memory and end with it. They are for saving and restoring a run; the scene file remains the thing you edit.
+A snapshot is the same format with everything filled in, plus `tick`, `next_id`, the random number state, the actions being held, what the interface is in the middle of, and how things press on each other. Prefab copies are written out in full, and the prefabs themselves are kept so that spawning still works. One that is a scene becomes the list of its entities, so a snapshot or a recording doesn't need the file. Snapshots live in the session's memory and end with it. They are for saving and restoring a run; the scene file remains the thing you edit.
 
 ## 5. Built-in components
 
@@ -556,7 +604,7 @@ In game code, your own components are under `game`, because `Parts` is a type of
 
 Every component and `Parts` derive `systole.Part`. It tells the engine their fields, which is how `check` and `schema` can list them. Fields can be numbers, true/false, text, lists, optional values, plain enums, and other structs that derive it. Keep the names as they are in Blood: a field renamed with `@std.Json(rename)` isn't recognized.
 
-The world also offers `index_of(id)`, `only(component)`, `tagged(tag)`, `distance(a, b)`, `place(i)` and `is_shown(i)`. The last three take parents into account. Between two flat things, `distance` ignores their layers.
+The world also offers `index_of(id)`, `part(i, name)`, `only(component)`, `tagged(tag)`, `distance(a, b)`, `place(i)` and `is_shown(i)`. The last three take parents into account. Between two flat things, `distance` ignores their layers.
 
 ### Order of one tick
 
@@ -873,7 +921,7 @@ A light with shadows first draws what it sees into a map of 2,048 by 2,048 dots.
 
 There is one shader for light. What a scene doesn't use is left out of it when it is made ready for the GPU, and steps that nothing needs aren't drawn, so an effect that is off costs no time in a picture. `corners` and `sky_shadows` share a step that first draws how deep everything is. A model's pictures of bumps and roughness are loaded even if its `surface` is `simple`, because the same model can be in a scene in both ways.
 
-`demos/courtyard` is a small scene with everything on, to start your own from. Its keys 1 to 7 turn each effect off and on.
+`demos/courtyard` is a small scene with everything on, to start your own from. Its columns are copies of a scene, `scenes/column.json`. Its keys 1 to 7 turn each effect off and on.
 
 Without `bounced`, light doesn't bounce: `inside` is one number for the whole scene. With it, light bounces off what stood still when it was baked. A door that opens doesn't let more of it in.
 
@@ -962,7 +1010,9 @@ systole play
 | In the scene | `pick` selects by clicking. `handles` move, turn or resize their `target`, on a grid if they have a `step`. `outline` draws a box around something. `fly` moves a camera with the right mouse button, the wheel and keys. |
 | Time | `timeline` and `curve`, which show and move marks from any list with a `t` |
 | Files | `systole.Doc` holds an open file: `get`, `set`, `undo` and `redo`. `cmd.open(path)` and `cmd.save(doc)` ask for the file, and `doc.follow(input)` takes the answer. |
-| Scenes | `w.show_scene(...)` shows the scene of any game. `doc.learn(w, input)` writes changes back where they belong, such as the second place in the `at` list of `coin`. `put_in` and `take_out` add and remove things. |
+| Scenes | `w.show_scene(...)` shows the scene of any game. `doc.learn(w, input)` writes changes back where they belong, such as the second place in the `at` list of `coin`. `put_in` and `take_out` add and remove things. What `doc.scenes` has are the scenes that it uses as prefabs. |
+
+A copy of a scene is shown with everything in it, and is selected, moved and deleted as a whole. To change what is inside, open the prefab's own scene. An editor can't write `parts` yet, but it shows them and leaves them alone.
 
 `show_scene` needs none of the edited game's code. Something that isn't anywhere, such as a score, is in the list but not in the picture. It leaves out what only that code understands, and the file keeps it untouched.
 
@@ -1030,7 +1080,7 @@ With Blood 0.0.22 on an M2 Pro:
 - The player of the coin game falls, lands, walks and reaches a score of 3 at tick 113, using commands only. Replaying it, and going back to a snapshot and playing on, both give the same fingerprint. The recording is `systole/demos/coins/checks/three-coins.json`.
 - 90 tests of the libraries cover fonts, also damaged ones, sound files, mixing, sounds in the world, glTF files, clips, shadow maps, surfaces, what can be seen from where, scenes, transforms in 2D and 3D, data that exists once and is kept, messages about the old form, checking, saving, random numbers, the camera math, physics, pictures, Tailwind classes, layout, controls, undo and editing scenes.
 - 38 physics scenes have to go exactly as recorded, to the last bit after every one of 600 to 900 ticks: 24 flat ones and 14 in 3D. They fall, tip, slide over tiles, roll, bounce, stand as a tower and a pyramid, pass triggers, hit thin walls with up to 3,000 meters per second, touch 70 to 80 others at once, and pile up in heaps of 150 mixed things. The flat ones gave the same numbers in the C code of Box2D before it was taken out.
-- `systole/tests/commands.sh` runs 617 commands through the real program, in parts that run at the same time: playing in 3D and flat, comparing pictures with saved ones, misspellings, broken scenes, code that doesn't compile, crashes, endless loops, changing code while the game runs, an interface, models with their clips and shadows, each effect alone and all together, and the level editor.
+- `systole/tests/commands.sh` runs more than 700 commands through the real program, in parts that run at the same time: playing in 3D and flat, scenes as prefabs, comparing pictures with saved ones, misspellings, broken scenes, code that doesn't compile, crashes, endless loops, changing code while the game runs, an interface, models with their clips and shadows, each effect alone and all together, and the level editor.
 - In the level editor, a coin is moved once with the mouse and once with commands. Both save the same file, with one line changed. Undoing everything gives the first file again, letter for letter. Scenes with mistakes and files outside the game's folder are refused.
 - `systole/tests/busy.sh`, which `commands.sh` also runs, sends 40 commands at once, reloads twice at the same moment while more commands arrive, kills a caller in the middle of a request, starts one session twice at the same moment, and kills a session.
 - Two commands may build the same game at the same moment. The new program replaces the old one in a single step, so a game that starts just then always finds one.

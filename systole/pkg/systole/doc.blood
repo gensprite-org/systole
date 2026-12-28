@@ -14,6 +14,8 @@ pub struct Doc {
     /// The file, from the folder of the game that is being edited. Empty until something is open.
     path: str = ""
     value: std.json.Value = .Null
+    /// The scenes that it uses as prefabs, by their paths. They are only there to be shown.
+    scenes: std.json.Value = .Null
     past: Vec<Edit> = []
     future: Vec<Edit> = []
     /// Whether there is anything that isn't in the file.
@@ -101,7 +103,7 @@ pub fn Doc.follow(mut d: Doc, input: Input) -> bool {
     let fresh = false
     for a in input.acts {
         match a.id {
-            "opened" => { d = Doc { path: text_field(a.value, "path"), value: field(a.value, "value") ?? .Null }; fresh = true }
+            "opened" => { d = Doc { path: text_field(a.value, "path"), value: field(a.value, "value") ?? .Null, scenes: field(a.value, "scenes") ?? .Null }; fresh = true }
             "saved" => { d.changed = false; d.trouble = "" }
             "refused" => { d.trouble = text_field(a.value, "message") }
             _ => {}

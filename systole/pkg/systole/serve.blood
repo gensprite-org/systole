@@ -109,13 +109,13 @@ pub fn Running.answer<G: std.Json + Part + std.Clone + std.Storable>(mut r: Runn
         .Assets { models, fonts, sounds } => { r.models = models.clone(); r.fonts = fonts.clone(); r.sounds = sounds.clone(); return "{}" }
         .Schema => { return std.json.encode(schema<G>()) }
         .Check { scene } => {
-            let e = expand<G>(scene)
+            let e = expand<G>(scene, scene_files(scene))
             let w = build<G>(e)?
             return std.json.encode(CheckData { entities: w.entities.len(), warnings: e.warnings.clone(), pictures: e.pictures.clone() })
         }
         .Load { scene, drop } => {
             let d = if drop { without_unknown<G>(scene) } else { Dropped { text: scene.clone(), dropped: [] } }
-            let e = expand<G>(d.text)
+            let e = expand<G>(d.text, scene_files(d.text))
             let w = build<G>(e)?
             w.models = r.models.clone()
             w.fonts = r.fonts.clone()
