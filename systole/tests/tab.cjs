@@ -328,7 +328,9 @@ async function main() {
     await page.keyboard.press('b')
     await pause(1000)
     await systole(['pause'])
-    await pause(500)
+    // The tab hears of it a little later, and on a busy computer that takes longer. The page itself looks at the last tenth of a
+    // second: handing out all that was heard would keep it busy.
+    await until(() => page.evaluate(() => window.heard[0].slice(-4800).every(x => Math.abs(x) < 0.001)), x => x)
     const [left, right] = await heard(), rate = 48000, step = rate / 20
     // How much of a tone there is in each twentieth of a second.
     const strength = (side, tone) => Array.from({ length: Math.floor(side.length / step) }, (_, k) => {

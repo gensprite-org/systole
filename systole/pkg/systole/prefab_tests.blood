@@ -1,0 +1,258 @@
+namespace systole
+
+@derive(std.Json, Part) @std.Json(deny_unknown_fields) struct TDoor { opens: Id = Id {}, @std.Json(omit_empty) more: Vec<Id> = [], note: str = "" }
+@derive(std.Json, Part) @std.Json(deny_unknown_fields) struct TGame { @std.Json(omit_empty) door: Option<TDoor> = .None, @std.Json(omit_empty) health: Option<THealth> = .None }
+
+const GUARD: str = r#"{"version":1,"entities":[
+  {"id":"lamp","parent":"hand","transform":{"pos":{"y":0.2}},"light":{"kind":"point"}},
+  {"id":"guard","mesh":{"shape":"cube"},"body":{},"health":{"hp":3},"door":{"opens":"hand","more":["lamp","player"],"note":"hand"}},
+  {"id":"hand","parent":"guard","transform":{"pos":{"x":1}},"mesh":{"shape":"sphere","color":"red"}}]}"#
+const EYE: str = "{\"id\":\"eye\",\"camera\":{}}"
+
+fn file(path: str, text: str) -> SceneFile { SceneFile { path: path.clone(), text: text.clone() } }
+fn with_guard(entities: str) -> str { "{\"version\":1,\"prefabs\":{\"guard\":\"scenes/guard.json\"},\"entities\":[$EYE$entities]}" }
+fn guards(entities: str) -> Expanded { expand<TGame>(with_guard(entities), [file("scenes/guard.json", GUARD)]) }
+fn wrongs(e: Expanded) -> Vec<str> { ["${p.code} ${p.at}" for p in e.problems] }
+fn ids_of(w: World<TGame>) -> Vec<str> { [e.id.clone() for e in w.entities] }
+fn using(name: str, inner: str) -> str { "{\"version\":1,\"prefabs\":{\"$name\":\"scenes/$name.json\"},\"entities\":[$inner]}" }
+
+test "a scene is copied with everything in it" {
+    let e = guards(",{\"id\":\"post\",\"prefab\":\"guard\",\"at\":[{\"x\":2},{\"x\":4}],\"health\":{\"hp\":9}},{\"id\":\"boss\",\"prefab\":\"guard\",\"mesh\":{\"color\":\"blue\"}}")
+    assert wrongs(e).len() == 0
+    let w = build<TGame>(e)?
+    // The root comes first, wherever it is in its file.
+    assert ids_of(w) == ["eye", "post-1", "post-1/lamp", "post-1/hand", "post-2", "post-2/lamp", "post-2/hand", "boss", "boss/lamp", "boss/hand"]
+    assert w.entities[2].parent == "post-1/hand" && w.entities[3].parent == "post-1" && w.entities[8].parent == "boss/hand"
+    assert w.place(5).at == vec3(5.0, 0.2, 0.0) && w.place(9).at.x == 1.0
+    assert (w.entities[4].game.health ?? THealth { hp: 0 }).hp == 9 && (w.entities[7].game.health ?? THealth { hp: 0 }).hp == 3
+    let .Some(mesh) = w.entities[7].mesh else { assert false; return }
+    assert mesh.color == "blue" && mesh.shape is .Cube
+}
+
+test "IDs lead to the same copy, and texts stay as they are" {
+    let w = build<TGame>(guards(",{\"id\":\"a\",\"prefab\":\"guard\"},{\"id\":\"b\",\"prefab\":\"guard\",\"door\":{\"opens\":\"hand\"}},{\"id\":\"hand\"},{\"id\":\"player\"}"))?
+    let .Some(a) = w.entities[1].game.door else { assert false; return }
+    assert a.opens.id == "a/hand" && [i.id.clone() for i in a.more] == ["a/lamp", "player"] && a.note == "hand"
+    // What the scene says that has the copy is about its own entities.
+    let .Some(b) = w.entities[4].game.door else { assert false; return }
+    assert b.opens.id == "hand"
+}
+
+test "parts of one copy can be changed and left out" {
+    let e = guards(",{\"id\":\"a\",\"prefab\":\"guard\",\"parts\":{\"hand\":{\"mesh\":{\"color\":\"green\"},\"transform\":{\"pos\":{\"y\":5}}}}},{\"id\":\"b\",\"prefab\":\"guard\",\"parts\":{\"hand\":null}},{\"id\":\"c\",\"prefab\":\"guard\",\"parts\":{\"lamp\":{\"parent\":\"eye\",\"light\":null}}}")
+    assert wrongs(e).len() == 0
+    let w = build<TGame>(e)?
+    // Without its hand, a guard has no lamp either.
+    assert ids_of(w) == ["eye", "a", "a/lamp", "a/hand", "b", "c", "c/lamp", "c/hand"]
+    let .Some(mesh) = w.entities[3].mesh else { assert false; return }
+    assert mesh.color == "green" && mesh.shape is .Sphere && w.entities[3].pos() == vec3(1.0, 5.0, 0.0)
+    assert w.entities[6].parent == "eye" && w.entities[6].light is .None
+}
+
+test "mistakes in parts are named" {
+    let e = guards(",{\"id\":\"a\",\"prefab\":\"guard\",\"parts\":{\"hnad\":{},\"guard\":{},\"lamp\":{\"id\":\"x\",\"lihgt\":{}},\"hand\":{\"mesh\":{\"color\":\"rde\"}}}},{\"id\":\"b\",\"parts\":{}},{\"id\":\"c\",\"prefab\":\"guard\",\"parts\":[]},{\"id\":\"d\",\"prefab\":\"guard\",\"parts\":{\"hand\":{\"body\":{}}}}")
+    assert wrongs(e) == ["unknown_entity a.parts.hnad", "unknown_entity a.parts.guard", "unknown_field a.parts.lamp.id", "unknown_field a.parts.lamp.lihgt", "wrong_value a.parts.hand.mesh.color", "unknown_field b.parts", "wrong_type c.parts", "conflict d/hand"]
+    assert e.problems[0].hint == "did you mean `hand`?" && e.problems[1].hint.contains("next to `parts`") && e.problems[3].hint == "did you mean `light`?"
+}
+
+/// What is wrong with a scene that has this one as a prefab. There may be only one thing.
+fn wrong_in(text: str) -> Problem {
+    let e = expand<TGame>(using("p", "$EYE,{\"id\":\"a\",\"prefab\":\"p\"},{\"id\":\"b\",\"parent\":\"a/x\"}"), [file("scenes/p.json", text)])
+    if e.problems.len() == 1 { e.problems[0].clone() } else { problem("${e.problems.len()} problems", std.text.join(wrongs(e), ", "), "", "") }
+}
+
+test "what can only be wrong as a whole is checked in copies, too" {
+    let e = guards(",{\"id\":\"a\",\"prefab\":\"guard\",\"collider\":{\"points\":[{\"x\":1}]},\"parts\":{\"hand\":{\"collider\":{\"shape\":\"convex\"}}}}")
+    assert wrongs(e) == ["conflict a.collider.points", "missing_field a/hand.collider.points"]
+}
+
+test "a scene that can't be a prefab says why" {
+    let two = wrong_in("{\"version\":1,\"entities\":[{\"id\":\"a\"},{\"id\":\"b\"},{\"id\":\"c\",\"parent\":\"a\"}]}")
+    assert two.code == "bad_prefab" && two.at == "prefabs.p" && two.message.contains("this scene has 2: `a`, `b`") && two.hint.contains("\"parent\"")
+    assert wrong_in("{\"version\":1,\"entities\":[]}").message.contains("no entities")
+    // What is wrong in the file is told once, with its name, and not again for each copy.
+    let typo = wrong_in("{\"version\":1,\"entities\":[{\"id\":\"a\",\"healht\":{\"hp\":1}}]}")
+    assert typo.at == "scenes/p.json: a.healht" && typo.hint == "did you mean `health`?"
+    assert wrong_in("{\"version\":1,").at.starts_with("scenes/p.json: line 1")
+    assert wrong_in("[]").at == "scenes/p.json"
+}
+
+fn with_prefab(value: str) -> str { std.text.join(wrongs(expand<TGame>("{\"version\":1,\"prefabs\":{\"p\":$value},\"entities\":[$EYE,{\"id\":\"a\",\"prefab\":\"p\"}]}")), ", ") }
+
+test "wrong names of files are found" {
+    for path in ["guard", "guard.json", "data/guard.json", "scenes/../x.json", "scenes\\\\x.json"] { assert with_prefab("\"$path\"") == "bad_path prefabs.p" }
+    assert with_prefab("\"scenes/none.json\"") == "no_file prefabs.p" && with_prefab("3") == "wrong_type prefabs.p"
+    let e = expand<TGame>("{\"version\":1,\"entities\":[$EYE,{\"id\":\"a\",\"prefab\":\"scenes/guard.json\"}]}")
+    assert wrongs(e) == ["unknown_prefab a.prefab"] && e.problems[0].hint.contains("name the scene in `prefabs`")
+}
+
+test "scenes are in scenes, and in themselves only by mistake" {
+    let pair = file("scenes/pair.json", using("guard", "{\"id\":\"pair\"},{\"id\":\"left\",\"prefab\":\"guard\",\"body\":null,\"parent\":\"pair\",\"transform\":{\"pos\":{\"x\":-3}}},{\"id\":\"right\",\"prefab\":\"guard\",\"body\":null,\"parent\":\"pair\",\"parts\":{\"lamp\":null}}"))
+    let e = expand<TGame>(using("pair", "$EYE,{\"id\":\"p\",\"prefab\":\"pair\",\"at\":[{\"y\":10}],\"parts\":{\"left/lamp\":null,\"right/hand\":{\"tags\":[\"far\"]}}}"), [pair.clone(), file("scenes/guard.json", GUARD)])
+    assert wrongs(e).len() == 0
+    let w = build<TGame>(e)?
+    assert ids_of(w) == ["eye", "p-1", "p-1/left", "p-1/left/hand", "p-1/right", "p-1/right/hand"]
+    // The pair itself isn't drawn, but it has a place, because what is in it has one.
+    assert w.place(3).at == vec3(-2.0, 10.0, 0.0) && w.entities[5].tags == ["far"]
+    let .Some(door) = w.entities[4].game.door else { assert false; return }
+    assert door.opens.id == "p-1/right/hand"
+
+    let a = file("scenes/a.json", using("b", "{\"id\":\"a\",\"prefab\":\"b\"}"))
+    let b = file("scenes/b.json", using("a", "{\"id\":\"b\",\"prefab\":\"a\"}"))
+    let loops = expand<TGame>(using("a", "$EYE,{\"id\":\"x\",\"prefab\":\"a\"}"), [a.clone(), b.clone()])
+    assert wrongs(loops) == ["prefab_loop scenes/b.json: prefabs.a"] && loops.problems[0].message.contains("scenes/a.json has scenes/b.json has scenes/a.json")
+    // A scene that is in itself is found right away, so nothing in it is told twice.
+    let itself = expand<TGame>(a.text, [a.clone(), b])
+    assert wrongs(itself) == ["prefab_loop scenes/b.json: prefabs.a"] && itself.problems[0].message == loops.problems[0].message
+    let own = using("me", "$EYE,{\"id\":\"x\",\"healht\":{}}")
+    assert wrongs(expand<TGame>(own, [file("scenes/me.json", own)])) == ["prefab_loop prefabs.me", "unknown_field x.healht"]
+}
+
+test "a scene can be made from another one and add to it" {
+    let boss = file("scenes/boss.json", using("guard", "{\"id\":\"boss\",\"prefab\":\"guard\",\"health\":{\"hp\":50}},{\"id\":\"crown\",\"parent\":\"boss/hand\",\"mesh\":{\"shape\":\"cube\"}}"))
+    let w = build<TGame>(expand<TGame>(using("boss", "$EYE,{\"id\":\"b\",\"prefab\":\"boss\"}"), [boss, file("scenes/guard.json", GUARD)]))?
+    assert ids_of(w) == ["eye", "b", "b/lamp", "b/hand", "b/crown"]
+    assert w.entities[4].parent == "b/hand" && (w.entities[1].game.health ?? THealth { hp: 0 }).hp == 50
+}
+
+test "a flat scene keeps being flat" {
+    let tree = file("scenes/tree.json", "{\"version\":1,\"entities\":[{\"id\":\"tree\"},{\"id\":\"leaf\",\"parent\":\"tree\",\"transform_2d\":{\"pos\":{\"x\":1},\"layer\":2},\"sprite\":{\"image\":\"a.png\"}}]}")
+    let e = expand<TGame>(using("tree", "$EYE,{\"id\":\"t\",\"prefab\":\"tree\",\"at\":[{\"x\":3,\"y\":4}]}"), [tree])
+    assert wrongs(e).len() == 0 && [p.at.clone() for p in e.pictures] == ["scenes/tree.json: leaf.sprite.image"]
+    let w = build<TGame>(e)?
+    assert w.entities[1].is_flat() && w.place(2).at.x == 4.0
+    assert w.spawn("tree", .Some(vec3(9.0, 0.0, 5.0)))? == "tree-2" && w.entities[3].is_flat() && w.place(4).at.x == 10.0
+}
+
+test "copies are spawned and deleted as a whole" {
+    let w = build<TGame>(guards(",{\"id\":\"guard\",\"prefab\":\"guard\",\"at\":[{}]}"))?
+    let id = w.spawn("guard", .Some(vec3(0.0, 0.0, 7.0)))?
+    assert id == "guard-2" && ids_of(w) == ["eye", "guard-1", "guard-1/lamp", "guard-1/hand", "guard-2", "guard-2/lamp", "guard-2/hand"]
+    assert w.place(6).at == vec3(1.0, 0.0, 7.0) && w.entities[5].parent == "guard-2/hand"
+    let .Some(door) = w.entities[4].game.door else { assert false; return }
+    assert door.opens.id == "guard-2/hand"
+    assert w.delete("guard-1").len() == 3 && ids_of(w).len() == 4
+    assert w.spawn("guard", .None)? == "guard-3"
+
+    // Loading it again gives the same world, without the file.
+    let text = save(w)?
+    let again = load<TGame>(text)?
+    assert save(again)? == text && again.spawn("guard", .None)? == "guard-4" && w.spawn("guard", .None)? == "guard-4"
+    assert save(again)? == save(w)?
+}
+
+test "a spawn that fails leaves nothing behind" {
+    let w = build<TGame>(guards(""))?
+    let .List { items } = field(w.prefabs, "guard") ?? .Null else { assert false; return }
+    let broken: Vec<std.json.Value> = [items[0].clone(), items[1].clone(), with_field(items[2], "mesh", empty_object())]
+    w.prefabs = with_field(w.prefabs, "guard", .List { items: broken.items })
+    let before = w.text_of()
+    assert (try w.spawn("guard", .None)).is_err() && w.text_of() == before
+    broken = [items[0].clone(), with_field(items[1], "parent", text_value("nobody"))]
+    w.prefabs = with_field(w.prefabs, "guard", .List { items: broken.items })
+    before = w.text_of()
+    assert (try w.spawn("guard", .None)).is_err() && w.text_of() == before
+}
+
+test "names with a slash are only for copies" {
+    let e = expand<TGame>("{\"version\":1,\"entities\":[$EYE,{\"id\":\"guard-1/hat\"}]}")
+    assert wrongs(e) == ["bad_id entities.1"] && e.problems[0].hint.contains("`parts`")
+}
+
+test "new code can drop what it doesn't have from prefabs" {
+    let w = build<TGame>(guards(",{\"id\":\"a\",\"prefab\":\"guard\"}"))?
+    let d = without_unknown<TParts>(save(w)?)
+    assert d.dropped == ["prefabs.guard.guard.door", "a.door"]
+    assert load<TParts>(d.text)?.entities.len() == 4
+}
+
+test "an ID that leads nowhere is a warning" {
+    let e = guards(",{\"id\":\"a\",\"prefab\":\"guard\",\"at\":[{},{}]}")
+    assert ["${p.code} ${p.at}" for p in e.warnings] == ["unknown_entity a-1.door.more.1"]
+    assert guards(",{\"id\":\"a\",\"prefab\":\"guard\"},{\"id\":\"player\"}").warnings.len() == 0
+}
+
+test "a part is found from everywhere in its copy" {
+    let w = build<TGame>(guards(",{\"id\":\"a\",\"prefab\":\"guard\"},{\"id\":\"b\",\"prefab\":\"guard\",\"parts\":{\"lamp\":null}},{\"id\":\"lamp\"}"))?
+    assert w.part(1, "lamp") == .Some(2) && w.part(3, "lamp") == .Some(2) && w.part(2, "hand") == .Some(3)
+    // `b` has none, and the other lamp isn't meant.
+    assert w.part(4, "lamp") is .None && w.part(4, "nose") is .None
+    // The same code works in the prefab's own scene.
+    let alone = load<TGame>(GUARD)?
+    let .Some(guard) = alone.index_of("guard") else { assert false; return }
+    assert alone.part(guard, "lamp") == alone.index_of("lamp")
+}
+
+test "an interface in a copy shows its own values" {
+    let menu = r#"{"version":1,"entities":[{"id":"menu","health":{"hp":1},"ui":{"show":"menu.health.hp > 0","items":[
+      {"kind":"text","text":"{menu.health.hp} of {index} and {other.health.hp}"},{"kind":"slider","value":"side.health.hp"},
+      {"kind":"handles","id":"h","target":"side","mode":"{menu.door.note}"},{"kind":"key","id":"k","action":"{menu.door.note}"},{"kind":"pick","id":"p","target":"side","show":"exists side"}]}},
+      {"id":"side","parent":"menu","health":{"hp":2}},{"id":"item","parent":"menu","ui":{"each":"menu.door.more","items":[{"kind":"text","text":"{item} {menu.health.hp}"}]}}]}"#
+    let w = build<TGame>(expand<TGame>(using("menu", "{\"id\":\"m\",\"prefab\":\"menu\"}"), [file("scenes/menu.json", menu)]))?
+    let .Some(u) = w.entities[0].ui else { assert false; return }
+    assert u.show == "m.health.hp > 0" && u.items[0].text == "{m.health.hp} of {index} and {other.health.hp}" && u.items[1].value == "m/side.health.hp"
+    // What can be picked has a tag, and that isn't an ID.
+    assert u.items[2].target == "m/side" && u.items[2].mode == "{m.door.note}" && u.items[3].action == "{m.door.note}" && u.items[4].target == "side" && u.items[4].show == "exists m/side"
+    let .Some(list) = w.entities[2].ui else { assert false; return }
+    assert list.each == "m.door.more" && list.items[0].text == "{item} {m.health.hp}"
+}
+
+test "every action that a copy asks for is looked up" {
+    let keys = file("scenes/keys.json", "{\"version\":1,\"entities\":[{\"id\":\"keys\",\"ui\":{\"items\":[{\"kind\":\"key\",\"id\":\"a\",\"action\":\"jump\"}]}}]}")
+    let e = expand<TGame>(using("keys", "{\"id\":\"k\",\"prefab\":\"keys\",\"ui\":{\"items\":[{\"kind\":\"key\",\"id\":\"a\",\"action\":\"jump\"},{\"kind\":\"key\",\"id\":\"b\",\"action\":\"duck\"}]}}"), [keys])
+    assert ["${p.at} ${p.action}" for p in e.pictures] == ["scenes/keys.json: keys.ui.items.0.action jump", "k.ui.items.1.action duck"]
+}
+
+test "an editor shows copies whole, and moves them as one" {
+    let text = with_guard(",{\"id\":\"g\",\"prefab\":\"guard\",\"at\":[{\"x\":2},{\"x\":6}],\"parts\":{\"hand\":{\"mesh\":{\"color\":\"blue\"}}}}")
+    let scenes = with_field(empty_object(), "scenes/guard.json", std.json.decode<std.json.Value>(GUARD)?)
+    let d = Doc { path: "scenes/a.json", value: std.json.decode<std.json.Value>(text)?, scenes: .Some(scenes) }
+    // A document without such scenes is written as it always was, so old recordings still fit.
+    assert !std.json.encode(Doc { path: "a" }).contains("scenes") && std.json.encode(d).contains("scenes/guard.json")
+    let w = load<TGame>("{\"version\":1,\"entities\":[{\"id\":\"editor-eye\",\"transform\":{\"pos\":{\"z\":10}},\"camera\":{\"kind\":\"orthographic\",\"height\":8}}]}")?
+    assert w.show_scene(d.value, d.scenes).len() == 0
+    assert ids_of(w) == ["editor-eye", "eye", "g-1", "g-1/lamp", "g-1/hand", "g-2", "g-2/lamp", "g-2/hand"]
+    assert [p.id.clone() for p in placed(d.value, d.scenes)] == ["eye", "g-1", "g-2"]
+    let .Some(hand) = w.entities[4].mesh else { assert false; return }
+    assert hand.color == "blue" && w.entities[2].body is .None && w.place(7).at == vec3(7.0, 0.0, 0.0)
+    // The lamp needs no box to click on, because the guard can be seen. A copy of which nothing can be seen gets one.
+    assert w.entities[3].mesh is .None && w.entities[3].light is .Some(_)
+    let dark = std.json.decode<std.json.Value>(using("dark", "{\"id\":\"d\",\"prefab\":\"dark\"}"))?
+    let inside = std.json.decode<std.json.Value>("{\"version\":1,\"entities\":[{\"id\":\"dark\"},{\"id\":\"light\",\"parent\":\"dark\",\"light\":{\"kind\":\"point\"}}]}")?
+    let other = load<TGame>("{\"version\":1,\"entities\":[]}")?
+    assert other.show_scene(dark, .Some(with_field(empty_object(), "scenes/dark.json", inside))).len() == 0
+    assert ids_of(other) == ["d", "d/light"] && other.entities[0].mesh is .Some(_) && other.entities[1].mesh is .None
+    // A click on the hand means the guard. 100 pixels are one meter.
+    let sight = w.sight(1000, 800)?
+    assert w.pick(sight, 800.0, 400.0, SHOWN) == .Some(2)
+    w.entities[2].set_pos(vec3(3.0, 0.0, 0.0))
+    let input = Input { held: [], pressed: [], acts: [Act { id: "x", path: "g-1.transform.pos", stroke: 1 }] }
+    assert d.learn(w, input) && std.json.encode(d.get("entities.1.at")) == "[{\"x\":3},{\"x\":6}]"
+    assert d.put_in("guard", vec3(1.0, 0.0, 0.0), 2) == "guard-new" && std.json.encode(d.get("entities.2")) == "{\"id\":\"guard-new\",\"prefab\":\"guard\",\"transform\":{\"pos\":{\"x\":1}}}"
+    // Showing it again leaves nothing over, and a scene that isn't there is named.
+    w.show_scene(d.value, d.scenes)
+    assert w.entities.len() == 11
+    assert w.show_scene(d.value) == ["g-1: can't read `scenes/guard.json`", "g-2: can't read `scenes/guard.json`", "guard-new: can't read `scenes/guard.json`"]
+}
+
+layer Outside.Files: Outside { fn open(path: str) -> str fails { Refusal } { fail Refusal { code: "no_file", message: "not here" } } fn save(path: str, text: str) fails { Refusal } {} fn remember(name: str, text: str) fails { Refusal } {} fn recall(name: str) -> str fails { Refusal } { "null" } fn wish(what: str) {} fn reached(tick: u64) {} fn read(path: str) -> str fails { Refusal } { if path == "scenes/guard.json" { GUARD.clone() } else if path == "scenes/two.json" { using("guard", "$EYE,{\"id\":\"g\",\"prefab\":\"guard\"}") } else { fail Refusal { code: "no_file", at: path.clone(), message: "can't read `$path`" } } } }
+
+test "files are read while a scene is loaded" {
+    let two = using("two", EYE)
+    provide { Outside.Files } {
+        assert [f.path.clone() for f in scene_files(two)] == ["scenes/two.json", "scenes/guard.json"]
+        let w = load<TGame>("{\"version\":1,\"entities\":[$EYE]}")?
+        let log: Vec<LogLine> = []
+        advance(mut w, mut log, 1280, 720, { _w, _i, mut cmd => cmd.load_scene("scenes/two.json") })?
+        assert ids_of(w) == ["eye", "g", "g/lamp", "g/hand"]
+        advance(mut w, mut log, 1280, 720, { _w, _i, mut cmd => cmd.spawn("guard", vec3(1.0, 2.0, 3.0)) })?
+        assert w.entities.len() == 7 && w.entities[4].pos() == vec3(1.0, 2.0, 3.0)
+        // What is kept takes everything in it along, unless the new scene has its own.
+        w.entities[1].keep = true
+        w.entities[4].keep = true
+        advance(mut w, mut log, 1280, 720, { _w, _i, mut cmd => cmd.load_scene("scenes/two.json") })?
+        assert ids_of(w) == ["guard-1", "guard-1/lamp", "guard-1/hand", "eye", "g", "g/lamp", "g/hand"]
+        let bad = expand<TGame>(using("nobody", EYE), scene_files(using("nobody", EYE)))
+        assert wrongs(bad) == ["no_file prefabs.nobody"]
+    }
+}
