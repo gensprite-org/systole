@@ -1,0 +1,173 @@
+/// Meshes that a game makes in code: the ground of a world of blocks, a mountain, a road, a rock that looks different each time.
+namespace systole
+
+/// What a mesh is made of: corners, and triangles between them. [[Draw.made]] gives an empty one to fill.
+///
+/// [[Shape.tile]], [[Shape.repeat]] and [[Shape.paint]] say how the corners look that are added after them.
+pub struct Shape {
+    /// For each corner the position, the direction it faces, the place on its tile and the color.
+    corners: Vec<[f32; 12]> = []
+    /// The column and the row of its tile, how many of both the picture has, and how often the tile is repeated each way.
+    tiles: Vec<[u16; 6]> = []
+    /// Three corners for each triangle.
+    order: Vec<u32> = []
+    now: Tile = Tile {}
+    across: f64 = 1.0
+    up: f64 = 1.0
+    color: Rgba = Rgba { r: 1.0, g: 1.0, b: 1.0, a: 1.0 }
+    /// Corners that get their direction from their triangles.
+    bare: Vec<u64> = []
+    /// The first thing that is wrong with it.
+    trouble: str = ""
+}
+
+/// Which part of a picture is meant: a column and a row of a sheet, and how many of both it has.
+@derive(Copy) struct Tile { column: u64 = 0, row: u64 = 0, columns: u64 = 1, rows: u64 = 1 }
+
+/// How a mesh that a game has made looks. These are the fields of a [[Mesh]], and two do more here. Dots of its `texture` that are
+/// less than half solid are holes. If it is `clear`, or its `color` is not quite solid, the whole mesh is mixed with what is behind
+/// it instead, like water.
+pub struct Finish { texture: str = "", color: str = "white", clear: bool = false, unlit: bool = false, glow: bool = false, fogless: bool = false, shadows: Shadows = .Full, surface: Surface = .Simple }
+
+/// A side of a box: left and right are along x, bottom and top along y, back and front along z.
+@derive(Copy, Eq) pub enum Side { Left, Right, Bottom, Top, Back, Front }
+pub const SIDES: [Side; 6] = [.Left, .Right, .Bottom, .Top, .Back, .Front]
+
+/// The direction in which it faces. `SIDES[i].way()` leads to the neighbor of a block on that side.
+pub fn Side.way(side: Side) -> Vec3 {
+    match side { .Left => vec3(-1.0, 0.0, 0.0), .Right => vec3(1.0, 0.0, 0.0), .Bottom => vec3(0.0, -1.0, 0.0), .Top => vec3(0.0, 1.0, 0.0), .Back => vec3(0.0, 0.0, -1.0), .Front => vec3(0.0, 0.0, 1.0) }
+}
+
+/// The four corners of this side of a box between `low` and `high`, in the order that [[Shape.quad]] wants. For somebody who stands in
+/// front of a wall they are bottom left, bottom right, top right and top left. On top of the box, back is up, and below it front is.
+pub fn Side.corners(side: Side, low: Vec3, high: Vec3) -> [Vec3; 4] {
+    let (a, b) = (low, high)
+    match side {
+        .Left => [vec3(a.x, a.y, a.z), vec3(a.x, a.y, b.z), vec3(a.x, b.y, b.z), vec3(a.x, b.y, a.z)]
+        .Right => [vec3(b.x, a.y, b.z), vec3(b.x, a.y, a.z), vec3(b.x, b.y, a.z), vec3(b.x, b.y, b.z)]
+        .Bottom => [vec3(a.x, a.y, a.z), vec3(b.x, a.y, a.z), vec3(b.x, a.y, b.z), vec3(a.x, a.y, b.z)]
+        .Top => [vec3(a.x, b.y, b.z), vec3(b.x, b.y, b.z), vec3(b.x, b.y, a.z), vec3(a.x, b.y, a.z)]
+        .Back => [vec3(b.x, a.y, a.z), vec3(a.x, a.y, a.z), vec3(a.x, b.y, a.z), vec3(b.x, b.y, a.z)]
+        .Front => [vec3(a.x, a.y, b.z), vec3(b.x, a.y, b.z), vec3(b.x, b.y, b.z), vec3(a.x, b.y, b.z)]
+    }
+}
+
+const BRIGHT: [f64; 4] = [1.0, 1.0, 1.0, 1.0]
+/// The most columns and rows of a picture with tiles, and the most times that a tile is repeated.
+const MOST_TILES: u64 = 4096
+
+/// Uses one tile of the texture from here on, if that is a sheet with this many `columns` and `rows` of them. They are counted like the
+/// frames of a [[Sprite]]: from 0 at the top left, row by row. `s.tile(0, 1, 1)` is the whole picture, as at the beginning.
+pub fn Shape.tile(mut s: Shape, n: u64, columns: u64, rows: u64) {
+    if columns == 0 || rows == 0 || columns > MOST_TILES || rows > MOST_TILES || n >= columns * rows { s.wrong("it asks for tile $n of a sheet with $columns by $rows tiles"); return }
+    s.now = Tile { column: n % columns, row: n / columns, columns, rows }
+}
+
+/// From here on, the tile is repeated so many times `across` and `up` each quad and each side of a box. That is how one large quad can
+/// take the place of many blocks that look the same.
+pub fn Shape.repeat(mut s: Shape, across: f64, up: f64) {
+    if !(across > 0.0 && up > 0.0 && across <= MOST_TILES.to_f64() && up <= MOST_TILES.to_f64()) { s.wrong("a tile can't be repeated $across by $up times"); return }
+    s.across = across
+    s.up = up
+}
+
+/// The color of all corners from here on. It is multiplied with the texture.
+pub fn Shape.paint(mut s: Shape, color: str) { s.color = color_of(color) }
+
+/// Adds a corner and answers its number, for [[Shape.triangle]]. `u` and `v` are its place on the tile, from 0 at the left and at the
+/// top to 1. Beyond that the tile starts over. Without a `normal`, which is the direction that it faces, it gets one from all triangles
+/// that use it, which makes edges between them look round.
+pub fn Shape.corner(mut s: Shape, at: Vec3, u: f64 = 0.0, v: f64 = 0.0, normal: Vec3 = Vec3 {}) -> u64 {
+    if normal == (Vec3 {}) { s.bare.push(s.corners.len()) }
+    s.push_corner(at, normal, u, v, 1.0, (0, 0))
+}
+
+fn Shape.push_corner(mut s: Shape, at: Vec3, normal: Vec3, u: f64, v: f64, shade: f64, times: (u64, u64)) -> u64 {
+    // The sum is a normal number only if all of them are.
+    if !std.f64.is_finite(at.x + at.y + at.z + normal.x + normal.y + normal.z + u + v + shade) { s.wrong("corner ${s.corners.len()} isn't made of normal numbers") }
+    let (by, c) = (shade.to_f32(), s.color)
+    s.corners.push([at.x.to_f32(), at.y.to_f32(), at.z.to_f32(), normal.x.to_f32(), normal.y.to_f32(), normal.z.to_f32(), u.to_f32(), v.to_f32(), c.r * by, c.g * by, c.b * by, c.a])
+    s.tiles.push([s.now.column.to_u16(), s.now.row.to_u16(), s.now.columns.to_u16(), s.now.rows.to_u16(), times.0.to_u16(), times.1.to_u16()])
+    s.corners.len() - 1
+}
+
+/// Adds a triangle between three corners. Its front is where they go around to the left, but both sides can be seen.
+pub fn Shape.triangle(mut s: Shape, a: u64, b: u64, c: u64) {
+    for n in [a, b, c] { if n >= s.corners.len() { s.wrong("a triangle uses corner $n, but there are only ${s.corners.len()}"); return } }
+    for n in [a, b, c] { s.order.push(n.to_u32()) }
+}
+
+/// Adds a flat piece with four corners: bottom left, bottom right, top right and top left, as seen from its front. `shade` makes each of
+/// them brighter or darker, as in a corner that little light gets to.
+pub fn Shape.quad(mut s: Shape, corners: [Vec3; 4], shade: [f64; 4] = BRIGHT) {
+    let normal = corners[2].sub(corners[0]).cross(corners[3].sub(corners[1])).unit()
+    let (u, v) = (s.across, s.up)
+    let times = (std.f64.ceil(u).to_u64(), std.f64.ceil(v).to_u64())
+    let first = s.corners.len()
+    for (i, x, y) in [(0u64, 0.0f64, v), (1, u, v), (2, u, 0.0), (3, 0.0, 0.0)] { let _n = s.push_corner(corners[i], normal, x, y, shade[i], times) }
+    // The cut goes between the brighter corners, so that a dark one stays small whichever it is.
+    let by: u64 = if shade[0] + shade[2] >= shade[1] + shade[3] { 0 } else { 1 }
+    for n in [0u64, 1, 2, 0, 2, 3] { s.order.push((first + (n + by) % 4).to_u32()) }
+}
+
+/// Adds one side of a box between two of its corners. The order of `shade` is that of [[Side.corners]].
+pub fn Shape.side(mut s: Shape, side: Side, low: Vec3, high: Vec3, shade: [f64; 4] = BRIGHT) { s.quad(side.corners(low, high), shade) }
+
+/// Adds a whole box. Each side shows the tile.
+pub fn Shape.box(mut s: Shape, low: Vec3, high: Vec3) { for side in SIDES { s.side(side, low, high) } }
+
+fn Shape.wrong(mut s: Shape, why: str) { if s.trouble == "" { s.trouble = why.clone() } }
+
+fn Shape.spot(s: Shape, n: u64) -> Vec3 { vec3(s.corners[n][0].to_f64(), s.corners[n][1].to_f64(), s.corners[n][2].to_f64()) }
+
+/// Gives a direction to corners without one: the mean of those of their triangles, where larger ones count for more.
+fn Shape.round_off(mut s: Shape) {
+    if s.bare.len() == 0 { return }
+    let sums: Vec<Vec3> = Vec.filled(s.corners.len(), Vec3 {})
+    for t in 0..s.order.len() / 3 {
+        let n = [s.order[t * 3 + k].to_u64() for k in 0..3u64]
+        let way = s.spot(n[1]).sub(s.spot(n[0])).cross(s.spot(n[2]).sub(s.spot(n[0])))
+        for k in n { sums[k] = sums[k].add(way) }
+    }
+    for i in s.bare {
+        let way = sums[i].unit()
+        // Something that is on no triangle can't be seen.
+        if way == (Vec3 {}) { way = vec3(0.0, 1.0, 0.0) }
+        for (k, x) in [(3u64, way.x), (4, way.y), (5, way.z)] { s.corners[i][k] = x.to_f32() }
+    }
+    s.bare = []
+}
+
+/// As the viewer wants it.
+fn Shape.sealed(s: Shape, key: str) -> ModelData {
+    let corners: Vec<u8> = Vec.filled(s.corners.len() * 48, 0u8)
+    for i in 0..s.corners.len() { for k in 0..12u64 { std.bytes.store_u32_le_slice(mut corners, i * 48 + k * 4, s.corners[i][k].to_bits()) } }
+    let tiles: Vec<u8> = Vec.filled(s.tiles.len() * 12, 0u8)
+    for i in 0..s.tiles.len() { for k in 0..6u64 { std.bytes.store_u16_le_slice(mut tiles, i * 12 + k * 2, s.tiles[i][k]) } }
+    let order: Vec<u8> = Vec.filled(s.order.len() * 4, 0u8)
+    for i in 0..s.order.len() { std.bytes.store_u32_le_slice(mut order, i * 4, s.order[i]) }
+    ModelData { key: key.clone(), corners: s.corners.len(), data: packed(corners), order: packed(order), tiles: packed(tiles) }
+}
+
+/// What the names of shapes that a game has made start with, so that they can't be mistaken for built-in ones.
+pub const MADE: str = "made|"
+
+/// Draws a mesh that `make` makes. That happens only if the viewer doesn't have one of this `name` yet: it keeps those that were in one
+/// of the last pictures. So a mesh that has changed needs another name, for example with a number in it that counts the changes, and
+/// whatever `make` uses has to follow from the name. The same name can be drawn in many places.
+pub fn Draw.made(mut d: Draw, name: str, at: Place, look: Finish = Finish {}, make: (mut Shape) -> ()) {
+    let key = "$MADE$name"
+    if !d.there.contains(key) {
+        d.there.insert(key.clone())
+        let s = Shape {}
+        make(mut s)
+        s.round_off()
+        if s.trouble != "" && d.trouble is .None { d.trouble = .Some(Refusal { code: "bad_mesh", at: name.clone(), message: "the game can't make the mesh `$name`: ${s.trouble}", hint: "look for it in `draw`" }) }
+        d.models.push(s.sealed(key))
+    }
+    let own = Look { shape: key, picture: look.texture.clone(), repeats: true, lit: !look.unlit && !look.glow, glows: look.glow, fogless: look.fogless, shadows: if look.glow { .Off } else { look.shadows }, surface: look.surface }
+    d.put(own, at, color_of(look.color), WHOLE, look.glow || look.clear)
+}
+
+/// A place in the world that isn't turned and has its usual size.
+pub fn place_at(pos: Vec3) -> Place { Place { at: pos, x: vec3(1.0, 0.0, 0.0), y: vec3(0.0, 1.0, 0.0), z: vec3(0.0, 0.0, 1.0) } }
