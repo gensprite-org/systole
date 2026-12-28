@@ -200,7 +200,9 @@ test "an interface in a copy shows its own values" {
 test "an editor shows copies whole, and moves them as one" {
     let text = with_guard(",{\"id\":\"g\",\"prefab\":\"guard\",\"at\":[{\"x\":2},{\"x\":6}],\"parts\":{\"hand\":{\"mesh\":{\"color\":\"blue\"}}}}")
     let scenes = with_field(empty_object(), "scenes/guard.json", std.json.decode<std.json.Value>(GUARD)?)
-    let d = Doc { path: "scenes/a.json", value: std.json.decode<std.json.Value>(text)?, scenes }
+    let d = Doc { path: "scenes/a.json", value: std.json.decode<std.json.Value>(text)?, scenes: .Some(scenes) }
+    // A document without such scenes is written as it always was, so old recordings still fit.
+    assert !std.json.encode(Doc { path: "a" }).contains("scenes") && std.json.encode(d).contains("scenes/guard.json")
     let w = load<TGame>("{\"version\":1,\"entities\":[{\"id\":\"editor-eye\",\"transform\":{\"pos\":{\"z\":10}},\"camera\":{\"kind\":\"orthographic\",\"height\":8}}]}")?
     assert w.show_scene(d.value, d.scenes).len() == 0
     assert ids_of(w) == ["editor-eye", "eye", "g-1", "g-1/lamp", "g-1/hand", "g-2", "g-2/lamp", "g-2/hand"]
@@ -212,7 +214,7 @@ test "an editor shows copies whole, and moves them as one" {
     let dark = std.json.decode<std.json.Value>(using("dark", "{\"id\":\"d\",\"prefab\":\"dark\"}"))?
     let inside = std.json.decode<std.json.Value>("{\"version\":1,\"entities\":[{\"id\":\"dark\"},{\"id\":\"light\",\"parent\":\"dark\",\"light\":{\"kind\":\"point\"}}]}")?
     let other = load<TGame>("{\"version\":1,\"entities\":[]}")?
-    assert other.show_scene(dark, with_field(empty_object(), "scenes/dark.json", inside)).len() == 0
+    assert other.show_scene(dark, .Some(with_field(empty_object(), "scenes/dark.json", inside))).len() == 0
     assert ids_of(other) == ["d", "d/light"] && other.entities[0].mesh is .Some(_) && other.entities[1].mesh is .None
     // A click on the hand means the guard. 100 pixels are one meter.
     let sight = w.sight(1000, 800)?

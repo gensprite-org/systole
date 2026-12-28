@@ -25,10 +25,10 @@ pub struct Placed {
 
 /// Everything in a scene file, with one entry for each copy that `at` makes. `scenes` has the scenes that it uses as prefabs, by
 /// their paths, as [[Doc]] keeps them.
-pub fn placed(scene: std.json.Value, scenes: std.json.Value = .Null) -> Vec<Placed> { placed_in(scene, scenes, []) }
+pub fn placed(scene: std.json.Value, scenes: Option<std.json.Value> = .None) -> Vec<Placed> { placed_in(scene, scenes, []) }
 
 /// The prefab that stands in a scene file, if it has several entities. `open` are the scenes around it.
-fn several_in(prefab: std.json.Value, scenes: std.json.Value, open: Vec<str>) -> Option<Prefab> {
+fn several_in(prefab: std.json.Value, scenes: Option<std.json.Value>, open: Vec<str>) -> Option<Prefab> {
     let all: Vec<std.json.Value> = []
     match prefab {
         .List { items } => { for i in 0..items.len() { all.push(items[i].clone()) } }
@@ -36,7 +36,7 @@ fn several_in(prefab: std.json.Value, scenes: std.json.Value, open: Vec<str>) ->
             if open.contains(value) { return .None }
             let deeper = open.clone()
             deeper.push(value.clone())
-            for p in placed_in(field(scenes, value) ?? .Null, scenes, deeper) { all.push(with_field(p.whole, "id", text_value(p.id))); for part in p.parts { all.push(part.clone()) } }
+            for p in placed_in(field(scenes ?? .Null, value) ?? .Null, scenes, deeper) { all.push(with_field(p.whole, "id", text_value(p.id))); for part in p.parts { all.push(part.clone()) } }
         }
         _ => { return .None }
     }
@@ -46,7 +46,7 @@ fn several_in(prefab: std.json.Value, scenes: std.json.Value, open: Vec<str>) ->
     match prefab_of(placed_all) { .Ok(p) => .Some(p), .Err(_) => .None }
 }
 
-fn placed_in(scene: std.json.Value, scenes: std.json.Value, open: Vec<str>) -> Vec<Placed> {
+fn placed_in(scene: std.json.Value, scenes: Option<std.json.Value>, open: Vec<str>) -> Vec<Placed> {
     let out: Vec<Placed> = []
     // Many things can have the same prefab.
     let known: Vec<(str, Option<Prefab>)> = []
@@ -90,13 +90,13 @@ fn placed_in(scene: std.json.Value, scenes: std.json.Value, open: Vec<str>) -> V
 /// small box to click on, and something that isn't anywhere, such as a score, has only its name. The editor's own entities
 /// stay, and win if an ID is used twice, so start theirs with `editor`. `scenes` has the scenes that are used as prefabs, as
 /// [[Doc]] keeps them. Answers what couldn't be shown, and why.
-pub fn World.show_scene<G: std.Json + Part>(mut w: World<G>, scene: std.json.Value, scenes: std.json.Value = .Null) -> Vec<str> {
+pub fn World.show_scene<G: std.Json + Part>(mut w: World<G>, scene: std.json.Value, scenes: Option<std.json.Value> = .None) -> Vec<str> {
     let hidden: Vec<str> = []
     w.entities.retain { e => !e.tags.contains(SHOWN) && !e.tags.contains(SHOWN_PART) }
     let own = [e.id.clone() for e in w.entities]
     for p in placed(scene, scenes) {
         if own.contains(p.id) { hidden.push("${p.id}: the editor uses this ID itself"); continue }
-        if value_at(scene, "prefabs.${p.prefab}") is .Str { value } { if field(scenes, value) is .None { hidden.push("${p.id}: can't read `$value`") } }
+        if value_at(scene, "prefabs.${p.prefab}") is .Str { value } { if field(scenes ?? .Null, value) is .None { hidden.push("${p.id}: can't read `$value`") } }
         // One thing to click on is enough for a whole copy.
         let is_seen = can_be_seen(p.whole)
         for part in p.parts { if can_be_seen(part) { is_seen = true } }
