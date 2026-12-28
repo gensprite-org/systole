@@ -13,7 +13,8 @@ jobs:
       fail-fast: false
       matrix:
         # Not macos-15, because GitHub often has no machine free for it. Blood builds for macOS 15 on newer ones too.
-        os: [macos-latest, ubuntu-24.04, windows-2025]
+        # Not ubuntu-latest, because what is built on Ubuntu 26.04 needs glibc 2.42, and doesn't start on Ubuntu 24.04 or Debian 13.
+        os: [macos-latest, ubuntu-24.04, windows-latest]
     runs-on: ${{ matrix.os }}
     timeout-minutes: 45
     defaults:
@@ -49,7 +50,7 @@ jobs:
           if-no-files-found: error
   draft:
     needs: build
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-latest
     permissions:
       contents: write
     env:
