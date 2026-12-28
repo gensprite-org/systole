@@ -558,6 +558,8 @@ pub fn serve(name: str, dir: str, program: str, edits: Edited) needs { Hosting, 
         match try_lock(sessions, name) {
             .Some(lock) => {
                 let result = try run_session(sessions, name, dir, program, edits)
+                forget_owner(dir, sessions, name)
+                if edits.dir != dir { forget_owner(edits.dir, sessions, "edited-$name") }
                 let _closed = try std.sys.Fs.close(move lock)
                 match result { .Ok(_) => { return }, .Err(why) => fail why }
             }

@@ -308,11 +308,61 @@ pub fn command_in(dir: str, program: str, args: Vec<str>) -> std.sys.Command {
     cmd
 }
 
-/// Removes programs that `systole reload` built for a session that was killed.
-pub fn Project.tidy(p: Project, name: str) needs { std.sys.Fs } {
+fn whole_path(dir: str) -> str needs { std.sys.Fs } { std.sys.Fs.resolve(dir) ?? dir.clone() }
+
+/// What the programs of a session are named after. Sessions in different folders know nothing of each other and may have the
+/// same name, so a number that stands for the folder `sessions` is in it too.
+pub fn owner(sessions: str, name: str) -> str needs { std.sys.Fs } { "$name.${std.hash.xxh64(std.bytes.of_str(whole_path(sessions)), 0)}" }
+
+/// The file in a game's folder that says which folder the number in `own` stands for.
+fn owner_note(dir: str, own: str) -> str { std.path.join(std.path.join(dir, ".systole"), ".owner-$own") }
+
+/// Removes programs of killed sessions called `name`, and notes whose the next ones are. Nobody has the name in the folder
+/// `sessions` now, but the program that `systole start` built is left, because another start may have just built it. In other
+/// folders the session may be alive or about to start, unless the folder is gone.
+pub fn Project.tidy(p: Project, sessions: str, name: str) needs { std.sys.Fs } {
     let work = std.path.join(p.dir, ".systole")
+    let own = owner(sessions, name)
     let entries: Vec<std.sys.DirEntry> = std.sys.Fs.list(work) ?? []
-    for e in entries { if e.name.starts_with("game-$name.") { let _gone = try std.sys.Fs.remove(std.path.join(work, e.name)) } }
+    for note in entries {
+        let theirs = note.name.strip_prefix(".owner-") ?? ""
+        if !theirs.starts_with("$name.") { continue }
+        if theirs != own {
+            let folder = std.sys.Fs.read_text(owner_note(p.dir, theirs)) ?? ""
+            if folder == "" || (std.sys.Fs.exists(folder) ?? true) { continue }
+        }
+        let first = "game-$theirs$PROGRAM"
+        let all_gone = true
+        for e in entries {
+            let is_left = if e.name == first { theirs != own } else { e.name.starts_with("game-$theirs.") }
+            if is_left && (try std.sys.Fs.remove(std.path.join(work, e.name))).is_err() { all_gone = false }
+        }
+        // Windows keeps a program that is still running. Another start tries again.
+        if all_gone { let _forgotten = try std.sys.Fs.remove(owner_note(p.dir, theirs)) }
+    }
+    let _made = try std.sys.Fs.make_dir_all(work)
+    let _noted = try std.sys.write_text(owner_note(p.dir, own), whole_path(sessions))
+}
+
+/// Forgets whose the programs of a session are that has ended and removed them.
+pub fn forget_owner(dir: str, sessions: str, name: str) needs { std.sys.Fs } { let _gone = try std.sys.Fs.remove(owner_note(dir, owner(sessions, name))) }
+
+test "a start removes programs of killed sessions with its name, but none of a session in another folder" {
+    provide { std.sys.MemFs } {
+        let p = Project { dir: "/game", title: "", width: 1, height: 1, scene: "", actions: [], fonts: [] }
+        for folder in ["/here", "/there", "/gone"] { std.sys.Fs.make_dir_all(folder)? }
+        let built: Vec<str> = []
+        for (folder, name) in [("/here", "a"), ("/there", "a"), ("/gone", "a"), ("/gone", "a-b")] {
+            p.tidy(folder, name)
+            for own in [owner(folder, name), "${owner(folder, name)}.12"] { built.push("game-$own$PROGRAM"); std.sys.write_text("/game/.systole/${built[built.len() - 1]}", "")? }
+        }
+        std.sys.Fs.remove("/gone")?
+        p.tidy("/here", "a")
+        let left = [std.sys.Fs.exists("/game/.systole/$name")? for name in built]
+        assert left == [true, false, true, true, false, false, true, true]
+        forget_owner("/game", "/here", "a")
+        assert !std.sys.Fs.exists(owner_note("/game", owner("/here", "a")))? && std.sys.Fs.exists(owner_note("/game", owner("/there", "a")))?
+    }
 }
 
 /// How the names of programs end.
@@ -327,7 +377,7 @@ fn take_turn(work: str) -> std.os.Fd needs { std.sys.Fs } fails { systole.Refusa
     turn
 }
 
-/// Builds the game's code. `name` keeps programs of different sessions apart. Answers the program's path.
+/// Builds the game's code. `name` keeps programs of different sessions apart: see [[owner]]. Answers the program's path.
 pub fn Project.build(p: Project, name: str) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Env } fails { systole.Refusal } {
     let work = std.path.join(p.dir, ".systole")
     let turn = take_turn(work)?
