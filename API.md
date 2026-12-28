@@ -2,7 +2,7 @@
 
 The functions that games need, by topic. Two other lists come from the engine itself: `systole schema` prints every component with its fields and defaults, and `systole help` every command. [DESIGN.md](DESIGN.md) explains the ideas behind them.
 
-Two small games to copy from: [coins](systole/demos/coins/src/game.blood) is in 3D, and [meteors](systole/demos/meteors/src/game.blood) is flat, with the mouse, shots, random numbers and a menu.
+Three small games to copy from: [coins](systole/demos/coins/src/game.blood) is in 3D, [meteors](systole/demos/meteors/src/game.blood) is flat, with the mouse, shots, random numbers and a menu, and [blocks](systole/demos/blocks/src/land.blood) is a world of blocks to dig and build in, whose meshes are made in code.
 
 In the signatures, `G` is your own `Parts`. `World.pick(w: World<G>, ...)` is called as `w.pick(...)`. A function that `fails { Refusal }` is called with `try`:
 
@@ -147,16 +147,63 @@ pub fn Random.below(mut r: Random, n: u32) -> u32
 ## Input
 
 ```blood
-pub struct Input { held: Vec<str>, pressed: Vec<str>, pointer: Pointer = Pointer {}, typed: Vec<str> = [], acts: Vec<Act> = [], on_ui: bool = false }
+pub struct Input { held: Vec<str>, pressed: Vec<str>, released: Vec<str> = [], pointer: Pointer = Pointer {}, typed: Vec<str> = [], acts: Vec<Act> = [], on_ui: bool = false }
 pub fn Input.is_held(i: Input, action: str) -> bool
 pub fn Input.was_pressed(i: Input, action: str) -> bool
+pub fn Input.was_released(i: Input, action: str) -> bool
+pub fn Input.axis(i: Input, negative: str, positive: str) -> f64
+pub fn Input.vector(i: Input, left: str, right: str, down: str, up: str) -> Vec2
 pub fn Input.did(i: Input, id: str) -> bool
 pub fn Input.act(i: Input, id: str) -> Option<std.json.Value>
 ```
 
-`is_held` and `was_pressed` take the name of an action from `project.json`. `did` tells whether a button or another control of the interface was used in this tick, and `act` the value it was given. A button's is `null`. `value.as_f64()`, `as_i64()`, `as_u64()`, `as_bool()` and `as_str()` read such a value, and answer `.None` if it is of another kind.
+These take the names of actions from `project.json`. They are for those who know Godot:
+
+| Here | In Godot | What it is |
+|---|---|---|
+| `is_held("jump")` | `is_action_pressed` | Whether the action is down |
+| `was_pressed("jump")` | `is_action_just_pressed` | Whether it went down for this very tick. Each key of an action that goes down is a new press. |
+| `was_released("jump")` | `is_action_just_released` | Whether it was down in the last tick and no longer is |
+| `axis("left", "right")` | `get_axis` | -1, 0 or 1. It is 0 if both are down. |
+| `vector("left", "right", "down", "up")` | `get_vector` | A direction that is never longer than 1, so going diagonally isn't faster. `y` points up here, so `down` comes before `up`. |
+
+`did` tells whether a button or another control of the interface was used in this tick, and `act` the value it was given. A button's is `null`. `value.as_f64()`, `as_i64()`, `as_u64()`, `as_bool()` and `as_str()` read such a value, and answer `.None` if it is of another kind.
 
 `typed` has the letters typed since the last tick, and `enter`, `backspace`, `tab`, `escape`, `left`, `right`, `up` and `down` for those keys.
+
+### Keys that the player chooses
+
+`project.json` has the keys that a game starts with. A player can choose others while it runs:
+
+```blood
+pub fn Commands.listen(mut c: Commands, action: str)
+pub fn Commands.bind(mut c: Commands, action: str, keys: Vec<str>)
+pub fn Commands.reset_keys(mut c: Commands, action: str = "")
+pub fn Commands.save_keys(mut c: Commands)
+pub fn Commands.load_keys(mut c: Commands)
+pub fn World.keys_of<G>(w: World<G>, action: str) -> Vec<str>
+pub fn World.actions_on<G>(w: World<G>, key: str) -> Vec<str>
+pub fn key_label(key: str) -> str
+```
+
+`cmd.listen("jump")` waits for the player: the next key, mouse button or turn of the wheel is the only one for `jump` from then on, and does nothing else. Escape changes nothing. The same tick hears the act `bound`, whose value is `{ "action": "jump", "key": "w" }`, with `null` after Escape.
+
+A menu needs no code for that. An element of the kind `key` shows the keys of an `action`, and listens after a click:
+
+```json
+{ "kind": "key", "id": "jump-key", "text": "Jump", "action": "jump" }
+```
+
+`cmd.bind("jump", ["w", "mouse_right"])` sets the keys without asking anybody. `cmd.reset_keys("jump")` goes back to those in `project.json`, and `cmd.reset_keys()` does so for all actions.
+
+The keys that were chosen stay when another scene is loaded, but not when the game ends. `cmd.save_keys()` keeps them for the next time, and `cmd.load_keys()` brings them back:
+
+```blood
+if w.tick == 0 { cmd.load_keys() }
+if input.act("bound") is .Some(_) { cmd.save_keys() }
+```
+
+Several actions may have the same key, as in Godot. `w.actions_on("w")` names them, so a menu can warn. `key_label("page_up")` is `Page up`, for texts such as "Press Space to jump". The game in `systole/tests/keys` has a whole menu.
 
 ### The mouse
 
@@ -173,7 +220,7 @@ pub struct Pointer { x: f64 = 0.0, y: f64 = 0.0, down: bool = false, pressed: bo
 | `scroll` | How far the wheel turned in this tick |
 | `held` | While the game holds the mouse: how far it moved in this tick, in the same pixels, to the right and down |
 
-While the mouse is over the interface, `input.on_ui` is true, and `pressed` and `scroll` stay empty, so a click on a button isn't also a click in the world. `down`, `released` and `right` aren't changed, so check `on_ui` when you use them.
+While the mouse is over the interface, `input.on_ui` is true, and `pressed` and `scroll` stay empty, so a click on a button isn't also a click in the world. Actions with a mouse button or the wheel don't begin there either. `down`, `released` and `right` aren't changed, so check `on_ui` when you use them.
 
 ```blood
 pub fn Commands.hold_mouse(mut c: Commands, on: bool)
@@ -314,6 +361,86 @@ pub fn draw(w: systole.World<Parts>, mut d: systole.Draw) {
 ```
 
 A color is `#rrggbb`, `#rrggbbaa`, or one of white, black, gray, silver, red, green, blue, yellow, orange, purple, pink, brown, gold, cyan, magenta, lime and navy.
+
+## Meshes made in code
+
+For everything whose shape isn't known before the game runs: the ground of a world of blocks, mountains, roads, a rock that looks different each time.
+
+```blood
+pub fn Draw.made(mut d: Draw, name: str, at: Place, look: Finish = Finish {}, make: (mut Shape) -> ())
+pub fn place_at(pos: Vec3) -> Place
+pub struct Finish { texture: str = "", color: str = "white", clear: bool = false, unlit: bool = false, glow: bool = false, fogless: bool = false, shadows: Shadows = .Full, surface: Surface = .Simple }
+```
+
+`d.made` belongs in a `draw` function. It draws the mesh called `name`, and `make` fills it with corners and triangles:
+
+```blood
+pub fn draw(w: systole.World<Parts>, mut d: systole.Draw) {
+    d.made("stairs", systole.place_at(systole.vec3(0.0, 0.0, -4.0)), color: "silver") { s =>
+        for i in 0..8u64 {
+            let n = i.to_f64()
+            s.box(systole.vec3(0.0, 0.0, 0.0 - n), systole.vec3(2.0, (n + 1.0) * 0.25, 1.0 - n))
+        }
+    }
+}
+```
+
+**`make` only runs if the window doesn't have a mesh of this name yet.** That is what makes large worlds fast. It also means that **a mesh that has changed needs another name**, so put everything into the name that the mesh depends on, such as `"rock ${r.seed}"` or `"land $x $z, change ${c.changes}"`. A mesh that wasn't in a picture for half a second is forgotten, so old names cost nothing.
+
+- The same name can be drawn in many places, and all of them together are one draw.
+- `at` is where the mesh is and how it is turned: `place_at(pos)`, or `w.place(i)` for the place of an entity. The corners are measured from there.
+- What the mesh is made from belongs in a component, like all data. The mesh itself isn't part of the world, so it isn't saved, and after `restore` or `reload` it is made again.
+- It is only a picture. Physics, `pick` and `systole frame` don't know it. Give an entity a `collider`, or work out in `tick` what is solid, as [blocks](systole/demos/blocks/src/game.blood) does.
+
+### Filling a mesh
+
+```blood
+pub fn Shape.box(mut s: Shape, low: Vec3, high: Vec3)
+pub fn Shape.side(mut s: Shape, side: Side, low: Vec3, high: Vec3, shade: [f64; 4] = BRIGHT)
+pub fn Shape.quad(mut s: Shape, corners: [Vec3; 4], shade: [f64; 4] = BRIGHT)
+pub fn Shape.corner(mut s: Shape, at: Vec3, u: f64 = 0.0, v: f64 = 0.0, normal: Vec3 = Vec3 {}) -> u64
+pub fn Shape.triangle(mut s: Shape, a: u64, b: u64, c: u64)
+```
+
+`box` and `side` are for blocks. `quad` is a flat piece with four corners: bottom left, bottom right, top right and top left, as seen from its front. `shade` has a number for each of them, usually 1. Less makes it darker, for places that little light gets to.
+
+`corner` answers a number, and `triangle` connects three of them. Without a `normal`, the direction that it faces, a corner gets one from its triangles. So a surface whose triangles share corners looks smooth, and one with corners of its own for each triangle has edges. Both sides of everything can be seen.
+
+These say how whatever comes after them looks:
+
+```blood
+pub fn Shape.paint(mut s: Shape, color: str)
+pub fn Shape.tile(mut s: Shape, n: u64, columns: u64, rows: u64)
+pub fn Shape.repeat(mut s: Shape, across: f64, up: f64)
+```
+
+`tile` takes one tile of a `texture` that is a sheet of them, counted from 0 at the top left, like the frames of a sprite. A tile never shows anything of those next to it. `repeat` repeats it across each quad, so that one large quad can take the place of many blocks. `u` and `v` of a `corner` go from 0 to 1 across the tile, from its top left, and beyond that it starts over.
+
+### Worlds of blocks
+
+```blood
+pub enum Side { Left, Right, Bottom, Top, Back, Front }
+pub const SIDES: [Side; 6]
+pub fn Side.way(side: Side) -> Vec3
+pub fn Side.corners(side: Side, low: Vec3, high: Vec3) -> [Vec3; 4]
+```
+
+One mesh for 16 by 16 columns of blocks is a good size. Leave out the sides that nobody can see: `side.way()` leads to the neighbor.
+
+```blood
+for side in systole.SIDES {
+    let way = side.way()
+    if is_solid(x + way.x.to_i64(), y + way.y.to_i64(), z + way.z.to_i64()) { continue }
+    s.tile(tile_of(block, side), 4, 4)
+    s.side(side, low, low.add(systole.vec3(1.0, 1.0, 1.0)))
+}
+```
+
+### How it looks
+
+The fields of `Finish` go right into the call, as `color` does above, and mean the same as those of the `mesh` component. Where a `texture` is less than half solid it has a hole, for leaves and grass, and light gets through that. With `clear: true`, or a `color` that isn't quite solid such as `#3e82f7a0`, the whole mesh is mixed with what is behind it instead, like water or glass. It throws no shadow then, and such meshes are drawn from far to near by where their `at` is.
+
+A mistake, such as a triangle that uses a corner that isn't there, refuses the picture with the code `bad_mesh` and the mesh's name.
 
 ## Sound and animation
 

@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 // Does what a player does with the tab of `systole start --web`: keys, mouse, closing it, opening it twice, and listening.
 // Needs bin/systole, `blood` on the PATH, and Playwright with its Chromium. Run from anywhere: node tests/tab.cjs
-// or only a part of it, which is `playing`, `stretching`, `looking` or `hearing`: node tests/tab.cjs looking
+// or only a part of it, which is `playing`, `stretching`, `looking`, `making` or `hearing`: node tests/tab.cjs looking
 // What commands do with a game in a tab is tested with `node tests/in-tabs.cjs tests/commands.sh coins`, and so on.
 const { launch, holdsMouse, record, differences, print, settled } = require('./launch.cjs')
 const { spawn } = require('child_process')
@@ -51,7 +51,7 @@ async function main() {
     return reply
   }
 
-  const parts = { playing, stretching, looking, hearing }
+  const parts = { playing, stretching, looking, making, hearing }
   for (const name of process.argv.length > 2 ? process.argv.slice(2) : Object.keys(parts)) { await parts[name](); await page.close() }
   await browser.close()
 
@@ -280,6 +280,23 @@ async function main() {
   }
 
   // What a page plays, as in tests/hearing.py: a hum that loops, 440 on the left and 660 on the right, and a beep.
+  async function making() {
+    // Meshes that the game makes come only once, and those that it doesn't use anymore are let go of.
+    const made = await show(['start', 'tests/made', '--web'])
+    check('a game that makes meshes starts', made.ok, made)
+    await looksRight('the tab shows meshes that the game has made', 960, 540)
+    await systole(['patch', 'maker', '{"meshes":{"blocks":3}}'])
+    await looksRight('it shows another one after a change', 960, 540)
+    const from = (await systole(['play'])).tick
+    const later = await until(async () => (await systole(['status'])).tick, tick => tick > from + 240, 60)
+    check('time goes by in the tab with meshes', later > from + 240, later)
+    await systole(['pause'])
+    await systole(['patch', 'maker', '{"meshes":{"blocks":6}}'])
+    await looksRight('and the first one again, long after it was let go of', 960, 540)
+    check('nothing went wrong in the tab with meshes', page.said.length === 0, page.said)
+    await systole(['stop'])
+  }
+
   async function hearing() {
     let opened
     const reply = await systole(['start', 'tests/sounds', '--web'], url => { opened = open(url, p => p.addInitScript(record)) })
@@ -318,7 +335,7 @@ async function main() {
 }
 
 main().catch(e => { wrong++; console.log(e) }).finally(async () => {
-  for (const name of ['trouble', 'models', 'particles', 'looks', 'sounds']) await systole(['stop', '--session', name]).catch(() => {})
+  for (const name of ['trouble', 'models', 'particles', 'made', 'looks', 'sounds']) await systole(['stop', '--session', name]).catch(() => {})
   fs.rmSync(temporary, { recursive: true, force: true })
   console.log(`tab: ${checks} checks, ${wrong} wrong`)
   process.exit(wrong ? 1 : 0)

@@ -10,6 +10,8 @@ pub enum UiKind {
     Div
     Text, Image
     Button, Checkbox, Slider, Number, Input, Choice, List, Color
+    /// Shows the key for an `action`. After a click, the next key that the player presses is the one for it.
+    Key
     /// Things that happen over time: `timeline` has a time to drag and marks on it, and `curve` shows how a value changes.
     Timeline, Curve
     /// Tools that work in the world behind the interface: click to select, handles to move, turn and size something, a line
@@ -54,6 +56,8 @@ pub struct Ui {
     /// `size`.
     @std.Json(omit_empty) target: str = ""
     @std.Json(omit_empty) mode: str = ""
+    /// For `key`: an action of project.json.
+    @std.Json(omit_empty) action: str = ""
 }
 
 impl Part for Ui { fn outline() -> Outline { .Element } fn has(x: Ui, name: str) -> bool { false } fn is_there(x: Ui) -> bool { true } fn say(words: str) -> str { words.clone() } }
@@ -68,7 +72,7 @@ fn element_outline() -> Outline {
     o = outline_add(move o, "options", false, .List { item: [.Text] })
     o = outline_add(move o, "options_from", false, .Text)
     for name in ["min", "max", "step", "length"] { o = outline_add(move o, name, false, .Maybe { inner: [.Number] }) }
-    for name in ["length_from", "marks", "image", "reveal", "target", "mode"] { o = outline_add(move o, name, false, .Text) }
+    for name in ["length_from", "marks", "image", "reveal", "target", "mode", "action"] { o = outline_add(move o, name, false, .Text) }
     o
 }
 
@@ -174,8 +178,10 @@ struct Laid {
     key: str
     ui: Ui
     style: Style
-    /// The lines of its text, once it is known how wide they may be.
+    /// The lines of its text, once it is known how wide they may be. For a `key`, what is in its box.
     lines: Vec<str>
+    /// Whether it waits for the player to press a key.
+    waits: bool = false
     /// How wide its text is on one line.
     words: f64
     /// Where its value is, and what it is.
@@ -202,7 +208,7 @@ const GAP: f64 = 8.0
 
 fn Ui.is_holder(u: Ui) -> bool { u.kind is .Div }
 fn Ui.is_tool(u: Ui) -> bool { u.kind is .Pick | .Handles | .Outline | .Fly }
-fn Ui.is_control(u: Ui) -> bool { u.kind is .Timeline | .Curve | .Button | .Checkbox | .Slider | .Number | .Input | .Choice | .List | .Color }
+fn Ui.is_control(u: Ui) -> bool { u.kind is .Timeline | .Curve | .Key | .Button | .Checkbox | .Slider | .Number | .Input | .Choice | .List | .Color }
 
 /// The name that a control's acts have: its `id`, or else the path of its value.
 fn Laid.name(l: Laid) -> str { if l.ui.id != "" { l.ui.id.clone() } else { l.path.clone() } }
@@ -213,9 +219,11 @@ fn World.lay<G: std.Json + Part>(w: World<G>, mut r: Reader, u: Ui, key: str, c:
         if c.deep && text.starts_with("item") { text = c.path(text) }
         if !r.holds(w, text) { return }
     }
-    let style = style_of(u.kind, r.fill(w, c, u.class), Moment { active: state.grab == key || state.open == key, focus: state.focus == key, real: w.fonts.len() > 0 })
+    let action = r.fill(w, c, u.action)
+    let waits = if w.listening is .Some(on) { u.kind is .Key && on.action == action } else { false }
+    let style = style_of(u.kind, r.fill(w, c, u.class), Moment { active: waits || state.grab == key || state.open == key, focus: state.focus == key, real: w.fonts.len() > 0 })
     if style.hidden { return }
-    let l = Laid { key: key.clone(), ui: u.clone(), style, lines: [], words: 0.0, bend: .None, path: c.path(r.fill(w, c, u.value)), value: .Null, options: u.options.clone(), marks: [], items: [], box: NOWHERE, cut: NOWHERE, over: 0.0, wants: (0.0, 0.0) }
+    let l = Laid { key: key.clone(), ui: u.clone(), style, lines: [], waits, words: 0.0, bend: .None, path: c.path(r.fill(w, c, u.value)), value: .Null, options: u.options.clone(), marks: [], items: [], box: NOWHERE, cut: NOWHERE, over: 0.0, wants: (0.0, 0.0) }
     l.ui.items = []
     l.ui.id = r.fill(w, c, u.id)
     l.ui.text = r.fill(w, c, u.text)
@@ -224,6 +232,7 @@ fn World.lay<G: std.Json + Part>(w: World<G>, mut r: Reader, u: Ui, key: str, c:
     l.ui.target = r.fill(w, c, u.target)
     l.ui.mode = r.fill(w, c, u.mode)
     l.ui.class = r.fill(w, c, u.class)
+    l.ui.action = action.clone()
     match l.style.case { .Upper => { l.ui.text = in_case(l.ui.text, true) }, .Lower => { l.ui.text = in_case(l.ui.text, false) }, .AsIs => {} }
     if l.path != "" { l.value = r.find(w, l.path) }
     if u.options_from != "" { if r.find(w, c.path(r.fill(w, c, u.options_from))) is .List { items } { l.options = []; for k in 0..items.len() { l.options.push(shown(items[k])) } } }
@@ -234,6 +243,11 @@ fn World.lay<G: std.Json + Part>(w: World<G>, mut r: Reader, u: Ui, key: str, c:
     } } }
     if u.kind is .Handles && w.index_of(l.ui.target) is .Some(i) { l.path = w.entities[i].handle_path(l.ui.mode); if l.path != "" { l.value = r.find(w, l.path) } }
     if u.kind is .Fly { l.path = l.ui.target.clone() }
+    if u.kind is .Key {
+        let keys = w.keys_of(action)
+        l.lines = [if waits { "..." } else { keys_label(keys) }]
+        l.value = to_value(keys)
+    }
     if l.options.len() == 0 && u.kind is .Choice | .List && l.path != "" { l.options = choices<G>(l.path) }
     if u.each == "" {
         for i in 0..u.items.len() { w.lay(mut r, u.items[i], "$key.$i", c, state, mut l.items) }
@@ -348,6 +362,7 @@ fn Laid.measure(mut l: Laid, room: Option<f64>, fonts: Vec<FontInfo>) {
         .Slider => (with_caption(caption, 150.0), row)
         .Number => (with_caption(caption, 130.0), row)
         .Input | .Color => (with_caption(caption, 150.0), row)
+        .Key => (with_caption(caption, std.f64.max(width_in(fonts, l.lines[0], s.for_values().lettering()) + 20.0, 120.0)), row)
         .Timeline => (with_caption(caption, 300.0), row)
         .Curve => (300.0f64, 120.0f64)
         .Choice => {
