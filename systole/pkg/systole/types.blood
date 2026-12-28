@@ -31,7 +31,7 @@ pub fn Vec3.unit(a: Vec3) -> Vec3 {
 pub fn Vec3.is_finite(a: Vec3) -> bool { std.f64.is_finite(a.x) && std.f64.is_finite(a.y) && std.f64.is_finite(a.z) }
 
 @derive(Copy, Eq, std.Json, Part) @std.Json(rename_all: "snake_case") pub enum MeshShape { Cube, Sphere, Plane, Cylinder }
-@derive(Copy, Eq, std.Json, Part) @std.Json(rename_all: "snake_case") pub enum ColliderShape { Box, Sphere }
+@derive(Copy, Eq, std.Json, Part) @std.Json(rename_all: "snake_case") pub enum ColliderShape { Box, Sphere, Capsule, Convex }
 @derive(Copy, Eq, std.Json, Part) @std.Json(rename_all: "snake_case") pub enum CameraKind { Perspective, Orthographic }
 @derive(Copy, Eq, std.Json, Part) @std.Json(rename_all: "snake_case") pub enum LightKind { Sun, Point, Spot }
 /// What is used of a material: only its colors (`simple`), or its bumps, roughness, metal and glass too (`full`).
@@ -145,9 +145,12 @@ pub struct Bounced { file: str, size: Vec3 = Vec3 { x: 40.0, y: 16.0, z: 40.0 },
 /// as if it came through a wall; 0 leaves everything. With `once`, the whole entity goes when the sound is over.
 @derive(std.Json, Part) @std.Json(deny_unknown_fields)
 pub struct Sound { file: str, volume: f64 = 1.0, pitch: f64 = 1.0, loops: bool = false, playing: bool = true, time: f64 = 0.0, low_pass: f64 = 0.0, once: bool = false }
-/// Takes up space.
-@derive(Copy, std.Json, Part) @std.Json(deny_unknown_fields)
-pub struct Collider { shape: ColliderShape = .Box, size: Vec3 = ONE, trigger: bool = false }
+/// Takes up space. A `capsule` stands along y: `size.x` is how wide it is, and `size.y` how high with its round ends. A `convex` one
+/// is wrapped tightly around `points`, which are multiplied with `size`: 4 to 32 of them, or 3 to 8 in a flat game. It is on all of
+/// its `layers`, or on `default` if it has none, and touches only what is on a layer in its `mask`, or everything without one. Two
+/// things touch if the masks of both allow it.
+@derive(std.Json, Part) @std.Json(deny_unknown_fields)
+pub struct Collider { shape: ColliderShape = .Box, size: Vec3 = ONE, trigger: bool = false, @std.Json(omit_empty) points: Vec<Vec3> = [], @std.Json(omit_empty) layers: Vec<str> = [], @std.Json(omit_empty) mask: Vec<str> = [] }
 /// Moves under physics. `vel` is in meters per second and `spin` in degrees per second. With `turns` off it can't tip over,
 /// which is what characters need. How heavy it is comes from its size and `density`.
 @derive(Copy, std.Json, Part) @std.Json(deny_unknown_fields)

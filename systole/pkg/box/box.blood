@@ -1,10 +1,12 @@
-/// One tick of physics for boxes and balls. Nothing is kept in between, so what a game saves is all there is.
+/// One tick of physics for boxes, balls, capsules and convex shapes, and rays against them. Nothing is kept in between, so what a game saves is all there is.
 namespace systole_box
 
 pub const BODY: u32 = 1
 pub const ROUND: u32 = 2
 pub const TRIGGER: u32 = 4
 pub const UPRIGHT: u32 = 8
+pub const CAPSULE: u32 = 16
+pub const CONVEX: u32 = 32
 
 /// How many small steps each tick has. More makes piles steadier and slower.
 const SMALL_STEPS: u64 = 6
@@ -21,13 +23,20 @@ pub struct Thing {
     vel: [f32; 3]
     /// In radians per second.
     spin: [f32; 3]
-    /// Half its size. A round one has its radius in the first.
+    /// Half its size. A round one has its radius in the first. A capsule stands along y, and half of its whole height is in the
+    /// second. A convex one doesn't use this.
     half: [f32; 3]
     gravity: f32
     bounce: f32
     friction: f32
     density: f32
     flags: u32
+    /// Which of the corners are those of a convex one, as seen from `pos`.
+    first: u32 = 0
+    count: u32 = 0
+    /// A bit for each layer that it is on, and for each that it touches. Two things meet if each of them touches a layer of the other.
+    layers: u64 = 1
+    mask: u64 = std.u64.MAX
 }
 
 /// Two things that touch, with `a < b`. `normal` points from `a` to `b`. A trigger has no forces, and `count` 0.
@@ -47,6 +56,41 @@ pub struct Touch {
 }
 
 fn Thing.is(t: Thing, flag: u32) -> bool { t.flags & flag != 0 }
+fn Thing.meets(a: Thing, b: Thing) -> bool { a.layers & b.mask != 0 && b.layers & a.mask != 0 }
+fn Thing.corners(t: Thing, corners: Vec<[f32; 3]>) -> [[f32; 3]] { corners[t.first.to_u64()..(t.first + t.count).to_u64()] }
+/// Half the length of a capsule without its round ends.
+fn Thing.straight(t: Thing) -> f32 { most(0.0, t.half[1] - t.half[0]) }
+
+/// From where to where it reaches in a direction, as seen from `pos`. `row` is how far along that its own x, y and z go.
+fn Thing.span(t: Thing, corners: Vec<[f32; 3]>, row: [f32; 3]) -> (f32, f32) {
+    if t.is(ROUND) { return (-t.half[0], t.half[0]) }
+    if t.is(CONVEX) {
+        let (low, high) = (std.f32.MAX, std.f32.MIN)
+        for c in t.corners(corners) {
+            let at = row[0] * c[0] + row[1] * c[1] + row[2] * c[2]
+            low = least(low, at)
+            high = most(high, at)
+        }
+        return (low, high)
+    }
+    let e = if t.is(CAPSULE) { t.half[0] + size(row[1]) * t.straight() } else { size(row[0]) * t.half[0] + size(row[1]) * t.half[1] + size(row[2]) * t.half[2] }
+    (-e, e)
+}
+
+/// The middle of the box around some points, and half its size, which is never nothing.
+fn box_around(points: [[f32; 3]]) -> ([f32; 3], [f32; 3]) {
+    let (middle, half) = ([0.0f32, 0.0, 0.0], [0.0f32, 0.0, 0.0])
+    for i in 0..3u64 {
+        let (low, high) = (std.f32.MAX, std.f32.MIN)
+        for p in points {
+            low = least(low, p[i])
+            high = most(high, p[i])
+        }
+        middle[i] = (low + high) * 0.5
+        half[i] = most((high - low) * 0.5, 0.005)
+    }
+    (middle, half)
+}
 
 /// Whether all its numbers are ones that physics can work with.
 pub fn Thing.is_finite(t: Thing) -> bool {
@@ -70,8 +114,14 @@ fn find(old: Vec<Touch>, a: u32, b: u32, points: u32) -> Option<Touch> {
 /// There are more things than physics in 3D can take.
 pub struct TooMany {}
 
-/// Moves `things` on by one tick and answers what touches. `old` is the last answer, sorted by `a` and then `b`. All numbers
-/// have to be finite.
-pub fn step(mut things: Vec<Thing>, old: Vec<Touch>, flat: bool, dt: f32, gravity: f32) -> Vec<Touch> fails { TooMany } {
-    if flat { flat_step(mut things, old, dt, gravity) } else { solid_step(mut things, old, dt, gravity)? }
+/// Whether there is anything between these points, so that a convex thing can have them for corners.
+pub fn has_inside(points: Vec<[f32; 3]>, flat: bool) -> bool {
+    if !flat { return bbox3d.Hull.from_points([vec_of(p) for p in points], points.len()) is .Some(_) }
+    polygon([vec2(p[0], p[1]) for p in points]) is .Some(_)
+}
+
+/// Moves `things` on by one tick and answers what touches. `corners` holds those of all convex things: at least one for each, and
+/// no more than eight in 2D. `old` is the last answer, sorted by `a` and then `b`. All numbers have to be finite.
+pub fn step(mut things: Vec<Thing>, corners: Vec<[f32; 3]>, old: Vec<Touch>, flat: bool, dt: f32, gravity: f32) -> Vec<Touch> fails { TooMany } {
+    if flat { flat_step(mut things, corners, old, dt, gravity) } else { solid_step(mut things, corners, old, dt, gravity)? }
 }

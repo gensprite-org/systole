@@ -227,7 +227,34 @@ Call `physics` or `physics_2d` once in a tick. It moves everything with a `body`
 
 A `Hit` has `id` and `other`, their tags in `id_tags` and `other_tags`, a `normal` that points from `other` to `id`, and `trigger`, which is true if they don't block each other. **Every touch is reported twice, once from each side, and again in every tick that it lasts.** `hit.is_between("player", "coin")` is true for one of the two sides, and takes IDs or tags. `is_ground` tells whether `id` stands on `other`.
 
-For a game seen from above, give each body `"gravity": 0`. Colliders are boxes and balls. There are no rays against colliders in this API: `pick` and `Sight.ray` go through the camera.
+For a game seen from above, give each body `"gravity": 0`. A collider is a box, a ball, a capsule or [something convex](DESIGN.md#what-colliders-can-be), and [layers](DESIGN.md#layers) say which of them touch each other.
+
+### Rays
+
+```blood
+pub fn World.raycast<G>(w: World<G>, ray: Ray, far: f64, mask: Vec<str> = [], triggers: bool = false) -> Option<RayHit>
+pub fn World.raycast_2d<G>(w: World<G>, ray: Ray, far: f64, mask: Vec<str> = [], triggers: bool = false) -> Option<RayHit>
+```
+
+These find the first collider that a ray gets to within `far` meters. `raycast` is for 3D, and `raycast_2d` for flat games. They see the world as it is at that moment, also what the same tick has moved already.
+
+A `RayHit` has the `index` of what was hit in `w.entities`, its `id`, the `point`, the `normal` of the surface there, and the `distance` from where the ray begins.
+
+```blood
+/// How far the ground is below something, up to 10 meters.
+fn height(w: systole.World<Parts>, i: u64) -> f64 {
+    let down = systole.Ray { from_: w.place(i).at, along: systole.vec3(0.0, -1.0, 0.0) }
+    match w.raycast(down, 10.0, ["ground"]) { .Some(hit) => hit.distance, .None => 10.0 }
+}
+```
+
+- With a `mask`, only colliders on one of these layers count. The `mask` of the collider itself doesn't matter to a ray.
+- Triggers only count if `triggers` is true.
+- A collider that the ray begins in doesn't count, so a character can look out of itself.
+- `along` can have any length. For a line from `a` to `b`, take `b.sub(a)` as `along` and its length as `far`.
+- For what is under the mouse, use `s.ray(input.pointer.x, input.pointer.y)`. `pick` is something else: it goes by what is drawn, and needs no collider.
+
+Each ray looks at every collider once. Among 1,000 of them that takes about 0.1 milliseconds.
 
 ## Interface
 

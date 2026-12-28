@@ -34,13 +34,34 @@ fn solid(wide: u64, apart: f32) -> Vec<systole_box.Thing> {
     all
 }
 
-fn measure(name: str, start: Vec<systole_box.Thing>, is_flat: bool, ticks: u64) needs { std.sys.Stdio } {
+/// The same bodies, every third one a capsule, and every third one convex with eight corners.
+fn mixed(move all: Vec<systole_box.Thing>, is_flat: bool, mut corners: Vec<[f32; 3]>) -> Vec<systole_box.Thing> {
+    for i in 0..8u64 {
+        let angle = i.to_f64() * 0.785398
+        let (x, y) = ((std.f64.cos(angle) * 0.4).to_f32(), (std.f64.sin(angle) * 0.4).to_f32())
+        corners.push(if is_flat { [x, y, 0.0] } else if i < 4 { [x, -0.4, y] } else { [x, 0.4, y] })
+    }
+    for i in 0..all.len() {
+        if all[i].flags & systole_box.BODY == 0 { continue }
+        if i % 3 == 0 {
+            all[i].flags = systole_box.BODY | systole_box.CAPSULE
+            all[i].half = [0.25, 0.4, 0.25]
+        }
+        if i % 3 == 1 {
+            all[i].flags = systole_box.BODY | systole_box.CONVEX
+            all[i].count = 8
+        }
+    }
+    all
+}
+
+fn measure(name: str, start: Vec<systole_box.Thing>, is_flat: bool, ticks: u64, corners: Vec<[f32; 3]> = []) needs { std.sys.Stdio } {
     let things = start.clone()
     let touches: Vec<systole_box.Touch> = []
     let times: Vec<u64> = []
     for tick in 0..ticks {
         let begin = std.perf.now_ns()
-        touches = systole_box.step(mut things, touches, is_flat, 0.016_666_668, 9.81) ?? []
+        touches = systole_box.step(mut things, corners, touches, is_flat, 0.016_666_668, 9.81) ?? []
         times.push(std.perf.now_ns() - begin)
     }
     times.sort()
@@ -51,8 +72,14 @@ pub fn main() -> u8 needs { std.sys.Stdio } {
     measure("flat, one row on the ground", flat(1000, 1.2), true, 600)
     measure("flat, a heap, 40 wide", flat(40, 1.1), true, 600)
     measure("flat, a deep heap, 15 wide", flat(15, 1.1), true, 600)
+    let corners: Vec<[f32; 3]> = []
+    let heap = mixed(flat(40, 1.1), true, mut corners)
+    measure("flat, a heap with capsules and convex things, 40 wide", heap, true, 600, corners)
     measure("3D, one layer on the ground", solid(32, 1.2), false, 300)
     measure("3D, a heap, 10 by 10", solid(10, 1.1), false, 300)
     measure("3D, a deep heap, 6 by 6", solid(6, 1.1), false, 300)
+    let solid_corners: Vec<[f32; 3]> = []
+    let solid_heap = mixed(solid(10, 1.1), false, mut solid_corners)
+    measure("3D, a heap with capsules and convex things, 10 by 10", solid_heap, false, 300, solid_corners)
     0
 }

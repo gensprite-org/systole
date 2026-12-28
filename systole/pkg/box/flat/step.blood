@@ -10,23 +10,31 @@ const COLORS_OF_TWO: u64 = 20
 
 fn Thing.at(t: Thing) -> Vec2 { vec2(t.pos[0], t.pos[1]) }
 fn Thing.turn(t: Thing) -> Turn { Turn { c: t.rot[3], s: t.rot[2] }.unit() }
-fn Thing.shape(t: Thing) -> Shape { Shape { round: t.is(ROUND), half: vec2(t.half[0], t.half[1]) } }
+fn Thing.shape(t: Thing, corners: Vec<[f32; 3]>) -> Shape {
+    if t.is(ROUND) { return circle(ZERO, t.half[0]) }
+    if t.is(CAPSULE) { let h = t.straight(); return capsule(vec2(0.0, -h), vec2(0.0, h), t.half[0]) }
+    if t.is(CONVEX) {
+        let points: Vec<Vec2> = []
+        for c in t.corners(corners) { points.push(vec2(c[0], c[1])) }
+        if polygon(points) is .Some(s) { return s }
+        // There is next to nothing inside of it.
+        let (middle, half) = box_around(t.corners(corners))
+        return rectangle(vec2(middle[0], middle[1]), vec2(half[0], half[1]))
+    }
+    rectangle(ZERO, vec2(t.half[0], t.half[1]))
+}
 
 /// A box around one of the things.
 @derive(Copy)
 struct Boxed { box: Bounds, index: u64 }
 
 /// The box around a thing, grown by how far it goes to `by` and by `margin`.
-fn Thing.boxed(t: Thing, index: u64, by: Vec2, margin: f32) -> Boxed {
-    let (x, y, z, w) = (t.rot[0], t.rot[1], t.rot[2], t.rot[3])
-    let ex = t.half[0]
-    let ey = ex
-    if !t.is(ROUND) {
-        ex = size(1.0 - 2.0 * (y * y + z * z)) * t.half[0] + size(2.0 * (x * y - z * w)) * t.half[1] + size(2.0 * (x * z + y * w)) * t.half[2]
-        ey = size(2.0 * (x * y + z * w)) * t.half[0] + size(1.0 - 2.0 * (x * x + z * z)) * t.half[1] + size(2.0 * (y * z - x * w)) * t.half[2]
-    }
-    let low = vec2(t.pos[0] - ex - margin + (if by.x < 0.0 { by.x } else { 0.0 }), t.pos[1] - ey - margin + (if by.y < 0.0 { by.y } else { 0.0 }))
-    let high = vec2(t.pos[0] + ex + margin + (if by.x > 0.0 { by.x } else { 0.0 }), t.pos[1] + ey + margin + (if by.y > 0.0 { by.y } else { 0.0 }))
+fn Thing.boxed(t: Thing, corners: Vec<[f32; 3]>, index: u64, by: Vec2, margin: f32) -> Boxed {
+    let q = t.turn()
+    let (left, right) = t.span(corners, [q.c, -q.s, 0.0])
+    let (down, up) = t.span(corners, [q.s, q.c, 0.0])
+    let low = vec2(t.pos[0] + left - margin + (if by.x < 0.0 { by.x } else { 0.0 }), t.pos[1] + down - margin + (if by.y < 0.0 { by.y } else { 0.0 }))
+    let high = vec2(t.pos[0] + right + margin + (if by.x > 0.0 { by.x } else { 0.0 }), t.pos[1] + up + margin + (if by.y > 0.0 { by.y } else { 0.0 }))
     Boxed { box: Bounds { low, high }, index }
 }
 
@@ -56,7 +64,7 @@ fn pairs(l: Vec<Boxed>, r: Vec<Boxed>) -> Vec<(u64, u64)> {
 }
 
 /// Which things have to be worked out in this tick: all bodies, and the solids that one of them could reach.
-fn reachable(things: Vec<Thing>, dt: f32) -> Vec<bool> {
+fn reachable(things: Vec<Thing>, corners: Vec<[f32; 3]>, dt: f32) -> Vec<bool> {
     let near = Vec.filled(things.len(), false)
     // Things hit each other, so any of them could end up as fast as the fastest.
     let fastest: f32 = 0.0
@@ -70,9 +78,9 @@ fn reachable(things: Vec<Thing>, dt: f32) -> Vec<bool> {
         if t.is(TRIGGER) { continue }
         if t.is(BODY) {
             near[i] = true
-            movers.push(t.boxed(i, ZERO, 0.25 + 2.0 * fastest * dt))
+            movers.push(t.boxed(corners, i, ZERO, 0.25 + 2.0 * fastest * dt))
         } else {
-            still.push(t.boxed(i, ZERO, 0.0))
+            still.push(t.boxed(corners, i, ZERO, 0.0))
         }
     }
     sort_by_left(mut still)
@@ -82,9 +90,9 @@ fn reachable(things: Vec<Thing>, dt: f32) -> Vec<bool> {
 
 /// Whether two things only seem to touch. A box that slides over a floor of tiles would otherwise catch on the side of every
 /// next tile, although it is on top of it. Then they overlap by next to nothing in a direction other than that of the push.
-fn is_seam(a: Thing, b: Thing, normal: Vec2) -> bool {
-    let l = a.boxed(0, ZERO, 0.0).box
-    let r = b.boxed(0, ZERO, 0.0).box
+fn is_seam(a: Thing, b: Thing, corners: Vec<[f32; 3]>, normal: Vec2) -> bool {
+    let l = a.boxed(corners, 0, ZERO, 0.0).box
+    let r = b.boxed(corners, 0, ZERO, 0.0).box
     seam_along(l.low.x, l.high.x, r.low.x, r.high.x, normal.x) || seam_along(l.low.y, l.high.y, r.low.y, r.high.y, normal.y)
 }
 fn seam_along(low1: f32, high1: f32, low2: f32, high2: f32, normal: f32) -> bool {
@@ -117,8 +125,8 @@ struct Solid {
 @derive(Copy)
 struct Pull { gravity: f32, upright: bool }
 
-fn solid(t: Thing, thing: u64, motion: u32) -> Solid {
-    let shape = t.shape()
+fn solid(t: Thing, corners: Vec<[f32; 3]>, thing: u64, motion: u32) -> Solid {
+    let shape = t.shape(corners)
     let place = Place { p: t.at(), q: t.turn() }
     let box = shape.bounds(place, SOON)
     let s = Solid { thing, motion, shape, place, middle: ZERO, center: place.p, mass: 0.0, turn: 0.0, near: 0.0, far: 0.0, box, room: box.grown(SOON) }
@@ -138,13 +146,13 @@ fn solid(t: Thing, thing: u64, motion: u32) -> Solid {
     let (near, far) = shape.reach(s.middle)
     s.near = near
     s.far = far
-    let (_, across) = shape.reach(ZERO)
+    let (_, across) = shape.reach(shape.middle)
     s.room = box.grown(least(0.05, 0.125 * across))
     s
 }
 
 /// Every two that may touch, in order.
-fn close_pairs(solids: Vec<Solid>) -> Vec<(u64, u64)> {
+fn close_pairs(solids: Vec<Solid>, things: Vec<Thing>) -> Vec<(u64, u64)> {
     let sorted: Vec<Boxed> = Vec.with_capacity(solids.len())
     for i in 0..solids.len() { sorted.push(Boxed { box: solids[i].room, index: i }) }
     sort_by_left(mut sorted)
@@ -157,6 +165,7 @@ fn close_pairs(solids: Vec<Solid>) -> Vec<(u64, u64)> {
             let b = sorted[j]
             j += 1
             if a.box.low.y > b.box.high.y || b.box.low.y > a.box.high.y || still && solids[b.index].motion == 0 { continue }
+            if !things[solids[a.index].thing].meets(things[solids[b.index].thing]) { continue }
             keys.push(std.num.min(a.index, b.index) << 32 | std.num.max(a.index, b.index))
         }
     }
@@ -166,19 +175,20 @@ fn close_pairs(solids: Vec<Solid>) -> Vec<(u64, u64)> {
     found
 }
 
-/// How two solids touch, with the forces that they pressed on each other with in the last tick.
-fn contact(solids: Vec<Solid>, things: Vec<Thing>, old: Vec<Touch>, first: u64, second: u64) -> Contact {
-    // Of a rectangle and a circle, the rectangle comes first.
-    let swap = solids[first].shape.round && !solids[second].shape.round
-    let a = solids[if swap { second } else { first }]
-    let b = solids[if swap { first } else { second }]
+/// How two solids touch, of which `a` comes first in `meeting`, with the forces that they pressed on each other with in the last tick.
+fn contact(a: Solid, b: Solid, things: Vec<Thing>, corners: Vec<[f32; 3]>, covers: Vec<Around>, old: Vec<Touch>) -> Contact {
     let (ta, tb) = (things[a.thing], things[b.thing])
     let m = meeting(a.shape, b.shape, a.place.sees(b.place))
     m.normal = a.place.q.turn(m.normal)
     let apart = a.place.p.minus(b.place.p)
     // A ball may lie on a seam, but a box may not.
     let boxy = ta.flags & (BODY | ROUND) == BODY || tb.flags & (BODY | ROUND) == BODY
-    if m.count > 0 && boxy && is_seam(ta, tb, m.normal) { m.count = 0 }
+    if m.count > 0 && boxy && is_seam(ta, tb, corners, m.normal) { m.count = 0 }
+    // The capsule comes second.
+    if m.count == 1 && covers.len() > 0 {
+        let p = a.place.at(m.points[0].a)
+        if is_covered(things, corners, true, covers, a.thing, b.thing, [p.x, p.y, 0.0], [m.normal.x, m.normal.y, 0.0]) { m.count = 0 }
+    }
     if m.count > 0 {
         let off_a = a.place.q.turn(a.middle)
         let off_b = b.place.q.turn(b.middle)
@@ -199,8 +209,6 @@ fn contact(solids: Vec<Solid>, things: Vec<Thing>, old: Vec<Touch>, first: u64, 
             }
         }
     }
-    let round = a.shape.round || b.shape.round
-    let radius = most(if a.shape.round { a.shape.half.x } else { 0.0 }, if b.shape.round { b.shape.half.x } else { 0.0 })
     Contact {
         body_a: a.thing.to_u32()
         body_b: b.thing.to_u32()
@@ -210,7 +218,7 @@ fn contact(solids: Vec<Solid>, things: Vec<Thing>, old: Vec<Touch>, first: u64, 
         // Only bodies say how rough they are. Against anything else that is all that counts.
         friction: if a.motion == 0 { tb.friction } else if b.motion == 0 { ta.friction } else { std.f32.sqrt(ta.friction * tb.friction) }
         bounce: most(ta.bounce, tb.bounce)
-        roll: if round { ROLL * radius } else { 0.0 }
+        roll: ROLL * most(a.shape.radius, b.shape.radius)
         mass_a: a.mass
         turn_a: a.turn
         mass_b: b.mass
@@ -321,7 +329,7 @@ fn Motion.advance(mut m: Motion, upright: bool, h: f32, per_second: f32) {
 }
 
 /// Puts a body where it has gone to. If it was so fast that it may have gone through something, that stops it.
-fn Solid.move_on(mut s: Solid, mut m: Motion, pull: Pull, solids: Vec<Solid>, still: Tree, dt: f32, gravity: f32) {
+fn Solid.move_on(mut s: Solid, mut m: Motion, pull: Pull, solids: Vec<Solid>, things: Vec<Thing>, still: Tree, dt: f32, gravity: f32) {
     let center = s.center
     let turned = s.place.q
     let v = vec2(m.speed.lane(0), m.speed.lane(1))
@@ -341,12 +349,12 @@ fn Solid.move_on(mut s: Solid, mut m: Motion, pull: Pull, solids: Vec<Solid>, st
     let part: f32 = 1.0
     for i in still.near(swept) {
         let o = solids[i]
-        let wall = o.shape.hull()
+        if !things[s.thing].meets(things[o.thing]) { continue }
         let at = o.center.minus(center)
         let stays = Way { from: at, to: at, turned: o.place.q, turned_to: o.place.q, middle: ZERO }
-        let t = first_touch(wall, stays, s.shape.hull(), way, part)
+        let t = first_touch(o.shape, stays, s.shape, way, part)
         // If they touch from the start, only its core has to stay out.
-        if t == 0.0 { t = first_touch(wall, stays, dot_hull(0.25 * s.shape.reach(ZERO).0), way, part) }
+        if t == 0.0 { t = first_touch(o.shape, stays, circle(s.shape.middle, 0.25 * s.shape.reach(s.shape.middle).0), way, part) }
         if 0.0 < t && t < part { part = t }
     }
     if part >= 1.0 { return }
@@ -361,26 +369,27 @@ fn Solid.move_on(mut s: Solid, mut m: Motion, pull: Pull, solids: Vec<Solid>, st
 }
 
 /// Finds what touches the triggers, along the whole way that everything went, so that nothing is too fast for one.
-fn look_at_triggers(before: Vec<Thing>, after: Vec<Thing>, mut found: Vec<Touch>) {
+fn look_at_triggers(before: Vec<Thing>, after: Vec<Thing>, corners: Vec<[f32; 3]>, mut found: Vec<Touch>) {
     let triggers: Vec<Boxed> = []
     let others: Vec<Boxed> = []
     for i in 0..after.len() {
-        if after[i].is(TRIGGER) { triggers.push(after[i].boxed(i, before[i].at().minus(after[i].at()), 0.001)) }
+        if after[i].is(TRIGGER) { triggers.push(after[i].boxed(corners, i, before[i].at().minus(after[i].at()), 0.001)) }
     }
     if triggers.len() == 0 { return }
     for i in 0..after.len() {
-        if !after[i].is(TRIGGER) { others.push(after[i].boxed(i, before[i].at().minus(after[i].at()), 0.001)) }
+        if !after[i].is(TRIGGER) { others.push(after[i].boxed(corners, i, before[i].at().minus(after[i].at()), 0.001)) }
     }
     sort_by_left(mut others)
     for (trigger, other) in pairs(triggers, others) {
         let (t, o) = (after[trigger], after[other])
+        if !t.meets(o) { continue }
         // The other one's way as seen from the trigger.
         let q = t.turn()
         let from = before[other].at().minus(before[trigger].at())
         let goal = o.at().minus(t.at())
         let at = Place { p: q.turn_back(from), q: q.sees(o.turn()) }
         let way = q.turn_back(goal.minus(from))
-        let (a, b) = (t.shape().hull(), o.shape().hull())
+        let (a, b) = (t.shape(corners), o.shape(corners))
         if way.length() < 0.0001 {
             let near = Nearest {}
             let (d, _) = distance(a, b, at, mut near)
@@ -396,8 +405,8 @@ fn look_at_triggers(before: Vec<Thing>, after: Vec<Thing>, mut found: Vec<Touch>
 }
 
 /// Moves `things` on by one tick and answers what touches. `old` is the last answer, sorted by `a` and then `b`.
-fn flat_step(mut things: Vec<Thing>, old: Vec<Touch>, dt: f32, gravity: f32) -> Vec<Touch> {
-    let near = reachable(things, dt)
+fn flat_step(mut things: Vec<Thing>, corners: Vec<[f32; 3]>, old: Vec<Touch>, dt: f32, gravity: f32) -> Vec<Touch> {
+    let near = reachable(things, corners, dt)
     let solids: Vec<Solid> = []
     let still = Tree {}
     // The first motion is that of everything that never moves.
@@ -408,19 +417,25 @@ fn flat_step(mut things: Vec<Thing>, old: Vec<Touch>, dt: f32, gravity: f32) -> 
     for i in 0..things.len() {
         if !near[i] { continue }
         let t = things[i]
-        let s = solid(t, i, if t.is(BODY) { motions.len().to_u32() } else { 0 })
+        let s = solid(t, corners, i, if t.is(BODY) { motions.len().to_u32() } else { 0 })
         if s.motion == 0 {
             still.add(s.room, solids.len())
         } else {
-            let v = vec2(t.vel[0], t.vel[1]).plus(s.center.minus(s.place.p).left(t.spin[2]))
+            // Its speed is that of its middle. For a box or a ball the two are the same but for rounding, which Box2D does here.
+            let off = if t.is(CONVEX) { ZERO } else { s.center.minus(s.place.p) }
+            let v = vec2(t.vel[0], t.vel[1]).plus(off.left(t.spin[2]))
             motions.push(Motion { speed: std.simd.f32x4.from_array([v.x, v.y, t.spin[2], 0.0]), gone: resting.gone })
             pulls.push(Pull { gravity: t.gravity, upright: t.is(UPRIGHT) })
             masses.push(s.mass)
         }
         solids.push(s)
     }
+    let covers = covers(things, corners, true, near)
     let contacts: Vec<Contact> = []
-    for (a, b) in close_pairs(solids) { contacts.push(contact(solids, things, old, a, b)) }
+    for (a, b) in close_pairs(solids, things) {
+        let swap = solids[a].shape.rank() < solids[b].shape.rank()
+        contacts.push(contact(solids[if swap { b } else { a }], solids[if swap { a } else { b }], things, corners, covers, old))
+    }
     if motions.len() > 1 { solve(mut contacts, mut motions, pulls, masses, dt, gravity) }
 
     let after = things.clone()
@@ -428,7 +443,7 @@ fn flat_step(mut things: Vec<Thing>, old: Vec<Touch>, dt: f32, gravity: f32) -> 
         let s = solids[i]
         let k = s.motion.to_u64()
         if k == 0 { continue }
-        s.move_on(mut motions[k], pulls[k], solids, still, dt, gravity)
+        s.move_on(mut motions[k], pulls[k], solids, things, still, dt, gravity)
         let v = motions[k].speed
         after[s.thing].pos[0] = s.place.p.x
         after[s.thing].pos[1] = s.place.p.y
@@ -469,7 +484,7 @@ fn flat_step(mut things: Vec<Thing>, old: Vec<Touch>, dt: f32, gravity: f32) -> 
         t.normal = [normal.x, normal.y, 0.0]
         found.push(t)
     }
-    look_at_triggers(things, after, mut found)
+    look_at_triggers(things, after, corners, mut found)
     found.sort_unstable_by { a, b => if a.a != b.a { a.a.cmp(b.a) } else { a.b.cmp(b.b) } }
     things = after
     found
