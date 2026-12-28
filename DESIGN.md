@@ -250,7 +250,7 @@ An entity has one of these, or neither:
 - Positions, turns and sizes are relative to the parent. What is left out is 0, and 1 for `scale`.
 - Godot also has nodes without a transform, with a 2D one and with a 3D one. Bevy has one optional transform for both, and uses its z for the drawing order in 2D. Two kinds are clearer in a scene file, and a mistake such as tilting a 2D sprite around x can be reported.
 - Both kinds live in the same world, so a 2D label can hang in a 3D scene.
-- Something that has to be somewhere, which is a `mesh`, `model`, `copies`, `sprite`, `text`, `camera`, `light`, `collider` or `body`, gets a `transform` with the defaults if it has neither. That also holds for what a tick adds.
+- Something that has to be somewhere, which is a `mesh`, `model`, `copies`, `sprite`, `particles`, `text`, `camera`, `light`, `collider` or `body`, gets a `transform` with the defaults if it has neither. That also holds for what a tick adds.
 - A `parent` without a transform moves nothing; its children stay where they are. It can still hide and delete them.
 - `physics` moves things with a `transform`, and `physics_2d` those with a `transform_2d`. They don't feel each other.
 
@@ -351,6 +351,49 @@ Game code uses `play("Walk")`, which goes over from the last clip within 0.2 sec
 | `faces_camera` | false | Always turns to the camera |
 | `glow` | false | Adds its light to what is behind it, for lamps and sparks |
 | `fogless` | false | Can be seen through the `fog` |
+
+**`particles`: many small pictures that fly and fade**
+
+Sparks, smoke, fire, rain, a trail. One entity holds all of its particles:
+
+```json
+{ "id": "smoke", "transform": {}, "particles": { "rate": 14, "life": 3, "speed": 0.9, "sizes": [0.3, 1.3], "colors": ["#6a6a6a90", "#8d8d8d00"] } }
+```
+
+| Field | Default | Meaning |
+|---|---|---|
+| `rate` | 0 | How many come out in a second |
+| `burst` | 0 | So many come out at once on the next tick, which sets it back to 0. A game can set it again at any time. |
+| `on` | true | If false, nothing new comes out, and what is in the air lives on |
+| `stops_in` | 0 | Counts down the seconds until `on` becomes false. 0 is never. |
+| `once` | false | The whole entity goes when the last particle is gone, as with a `sound`. It waits for what hangs on it, if that has particles that are there `once`, too. |
+| `linger` | false | What is in the air stays when the entity is deleted, such as the smoke of a rocket that hit something |
+| `life`, `life_varies` | 1, 0.2 | How many seconds each lives |
+| `area` | 0, 0, 0 | The box in which they start, around the entity |
+| `direction`, `spread` | up, 40 | Where they fly, as the entity is turned, and how wide the cone is in degrees. 360 is all around. |
+| `speed`, `speed_varies` | 1, 0.2 | Meters per second at the start |
+| `gravity` | 0 | 1 falls like a `body`, and less than 0 rises |
+| `drag` | 0 | How much the air holds them back. With 1, a third of the speed is left after a second. |
+| `wind` | 0, 0, 0 | The speed that `drag` brings them to |
+| `sway` | 0 | How many meters they drift from side to side, like leaves |
+| `attached` | false | They move along with the entity. Otherwise they stay where they came out. Only attached ones stay out of the motion blur of a camera that they hang on. |
+| `sizes`, `size_varies` | `[0.2]`, 0.2 | Sizes in meters that each goes through in its life, evenly spread |
+| `colors` | `["white", "#ffffff00"]` | The same for its colors, so they fade out unless told otherwise |
+| `tints` | none | Each gets one of these on top, such as the colors of confetti |
+| `dot` | `soft` | What they look like without an `image`: `soft`, `round` or `square` |
+| `image`, `columns`, `rows` | none, 1, 1 | A PNG in `assets/`, and how it is divided |
+| `cells` | `life` | `life` plays the cells of the picture in its life, and `random` gives each one of them |
+| `rot_varies`, `spin` | 0, 0 | By how many degrees they are turned at the start, and turn per second, at most, to either side |
+| `stretch` | 0 | Makes each as much longer as it flies in so many seconds, in the direction that it flies: sparks, rain |
+| `glow`, `fogless` | false, false | As for a `sprite` |
+| `seed` | 0 | What decides how they differ. With 0 it comes from the entity's ID. |
+
+- What ends in `_varies` is a part: with 0.2, each has up to a fifth less or more.
+- They are only something to look at. They touch nothing, and no light shines on them.
+- An effect such as an explosion is a prefab with `burst` and `once`. `cmd.spawn("sparks", pos)` is all that a game does for it. One with several kinds of particles, such as sparks and slower smoke, is a scene as a prefab.
+- Where a particle is follows from its number and the time, so the world doesn't keep them. It keeps `time`, `born` and `path`, which say when and where they came out. Snapshots, replays and going back in time are exact, and a world with 20,000 particles is as small as one with 20.
+- The viewer works out all of them for each picture, at most the newest 20,000 of an entity. All of an entity are drawn where it is among other see-through things, and among each other from far to near.
+- `systole frame` lists them as one thing, such as `particles 42`, with the box around all of them.
 
 **`text`: words in the world**
 
@@ -615,7 +658,7 @@ One thing differs from a browser: the outermost elements are always placed on th
 
 ### Later
 
-Tile maps and particles. Better light and effects have their own plan in section 10. Tile maps and particles will each be one component that holds many items, as `copies` already is for plants and stones, because an entity per tile or particle would be wasteful. Until then, a game can draw either with a [mesh that it makes itself](#meshes-made-in-code).
+Tile maps. Better light and effects have their own plan in section 10. A tile map will be one component that holds many items, as `copies` and `particles` are, because an entity per tile would be wasteful. Until then, a game can draw one with a [mesh that it makes itself](#meshes-made-in-code).
 
 ## 6. Game code
 
@@ -1158,7 +1201,8 @@ Each step ends with something an agent can check.
 12. **Bounced light.** *Done when* a white wall next to a red one turns reddish, follows a light that moves, and `shot` gives the same picture twice.
 13. **Linux and Windows. Built.** *Done when* all tests pass on both. Still missing: full screen in X11 windows, and somebody who plays on Windows.
 14. **Browser. Built, but nobody has played in it.** `systole start --web` works on a game in a tab with every command, and `systole export --web` makes a page that plays it. Both have all that a game has on a computer. *Done when* `systole export --web` makes a page in which the coin game and the meteors play as in a window, and somebody has played them on a graphics card.
-15. **The rest of the "later" list** in section 5, starting with whichever a real game needs first.
+15. **Particles. Built.** *Done when* sparks, smoke and a trail match saved pictures, and look the same after going back in time.
+16. **The rest of the "later" list** in section 5, starting with whichever a real game needs first.
 
 Animation and generated shapes used to be a step here. They were taken out on 24 December 2026, because they were only examples of what the editor parts are for. Since 28 December 2026 games can make meshes in code, which worlds of blocks need: see [section 6](#meshes-made-in-code).
 
@@ -1172,7 +1216,7 @@ Animation and generated shapes used to be a step here. They were taken out on 24
 | Bounced light is hard to get both fast and free of flicker | It comes last, stays optional, and is dropped if it can't meet its test |
 | Large drawing features make the engine hard to follow | Each one is separate. A game without effects runs the same few steps as before there were any. |
 | bbox3d is at version 0.1.0 and young | Keep a fixed copy, with its 155 tests. It gave the same results bit for bit as the Box3D version it was made from: see section 14. |
-| Every entity reserves room for every component | Fine for thousands. `copies` are a single component, and tile maps and particles will be. |
+| Every entity reserves room for every component | Fine for thousands. `copies` and `particles` are a single component each, and so will be tile maps. |
 | Rebuild time grows with the engine | About 2 seconds for the coin game today, also with `--opt 1`, up from 1 before physics and interfaces. Measure again after each step. |
 
 ## 14. What has been tested
@@ -1180,9 +1224,9 @@ Animation and generated shapes used to be a step here. They were taken out on 24
 With Blood 0.0.22 on an M2 Pro:
 
 - The player of the coin game falls, lands, walks and reaches a score of 3 at tick 113, using commands only. Replaying it, and going back to a snapshot and playing on, both give the same fingerprint. The recording is `systole/demos/coins/checks/three-coins.json`.
-- 191 tests of the libraries cover meshes made in code, copies, fonts, also damaged ones, sound files, mixing, sounds in the world, glTF files, clips, shadow maps, surfaces, what can be seen from where, which lamps show in haze, scenes, transforms in 2D and 3D, data that exists once and is kept, messages about the old form, checking, saving, random numbers, the camera math, physics, pictures, Tailwind classes, layout, controls, undo and editing scenes.
+- 205 tests of the libraries cover meshes made in code, copies, fonts, also damaged ones, sound files, mixing, sounds in the world, glTF files, clips, shadow maps, surfaces, what can be seen from where, which lamps show in haze, scenes, transforms in 2D and 3D, data that exists once and is kept, messages about the old form, checking, saving, random numbers, the camera math, physics, pictures, Tailwind classes, layout, controls, particles, undo and editing scenes.
 - 38 physics scenes have to go exactly as recorded, to the last bit after every one of 600 to 900 ticks: 24 flat ones and 14 in 3D. They fall, tip, slide over tiles, roll, bounce, stand as a tower and a pyramid, pass triggers, hit thin walls with up to 3,000 meters per second, touch 70 to 80 others at once, and pile up in heaps of 150 mixed things. The flat ones gave the same numbers in the C code of Box2D before it was taken out. 16 of them have new numbers since then: things turned in 2D are now found where they really are, and balls no longer catch on the edges between tiles. For the same reason and because fast things in 3D are now stopped where they really are, 4 of those in 3D have new numbers too.
-- `systole/tests/commands.sh` runs more than 900 commands through the real program, in parts that run at the same time: playing in 3D and flat, scenes as prefabs, digging and building in a world of blocks, comparing pictures with saved ones, meshes made in code and mistakes in them, misspellings, broken scenes, code that doesn't compile, crashes, endless loops, changing code while the game runs, an interface, a player who chooses other keys, models with their clips and shadows, copies, each effect alone and all together, lamps that shine through haze past a pillar, and the level editor.
+- `systole/tests/commands.sh` runs more than 900 commands through the real program, in parts that run at the same time: playing in 3D and flat, scenes as prefabs, digging and building in a world of blocks, comparing pictures with saved ones, meshes made in code and mistakes in them, misspellings, broken scenes, code that doesn't compile, crashes, endless loops, changing code while the game runs, an interface, a player who chooses other keys, models with their clips and shadows, copies, each effect alone and all together, lamps that shine through haze past a pillar, particles, and the level editor.
 - `systole/tests/forest` has what is tested about `copies`: plants that an entity moves, turns and colors look the same as entities whose parent does that; so do they in a scene that is used as a prefab, and in haze with a beam of light in front of them; plants in the middle of going over from one model to another match a saved picture, and the same ones leave out the same dots every time; every mistake in a file is told with its row; a changed file counts after `systole reload`; light bounces off copies; and the game code finds them. 13 tests of the libraries check that the world and the description of a picture are as large with 5,000 copies as with three, that every copy is in one cell, that no dot is missing or drawn twice between two models, and when a shadow map is still good.
 - In the level editor, a coin is moved once with the mouse and once with commands. Both save the same file, with one line changed. Undoing everything gives the first file again, letter for letter. Scenes with mistakes and files outside the game's folder are refused.
 - `systole/tests/busy.sh`, which `commands.sh` also runs, sends 40 commands at once, reloads twice at the same moment while more commands arrive, kills a caller in the middle of a request, starts one session twice at the same moment, stops a session while another folder has one with the same name, and kills sessions.
@@ -1194,9 +1238,9 @@ With Blood 0.0.22 on an M2 Pro:
 - `systole/tests/exporting.py` exports a game, moves it to another folder and plays it there with an empty home folder and without Blood, in 24 checks: that it has all files and licenses, also the models that only a file with copies names, goes to another scene, remembers something for the next run, closes itself, and leaves a reason when it crashes.
 - `systole/tests/pages.py` exports a game as a page, in 40 checks: that it has all files and licenses, and the code of other packages that the game uses, and that `--serve` gives a browser those files and no others.
 - `systole/tests/browser.cjs` plays exported pages in Chromium, in 71 checks: keys, choosing other keys, also ones that the browser has a use for, the mouse and holding it, typing, a page of another shape, sound, files that a game saves and opens, what it remembers for the next visit, full screen, models, 10,000 copies, a game that ends itself, and what the page says when something goes wrong.
-- `systole/tests/tab.cjs` does in Chromium what a player does with the tab of `systole start --web`, in 69 checks: keys, typing, the mouse and holding it, a tab of another shape, a browser that fails to send, a game that hangs, loading the page again, and closing the tab while the game plays. It also compares pictures with models, meshes made in code and baked light with those of `systole shot`, and copies with entities, and listens to what the page plays.
+- `systole/tests/tab.cjs` does in Chromium what a player does with the tab of `systole start --web`, in 71 checks: keys, typing, the mouse and holding it, a tab of another shape, a browser that fails to send, a game that hangs, loading the page again, and closing the tab while the game plays. It also compares pictures with models, particles, meshes made in code and baked light with those of `systole shot`, and copies with entities, and listens to what the page plays.
 - `systole/tests/in-tabs.cjs` runs another test with its games in tabs. All parts of `tests/commands.sh` pass that way, and so does `tests/busy.sh`.
-- `systole/tests/blurring.py` turns a camera and compares pictures with and without motion blur, in 31 checks: the world and what the player carries get a trace, and a mesh, a model, glass, sprites and words attached to the camera get none.
+- `systole/tests/blurring.py` turns a camera and compares pictures with and without motion blur, in 35 checks: the world and what the player carries get a trace, and a mesh, a model, glass, sprites, particles and words attached to the camera get none.
 - `systole/tests/hearing.py` opens a window for three seconds and listens to a recording of what it plays: a loop, a different tone on each side, and a short beep. Reading Ogg Vorbis was compared with ffmpeg on 12 pieces of music, and no number was off by more than 2 of 32,768. `hum.ogg` was made with `oggenc`: ffmpeg's own Vorbis encoder lets tones falter, and its fast decoder can differ from the format's description, which `-cpuflags 0` avoids.
 - The font of the tests is our own: `systole/tests/make-font.py` makes it.
 

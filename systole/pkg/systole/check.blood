@@ -130,8 +130,19 @@ pub fn bad_id(id: str) -> Option<str> {
 /// Whether light that `systole bake` followed can be kept in a file with this name, which is in `assets/` and nothing else's.
 pub fn is_light_name(file: str) -> bool { file.ends_with(".light") && !file.contains("..") && !file.starts_with("/") && !file.contains("\\") && !file.contains(":") }
 
+/// Says so if a word isn't a color.
+fn check_color(value: str, at: str, mut out: Vec<Problem>) {
+    if is_color(value) { return }
+    let names = color_names()
+    let hint = if nearest(value, names) is .Some(n) { "did you mean `$n`?" } else { "use a basic name such as `red`, or `#rrggbb`, or `#rrggbbaa`" }
+    out.push(problem("wrong_value", at, "`$value` is not a color", hint))
+}
+
 /// Checks the colors in one entity or prefab.
 fn check_colors(entity: std.json.Value, at: str, mut out: Vec<Problem>) {
+    if field(entity, "particles") is .Some(p) {
+        for name in ["colors", "tints"] { if field(p, name) is .Some(.List { items }) { for i in 0..items.len() { if items[i] is .Str { value } { check_color(value, "$at.particles.$name.$i", mut out) } } } }
+    }
     if field(entity, "bounced") is .Some(b) {
         let file = text_field(b, "file")
         if file != "" && !is_light_name(file) { out.push(problem("wrong_value", "$at.bounced.file", "`$file` can't hold light", "use a name in `assets/` that ends with `.light`")) }
@@ -140,11 +151,7 @@ fn check_colors(entity: std.json.Value, at: str, mut out: Vec<Problem>) {
         if field(entity, part) is .Some(v) {
             if field(v, name) is .Some(.Str { value }) {
                 // The surroundings can take theirs from the sky.
-                if !is_color(value) && !(part == "surroundings" && value == "") {
-                    let names = color_names()
-                    let hint = if nearest(value, names) is .Some(n) { "did you mean `$n`?" } else { "use a basic name such as `red`, or `#rrggbb`, or `#rrggbbaa`" }
-                    out.push(problem("wrong_value", "$at.$part.$name", "`$value` is not a color", hint))
-                }
+                if !(part == "surroundings" && value == "") { check_color(value, "$at.$part.$name", mut out) }
             }
         }
     }

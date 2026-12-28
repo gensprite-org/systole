@@ -77,6 +77,20 @@ fn letter_sheet() -> Image {
     Image { width, height, pixels }
 }
 
+/// A white dot, with an edge that is soft all the way in or only as wide as a pixel.
+fn dot_picture(soft: bool) -> Image {
+    let side: u64 = 64
+    let pixels: Vec<u8> = Vec.with_capacity(side * side * 4)
+    for y in 0..side { for x in 0..side {
+        let (across, down) = ((x.to_f64() + 0.5) / side.to_f64() * 2.0 - 1.0, (y.to_f64() + 0.5) / side.to_f64() * 2.0 - 1.0)
+        let far = std.f64.sqrt(across * across + down * down)
+        let left = std.f64.max(1.0 - far * far, 0.0)
+        let solid = if soft { left * left } else { std.f64.clamp((0.95 - far) * side.to_f64() * 0.5, 0.0, 1.0) }
+        for c in [255u8, 255, 255, std.f64.round(solid * 255.0).to_u8()] { pixels.push(c) }
+    } }
+    Image { width: side, height: side, pixels }
+}
+
 /// What stands in for a picture that can't be read: loud squares.
 fn missing_picture() -> Image {
     let pixels: Vec<u8> = []
