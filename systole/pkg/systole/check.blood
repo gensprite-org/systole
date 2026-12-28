@@ -173,7 +173,7 @@ fn check_ui<G: Part>(u: Ui, at: str, repeated: bool, mut out: Vec<Problem>, mut 
     if u.show != "" && !u.show.contains("{") && !(repeated && u.show.starts_with("item")) {
         if (try condition_of<G>(u.show)) is .Err(why) { out.push(problem(why.code, "$at.show", why.message, why.hint)) }
     }
-    for (name, text) in [("text", u.text.clone()), ("id", u.id.clone()), ("class", u.class.clone()), ("target", u.target.clone()), ("reveal", u.reveal.clone())] {
+    for (name, text) in [("text", u.text.clone()), ("id", u.id.clone()), ("class", u.class.clone()), ("target", u.target.clone()), ("reveal", u.reveal.clone()), ("action", u.action.clone())] {
         let rest = text.clone()
         while (try rest.split_once("{")).ok() is .Some(p) {
             let q = p.after.split_once("}") ?? std.text.Pair { before: "", after: "" }
@@ -185,7 +185,9 @@ fn check_ui<G: Part>(u: Ui, at: str, repeated: bool, mut out: Vec<Problem>, mut 
     if u.items.len() > 0 && !(u.kind is .Div) { out.push(problem("conflict", "$at.items", "a ${wire_name(u.kind)} can't hold other elements", "put them next to each other in a `div`")) }
     if u.kind is .Handles | .Outline | .Fly && u.target == "" { out.push(problem("missing_field", "$at.target", "a ${wire_name(u.kind)} needs a `target`", "it is the ID of an entity")) }
     if u.kind is .Handles && u.mode != "" && !u.mode.contains("{") && u.mode != "move" && u.mode != "turn" && u.mode != "size" { out.push(problem("wrong_value", "$at.mode", "`${u.mode}` is not one of `move`, `turn`, `size`", "")) }
-    let is_control = u.kind is .Button | .Checkbox | .Slider | .Number | .Input | .Choice | .List | .Color | .Pick | .Handles | .Fly
+    if u.kind is .Key && u.action == "" { out.push(problem("missing_field", "$at.action", "a key needs an `action`", "it is one of the `actions` in project.json")) }
+    if u.kind is .Key && u.action != "" && !u.action.contains("{") { pictures.push(Picture { at: "$at.action", file: "", action: u.action.clone() }) }
+    let is_control = u.kind is .Button | .Checkbox | .Slider | .Number | .Input | .Choice | .List | .Color | .Key | .Pick | .Handles | .Fly
     if is_control && u.id == "" && u.value == "" { out.push(problem("missing_field", "$at.id", "a ${wire_name(u.kind)} needs an `id`", "`systole act` and `input.act` use it")) }
     if u.kind is .Image && u.image != "" && !u.image.contains("{") { pictures.push(Picture { at: "$at.image", file: u.image.clone() }) }
     for i in 0..u.items.len() { check_ui<G>(u.items[i], "$at.items.$i", repeated || u.each != "", mut out, mut pictures) }

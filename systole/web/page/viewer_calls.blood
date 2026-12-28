@@ -24,11 +24,12 @@ extern service SystoleViewer {
     fn sound(rate: u32, channels: u32, samples: [i16]) = "systole_sound"
 }
 
-/// Names the shapes that needn't be sent again, or if `files` isn't 0, the files that the picture needs.
+/// Names the shapes that needn't be sent again, the files that the picture needs if `what` is 1, or the function keys that the game
+/// uses if it is 2.
 @export("systole_name")
-pub fn systole_name(viewer: u64, files: u32) {
+pub fn systole_name(viewer: u64, what: u32) {
     let .Some(v) = std.hot.try_box_take<systole_web.Viewer>(viewer) else { return }
-    let list = std.json.encode(if files != 0 { v.wanted() } else { v.known() })
+    let list = std.json.encode(match what { 0 => v.known(), 1 => v.wanted(), _ => v.function_keys() })
     provide { std.Unsafe } { provide { SystoleViewer } { SystoleViewer.names(std.bytes.of_str(list)) } }
     std.hot.box_put<systole_web.Viewer>(viewer, move v)
 }
