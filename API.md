@@ -156,16 +156,63 @@ pub fn Random.below(mut r: Random, n: u32) -> u32
 ## Input
 
 ```blood
-pub struct Input { held: Vec<str>, pressed: Vec<str>, pointer: Pointer = Pointer {}, typed: Vec<str> = [], acts: Vec<Act> = [], on_ui: bool = false }
+pub struct Input { held: Vec<str>, pressed: Vec<str>, released: Vec<str> = [], pointer: Pointer = Pointer {}, typed: Vec<str> = [], acts: Vec<Act> = [], on_ui: bool = false }
 pub fn Input.is_held(i: Input, action: str) -> bool
 pub fn Input.was_pressed(i: Input, action: str) -> bool
+pub fn Input.was_released(i: Input, action: str) -> bool
+pub fn Input.axis(i: Input, negative: str, positive: str) -> f64
+pub fn Input.vector(i: Input, left: str, right: str, down: str, up: str) -> Vec2
 pub fn Input.did(i: Input, id: str) -> bool
 pub fn Input.act(i: Input, id: str) -> Option<std.json.Value>
 ```
 
-`is_held` and `was_pressed` take the name of an action from `project.json`. `did` tells whether a button or another control of the interface was used in this tick, and `act` the value it was given. A button's is `null`. `value.as_f64()`, `as_i64()`, `as_u64()`, `as_bool()` and `as_str()` read such a value, and answer `.None` if it is of another kind.
+These take the names of actions from `project.json`. They are for those who know Godot:
+
+| Here | In Godot | What it is |
+|---|---|---|
+| `is_held("jump")` | `is_action_pressed` | Whether the action is down |
+| `was_pressed("jump")` | `is_action_just_pressed` | Whether it went down for this very tick. Each key of an action that goes down is a new press. |
+| `was_released("jump")` | `is_action_just_released` | Whether it was down in the last tick and no longer is |
+| `axis("left", "right")` | `get_axis` | -1, 0 or 1. It is 0 if both are down. |
+| `vector("left", "right", "down", "up")` | `get_vector` | A direction that is never longer than 1, so going diagonally isn't faster. `y` points up here, so `down` comes before `up`. |
+
+`did` tells whether a button or another control of the interface was used in this tick, and `act` the value it was given. A button's is `null`. `value.as_f64()`, `as_i64()`, `as_u64()`, `as_bool()` and `as_str()` read such a value, and answer `.None` if it is of another kind.
 
 `typed` has the letters typed since the last tick, and `enter`, `backspace`, `tab`, `escape`, `left`, `right`, `up` and `down` for those keys.
+
+### Keys that the player chooses
+
+`project.json` has the keys that a game starts with. A player can choose others while it runs:
+
+```blood
+pub fn Commands.listen(mut c: Commands, action: str)
+pub fn Commands.bind(mut c: Commands, action: str, keys: Vec<str>)
+pub fn Commands.reset_keys(mut c: Commands, action: str = "")
+pub fn Commands.save_keys(mut c: Commands)
+pub fn Commands.load_keys(mut c: Commands)
+pub fn World.keys_of<G>(w: World<G>, action: str) -> Vec<str>
+pub fn World.actions_on<G>(w: World<G>, key: str) -> Vec<str>
+pub fn key_label(key: str) -> str
+```
+
+`cmd.listen("jump")` waits for the player: the next key, mouse button or turn of the wheel is the only one for `jump` from then on, and does nothing else. Escape changes nothing. The same tick hears the act `bound`, whose value is `{ "action": "jump", "key": "w" }`, with `null` after Escape.
+
+A menu needs no code for that. An element of the kind `key` shows the keys of an `action`, and listens after a click:
+
+```json
+{ "kind": "key", "id": "jump-key", "text": "Jump", "action": "jump" }
+```
+
+`cmd.bind("jump", ["w", "mouse_right"])` sets the keys without asking anybody. `cmd.reset_keys("jump")` goes back to those in `project.json`, and `cmd.reset_keys()` does so for all actions.
+
+The keys that were chosen stay when another scene is loaded, but not when the game ends. `cmd.save_keys()` keeps them for the next time, and `cmd.load_keys()` brings them back:
+
+```blood
+if w.tick == 0 { cmd.load_keys() }
+if input.act("bound") is .Some(_) { cmd.save_keys() }
+```
+
+Several actions may have the same key, as in Godot. `w.actions_on("w")` names them, so a menu can warn. `key_label("page_up")` is `Page up`, for texts such as "Press Space to jump". The game in `systole/tests/keys` has a whole menu.
 
 ### The mouse
 
@@ -182,7 +229,7 @@ pub struct Pointer { x: f64 = 0.0, y: f64 = 0.0, down: bool = false, pressed: bo
 | `scroll` | How far the wheel turned in this tick |
 | `held` | While the game holds the mouse: how far it moved in this tick, in the same pixels, to the right and down |
 
-While the mouse is over the interface, `input.on_ui` is true, and `pressed` and `scroll` stay empty, so a click on a button isn't also a click in the world. `down`, `released` and `right` aren't changed, so check `on_ui` when you use them.
+While the mouse is over the interface, `input.on_ui` is true, and `pressed` and `scroll` stay empty, so a click on a button isn't also a click in the world. Actions with a mouse button or the wheel don't begin there either. `down`, `released` and `right` aren't changed, so check `on_ui` when you use them.
 
 ```blood
 pub fn Commands.hold_mouse(mut c: Commands, on: bool)

@@ -13,20 +13,8 @@ pub struct Edited { dir: str, program: str }
 pub struct FontFiles { name: str, files: Vec<str> }
 
 /// What the game's program has to be told first.
-pub fn Project.opening(p: Project) -> systole.Request { .Open { actions: p.action_names(), width: p.width, height: p.height, stretch: p.stretch_said() } }
+pub fn Project.opening(p: Project) -> systole.Request { .Open { actions: p.actions.clone(), width: p.width, height: p.height, stretch: p.stretch_said() } }
 pub fn Project.stretch_said(p: Project) -> Option<systole.Stretch> { if p.stretch.is_usual() { .None } else { .Some(p.stretch) } }
-
-pub fn Project.action_names(p: Project) -> Vec<str> { [a.name.clone() for a in p.actions] }
-
-/// The names of keys besides letters, digits and `, . / - =`.
-const KEYS: [str; 13] = ["left", "right", "up", "down", "space", "enter", "escape", "tab", "backspace", "shift", "control", "alt", "f11"]
-
-fn is_key(name: str) -> bool {
-    for k in KEYS { if k == name { return true } }
-    if name.len() != 1 { return false }
-    let c = std.text.byte(name, 0)
-    std.text.is_ascii_lower(c) || std.text.is_ascii_digit(c) || ",./-=".contains(name)
-}
 
 pub fn refuse(code: str, at: str, message: str, hint: str) -> systole.Refusal {
     systole.Refusal { code: code.clone(), at: at.clone(), message: message.clone(), hint: hint.clone() }
@@ -77,7 +65,7 @@ pub fn Project.open(dir: str) -> Project needs { std.sys.Fs } fails { systole.Re
             for k in 0..items.len() {
                 let .Str { value } = items[k] else { continue }
                 used.push(value.clone())
-                if !is_key(value) { problems.push(systole.Problem { code: "wrong_value", at: "actions.${keys[i]}.$k", message: "there is no key `$value`", hint: systole.hint_for(value, [n.clone() for n in KEYS]).concat("; letters are lowercase, like `a`") }) }
+                if !systole.is_key(value) { problems.push(systole.Problem { code: "wrong_value", at: "actions.${keys[i]}.$k", message: "there is no key `$value`", hint: systole.key_hint(value) }) }
             }
             known.push(systole.Action { name: keys[i].clone(), keys: used })
         }
@@ -210,6 +198,10 @@ pub fn Project.missing_pictures(p: Project, pictures: Vec<systole.Picture>) -> V
     let problems: Vec<systole.Problem> = []
     let seen: Vec<str> = []
     for picture in pictures {
+        if picture.action != "" {
+            if (try systole.check_action(p.actions, picture.action)) is .Err(why) { problems.push(systole.Problem { code: why.code.clone(), at: picture.at.clone(), message: why.message.clone(), hint: why.hint.clone() }) }
+            continue
+        }
         if picture.font != "" {
             let names = [f.name.clone() for f in p.fonts]
             if !names.contains(picture.font) { problems.push(systole.Problem { code: "unknown_font", at: picture.at.clone(), message: "there is no font `${picture.font}`", hint: if names.len() == 0 { "name fonts in project.json, like \"fonts\": {\"sans\": [\"fonts/Rubik.ttf\"]}" } else { systole.hint_for(picture.font, names) } }) }

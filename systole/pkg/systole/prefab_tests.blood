@@ -186,15 +186,21 @@ test "a part is found from everywhere in its copy" {
 test "an interface in a copy shows its own values" {
     let menu = r#"{"version":1,"entities":[{"id":"menu","health":{"hp":1},"ui":{"show":"menu.health.hp > 0","items":[
       {"kind":"text","text":"{menu.health.hp} of {index} and {other.health.hp}"},{"kind":"slider","value":"side.health.hp"},
-      {"kind":"handles","id":"h","target":"side","mode":"{menu.door.note}"},{"kind":"pick","id":"p","target":"side","show":"exists side"}]}},
+      {"kind":"handles","id":"h","target":"side","mode":"{menu.door.note}"},{"kind":"key","id":"k","action":"{menu.door.note}"},{"kind":"pick","id":"p","target":"side","show":"exists side"}]}},
       {"id":"side","parent":"menu","health":{"hp":2}},{"id":"item","parent":"menu","ui":{"each":"menu.door.more","items":[{"kind":"text","text":"{item} {menu.health.hp}"}]}}]}"#
     let w = build<TGame>(expand<TGame>(using("menu", "{\"id\":\"m\",\"prefab\":\"menu\"}"), [file("scenes/menu.json", menu)]))?
     let .Some(u) = w.entities[0].ui else { assert false; return }
     assert u.show == "m.health.hp > 0" && u.items[0].text == "{m.health.hp} of {index} and {other.health.hp}" && u.items[1].value == "m/side.health.hp"
     // What can be picked has a tag, and that isn't an ID.
-    assert u.items[2].target == "m/side" && u.items[2].mode == "{m.door.note}" && u.items[3].target == "side" && u.items[3].show == "exists m/side"
+    assert u.items[2].target == "m/side" && u.items[2].mode == "{m.door.note}" && u.items[3].action == "{m.door.note}" && u.items[4].target == "side" && u.items[4].show == "exists m/side"
     let .Some(list) = w.entities[2].ui else { assert false; return }
     assert list.each == "m.door.more" && list.items[0].text == "{item} {m.health.hp}"
+}
+
+test "every action that a copy asks for is looked up" {
+    let keys = file("scenes/keys.json", "{\"version\":1,\"entities\":[{\"id\":\"keys\",\"ui\":{\"items\":[{\"kind\":\"key\",\"id\":\"a\",\"action\":\"jump\"}]}}]}")
+    let e = expand<TGame>(using("keys", "{\"id\":\"k\",\"prefab\":\"keys\",\"ui\":{\"items\":[{\"kind\":\"key\",\"id\":\"a\",\"action\":\"jump\"},{\"kind\":\"key\",\"id\":\"b\",\"action\":\"duck\"}]}}"), [keys])
+    assert ["${p.at} ${p.action}" for p in e.pictures] == ["scenes/keys.json: keys.ui.items.0.action jump", "k.ui.items.1.action duck"]
 }
 
 test "an editor shows copies whole, and moves them as one" {

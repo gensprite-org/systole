@@ -26,7 +26,7 @@ pub struct Page<G> {
     hands: systole.Hands = systole.Hands {}
 }
 
-pub fn Page.new<G>() -> Page<G> { Page { game: systole.Running.new<G>(), about: systole.InPage { name: "", build: "", width: 1280, height: 720, actions: [], first: [], scene: "", program: 0, files: [] } } }
+pub fn Page.new<G>() -> Page<G> { Page { game: systole.Running.new<G>(), about: systole.InPage { name: "", build: "", width: 1280, height: 720, first: [], scene: "", program: 0, files: [] } } }
 
 /// Starts the game. `about` is what is in `game.json`.
 pub fn Page.start<G: std.Json + systole.Part + std.Clone + std.Storable>(mut p: Page<G>, about: str, tick: (mut systole.World<G>, systole.Input, mut systole.Commands) -> (), draw: (systole.World<G>, mut systole.Draw) -> ()) needs { Keeper } fails { systole.Refusal } {
@@ -91,7 +91,7 @@ fn Page.ask<G: std.Json + systole.Part + std.Clone + std.Storable>(mut p: Page<G
 pub fn Page.play<G: std.Json + systole.Part + std.Clone + std.Storable>(mut p: Page<G>, mut v: Viewer, did: str, passed: f64, tick: (mut systole.World<G>, systole.Input, mut systole.Commands) -> (), draw: (systole.World<G>, mut systole.Draw) -> ()) -> bool needs { Keeper } fails { systole.Refusal } {
     let resized = false
     if (try std.json.decode<systole.Beat>(did)) is .Ok(b) {
-        for r in p.hands.before(p.about.actions, b.fitted(p.about.stretch ?? systole.Stretch {}, p.about.width, p.about.height)) { if r is .Canvas { .. } { resized = true }; let _ = p.ask(r, tick, draw)? }
+        for r in p.hands.before(b.fitted(p.about.stretch ?? systole.Stretch {}, p.about.width, p.about.height)) { if r is .Canvas { .. } { resized = true }; let _ = p.ask(r, tick, draw)? }
     }
     let due = p.hands.due((std.f64.max(passed, 0.0) * 1e9).to_u64())
     if due > 0 {
@@ -102,7 +102,6 @@ pub fn Page.play<G: std.Json + systole.Part + std.Clone + std.Storable>(mut p: P
             for l in said.messages { Keeper.log(std.bytes.of_str("tick ${l.tick}: ${l.text}")) }
         }
         if result is .Err(why) { fail why.clone() }
-        for r in p.hands.after() { let _ = p.ask(r, tick, draw)? }
     }
     if due == 0 && !resized && v.scene is .Some(_) { return false }
     v.show(p.game.picture(v.known(), draw)?)

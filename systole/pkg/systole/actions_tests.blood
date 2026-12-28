@@ -1,0 +1,268 @@
+/// Keys, actions and changing the keys of actions.
+namespace systole
+
+/// Remembers what a tick heard, as words, in the tags of the first entity.
+fn hear(mut w: World<TParts>, input: Input, mut cmd: Commands) {
+    let said: Vec<str> = []
+    for name in input.held { said.push("$name held") }
+    for name in input.pressed { said.push("$name pressed") }
+    for name in input.released { said.push("$name released") }
+    for a in input.acts { said.push("${a.id} ${std.json.encode(a.value)}") }
+    for t in input.typed { said.push("typed $t") }
+    if input.pointer.pressed { said.push("click") }
+    w.entities[0].tags = said
+}
+
+/// Does what the words in the tags of the second entity say.
+fn order(mut w: World<TParts>, input: Input, mut cmd: Commands) {
+    hear(mut w, input, mut cmd)
+    for t in w.entities[1].tags {
+        let p = t.split(" ")
+        match p[0] {
+            "bind" => cmd.bind(p[1], p.slice(2, p.len()))
+            "reset" => cmd.reset_keys(p[1])
+            "reset-all" => cmd.reset_keys()
+            "listen" => cmd.listen(p[1])
+            "save" => cmd.save_keys()
+            "load" => cmd.load_keys()
+            "scene" => cmd.load_scene("two")
+            _ => {}
+        }
+    }
+    w.entities[1].tags = []
+}
+
+fn moves() -> Vec<Action> { [Action { name: "right", keys: ["right", "d"] }, Action { name: "jump", keys: ["space"] }, Action { name: "shoot", keys: ["mouse_left"] }, Action { name: "next", keys: ["wheel_up"] }, Action { name: "luck", keys: [] }] }
+
+fn world_with(more: str) -> World<TParts> fails { Refusal } {
+    let w = load<TParts>(scene("{\"id\":\"heard\"},{\"id\":\"orders\"}$more"))?
+    w.actions = moves()
+    w
+}
+
+/// Runs a tick after these orders, and answers what it heard.
+fn told_after(mut w: World<TParts>, orders: Vec<str> = []) -> Vec<str> fails { Refusal } {
+    w.entities[1].tags = orders.clone()
+    let log: Vec<LogLine> = []
+    provide { Outside.None } { advance(mut w, mut log, 1280, 720, order)? }
+    w.entities[0].tags.clone()
+}
+
+fn refused_with(mut w: World<TParts>, what: str) -> str { match try told_after(mut w, [what.clone()]) { .Ok(_) => "", .Err(why) => why.code.clone() } }
+
+test "a key holds its action until it is let go of" {
+    let w = world_with("")?
+    w.press_key("d", FOR_LONG)
+    assert told_after(mut w)? == ["right held", "right pressed"]
+    assert told_after(mut w)? == ["right held"]
+    w.press_key("d", 0)
+    assert told_after(mut w)? == ["right released"]
+    assert told_after(mut w)?.len() == 0 && w.keys_down.len() == 0 && w.let_go.len() == 0
+}
+
+test "a short press lasts until a tick has seen it" {
+    let w = world_with("")?
+    w.press_key("space", FOR_LONG)
+    w.press_key("space", 0)
+    assert told_after(mut w)? == ["jump held", "jump pressed"]
+    assert told_after(mut w)? == ["jump released"]
+    // Pressing again before the tick keeps it down.
+    w.press_key("space", FOR_LONG)
+    w.press_key("space", 0)
+    w.press_key("space", FOR_LONG)
+    let _ = told_after(mut w)?
+    assert told_after(mut w)? == ["jump held"]
+}
+
+test "an action with two keys stays down while one of them is" {
+    let w = world_with("")?
+    w.press_key("right", FOR_LONG)
+    let _ = told_after(mut w)?
+    w.press_key("d", FOR_LONG)
+    w.press_key("right", 0)
+    assert told_after(mut w)? == ["right held", "right pressed"]
+    w.press_key("d", 0)
+    assert told_after(mut w)? == ["right released"]
+}
+
+test "an action that is held by name is let go of when its ticks are over" {
+    let w = world_with("")?
+    w.hold("jump", 2)
+    assert told_after(mut w)? == ["jump held", "jump pressed"] && told_after(mut w)? == ["jump held"] && told_after(mut w)? == ["jump released"]
+    w.hold("jump", 9)
+    let _ = told_after(mut w)?
+    w.hold("jump", 0)
+    assert told_after(mut w)? == ["jump released"]
+    // Holding on without a gap is another press, but nobody let go.
+    w.hold("jump", 1)
+    let _ = told_after(mut w)?
+    w.hold("jump", 1)
+    assert told_after(mut w)? == ["jump held", "jump pressed"]
+}
+
+test "keys that no action has leave no trace" {
+    let w = world_with("")?
+    let before = fingerprint(w)
+    w.press_key("k", FOR_LONG)
+    w.press_key("k", 0)
+    assert fingerprint(w) == before
+}
+
+test "two actions make an axis, and four a direction" {
+    let i = Input { held: ["right", "up"], pressed: [] }
+    assert i.axis("left", "right") == 1.0 && i.axis("right", "left") == -1.0 && i.axis("right", "up") == 0.0 && i.axis("a", "b") == 0.0
+    let v = i.vector("left", "right", "down", "up")
+    assert close(v.x, std.f64.sqrt(0.5)) && close(v.y, v.x)
+    assert i.vector("left", "right", "a", "b") == Vec2 { x: 1.0, y: 0.0 }
+}
+
+test "mouse buttons and the wheel are keys too" {
+    let w = world_with("")?
+    w.point(5.0, 5.0, true, false, false, 0.0)
+    assert told_after(mut w)? == ["shoot held", "shoot pressed", "click"]
+    w.point(6.0, 5.0, false, false, false, 1.0)
+    assert told_after(mut w)? == ["shoot held", "next held", "next pressed"]
+    w.point(6.0, 5.0, false, true, false, 0.5)
+    // A turn that goes on is no other press.
+    assert told_after(mut w)? == ["next held", "shoot released"]
+    assert told_after(mut w)? == ["next held"] && told_after(mut w)? == ["next released"]
+    // A click within one tick.
+    w.point(6.0, 5.0, true, true, false, 0.0)
+    assert told_after(mut w)? == ["shoot held", "shoot pressed", "click"] && told_after(mut w)? == ["shoot released"]
+    w.bind("jump", ["mouse_right"])?
+    w.point(6.0, 5.0, false, false, true, 0.0)
+    assert told_after(mut w)? == ["jump held", "jump pressed"]
+}
+
+test "a click on the interface is no action in the world" {
+    let w = world_with(",{\"id\":\"ui\",\"ui\":{\"items\":[{\"kind\":\"button\",\"id\":\"ok\",\"class\":\"w-20 h-10\"}]}}")?
+    w.point(5.0, 5.0, true, false, false, 0.0)
+    assert told_after(mut w)?.len() == 0
+    // It isn't one either when the mouse leaves the button.
+    w.point(500.0, 500.0, false, false, false, 0.0)
+    assert told_after(mut w)?.len() == 0
+    w.point(500.0, 500.0, false, true, false, 0.0)
+    assert told_after(mut w)?.len() == 0
+    w.point(500.0, 500.0, true, false, false, 0.0)
+    assert told_after(mut w)? == ["shoot held", "shoot pressed", "click"]
+}
+
+test "a game gives actions other keys, and those of project.json again" {
+    let w = world_with("")?
+    let _ = told_after(mut w, ["bind jump w mouse_middle w", "bind right a"])?
+    assert w.keys_of("jump") == ["w", "mouse_middle"] && w.keys_of("shoot") == ["mouse_left"] && w.keys_of("nothing").len() == 0
+    w.press_key("space", 5)
+    w.press_key("mouse_middle", 1)
+    assert told_after(mut w)? == ["jump held", "jump pressed"]
+    let _ = told_after(mut w, ["reset jump"])?
+    assert w.keys_of("jump") == ["space"] && w.keys_of("right") == ["a"]
+    let _ = told_after(mut w, ["bind luck a"])?
+    assert w.actions_on("a") == ["right", "luck"]
+    let _ = told_after(mut w, ["reset-all"])?
+    assert w.rebound.len() == 0
+    // What project.json says already isn't a change.
+    let _ = told_after(mut w, ["bind right right d"])?
+    assert w.rebound.len() == 0
+    assert refused_with(mut w, "bind jmp a") == "unknown_action" && refused_with(mut w, "bind jump A") == "unknown_key"
+    assert refused_with(mut w, "reset jmp") == "unknown_action" && refused_with(mut w, "listen jmp") == "unknown_action"
+}
+
+test "an action whose key is taken away while it is down is let go of" {
+    let w = world_with("")?
+    w.press_key("space", FOR_LONG)
+    assert told_after(mut w, ["bind jump w"])? == ["jump held", "jump pressed"]
+    assert told_after(mut w)? == ["jump released"] && w.keys_down.len() == 0
+}
+
+test "the next key is for the action that waits for one, and for nothing else" {
+    let w = world_with("")?
+    let _ = told_after(mut w, ["listen jump"])?
+    w.typed = ["x"]
+    assert told_after(mut w)?.len() == 0 && w.listening is .Some(_)
+    // The arrow is also a key of another action.
+    w.press_key("right", FOR_LONG)
+    w.press_key("d", FOR_LONG)
+    w.typed = ["right"]
+    assert told_after(mut w)? == ["bound {\"action\":\"jump\",\"key\":\"right\"}"]
+    assert w.keys_of("jump") == ["right"] && w.listening is .None && w.actions_on("right") == ["right", "jump"]
+    w.press_key("right", 0)
+    assert told_after(mut w)?.len() == 0
+    w.press_key("right", 1)
+    assert told_after(mut w)? == ["right held", "jump held", "right pressed", "jump pressed"]
+}
+
+test "escape leaves the keys as they are, and a click can be a key" {
+    let w = world_with("")?
+    let _ = told_after(mut w, ["listen jump"])?
+    w.press_key("escape", FOR_LONG)
+    assert told_after(mut w)? == ["bound {\"action\":\"jump\",\"key\":null}"] && w.keys_of("jump") == ["space"]
+    let _ = told_after(mut w, ["listen jump"])?
+    w.point(5.0, 5.0, true, true, false, 0.0)
+    assert told_after(mut w)? == ["bound {\"action\":\"jump\",\"key\":\"mouse_left\"}"] && w.keys_of("jump") == ["mouse_left"]
+}
+
+/// Keeps one thing, which the player chose in an older version of the game.
+layer Outside.Old: Outside { fn open(path: str) -> str fails { Refusal } { "{}" } fn save(path: str, text: str) fails { Refusal } {} fn remember(name: str, text: str) fails { Refusal } { if name != "systole-keys" || text != "[{\"name\":\"jump\",\"keys\":[\"w\"]}]" { fail Refusal { code: "wrong", message: text.clone() } } } fn recall(name: str) -> str fails { Refusal } { "[{\"name\":\"jump\",\"keys\":[\"w\",\"hyper\"]},{\"name\":\"fly\",\"keys\":[\"f\"]},{\"name\":\"shoot\",\"keys\":[\"hyper\"]}]" } fn wish(what: str) {} fn reached(tick: u64) {} fn read(path: str) -> str fails { Refusal } { "{\"version\":1,\"entities\":[{\"id\":\"door\"}]}" } }
+
+test "keys that were kept come back, without what the game no longer has" {
+    let w = world_with("")?
+    let log: Vec<LogLine> = []
+    provide { Outside.Old } {
+        w.entities[1].tags = ["load"]
+        advance(mut w, mut log, 1280, 720, order)?
+        assert w.rebound == [Action { name: "jump", keys: ["w"] }]
+        w.entities[1].tags = ["save"]
+        advance(mut w, mut log, 1280, 720, order)?
+    }
+    // Something else that was kept there is no reason to stop.
+    let _ = told_after(mut w, ["load"])?
+    assert w.rebound.len() == 0
+}
+
+test "another scene knows the player's keys, and what is down" {
+    let w = world_with("")?
+    w.bind("jump", ["w"])?
+    w.press_key("w", FOR_LONG)
+    let log: Vec<LogLine> = []
+    provide { Outside.Old } { w.entities[1].tags = ["scene"]; advance(mut w, mut log, 1280, 720, order)? }
+    assert w.entities[0].id == "door" && w.keys_of("jump") == ["w"] && w.keys_down.len() == 1 && w.let_go.len() == 0
+}
+
+test "a snapshot in the middle of it all goes on in the same way" {
+    let w = world_with("")?
+    w.bind("jump", ["w"])?
+    w.press_key("w", 1)
+    let _ = told_after(mut w)?
+    w.press_key("d", FOR_LONG)
+    let again = load<TParts>(save(w)?)?
+    again.actions = moves()
+    assert told_after(mut again)? == ["right held", "right pressed", "jump released"] && told_after(mut w)? == ["right held", "right pressed", "jump released"]
+    assert fingerprint(again) == fingerprint(w) && again.keys_of("jump") == ["w"]
+    w.listen("shoot")?
+    assert (load<TParts>(save(w)?)?).listening is .Some(_)
+}
+
+fn keys_shown(w: World<TParts>) -> Vec<str> { [l.lines[0].clone() for l in w.interface(1280.0, 720.0) if l.ui.kind is .Key] }
+
+test "a control shows the key of an action and waits for another" {
+    let w = world_with(",{\"id\":\"ui\",\"ui\":{\"items\":[{\"kind\":\"key\",\"id\":\"jump-key\",\"text\":\"Jump\",\"action\":\"jump\",\"class\":\"w-64 h-8\"},{\"kind\":\"key\",\"id\":\"right-key\",\"action\":\"right\"}]}}")?
+    assert keys_shown(w) == ["Space", "Right / D"]
+    w.point(20.0, 10.0, true, true, false, 0.0)
+    assert told_after(mut w)?.len() == 0 && keys_shown(w) == ["...", "Right / D"]
+    w.press_key("page_up", FOR_LONG)
+    assert told_after(mut w)? == ["bound {\"action\":\"jump\",\"key\":\"page_up\"}"] && keys_shown(w) == ["Page up", "Right / D"]
+    // As `systole act` does it.
+    w.act("right-key", text_value("a"), 1280.0, 720.0)?
+    assert told_after(mut w)? == ["bound {\"action\":\"right\",\"key\":\"a\"}"] && w.keys_of("right") == ["a"]
+    let refused: Result<(), Refusal> = try w.act("right-key", text_value("hyper"), 1280.0, 720.0)
+    let .Err(why) = refused else { assert false; return }
+    assert why.code == "unknown_key"
+}
+
+test "names of keys" {
+    for k in ["a", "7", ";", "\\", "f12", "page_up", "mouse_middle", "wheel_down"] { assert is_key(k) }
+    for k in ["", "A", "ab", "!", "f13", "mouse"] { assert !is_key(k) }
+    assert is_typed("enter") && !is_typed("shift") && !is_typed("space") && !is_typed("home")
+    assert [key_label(k) for k in ["a", "space", "f5", "page_up", "mouse_left", ";"]] == ["A", "Space", "F5", "Page up", "Mouse left", ";"]
+    assert key_label("") == "" && key_label("é") == "é"
+}
