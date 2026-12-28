@@ -6,6 +6,7 @@ namespace systole
 @derive(std.Json, Part) @std.Json(deny_unknown_fields) struct TScore { points: u64 = 0 }
 
 fn codes(text: str) -> Vec<str> { [ "${p.code} ${p.at}" for p in expand<TParts>(text).problems ] }
+fn warned(entities: str) -> Vec<str> { ["${p.code} ${p.at} ${p.message}" for p in expand<TParts>(scene(entities)).warnings] }
 fn scene(entities: str) -> str { "{\"version\":1,\"prefabs\":{\"coin\":{\"tags\":[\"coin\"],\"mesh\":{\"shape\":\"sphere\",\"color\":\"gold\"},\"spin\":{\"speed\":2}}},\"entities\":[$entities]}" }
 
 test "prefabs are copied out and gaps are filled" {
@@ -166,6 +167,26 @@ test "parts that only the camera curve shows are named without it" {
     let parts = "{\"id\":\"air\",\"haze\":{},\"sky\":{\"real\":true}},{\"id\":\"c\",\"camera\":{},\"effects\":[{\"kind\":\"bloom\"},{\"kind\":\"grain\"}]}"
     assert [p.at.clone() for p in expand<TParts>(scene(parts)).warnings] == ["air.haze", "air.sky.real", "c.effects[1]"]
     assert expand<TParts>(scene("$parts,{\"id\":\"t\",\"tones\":{\"curve\":\"camera\"}}")).warnings.len() == 0
+}
+
+test "a lamp that is meant to be seen in haze needs haze and the camera curve" {
+    let lamp = "{\"id\":\"lamp\",\"transform\":{},\"light\":{\"kind\":\"spot\",\"in_haze\":1}},{\"id\":\"c\",\"camera\":{}}"
+    let (haze, curve) = ("{\"id\":\"air\",\"haze\":{}}", "{\"id\":\"t\",\"tones\":{\"curve\":\"camera\"}}")
+    assert warned("$lamp,$haze,$curve").len() == 0
+    assert warned("$lamp,$curve") == ["no_effect lamp.light.in_haze `in_haze` can't be seen without `haze`"]
+    assert warned("$lamp,$haze") == ["no_effect lamp.light.in_haze `in_haze` can't be seen without the `camera` curve", "no_effect air.haze `haze` can't be seen without the `camera` curve"]
+    assert warned(lamp).len() == 2
+    // Lamps that don't ask for it need neither.
+    assert warned("{\"id\":\"lamp\",\"light\":{\"kind\":\"spot\",\"in_haze\":0}},{\"id\":\"b\",\"light\":{\"kind\":\"point\"}},{\"id\":\"c\",\"camera\":{}}").len() == 0
+    assert codes(scene("{\"id\":\"lamp\",\"light\":{\"in_haze\":\"much\"}}")) == ["wrong_type lamp.light.in_haze"]
+}
+
+test "how much a lamp shows in haze gets to the viewer, and is only written down if there is any" {
+    let w = load<TParts>(scene("{\"id\":\"a\",\"light\":{\"kind\":\"point\",\"in_haze\":0.5}},{\"id\":\"b\",\"light\":{\"kind\":\"spot\"}},{\"id\":\"c\",\"light\":{\"size\":2,\"in_haze\":1}},{\"id\":\"d\",\"light\":{\"kind\":\"spot\",\"in_haze\":-1}}"))?
+    let lights = w.lights()
+    // A sun has its size there.
+    assert [lights[i * 16 + 15] for i in 0..4u64] == [0.5f32, 0.0, 2.0, 0.0]
+    assert w.entities[0].text_of().contains("\"in_haze\":0.5") && !w.entities[1].text_of().contains("in_haze")
 }
 
 test "light can't be kept outside of assets or in another kind of file" {

@@ -344,6 +344,7 @@ fn expand_doc<G: Part>(whole_doc: std.json.Value, inner: bool, mut r: Reading) -
         }
         if cameras == 0 && !has_ui { warnings.push(problem("no_camera", "entities", "nothing has a visible `camera`, so there is nothing to look through", "add { \"id\": \"camera\", \"transform\": { \"pos\": { \"z\": 10 } }, \"camera\": {} }")) }
         warn_without_camera_curve(made, ids, mut warnings)
+        warn_without_haze(made, ids, mut warnings)
     }
 
     let world = doc
@@ -490,10 +491,23 @@ fn warn_without_camera_curve(entities: Vec<std.json.Value>, ids: Vec<str>, mut w
     for i in 0..entities.len() {
         if field(entities[i], "tones") is .Some(v) { if text_field(v, "curve") == "camera" { return } }
         for part in ["haze", "bounced"] { if field(entities[i], part) is .Some(_) { lone.push(("${ids[i]}.$part", part.clone())) } }
+        if shows_in_haze(entities[i]) { lone.push(("${ids[i]}.light.in_haze", "in_haze")) }
         if field(entities[i], "sky") is .Some(v) { if field(v, "real") is .Some(.Bool { value: true }) { lone.push(("${ids[i]}.sky.real", "a real sky")) } }
         if field(entities[i], "effects") is .Some(.List { items }) {
             for k in 0..items.len() { let kind = text_field(items[k], "kind"); if kind == "steady" || kind == "motion_blur" || kind == "vignette" || kind == "grain" { lone.push(("${ids[i]}.effects[$k]", kind)) } }
         }
     }
     for (at, what) in lone { warnings.push(problem("no_effect", at, "`$what` can't be seen without the `camera` curve", "add \"tones\": { \"curve\": \"camera\" } to an entity")) }
+}
+
+/// Whether its light is a lamp that is meant to be seen in haze.
+fn shows_in_haze(entity: std.json.Value) -> bool {
+    if field(entity, "light") is .Some(v) { if field(v, "in_haze") is .Some(.Number { value }) { return (std.num.parse_f64(value.text) ?? 0.0) > 0.0 } }
+    false
+}
+
+/// Says so if lamps are meant to be seen in haze and the scene has none.
+fn warn_without_haze(entities: Vec<std.json.Value>, ids: Vec<str>, mut warnings: Vec<Problem>) {
+    for e in entities { if has_part(e, "haze") { return } }
+    for i in 0..entities.len() { if shows_in_haze(entities[i]) { warnings.push(problem("no_effect", "${ids[i]}.light.in_haze", "`in_haze` can't be seen without `haze`", "add \"haze\": {} to an entity")) } }
 }
