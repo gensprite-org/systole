@@ -313,6 +313,8 @@ The first visible camera in the list is used.
 
 `from` and `reach` are for `bloom`. With the `camera` curve the order in the list doesn't matter: they are done in the order in which they happen in a camera.
 
+For `motion_blur`, `strength` is the part of the time between two pictures for which the shutter is open: 0.5 is like film, and with 1 it never closes. **What is attached to the camera stays sharp,** such as a tool in the player's hand. For that its `parent` is the camera, or something whose parent is, and so on. What only has the same parent as the camera gets blurred. The world behind held glass is blurred too, unless the glass covers more than half of it.
+
 **`light`**
 
 | Field | Default | Meaning |
@@ -957,7 +959,7 @@ Much of what makes those sample scenes impressive is their detailed models and s
 ] }
 ```
 
-- Built in: bloom, smooth edges, motion blur, vignette and grain, which exist, and depth of field, which doesn't yet. Colors are graded in `tones`. Without the `camera` curve, bloom works on the finished picture, so it doesn't know how much brighter than white something was. Motion blur only knows how the camera moves, not how things do. `corners` and `tones` stay components, because they are part of how light is calculated.
+- Built in: bloom, smooth edges, motion blur, vignette and grain, which exist, and depth of field, which doesn't yet. Colors are graded in `tones`. Without the `camera` curve, bloom works on the finished picture, so it doesn't know how much brighter than white something was. Motion blur only knows how the camera moves, not how things do. So it leaves out what is attached to the camera, but blurs somebody whom the camera follows. `corners` and `tones` stay components, because they are part of how light is calculated.
 - Your own effect is one WGSL file in `effects/`. It gets the picture, the depth, the time in ticks and its `values`. It is checked with the scene, and a mistake is reported with its line. `systole reload` reads it again.
 - Interfaces are drawn after the effects, so text stays sharp.
 
@@ -1073,6 +1075,7 @@ With Blood 0.0.22 on an M2 Pro:
 - `systole/tests/browser.cjs` plays exported pages in Chromium, in 53 checks: keys, the mouse and holding it, typing, a page of another shape, sound, files that a game saves and opens, what it remembers for the next visit, full screen, models, a game that ends itself, and what the page says when something goes wrong.
 - `systole/tests/tab.cjs` does in Chromium what a player does with the tab of `systole start --web`, in 58 checks: keys, typing, the mouse and holding it, a tab of another shape, a browser that fails to send, a game that hangs, loading the page again, and closing the tab while the game plays. It also compares pictures with models and baked light with those of `systole shot`, and listens to what the page plays.
 - `systole/tests/in-tabs.cjs` runs another test with its games in tabs. All parts of `tests/commands.sh` pass that way, and so does `tests/busy.sh`.
+- `systole/tests/blurring.py` turns a camera and compares pictures with and without motion blur, in 31 checks: the world and what the player carries get a trace, and a mesh, a model, glass, sprites and words attached to the camera get none.
 - `systole/tests/hearing.py` opens a window for three seconds and listens to a recording of what it plays: a loop, a different tone on each side, and a short beep. Reading Ogg Vorbis was compared with ffmpeg on 12 pieces of music, and no number was off by more than 2 of 32,768. `hum.ogg` was made with `oggenc`: ffmpeg's own Vorbis encoder lets tones falter, and its fast decoder can differ from the format's description, which `-cpuflags 0` avoids.
 - The font of the tests is our own: `systole/tests/make-font.py` makes it.
 
@@ -1177,7 +1180,7 @@ Typical time for one tick with 1,000 bodies, in milliseconds. At 60 ticks per se
 
 Not tested: browsers with a graphics card, Firefox and Safari, and Windows with a graphics card or speakers. The workflow `test` on GitHub runs all tests on macOS, Linux and Windows for every pull request. On Windows, `playing.py` hung once and `hearing.py` once got no recording from its window. Neither happened again in more than 100 repetitions each, and we don't know why they did. Both tests now say more if it happens again. The saved pictures of `models` were made on a Mac. On Linux, 1 pixel in 100 may differ from them instead of 1 in 1,000, because drivers there smooth textures a little differently.
 
-To run the tests, with `blood` on the PATH and from the `systole/` folder: `tests/commands.sh`, then `blood test pkg/box pkg/bbox3d pkg/systole pkg/view pkg/type pkg/sound pkg/web pkg/printed`, `python3 tests/playing.py`, `python3 tests/hearing.py`, `python3 tests/exporting.py`, `python3 tests/pages.py`, `python3 tests/api.py` and `tests/installing.sh`. Together they take about two minutes, building included. `node tests/browser.cjs`, `node tests/tab.cjs` and `node tests/in-tabs.cjs tests/commands.sh coins` need Playwright with its Chromium.
+To run the tests, with `blood` on the PATH and from the `systole/` folder: `tests/commands.sh`, then `blood test pkg/box pkg/bbox3d pkg/systole pkg/view pkg/type pkg/sound pkg/web pkg/printed`, `python3 tests/playing.py`, `python3 tests/hearing.py`, `python3 tests/blurring.py`, `python3 tests/exporting.py`, `python3 tests/pages.py`, `python3 tests/api.py` and `tests/installing.sh`. Together they take about two minutes, building included. `node tests/browser.cjs`, `node tests/tab.cjs` and `node tests/in-tabs.cjs tests/commands.sh coins` need Playwright with its Chromium.
 
 **Making a release.** Set `VERSION` in `systole/pkg/cli/new.blood` and get that into `main`. Then start the workflow `release` on GitHub, under Actions. It runs `tools/release.sh` on macOS, Linux and Windows, which builds `systole` from that commit and packs it with all licenses and with the code that pages are built from. What comes out is collected in a draft under Releases, and nobody else sees it until you publish it there. `tools/release.sh` also works by hand, for the system that it runs on. The tag has to be `v` and the version, because `systole new` writes it into the `package.blood` of new games, and into the links to the documentation in their `AGENTS.md`. A new version of Blood has to be set in `workspace.blood`, `new.blood`, `install.sh` and `install.ps1`; the script refuses if they differ.
 
