@@ -43,7 +43,10 @@ pub fn Viewer.sounds(v: Viewer) -> Vec<systole.SoundShown> { if v.scene is .Some
 pub fn Viewer.wanted(v: Viewer) -> Vec<str> {
     let out: Vec<str> = []
     if v.scene is .Some(s) {
+        // Only materials know which of their values are pictures, so they come first.
+        for name in v.painter.wanted_materials(s) { if !out.contains(name) { out.push(name.clone()) } }
         for name in v.painter.wanted(s) { out.push(name.clone()) }
+        for name in v.painter.wanted_data(s) { if !out.contains(name) { out.push(name.clone()) } }
         for name in v.painter.wanted_fonts(s) { if systole_view.theme_font(name) is .None { out.push(name.clone()) } }
         if v.painter.wanted_light(s) is .Some(name) { out.push(name.clone()) }
         for name in v.painter.wanted_models(s) { for file in v.missing_for(name) { if !out.contains(file) { out.push(file.clone()) } } }
@@ -59,6 +62,11 @@ fn Viewer.missing_for(v: Viewer, model: str) -> Vec<str> {
 
 /// Takes a file. It is empty if there is none.
 pub fn Viewer.add_file(mut v: Viewer, d: bgpu.Device, name: str, data: [u8]) needs { systole_view.Gpu, std.tasks.Tasks } {
+    if v.scene is .Some(s) {
+        if v.painter.wanted_materials(s).contains(name) { v.painter.add_material(d, name, std.text.from_utf8_slice(data) ?? ""); return }
+        // The same picture can be colors for one thing and numbers for another.
+        if v.painter.wanted_data(s).contains(name) { v.painter.add_data(d, name, (try systole_view.read_png(data)).ok() ?? systole_view.missing_picture()) }
+    }
     let (is_picture, is_font, is_light) = if v.scene is .Some(s) { (v.painter.wanted(s).contains(name), v.painter.wanted_fonts(s).contains(name), if v.painter.wanted_light(s) is .Some(light) { light == name } else { false }) } else { (false, false, false) }
     if is_picture { v.painter.add_picture(d, name, (try systole_view.read_png(data)).ok() ?? systole_view.missing_picture()) }
     else if is_font { v.painter.add_font(name, data.to_vec()) }

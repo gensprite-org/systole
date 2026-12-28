@@ -101,7 +101,8 @@ struct Scene {
 @group(0) @binding(12) var haze_box: texture_3d<f32>;
 @group(0) @binding(13) var smooth_sampler: sampler;
 // Of all the light that haze adds up to the end of the box, only that of lamps.
-@group(0) @binding(27) var lamp_haze: texture_3d<f32>;
+// It isn't with the others, because only `lamps_behind` needs it, and a thing with a shader of the game needs all the room there is.
+@group(1) @binding(27) var lamp_haze: texture_3d<f32>;
 // All of a real sky, see `sky_spot`.
 @group(0) @binding(14) var sky_picture: texture_2d<f32>;
 // Light that bounces, for each color: the mean of all of it that gets to a dot, and where more of it comes from. The mean has a
@@ -197,6 +198,9 @@ fn bent(c: Corner, b: Bones) -> Corner {
     return out;
 }
 
+// These lines are where a material that a game wrote comes in: see `material.blood`. Here they change nothing.
+fn moved(c: Corner) -> Corner { return c; }
+
 fn place(c: Corner) -> vec3<f32> {
     let p = vec4<f32>(c.position, 1.0);
     return vec3<f32>(dot(c.row_x, p), dot(c.row_y, p), dot(c.row_z, p));
@@ -204,21 +208,21 @@ fn place(c: Corner) -> vec3<f32> {
 
 @vertex
 fn thrown(c: Corner) -> @builtin(position) @invariant vec4<f32> {
-    let p = vec4<f32>(place(c), 1.0);
+    let p = vec4<f32>(place(moved(c)), 1.0);
     return vec4<f32>(dot(looker[0], p), dot(looker[1], p), dot(looker[2], p), dot(looker[3], p));
 }
 
 @vertex
 fn thrown_bones(c: Corner, b: Bones) -> @builtin(position) @invariant vec4<f32> {
-    let p = vec4<f32>(place(bent(c, b)), 1.0);
+    let p = vec4<f32>(place(moved(bent(c, b))), 1.0);
     return vec4<f32>(dot(looker[0], p), dot(looker[1], p), dot(looker[2], p), dot(looker[3], p));
 }
 
 @vertex
-fn in_world(c: Corner) -> Point { return placed(c); }
+fn in_world(c: Corner) -> Point { return placed(moved(c)); }
 
 @vertex
-fn in_tiles(c: Corner, t: TileOf) -> Point { return tiled(placed(c), t); }
+fn in_tiles(c: Corner, t: TileOf) -> Point { return tiled(placed(moved(c)), t); }
 
 fn tiled(p: Point, t: TileOf) -> Point {
     var out = p;
@@ -246,7 +250,7 @@ fn thrown_tiles(c: Corner, t: TileOf) -> Point {
 fn only_holes(p: Point) { if (p.color.a * look_up_tile(p).a < 0.5) { discard; } }
 
 @vertex
-fn with_bones(c: Corner, b: Bones) -> Point { return placed(bent(c, b)); }
+fn with_bones(c: Corner, b: Bones) -> Point { return placed(moved(bent(c, b))); }
 
 fn placed(c: Corner) -> Point {
     var out: Point;
@@ -445,9 +449,15 @@ fn seen_dot(p: Point) -> vec4<f32> {
     return vec4<f32>(color.rgb, select(color.a, 1.0, IS_SOLID));
 }
 
+// A dot of a surface: its color, which way it faces, how much of a metal it is, how rough, how much it mirrors from the front, the
+// light that it gives off, and how much light gets through it from behind.
+struct Dot { color: vec4<f32>, normal: vec3<f32>, metal: f32, rough: f32, mirrors: f32, glow: vec3<f32>, thin: vec3<f32> };
+fn made(p: Point, to_eye: vec3<f32>, flat_n: vec3<f32>, start: Dot) -> Dot { return start; }
+fn made_flat(p: Point, color: vec4<f32>) -> vec4<f32> { return color; }
+
 @fragment
 fn plain(p: Point) -> @location(0) vec4<f32> {
-    var color = seen_dot(p);
+    var color = made_flat(p, seen_dot(p));
     if (IS_FULL) { color = vec4<f32>(color.rgb * scene.sky_horizon.w, color.a); }
     var out = mix(color.rgb, scene.fog.rgb, fog_at(p.world));
     if (HAS_HAZE && HAS_FOG) { out = through_haze(out, p.position.xy, p.world, dot(p.world - scene.camera.xyz, scene.sight_forward.xyz)); }
@@ -457,7 +467,7 @@ fn plain(p: Point) -> @location(0) vec4<f32> {
 // Fog hides light that is added, but doesn't add its own color a second time.
 @fragment
 fn glowing(p: Point) -> @location(0) vec4<f32> {
-    let color = seen_dot(p);
+    let color = made_flat(p, seen_dot(p));
     var left = 1.0 - fog_at(p.world);
     if (HAS_HAZE && HAS_FOG) {
         let away = dot(p.world - scene.camera.xyz, scene.sight_forward.xyz);
@@ -955,14 +965,14 @@ fn block_of(at: vec2<f32>, away: f32) -> u32 {
 fn lit(p: Point) -> @location(0) vec4<f32> {
     // These need the neighbors, so they come before anything that isn't the same for all pixels.
     let relief_dot = textureSample(relief, picture_sampler, p.uv);
-    let glow = stuff.glow.rgb * textureSample(glow_picture, picture_sampler, p.uv).rgb * select(1.0, scene.sky_horizon.w, IS_FULL);
+    let own_glow = stuff.glow.rgb * textureSample(glow_picture, picture_sampler, p.uv).rgb;
     let world_x = dpdx(p.world);
     let world_y = dpdy(p.world);
     let uv_x = dpdx(p.uv);
     let uv_y = dpdy(p.uv);
     let plain_n = normalize(p.normal);
     let bend = dpdx(plain_n) * dpdx(plain_n) + dpdy(plain_n) * dpdy(plain_n);
-    let base = seen_dot(p);
+    let seen_color = seen_dot(p);
 
     // If both sides of a surface can be seen, it faces whoever looks at it. Others are left alone: along the edge of something
     // round, directions point a little away from the camera, and turning them there would light single dots from behind.
@@ -990,12 +1000,17 @@ fn lit(p: Point) -> @location(0) vec4<f32> {
     var through = 0.0;
     var metal = 0.0;
     if (HAS_SURFACE) { through = stuff.surface.w; metal = stuff.surface.x * relief_dot.a; }
+    let own = made(p, to_eye, flat_n, Dot(seen_color, n, metal, stuff.surface.y * relief_dot.b, 0.04, own_glow, vec3<f32>(0.0)));
+    let base = own.color;
+    n = own.normal;
+    metal = own.metal;
+    let glow = own.glow * select(1.0, scene.sky_horizon.w, IS_FULL);
     // Where a surface bends within a pixel it looks rougher. Without that, small shiny things would flicker.
     let bent_by = min((bend.x + bend.y + bend.z) * 0.5, 0.2);
-    let rough = sqrt(sqrt(clamp(pow(max(stuff.surface.y * relief_dot.b, 0.05), 4.0) + bent_by, 0.0, 1.0)));
+    let rough = sqrt(sqrt(clamp(pow(max(own.rough, 0.05), 4.0) + bent_by, 0.0, 1.0)));
     let a2 = rough * rough * rough * rough;
     let body = base.rgb * (1.0 - metal) * (1.0 - through);
-    let straight = mix(vec3<f32>(0.04), base.rgb, metal);
+    let straight = mix(vec3<f32>(own.mirrors), base.rgb, metal);
     let nv = max(dot(n, to_eye), 0.001);
 
     // What is known about this pixel, if it is about this surface and not about one behind or in front of it.
@@ -1066,11 +1081,12 @@ fn lit(p: Point) -> @location(0) vec4<f32> {
         if (nl <= 0.0 || strength <= 0.0) { continue; }
         // Bumps can't catch light that comes from behind the surface.
         if (HAS_SURFACE) { strength *= smoothstep(-0.05, 0.1, dot(flat_n, way)); }
+        let lit_side = flat_n;
         if (GETS_SHADOWS && more.z > 0.5 && strength > 0.0) {
-            if (kind == 1u) { strength *= lamp_through(u32(more.z) - 1u, from_.xyz, color.w, p.world, flat_n, more.w, distance); }
-            else if (IS_SOFT && kind == 0u && cone.w > 0.0) { strength *= sun_soft(more, cone.w, p.world, flat_n, speckle(p.position.xy)); }
-            else if (kind == 0u && more.x > 0.5) { strength *= sun_through(more, p.world, flat_n); }
-            else { strength *= let_through(u32(more.z) - 1u, p.world, flat_n, more.w, distance); }
+            if (kind == 1u) { strength *= lamp_through(u32(more.z) - 1u, from_.xyz, color.w, p.world, lit_side, more.w, distance); }
+            else if (IS_SOFT && kind == 0u && cone.w > 0.0) { strength *= sun_soft(more, cone.w, p.world, lit_side, speckle(p.position.xy)); }
+            else if (kind == 0u && more.x > 0.5) { strength *= sun_through(more, p.world, lit_side); }
+            else { strength *= let_through(u32(more.z) - 1u, p.world, lit_side, more.w, distance); }
         }
         if (strength <= 0.0) { continue; }
         light += color.rgb * nl * strength;

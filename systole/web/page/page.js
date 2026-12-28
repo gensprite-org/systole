@@ -23,8 +23,24 @@ function stop(why) {
   finish(why instanceof Error ? why.message : String(why))
 }
 
-// Brings a file, and says after each part of it how much that was.
+// Browsers sometimes lose a file on its way, for example when Windows has no more room for connections. So it is asked for again, for
+// about two seconds.
+const MOST_TRIES = 5, PAUSE = 200
 async function fetched(path, came = () => {}) {
+  for (let tries = 1; ; tries++) {
+    let size = 0
+    try { return await brought(path, n => { size += n; came(n) }) } catch (e) {
+      // Anything else is an answer, which would be the same again.
+      if (!(e instanceof TypeError)) throw e
+      if (tries === MOST_TRIES) throw new Error(`${path} could not be loaded. Are you still online?`, { cause: String(e) })
+      came(-size)
+      await new Promise(done => setTimeout(done, PAUSE * tries))
+    }
+  }
+}
+
+// Brings a file, and says after each part of it how much that was.
+async function brought(path, came) {
   const answer = await fetch(path)
   if (!answer.ok) throw new Error(`${path} could not be loaded (${answer.status}).`)
   const parts = []

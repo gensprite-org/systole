@@ -147,6 +147,11 @@ fn Tab.wait(mut t: Tab, most: u64) needs { Hosting } {
         if !good { t.drop(number) }
     }
     let now = std.sys.Clock.now()
+    // Without a graphics card a page can be busy with one picture for longer than that. Its game runs beside it and waits here meanwhile,
+    // and that connection ends with the tab.
+    let is_there = t.beat != 0
+    for g in t.games { if g.caller != 0 { is_there = true } }
+    if is_there { t.due = std.num.max(t.due, now + SLOWEST_PAGE) }
     // The page was told something and never came back.
     if t.page != "" && t.next == 0 && now > t.due { t.lose() }
     if t.next != 0 && now > t.since + LONGEST_WAIT { t.answer_next([]) }

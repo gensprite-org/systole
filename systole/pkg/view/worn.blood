@@ -1,0 +1,193 @@
+/// Materials that a game wrote, on the GPU: the shader of each, and the values that the things in a picture have for it.
+namespace systole_view
+
+/// A material on the GPU.
+struct Own { written: Written, module: bgpu.ShaderModule }
+
+/// A material as something in a picture has it: where its values are in their buffer, its textures, and what it changes.
+struct Worn { file: str, at: u32, group: bgpu.BindGroup, key: Vec<u8>, moves: bool, cuts: bool, clear: bool, surface: bool }
+/// All of them in a picture, and which of them each group has, each model, and single materials of each model.
+struct Wardrobe { all: Vec<Worn>, groups: Vec<Option<u64>>, shown: Vec<(Option<u64>, Vec<(str, u64)>)> }
+
+/// The one of a material of a model. The one that is only for it goes before the one for the whole model.
+fn Wardrobe.of(w: Wardrobe, shown: u64, material: str) -> Option<u64> {
+    if w.all.len() == 0 { return .None }
+    for (name, n) in w.shown[shown].1 { if name == material { return .Some(n) } }
+    w.shown[shown].0
+}
+
+/// What the bindings of a material are. Textures that it doesn't have are white.
+fn own_layout(d: bgpu.Device) -> bgpu.BindGroupLayout needs { Gpu } {
+    let both = bgpu_types.ShaderStages.VERTEX | bgpu_types.ShaderStages.FRAGMENT
+    let picture: bgpu_types.BindingType = .Texture { sample_type: .Float { filterable: true }, view_dimension: .D2, multisampled: false }
+    d.create_bind_group_layout(entries: [
+        uniform(0, both, OWN_SIZE, true)
+        .{ binding: 1, visibility: both, ty: .Sampler(.Filtering) }, .{ binding: 2, visibility: both, ty: .Sampler(.Filtering) }
+        .{ binding: 3, visibility: both, ty: picture }, .{ binding: 4, visibility: both, ty: picture }, .{ binding: 5, visibility: both, ty: picture }
+    ])
+}
+
+/// How a pipeline with a material is bound. While only the depth is drawn, the pictures matter only if there are holes.
+fn Painter.layout_with_own(p: Painter, d: bgpu.Device, k: Kind) -> bgpu.PipelineLayout needs { Gpu } {
+    let is_deep = !(k.for_ is .Picture)
+    d.create_pipeline_layout(bind_group_layouts: [
+        .Some(if is_deep { p.looker_layout } else { p.scene_layout }), .Some(if is_deep && k.fragment == "" { p.nothing } else { p.picture_layout })
+        .Some(if k.vertex.ends_with("bones") { p.pose_layout } else { p.nothing }), .Some(p.own_layout)
+    ])
+}
+
+/// The materials that a game wrote, that a description uses, and that aren't here yet. They come before pictures, because only they
+/// know which of their values are pictures.
+pub fn Painter.wanted_materials(p: Painter, s: systole.Scenery) -> Vec<str> { [m.shader.clone() for m in used_materials(s) if m.shader != systole.BROKEN_MATERIAL && !p.owns.contains(m.shader)] }
+
+/// Each material in a picture, with its values. The same file can be there more than once.
+fn used_materials(s: systole.Scenery) -> Vec<systole.Material> {
+    let out: Vec<systole.Material> = []
+    for g in s.groups { if g.look.material is .Some(m) { let _n = place_of(mut out, m) } }
+    for x in s.shown {
+        if x.material is .Some(m) { let _n = place_of(mut out, m) }
+        for m in x.materials { let _n = place_of(mut out, systole.Material { shader: m.shader.clone(), uniforms: m.uniforms.clone() }) }
+    }
+    out
+}
+
+fn found_in(all: Vec<systole.Material>, m: systole.Material) -> Option<u64> {
+    for i in 0..all.len() { if all[i] == m { return .Some(i) } }
+    .None
+}
+
+fn place_of(mut all: Vec<systole.Material>, m: systole.Material) -> u64 {
+    if found_in(all, m) is .Some(i) { return i }
+    all.push(m.clone())
+    all.len() - 1
+}
+
+/// Adds a material under the name of its file. One that makes no sense is replaced by a striking one.
+pub fn Painter.add_material(mut p: Painter, d: bgpu.Device, name: str, text: str) needs { Gpu } {
+    let w = match try read_material(text) { .Ok(w) => w, .Err(_) => read_material(NO_MATERIAL) ?? nothing_written() }
+    let (all, _) = w.shader()
+    p.owns.insert(name.clone(), Own { written: w, module: d.create_shader_module(source: .Wgsl(all)) })
+}
+
+/// The pictures that are numbers for a material and not colors, and that aren't here yet.
+pub fn Painter.wanted_data(p: Painter, s: systole.Scenery) -> Vec<str> { p.wanted_textures(s, false) }
+
+fn Painter.wanted_textures(p: Painter, s: systole.Scenery, colors: bool) -> Vec<str> {
+    let out: Vec<str> = []
+    for m in used_materials(s) {
+        let .Some(own) = p.owns.get_view(m.shader) else { continue }
+        for u in own.written.uniforms {
+            if !(u.kind is .Picture) || u.is_color != colors { continue }
+            let file = systole.text_field(m.uniforms, u.name)
+            if file != "" && !(if colors { p.pictures.contains(file) } else { p.data.contains(file) }) && !out.contains(file) { out.push(file) }
+        }
+    }
+    out
+}
+
+pub fn Painter.add_data(mut p: Painter, d: bgpu.Device, name: str, move image: Image) needs { Gpu } {
+    let copies: Vec<Image> = [image]
+    while std.num.max(copies[copies.len() - 1].width, copies[copies.len() - 1].height) > 1 { let next = copies[copies.len() - 1].half_data(); copies.push(next) }
+    p.data.insert(name.clone(), texture_with(d, copies, .Rgba8Unorm))
+}
+
+/// Half as wide and high. All four numbers of a dot count alone.
+fn Image.half_data(m: Image) -> Image {
+    let (width, height) = (std.num.max(m.width / 2, 1), std.num.max(m.height / 2, 1))
+    let pixels: Vec<u8> = Vec.with_capacity(width * height * 4)
+    for y in 0..height { for x in 0..width { for c in 0..4u64 {
+        let sum: u32 = 2
+        for k in 0..4u64 { sum += m.pixels[(std.num.min(y * 2 + k / 2, m.height - 1) * m.width + std.num.min(x * 2 + k % 2, m.width - 1)) * 4 + c].to_u32() }
+        pixels.push((sum / 4).to_u8())
+    } } }
+    Image { width, height, pixels }
+}
+
+/// Brings the values of all materials in a picture to the GPU. `drawn` is the part of the target that the picture has.
+fn Painter.wear(mut p: Painter, d: bgpu.Device, s: systole.Scenery, drawn: (f64, f64, f64, f64)) -> Wardrobe needs { Gpu } {
+    let out = Wardrobe { all: [], groups: [], shown: [] }
+    // The game knows that this one can't be used.
+    for m in used_materials(s) { if m.shader == systole.BROKEN_MATERIAL && !p.owns.contains(m.shader) { p.add_material(d, m.shader, NO_MATERIAL) } }
+    let used = [m.clone() for m in used_materials(s) if p.owns.contains(m.shader)]
+    if used.len() == 0 { out.groups = [.None for _ in s.groups]; return out }
+    for g in s.groups { out.groups.push(if g.look.material is .Some(m) { found_in(used, m) } else { .None }) }
+    for x in s.shown {
+        let single: Vec<(str, u64)> = []
+        for m in x.materials { if found_in(used, systole.Material { shader: m.shader.clone(), uniforms: m.uniforms.clone() }) is .Some(n) { single.push((m.of.clone(), n)) } }
+        out.shown.push((if x.material is .Some(m) { found_in(used, m) } else { .None }, single))
+    }
+
+    let size = used.len() * OWN_SIZE
+    if size > p.own_room {
+        d.drop(p.own_values)
+        while p.own_room < size { p.own_room *= 2 }
+        p.own_values = own_buffer(d, p.own_room)
+        p.own_groups = Map.new()
+    }
+    let forward = systole.vec3(s.eye[8].to_f64(), s.eye[9].to_f64(), s.eye[10].to_f64()).unit()
+    let data: Vec<u32> = Vec.with_capacity(size / 4)
+    for i in 0..used.len() {
+        let .Some(own) = p.owns.lookup(used[i].shader) else { continue }
+        for x in [s.eye[16], s.eye[17], s.eye[18], (s.time ?? 0.0).to_f32()] { data.push(x.to_bits()) }
+        for x in [drawn.0, drawn.1, 1.0 / drawn.2, 1.0 / drawn.3, forward.x, forward.y, forward.z, s.eye[19].to_f64()] { data.push(x.to_f32().to_bits()) }
+        let first = data.len()
+        own.written.numbers(used[i].uniforms, mut data)
+        // Everything that its shape depends on, so that shadow maps are kept only as long as it stays the same.
+        let key: Vec<u8> = [b for b in std.bytes.of_str(used[i].shader)]
+        if own.written.has_vertex || own.written.cuts {
+            for b in std.bytes.of_str(std.json.encode(used[i].uniforms)) { key.push(b) }
+            if own.written.restless { for k in first - OWN_FIRST * 4..first - OWN_FIRST * 4 + 4 { key.push_u32_le(data[k]) } }
+        }
+        while data.len() < (i + 1) * OWN_SIZE / 4 { data.push(0) }
+        out.all.push(Worn { file: used[i].shader.clone(), at: (i * OWN_SIZE).to_u32(), group: p.own_group(d, own.written, used[i]), key, moves: own.written.has_vertex, cuts: own.written.cuts, clear: own.written.clear, surface: own.written.surface })
+    }
+    d.write_buffer(p.own_values, 0, bgpu.bytes_of(data))
+    out
+}
+
+fn own_buffer(d: bgpu.Device, room: u64) -> bgpu.Buffer needs { Gpu } { d.create_buffer(size: room, usage: bgpu_types.BufferUsages.UNIFORM | bgpu_types.BufferUsages.COPY_DST) }
+
+/// The values and the textures of a material, bound together.
+fn Painter.own_group(mut p: Painter, d: bgpu.Device, w: Written, m: systole.Material) -> bgpu.BindGroup needs { Gpu } {
+    let key = ""
+    let views: Vec<bgpu.TextureView> = []
+    for u in w.uniforms {
+        if !(u.kind is .Picture) { continue }
+        let file = systole.text_field(m.uniforms, u.name)
+        let view_ = p.white
+        if file != "" { if u.is_color { if p.pictures.lookup(file) is .Some(x) { view_ = x.view } } else { view_ = p.data.lookup(file) ?? p.white } }
+        views.push(view_)
+        key = "$key${if u.is_color { "color" } else { "data" }}|$file|"
+    }
+    if p.own_groups.lookup(key) is .Some(known) { return known }
+    while views.len() < MOST_OWN_PICTURES { views.push(p.white) }
+    let made = d.create_bind_group(layout: p.own_layout, entries: [
+        .{ binding: 0, resource: .Buffer(.{ buffer: p.own_values, size: .Some(OWN_SIZE) }) }, .{ binding: 1, resource: .Sampler(p.repeated) }, .{ binding: 2, resource: .Sampler(p.exact) }
+        .{ binding: 3, resource: .TextureView(views[0]) }, .{ binding: 4, resource: .TextureView(views[1]) }, .{ binding: 5, resource: .TextureView(views[2]) }
+    ])
+    p.own_groups.insert(key, made)
+    made
+}
+
+/// Lets go of all materials, because their files may have changed.
+fn Painter.forget_own(mut p: Painter, d: bgpu.Device) needs { Gpu } {
+    if p.owns.len() == 0 { return }
+    let names = [k.clone() for k in p.pipelines.keys() if k.contains(OWN_MARK)]
+    for k in names { if p.pipelines.lookup(k) is .Some(old) { d.drop(old) }; let _gone = p.pipelines.remove(k) }
+    for k in p.owns.keys() { if p.owns.get_view(k) is .Some(o) { d.drop(o.module) } }
+    p.owns = Map.new()
+    p.own_groups = Map.new()
+    p.data = Map.new()
+}
+/// What the name of a pipeline has in front of the file of its material.
+const OWN_MARK: str = " own:"
+
+/// Brings everything to the GPU that a picture needs. `folders` are where the game's files are.
+pub fn Painter.bring(mut p: Painter, d: bgpu.Device, s: systole.Scenery, folders: Vec<str>) needs { Gpu, std.sys.Fs, std.tasks.Tasks } {
+    for name in p.wanted_materials(s) { p.add_material(d, name, material_file(folders, name)) }
+    for name in p.wanted(s) { p.add_picture(d, name, picture_file(folders, name)) }
+    for name in p.wanted_data(s) { p.add_data(d, name, picture_file(folders, name)) }
+    for name in p.wanted_fonts(s) { p.add_font(name, font_file(folders, name)) }
+    for name in p.wanted_models(s) { p.add_model(d, name, model_file(folders, name)) }
+    if p.wanted_light(s) is .Some(name) { p.add_light(d, name, light_file(folders, name)) }
+}

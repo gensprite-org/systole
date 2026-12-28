@@ -1,0 +1,192 @@
+/// Materials that a game writes itself: what is known about their files, and which values fit their uniforms.
+/// `systole` reads the files, because the engine library can't.
+namespace systole
+
+/// What is known about a file with a material: whether what is behind it can be seen, and the values that a scene can set. If it
+/// can't be used, `trouble` says why.
+@derive(std.Json) pub struct MaterialInfo { file: str, clear: bool = false, uniforms: Vec<Uniform> = [], @std.Json(omit_empty) trouble: str = "" }
+
+/// A value that a scene can set. `start` is what it is until then.
+@derive(Eq, std.Json) pub struct Uniform { name: str, kind: UniformKind, is_color: bool = false, start: Vec<f64> = [] }
+@derive(Copy, Eq, std.Json) @std.Json(rename_all: "snake_case") pub enum UniformKind { Number, Whole, Count, Bool, Two, Three, Four, Picture }
+
+/// How many numbers it has.
+pub fn UniformKind.width(k: UniformKind) -> u64 { match k { .Two => 2, .Three => 3, .Four => 4, _ => 1 } }
+
+/// The numbers that a value stands for, always four, if it is what this uniform needs.
+pub fn Uniform.numbers(u: Uniform, v: std.json.Value) -> Option<Vec<f64>> {
+    let out: Vec<f64> = [0.0, 0.0, 0.0, 0.0]
+    match u.kind {
+        .Bool => { let .Bool { value } = v else { return .None }; out[0] = if value { 1.0 } else { 0.0 } }
+        .Number | .Whole | .Count => {
+            let .Some(x) = number_of(v) else { return .None }
+            if u.kind is .Whole | .Count && std.f64.floor(x) != x { return .None }
+            if (u.kind is .Count && !(x >= 0.0 && x <= 4294967295.0)) || (u.kind is .Whole && !(x >= -2147483648.0 && x <= 2147483647.0)) { return .None }
+            out[0] = x
+        }
+        .Two | .Three | .Four => {
+            if v is .Str { value } {
+                if u.kind is .Two || !is_color(value) { return .None }
+                let c = color_of(value)
+                return .Some([c.r.to_f64(), c.g.to_f64(), c.b.to_f64(), c.a.to_f64()])
+            }
+            let .Object { keys, values } = v else { return .None }
+            let names: [str; 4] = ["x", "y", "z", "w"]
+            for i in 0..keys.len() {
+                let found = false
+                for k in 0..u.kind.width() { if names[k] == keys[i] { let .Some(x) = number_of(values[i]) else { return .None }; out[k] = x; found = true } }
+                if !found { return .None }
+            }
+            return .Some(u.as_light(out))
+        }
+        .Picture => { return .None }
+    }
+    .Some(out)
+}
+
+/// What it is until a scene says something else, always four numbers.
+pub fn Uniform.first(u: Uniform) -> Vec<f64> { u.as_light([if k < u.start.len() { u.start[k] } else { 0.0 } for k in 0..4u64]) }
+
+/// A color that is written in numbers is what one sees in a color picker, and a shader counts light.
+fn Uniform.as_light(u: Uniform, x: Vec<f64>) -> Vec<f64> {
+    if !u.is_color { return x.clone() }
+    [if k == 3 { x[k] } else if x[k] <= 0.04045 { x[k] / 12.92 } else { std.f64.pow((x[k] + 0.055) / 1.055, 2.4) } for k in 0..4u64]
+}
+
+/// What a scene can say for it, in words.
+fn Uniform.accepts(u: Uniform) -> str {
+    match u.kind {
+        .Number => "a number", .Whole => "a whole number", .Count => "a whole number, 0 or more", .Bool => "true or false", .Picture => "the name of a picture in `assets/`"
+        .Two => "an object like {\"x\": 1, \"y\": 0}", .Three => "a color, or an object like {\"x\": 1, \"y\": 0, \"z\": 0}", .Four => "a color, or an object like {\"x\": 1, \"y\": 0, \"z\": 0, \"w\": 1}"
+    }
+}
+
+/// A value as a message shows it: as it was written, unless that is long.
+fn as_given(v: std.json.Value) -> str {
+    if v is .Str { .. } || v is .List { .. } { return describe(v) }
+    let text = std.json.encode<std.json.Value>(v)
+    if text.len() > 60 { describe(v) } else { text }
+}
+
+/// What is wrong with the values in `given` for these uniforms. `at` is where they are.
+pub fn wrong_uniforms(known: Vec<Uniform>, file: str, given: std.json.Value, at: str) -> Vec<Problem> {
+    let out: Vec<Problem> = []
+    if given is .Null { return out }
+    let .Object { keys, values } = given else { return [problem("wrong_type", at, "this must be an object with values for the material, not ${describe(given)}", "for example {\"strength\": 0.5}")] }
+    let names = [u.name.clone() for u in known]
+    for i in 0..keys.len() {
+        let here = "$at.${keys[i]}"
+        if !names.contains(keys[i]) { out.push(problem("unknown_uniform", here, "the material `$file` has no uniform `${keys[i]}`", if names.len() == 0 { "it has none; write `uniform ${keys[i]}: f32 = 1.0;` in it" } else { hint_for(keys[i], names) })) }
+        for u in known {
+            if u.name != keys[i] { continue }
+            let fits = if u.kind is .Picture { values[i] is .Str { .. } } else { u.numbers(values[i]) is .Some(_) }
+            if !fits { out.push(problem("wrong_type", here, "this must be ${u.accepts()}, not ${as_given(values[i])}", "")) }
+        }
+    }
+    out
+}
+
+/// Each material of an entity in JSON: where it is, its file, and what it says for its uniforms.
+fn materials_in(whole: std.json.Value) -> Vec<(str, str, std.json.Value)> {
+    let out: Vec<(str, str, std.json.Value)> = []
+    for part in ["mesh", "model", "sprite"] {
+        let .Some(p) = field(whole, part) else { continue }
+        if field(p, "material") is .Some(m) { out.push(("$part.material", text_field(m, "shader"), field(m, "uniforms") ?? .Null)) }
+        if field(p, "materials") is .Some(.List { items }) { for i in 0..items.len() { out.push(("$part.materials.$i", text_field(items[i], "shader"), field(items[i], "uniforms") ?? .Null)) } }
+    }
+    out
+}
+
+/// What somebody who can see files has to check about the materials of an entity.
+fn check_materials(whole: std.json.Value, at: str, mut pictures: Vec<Picture>) {
+    for (part, shader, uniforms) in materials_in(whole) {
+        if shader != "" { pictures.push(Picture { at: "$at.$part.shader", file: shader.clone(), uniforms: if uniforms is .Null { "" } else { std.json.encode(uniforms) } }) }
+    }
+    if field(whole, "model") is .Some(m) { if field(m, "materials") is .Some(.List { items }) {
+        let file = text_field(m, "file")
+        for i in 0..items.len() { let part = text_field(items[i], "of"); if file != "" && part != "" { pictures.push(Picture { at: "$at.model.materials.$i.of", file: file.clone(), part }) } }
+    } }
+}
+
+/// What is known about a material, unless its file isn't there or makes no sense.
+fn World.material<G>(w: World<G>, file: str) -> Option<MaterialInfo> {
+    for m in w.materials { if m.file == file { return .Some(m.clone()) } }
+    .None
+}
+
+/// Whether something with this material lets through what is behind it.
+fn World.is_clear<G>(w: World<G>, m: Option<Material>) -> bool {
+    let .Some(own) = m else { return false }
+    for x in w.materials { if x.file == own.shader { return x.clear } }
+    false
+}
+
+/// What a picture has in the place of a material that can't be used. It is something striking.
+pub const BROKEN_MATERIAL: str = "systole:broken"
+
+/// A material as it is drawn.
+fn World.drawn_as<G>(w: World<G>, m: Material) -> Material {
+    for x in w.materials { if x.file == m.shader && x.trouble != "" { return Material { shader: BROKEN_MATERIAL } } }
+    m.clone()
+}
+
+/// Checks the uniforms of an entity that is new or changed.
+fn check_entity_materials<G>(w: World<G>, e: Entity<G>) fails { Refusal } {
+    if w.materials.len() == 0 { return }
+    let all: Vec<(str, str, std.json.Value)> = []
+    if e.mesh is .Some(m) { if m.material is .Some(x) { all.push(("mesh.material", x.shader.clone(), x.uniforms.clone())) } }
+    if e.sprite is .Some(m) { if m.material is .Some(x) { all.push(("sprite.material", x.shader.clone(), x.uniforms.clone())) } }
+    if e.model is .Some(m) {
+        if m.material is .Some(x) { all.push(("model.material", x.shader.clone(), x.uniforms.clone())) }
+        for i in 0..m.materials.len() { all.push(("model.materials.$i", m.materials[i].shader.clone(), m.materials[i].uniforms.clone())) }
+    }
+    let problems: Vec<Problem> = []
+    for (at, shader, uniforms) in all { if w.material(shader) is .None {
+        problems.push(problem("no_material", "${e.id}.$at.shader", "there was no material `$shader` when the game was started or reloaded", hint_for(shader, [m.file.clone() for m in w.materials])))
+    } else if w.material(shader) is .Some(info) {
+        if info.trouble != "" { problems.push(problem("bad_material", "${e.id}.$at.shader", "can't use the material `$shader`: ${info.trouble}", "")); continue }
+        for p in wrong_uniforms(info.uniforms, shader, uniforms, "${e.id}.$at.uniforms") { problems.push(p.clone()) }
+    } }
+    if problems.len() > 0 { fail Refusal.of_all("bad_change", "`${e.id}`", problems) }
+}
+
+/// Sets a uniform of the material of an entity, for its mesh, its sprite and all of its model. `value` can be a number, `true` or
+/// `false`, a [[Vec2]], a [[Vec3]], a color such as `"gold"`, or the name of a picture. If the entity has no material with this
+/// uniform, or if the value doesn't fit, the tick stops there and says so.
+pub fn World.set_uniform<G: Part, T: std.Json>(mut w: World<G>, i: u64, name: str, value: T) {
+    let v = to_value(value)
+    let id = w.entities[i].id.clone()
+    let (names, takes): (Vec<str>, Vec<str>) = ([], [])
+    let shaders = w.entities[i].shaders()
+    for shader in shaders {
+        // Tests of a game have no files, so there nothing is known.
+        let .Some(info) = w.material(shader) else { takes.push(shader.clone()); continue }
+        if info.trouble != "" { takes.push(shader.clone()); continue }
+        for u in info.uniforms {
+            if !names.contains(u.name) { names.push(u.name.clone()) }
+            if u.name != name { continue }
+            for p in wrong_uniforms([u.clone()], shader, with_field(empty_object(), name, v.clone()), "") { stop_tick<G>("`$name` of `$id`: ${p.message}") }
+            takes.push(shader.clone())
+        }
+    }
+    if shaders.len() == 0 { stop_tick<G>("`$id` has no material, so its `$name` can't be set") }
+    if takes.len() == 0 { stop_tick<G>("the material of `$id` has no uniform `$name`; ${if names.len() == 0 { "it has none" } else { hint_for(name, names) }}") }
+    change(mut w.entities[i].mesh) { m => change(mut m.material) { x => if takes.contains(x.shader) { x.uniforms = with_field(x.uniforms, name, v.clone()) } } }
+    change(mut w.entities[i].sprite) { m => change(mut m.material) { x => if takes.contains(x.shader) { x.uniforms = with_field(x.uniforms, name, v.clone()) } } }
+    change(mut w.entities[i].model) { m =>
+        change(mut m.material) { x => if takes.contains(x.shader) { x.uniforms = with_field(x.uniforms, name, v.clone()) } }
+        for k in 0..m.materials.len() { if takes.contains(m.materials[k].shader) { m.materials[k].uniforms = with_field(m.materials[k].uniforms, name, v.clone()) } }
+    }
+}
+
+/// The files of all materials that an entity has.
+fn Entity.shaders<G>(e: Entity<G>) -> Vec<str> {
+    let out: Vec<str> = []
+    if e.mesh is .Some(m) { if m.material is .Some(x) { out.push(x.shader.clone()) } }
+    if e.sprite is .Some(m) { if m.material is .Some(x) { out.push(x.shader.clone()) } }
+    if e.model is .Some(m) {
+        if m.material is .Some(x) { out.push(x.shader.clone()) }
+        for x in m.materials { out.push(x.shader.clone()) }
+    }
+    out
+}

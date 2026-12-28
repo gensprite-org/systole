@@ -2,7 +2,7 @@
 // Plays exported pages in a real browser: the coin game, one that is told what a player does, one that ends by itself, and one with
 // models, and one in which the player chooses the keys. Pictures are compared with those of the native build.
 // Needs bin/systole, `blood` on the PATH, and Playwright with its Chromium. Run from anywhere: node tests/browser.cjs
-// or only a part of it, which is `coins`, `trouble`, `exported`, `stretched`, `courtyard` or `keys`: node tests/browser.cjs coins
+// or only a part of it, which is `coins`, `trouble`, `exported`, `stretched`, `courtyard`, `materials` or `keys`: node tests/browser.cjs coins
 const { launch, holdsMouse, record, differences, print, settled } = require('./launch.cjs')
 const { spawn } = require('child_process')
 const fs = require('fs'), os = require('os'), path = require('path')
@@ -50,7 +50,8 @@ async function main() {
   // Opens a page in which time stands still. `said` are its mistakes, and `told` is what the game logs.
   const listen = page => {
     page.said = []; page.told = []
-    page.on('console', m => { if (m.type() === 'error') page.said.push(m.text()); if (m.type() === 'log') page.told.push(m.text()) })
+    // Chromium on Windows sometimes has no room for one more connection. The page asks again, and says so itself if that doesn't help.
+    page.on('console', m => { if (m.type() === 'error' && !m.text().includes('net::ERR_NO_BUFFER_SPACE')) page.said.push(m.text()); if (m.type() === 'log') page.told.push(m.text()) })
     page.on('pageerror', e => page.said.push(String(e)))
     return page
   }
@@ -111,6 +112,16 @@ async function main() {
       await page.close()
     }
 
+    // Each file gets lost the first time.
+    const loses = async () => {
+      const lost = new Set()
+      const page = await open(address, page => page.route('**/*.{json,wasm,glb,png,ttf,wav,ogg}', route => { const url = route.request().url(); if (lost.has(url)) return route.continue(); lost.add(url); return route.abort('failed') }))
+      check('files that get lost on their way are asked for again', lost.size > 2 && await trouble(page) === '', [[...lost], await trouble(page)])
+      await pass(page, 1)
+      await looksLike(page, 'demos/coins/checks/start.png')
+      await page.close()
+    }
+
     const says = async (what, before, words) => {
       const page = await open(address, before), text = await trouble(page)
       check(what, words.every(w => text.includes(w)), text)
@@ -118,9 +129,10 @@ async function main() {
     }
 
     await Promise.all([
-      plays(), letsGo(),
+      plays(), letsGo(), loses(),
       says('a browser without WebGPU is told so', page => page.addInitScript(() => Object.defineProperty(Navigator.prototype, 'gpu', { get: () => undefined })), ['no WebGPU']),
       says('a file that is missing is named', page => page.route('**/scenes/main.json', route => route.fulfill({ status: 404 })), ['scenes/main.json', '404']),
+      says('a file that never comes is named', page => page.route('**/scenes/main.json', route => route.abort('failed')), ['scenes/main.json could not be loaded']),
       says('a scene with a mistake is named', page => page.route('**/scenes/main.json', route => route.fulfill({ body: '{ "entities": [{ "id": "a", "colour": 1 }] }' })), ['`version` is required', 'no field `colour`']),
     ])
   }
@@ -272,6 +284,21 @@ async function main() {
     await page.close()
   }
 
+  // Shaders that the game wrote. A browser is stricter with them than the native build. They are in a scene that the game goes to later,
+  // so their files and pictures arrive while it runs.
+  async function materials() {
+    const address = await exported('tests/materials')
+    const page = await open(address)
+    await pass(page, 1)
+    await page.keyboard.down('KeyO'); await pass(page, 1); await page.keyboard.up('KeyO')
+    await settled(() => page.evaluate(() => picture()))
+    await looksLike(page, 'tests/materials/checks/start.png', [960, 540])
+    await page.keyboard.down('KeyD'); await pass(page, 1); await page.keyboard.up('KeyD')
+    await looksLike(page, 'tests/materials/checks/dyed.png', [960, 540])
+    check('nothing went wrong', page.said.length === 0 && await trouble(page) === '', [page.said, await trouble(page)])
+    await page.close()
+  }
+
   // A player who chooses other keys. The page is 320 by 180, and the game 800 by 600 in its middle.
   async function keys() {
     const address = await exported('tests/keys')
@@ -327,7 +354,7 @@ async function main() {
     check('nothing went wrong', again.said.length === 0 && await trouble(again) === '', [again.said, await trouble(again)])
   }
 
-  const parts = { coins, trouble: troubled, exported: twice, stretched, courtyard, keys }
+  const parts = { coins, trouble: troubled, exported: twice, stretched, courtyard, materials, keys }
   const wanted = process.argv.length > 2 ? process.argv.slice(2) : Object.keys(parts)
   // In twos, because each one builds its game first.
   const next = async () => { for (let name; (name = wanted.shift());) await parts[name]().catch(e => { wrong++; console.log(`WRONG: ${name} stopped:`, e) }) }

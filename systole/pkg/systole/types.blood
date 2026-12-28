@@ -54,17 +54,26 @@ pub struct Transform2d { pos: Vec2 = Vec2 {}, rot: f64 = 0.0, scale: Vec2 = Vec2
 /// behind it, like a beam in the air, instead of hiding that. The fog doesn't hide one that is `fogless`. With a
 /// `full` surface it has a dull shine, like stone or paint.
 @derive(std.Json, Part) @std.Json(deny_unknown_fields)
-pub struct Mesh { shape: MeshShape, size: Vec3 = ONE, color: str = "white", texture: str = "", tiles: Vec2 = Vec2 { x: 1.0, y: 1.0 }, unlit: bool = false, glow: bool = false, fogless: bool = false, shadows: Shadows = .Full, surface: Surface = .Simple }
+pub struct Mesh { shape: MeshShape, size: Vec3 = ONE, color: str = "white", texture: str = "", tiles: Vec2 = Vec2 { x: 1.0, y: 1.0 }, unlit: bool = false, glow: bool = false, fogless: bool = false, shadows: Shadows = .Full, surface: Surface = .Simple, @std.Json(omit_empty) material: Option<Material> = .None }
 /// A 3D model from a `.glb` or `.gltf` file in `assets/`, with its own materials. `color` is multiplied with
 /// theirs, and light doesn't fall on it if it is `unlit`. The parts named in `hide` aren't shown: bones with all that hangs
 /// on them, and materials. `paint` gives materials other pictures, and `turns` turns bones on top of what the clip does.
 /// `glow` and `fogless` do the same as for a [[Mesh]]. With a `full` surface it has the bumps, roughness, metal and glass of
-/// its materials; else only their colors.
+/// its materials; else only their colors. A `material` that the game wrote is used for all of it, and one of `materials` for the
+/// material of the model that it is `of`.
 @derive(std.Json, Part) @std.Json(deny_unknown_fields)
-pub struct Model { file: str, color: str = "white", unlit: bool = false, glow: bool = false, fogless: bool = false, shadows: Shadows = .Full, surface: Surface = .Simple, @std.Json(omit_empty) hide: Vec<str> = [], @std.Json(omit_empty) paint: Vec<Paint> = [], @std.Json(omit_empty) turns: Vec<BoneTurn> = [] }
+pub struct Model { file: str, color: str = "white", unlit: bool = false, glow: bool = false, fogless: bool = false, shadows: Shadows = .Full, surface: Surface = .Simple, @std.Json(omit_empty) hide: Vec<str> = [], @std.Json(omit_empty) paint: Vec<Paint> = [], @std.Json(omit_empty) turns: Vec<BoneTurn> = [], @std.Json(omit_empty) material: Option<Material> = .None, @std.Json(omit_empty) materials: Vec<ModelMaterial> = [] }
 /// A `picture` from `assets/` for a material of a model, instead of its own: another face, or a shirt of another color.
 @derive(Eq, std.Json, Part) @std.Json(deny_unknown_fields)
 pub struct Paint { material: str, picture: str }
+/// A material that the game wrote itself: a file in `assets/` that says with `vertex()`, `fragment()` and `light()` how something moves,
+/// what its surface is like and how light falls on it. `uniforms` has values for what the file calls a `uniform`: numbers, `true` or
+/// `false`, colors, objects such as {"x": 1, "y": 0}, and names of pictures. What is left out has the default from the file.
+@derive(Eq, std.Json, Part) @std.Json(deny_unknown_fields)
+pub struct Material { shader: str, uniforms: std.json.Value = .Null }
+/// The same for only one of the materials that a model came with, the one with the name `of`.
+@derive(Eq, std.Json, Part) @std.Json(deny_unknown_fields)
+pub struct ModelMaterial { of: str, shader: str, uniforms: std.json.Value = .Null }
 /// How far a bone of a model is turned from where its clip has it, in degrees around its own axes, such as a head that looks up.
 @derive(Eq, std.Json, Part) @std.Json(deny_unknown_fields)
 pub struct BoneTurn { bone: str, rot: Vec3 }
@@ -75,7 +84,7 @@ pub struct BoneTurn { bone: str, rot: Vec3 }
 pub struct Animation { clip: str, time: f64 = 0.0, speed: f64 = 1.0, once: bool = false, before: str = "", before_time: f64 = 0.0, before_once: bool = false, fade: f64 = 0.0, fading: f64 = 0.0 }
 /// A flat picture. It can turn to face the camera all by itself, and it can `glow`: add its light to what is behind it.
 @derive(std.Json, Part) @std.Json(deny_unknown_fields)
-pub struct Sprite { image: str, width: f64 = 1.0, height: f64 = 1.0, color: str = "white", columns: u32 = 1, rows: u32 = 1, frame: u32 = 0, flip_x: bool = false, faces_camera: bool = false, glow: bool = false, fogless: bool = false }
+pub struct Sprite { image: str, width: f64 = 1.0, height: f64 = 1.0, color: str = "white", columns: u32 = 1, rows: u32 = 1, frame: u32 = 0, flip_x: bool = false, faces_camera: bool = false, glow: bool = false, fogless: bool = false, @std.Json(omit_empty) material: Option<Material> = .None }
 /// What a particle without an `image` looks like: a dot with a soft edge, one with a sharp edge, or a small square.
 @derive(Copy, Eq, std.Json, Part) @std.Json(rename_all: "snake_case") pub enum Dot { Soft, Round, Square }
 /// What the cells of a particle's picture are for: a particle shows one after the other in its `life`, or a `random` one all the time.
@@ -285,6 +294,8 @@ pub struct World<G> {
     /// The same for the fonts of the project, and for its sounds.
     fonts: Vec<FontInfo> = []
     sounds: Vec<SoundInfo> = []
+    /// And for the materials that the game wrote.
+    materials: Vec<MaterialInfo> = []
     /// How large the picture is until a window says so, if that isn't the size in project.json. It isn't saved.
     usual: Option<Canvas> = .None
 }

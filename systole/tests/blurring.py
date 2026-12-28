@@ -26,6 +26,12 @@ WORLD = [{"id": "pole", "transform": {"pos": at(0, 1.6, -12)}, "mesh": {"shape":
 PANE = [there("pane", "camera", 0, 0, mesh={"shape": "plane", "size": at(1.4, 1, 1), "color": "#ff000040"})]
 PANE[0]["transform"]["rot"]["x"] = 90
 
+# Shaders of a game: a solid one, one that leaves holes, and a clear one.
+def shaded(name, x, shape, shader): return there(name, "camera", x, 1, mesh={"shape": shape, "size": at(.45, .45, .45), "material": {"shader": f"materials/{shader}.wgsl"}})
+SHADED = [shaded("toon-shader", -2, "sphere", "toon"), shaded("holes-shader", -1, "cube", "lattice"), shaded("clear-shader", 0, "sphere", "ghost"),
+    {**shaded("shader-not-held", 1.5, "sphere", "toon"), "parent": "player"}]
+SHADERS = [{"file": f"materials/{name}.wgsl", "clear": name == "ghost"} for name in ("toon", "lattice", "ghost")]
+
 def scene(strength, more, effects):
     return json.dumps({"version": 1, "entities": [
         {"id": "look", "tones": {"curve": "camera"}, "surroundings": {}}, {"id": "sun", "transform": {"rot": at(-45, 40, 0)}, "light": {}},
@@ -34,12 +40,12 @@ def scene(strength, more, effects):
 
 END = ".exe" if wire.WINDOWS else ""
 with tempfile.TemporaryDirectory() as tmp:
-    building = [subprocess.Popen(["blood", "build", name + ".main", "-o", f"{tmp}/{name}{END}"], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True) for name in ("models", "film")]
-    for b in building:
-        said = b.communicate()[0]
-        if b.returncode: print("WRONG: a program doesn't build:", said[-3000:]); sys.exit(1)
+    # One after the other: two builds at once sometimes take the sources away from each other.
+    for name in ("models", "film"):
+        b = subprocess.run(["blood", "build", name + ".main", "-o", f"{tmp}/{name}{END}"], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+        if b.returncode: print("WRONG: a program doesn't build:", b.stdout[-3000:]); sys.exit(1)
 
-    def last_picture(strength, more, effects=[]):
+    def last_picture(strength, more, effects=[], assets="tests/models/assets"):
         """The third picture of a camera that turns by 3 degrees from each to the next, 4 bytes for each dot."""
         game = subprocess.Popen([tmp + "/models" + END], stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
         def ask(**what):
@@ -47,13 +53,13 @@ with tempfile.TemporaryDirectory() as tmp:
             if not r["ok"]: print("WRONG:", what["do"], r); sys.exit(1)
             return r["data"]
         ask(do="open", actions=[], width=WIDE, height=HIGH)
-        ask(do="assets", models=[{"file": "table.gltf", "low": at(-1, 0, -1), "high": at(1, 1, 1), "clips": []}], fonts=[], sounds=[])
+        ask(do="assets", models=[{"file": "table.gltf", "low": at(-1, 0, -1), "high": at(1, 1, 1), "clips": []}], fonts=[], sounds=[], materials=SHADERS)
         ask(do="load", scene=scene(strength, more, effects))
         for i in range(3):
             ask(do="patch", id="player", change={"transform": {"rot": {"y": 3 * i - 6}}})
             with open(f"{tmp}/{i}.json", "w") as f: json.dump(ask(do="picture", known=[]), f)
         game.stdin.close(); game.wait()
-        r = subprocess.run([tmp + "/film" + END, tmp, "tests/models/assets", str(WIDE), str(HIGH)], capture_output=True)
+        r = subprocess.run([tmp + "/film" + END, tmp, assets, str(WIDE), str(HIGH)], capture_output=True)
         size = WIDE * HIGH * 4
         if len(r.stdout) != size * 3: print("WRONG: it can't be drawn:", r.stderr.decode()[-3000:]); sys.exit(1)
         return r.stdout[size * 2:]
@@ -65,12 +71,13 @@ with tempfile.TemporaryDirectory() as tmp:
 
     for effects in ([], [{"kind": "steady"}]):
         also = " with steady pictures" if effects else ""
-        empty, sharp, blurred = last_picture(0, [], effects), last_picture(0, THINGS, effects), last_picture(1, THINGS, effects)
-        for t in THINGS:
+        empty = last_picture(0, [], effects)
+        for t, sharp, blurred in [(t, a, b) for things, assets in ((THINGS, "tests/models/assets"), (SHADED, "tests/materials/assets"))
+                for a, b in [[last_picture(strength, things, effects, assets) for strength in (0, 1)]] for t in things]:
             x = t["transform"]["pos"]["x"]; half = .4 if t["id"] == "text" else .3; left, right = column(x - half), min(column(x + half), WIDE)
             seen, moved = differ(empty, sharp, left, right), differ(sharp, blurred, left, right)
             check(f"{t['id']} can be seen{also}", seen > 100, seen)
-            if t["id"] == "not-held": check(f"{t['id']} leaves a trace{also}", moved > seen * 0.3, (moved, seen))
+            if t["id"].endswith("not-held"): check(f"{t['id']} leaves a trace{also}", moved > seen * 0.3, (moved, seen))
             # Steady pictures leave a few dots of their own at edges, and these letters are hardly more than edges.
             else: check(f"{t['id']} leaves no trace{also}", moved <= seen * (0.2 if effects and t["id"] == "text" else 0.05), (moved, seen))
 

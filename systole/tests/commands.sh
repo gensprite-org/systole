@@ -6,7 +6,7 @@ cd "$(dirname "$0")/.." || exit 1
 S="${SYSTOLE_UNDER_TEST:-$PWD/bin/systole}"; HOME_DIR="$PWD"
 if [ -z "$1" ]; then
   mkdir -p bin && blood build systole_cli.main -o bin/systole || exit 1
-  pids=""; for part in coins meteors particles pictures made blocks models trouble files reload parts menu keys graphite words sounds prefabs editor busy; do "$0" $part & pids="$pids $!"; done
+  pids=""; for part in coins meteors particles pictures made blocks models materials trouble files reload parts menu keys graphite words sounds prefabs editor busy; do "$0" $part & pids="$pids $!"; done
   wrong=0; for p in $pids; do wait $p || wrong=1; done
   exit $wrong
 fi
@@ -14,15 +14,16 @@ fi
 T=$(mktemp -d); export TMPDIR="$T"; unset XDG_RUNTIME_DIR; bad=0; n=0
 # Without this, `ln -s` makes copies on Windows.
 export MSYS=winsymlinks:nativestrict
-trap 'for s in coins meteors particles trouble models looks beams made blocks menu keys graphite mouse words sounds prefabs places; do "$S" stop --session $s >/dev/null 2>&1; done; rm -rf "$T"' EXIT
+trap 'for s in coins meteors particles trouble models materials looks beams grove made blocks menu keys graphite mouse words sounds prefabs places; do "$S" stop --session $s >/dev/null 2>&1; done; rm -rf "$T"' EXIT
 # The saved pictures were made on a Mac. Drivers on Linux smooth textures a little differently, so there 1 pixel in 100 may
-# differ, instead of 1 in 1000. Pictures that were made on Linux may differ as much everywhere: another version of the same driver
-# draws edges differently too.
-FROM_LINUX=""
+# differ, instead of 1 in 1000. MOST says how many in 100 may differ on every system: 1 for pictures that were made on Linux, because
+# another version of the same driver draws edges differently too, and more for one that is harder than others.
+MOST=0
 close_enough() {
-  [ "$(uname -s)" = Linux ] || [ -n "$FROM_LINUX" ] || return 1
+  most=$MOST; if [ $most = 0 ] && [ "$(uname -s)" = Linux ]; then most=1; fi
+  [ $most != 0 ] || return 1
   set -- $(printf %s "$1" | sed -n 's/.*"different":\([0-9]*\),"pixels":\([0-9]*\),"new":"\([^"]*\)".*/\1 \2 \3/p')
-  [ $# = 3 ] && [ $(($1 * 100)) -le "$2" ] && rm -f "$3"
+  [ $# = 3 ] && [ $(($1 * 100)) -le $(($2 * most)) ] && rm -f "$3"
 }
 # A command that hangs is stopped after five minutes, so that the test says which one it was. macOS has no `timeout`.
 LIMIT=""; if command -v timeout >/dev/null 2>&1; then LIMIT="timeout -k 5 ${SYSTOLE_LIMIT:-300}"; fi
@@ -231,6 +232,93 @@ done
 want 0 '' stop
 }
 
+materials() {
+# Shaders that a game writes itself. In a copy, because some files get broken here.
+mkdir -p "$T/w/pkg" "$T/w/tests/materials" && cp -R pkg/systole pkg/box pkg/bbox3d "$T/w/pkg/" && cp -R tests/materials/* "$T/w/tests/materials/" && cd "$T/w" || exit 1
+echo 'Workspace { members: ["pkg/*", "tests/*"] }' > workspace.blood; M=tests/materials; A=$M/assets/materials
+want 0 '' start $M
+# The game goes to a scene with materials by itself. `tests/browser.cjs` does the same.
+want 0 '' input go
+want 0 '' step
+want 0 '"entities":17' status
+want 0 '"met":true' shot $M/checks/start.png --compare
+want 0 '' input dye
+want 0 '' step
+want 0 '"met":true' shot $M/checks/dyed.png --compare
+want 0 '' stop
+want 0 '' start $M
+want 0 '"entities":17,"warnings":[]' load scenes/shaders.json
+# Vertex, fragment and light functions, bones, holes in shadows, glass, bumps, sprites, and things without light.
+want 0 '' step 20
+want 0 '"met":true' shot $M/checks/later.png --compare
+want 0 '' step 10
+want 1 '"met":false' shot $M/checks/later.png --compare
+# The same time gives the same picture.
+want 0 '' shot "$T/later.png"
+want 0 '' snapshot later
+want 0 '' step 10
+want 0 '' restore later
+want 0 '"different":0' shot "$T/later.png" --compare
+# With all effects.
+want 0 '' patch sun '{"tones":{"curve":"camera"},"haze":{},"sky":{"real":true},"corners":{"strength":1},"surroundings":{"sky_shadows":true}}'
+want 0 '' patch camera '{"effects":[{"kind":"steady"},{"kind":"bloom"}]}'
+want 0 '' patch lamp '{"light":{"shadows":true,"in_haze":1}}'
+want 0 '' shot "$T/all.png"
+want 0 '' patch ghost '{"mesh":{"material":null}}'
+want 1 '"met":false' shot "$T/all.png" --compare
+# Values from the game's code, and wrong ones.
+want 0 '"steps":5' get other-ball.mesh.material
+want 0 '' input dye
+want 0 '' step
+want 0 '"uniforms":{"paint":"gold","steps":2,"shiny":false}' get other-ball.mesh.material
+want 0 '' input misdye
+want 4 'the material of `other-ball` has no uniform `pant`' step
+want 2 'did you mean `steps`' patch ball '{"mesh":{"material":{"uniforms":{"stepz":3}}}}'
+want 2 'this must be a whole number, 0 or more, not -3' patch ball '{"mesh":{"material":{"uniforms":{"steps":-3}}}}'
+want 2 'did you mean `materials/toon.wgsl`' patch ball '{"mesh":{"material":{"shader":"materials/tooon.wgsl"}}}'
+for x in '"code":"no_material","at":"lost.mesh.material.shader"' '"at":"ball.mesh.material.uniforms.step",' '"at":"ball.mesh.material.uniforms.shiny","message":"this must be true or false, not 1"' '"at":"ball.mesh.material.uniforms.paint"' '"code":"no_picture","at":"flag.sprite.material.uniforms.pattern"' 'has no bone or material `pots`' '"at":"post.model.materials.0.uniforms.many","message":"this must be an object like {\"x\": 1, \"y\": 0}, not {\"x\":3,\"z\":3}"' 'has no uniform `color`'; do
+  want 2 "$x" check $M/wrong/scene.json
+done
+# In a scene that others use as a prefab, and for one part of a copy.
+echo '{"version":1,"prefabs":{"pair":"scenes/pair.json"},"entities":[{"id":"camera","transform":{},"camera":{}},{"id":"two","prefab":"pair","parts":{"ball":{"mesh":{"material":{"uniforms":{"steps":2}}}}}}]}' > $M/scenes/pairs.json
+pair() { echo '{"version":1,"entities":[{"id":"stand","transform":{}},{"id":"ball","parent":"stand","transform":{},"mesh":{"shape":"sphere","material":{"shader":"materials/toon.wgsl","uniforms":{"'$1'":4}}}}]}' > $M/scenes/pair.json; }
+pair steps; want 0 '"entities":3,"warnings":[]' check $M/scenes/pairs.json
+pair stepz; want 2 'scenes/pair.json: ball.mesh.material.uniforms.stepz' check $M/scenes/pairs.json
+pair steps; sed -i.bak 's/"steps":2/"steps":true/' $M/scenes/pairs.json; want 2 '"at":"two/ball.mesh.material.uniforms.steps"' check $M/scenes/pairs.json
+rm $M/scenes/pair.json $M/scenes/pairs.json*
+# A shader is changed while the game runs. One with a mistake changes nothing.
+want 0 '' load scenes/shaders.json
+want 0 '' step 20
+sed -i.bak 's/f32(steps)/float(steps)/' $A/toon.wgsl
+want 2 '"at":"assets/materials/toon.wgsl line 10"' reload
+want 2 'everything keeps running as before' reload
+want 2 '"code":"bad_material"' check $M/scenes/shaders.json
+mv $A/toon.wgsl.bak $A/toon.wgsl; sed -i.bak 's/ALBEDO = paint.rgb/ALBEDO = paint.bgr/' $A/toon.wgsl
+want 0 '"tick":20' reload
+want 1 '"met":false' shot $M/checks/later.png --compare
+mv $A/toon.wgsl.bak $A/toon.wgsl
+want 0 '' reload
+want 0 '"met":true' shot $M/checks/later.png --compare
+rm $A/toon.wgsl
+want 2 '"code":"no_material"' reload
+want 0 '' stop
+cd "$HOME_DIR" || exit 1
+# The example: trees, grass and a pond in a wind that the game can turn up.
+want 0 '"warnings":[]' start demos/grove
+want 0 '' step 60
+# This picture is full of thin blades and leaves, whose edges every driver draws a little differently: two of them
+# on the same computer disagree about 4 pixels in 100, also without any shader of the game. One tick of wind changes 10 in 100.
+MOST=5
+want 0 '"met":true' shot demos/grove/checks/windy.png --compare
+want 0 '' input stormier --ticks 50
+want 0 '' step 50
+want 0 '"strength":2' get tree-1.model.materials.0.uniforms
+want 1 '"met":false' shot demos/grove/checks/windy.png --compare
+if close_enough "$out"; then bad=$((bad+1)); echo "WRONG: a stronger wind hardly changes the picture: $out"; fi
+MOST=0
+want 0 '' stop
+}
+
 pictures() {
 # What is drawn against pictures that were looked at and saved.
 want 0 '"entities":15' start tests/looks
@@ -359,9 +447,9 @@ want 0 '' point 940,519 --release
 want 0 '"tick":' step 10
 want 1 'there is no entity `meteor-1`' expect 'exists meteor-1'
 want 0 '"points":2' get match.round
-FROM_LINUX=yes
+MOST=1
 want 0 '"met":true' shot demos/meteors/checks/first-meteor.png --compare
-FROM_LINUX=""
+MOST=0
 want 0 '"same":true' replay demos/meteors/checks/first-meteor.json
 want 0 '"met":true' until 'match.round.lives == 0' --max 5000
 want 0 '"id":"again"' frame
@@ -378,7 +466,7 @@ want 0 '' stop
 
 particles() {
 # Particles of every kind. A rocket is gone, but its smoke isn't, and what bursts goes when its last one has gone out.
-FROM_LINUX=yes
+MOST=1
 want 0 '"warnings":[]' start tests/particles
 want 0 '"draws":"particles 0"' frame
 want 0 '"tick":150' step 150
@@ -1055,6 +1143,6 @@ want 0 '"same":true' replay "$T/places.json" --session places
 want 0 '' stop --session places
 }
 
-case "$1" in coins|meteors|particles|pictures|made|blocks|models|trouble|files|reload|parts|menu|keys|graphite|words|sounds|prefabs|editor) "$1";; busy) exec tests/busy.sh;; *) echo "parts: coins, meteors, particles, pictures, made, blocks, models, trouble, files, reload, parts, menu, keys, graphite, words, sounds, prefabs, editor, busy"; exit 2;; esac
+case "$1" in coins|meteors|particles|pictures|made|blocks|models|materials|trouble|files|reload|parts|menu|keys|graphite|words|sounds|prefabs|editor) "$1";; busy) exec tests/busy.sh;; *) echo "parts: coins, meteors, particles, pictures, made, blocks, models, materials, trouble, files, reload, parts, menu, keys, graphite, words, sounds, prefabs, editor, busy"; exit 2;; esac
 echo "$1: $n commands, $bad wrong"
 [ $bad = 0 ]

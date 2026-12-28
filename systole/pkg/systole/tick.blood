@@ -118,6 +118,7 @@ fn carry_out<G: std.Json + Part + std.Clone>(mut w: World<G>, mut log: Vec<LogLi
             next.models = w.models.clone()
             next.fonts = w.fonts.clone()
             next.sounds = w.sounds.clone()
+            next.materials = w.materials.clone()
             next.canvas = w.canvas
             next.usual = w.usual
             w = next
@@ -212,7 +213,10 @@ pub fn World.spawn<G: std.Json + Part>(mut w: World<G>, prefab: str, pos: Option
     for whole in all {
         match try entity_from<G>(whole, text_field(whole, "id")) { .Ok(e) => w.entities.push(e), .Err(why) => { w.entities.truncate(before); fail why } }
     }
-    for i in before..w.entities.len() { if (try check_entity_links(w, w.entities[i])) is .Err(why) { let told = why.clone(); w.entities.truncate(before); fail told } }
+    for i in before..w.entities.len() {
+        if (try check_entity_links(w, w.entities[i])) is .Err(why) { let told = why.clone(); w.entities.truncate(before); fail told }
+        if (try check_entity_materials(w, w.entities[i])) is .Err(why) { let told = why.clone(); w.entities.truncate(before); fail told }
+    }
     w.next_id += 1
     id
 }
