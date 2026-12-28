@@ -103,6 +103,9 @@ fn Sight.from_eye(s: Sight, p: Vec3) -> Vec3 {
 /// The same place and size, but turned to the camera.
 fn Sight.facing(s: Sight, p: Place) -> Place { Place { at: p.at, x: s.eye.right.times(p.x.length()), y: s.eye.up.times(p.y.length()), z: s.eye.forward.times(0.0 - p.z.length()) } }
 
+/// How far away a place is, for drawing what is farther away first.
+fn Sight.away(s: Sight, p: Vec3) -> f64 { let to = p.sub(s.eye.at); if s.flat { to.dot(s.eye.forward) } else { to.length() } }
+
 /// The pixel for a place given from the camera. It must not be behind it.
 fn Sight.pixel(s: Sight, v: Vec3) -> Vec3 {
     let depth = if s.flat { 1.0 } else { v.z }
@@ -167,6 +170,12 @@ pub fn World.frame<G: std.Json + Part>(w: World<G>, width: u64, height: u64, lim
         if w.entities[i].mesh is .Some(m) { things.push(("mesh ${wire_name(m.shape)}", m.color.clone(), if m.shape is .Plane { vec3(m.size.x, 0.0, m.size.z) } else { m.size })) }
         if w.entities[i].sprite is .Some(s) { things.push(("sprite ${s.image}", s.color.clone(), vec3(s.width, s.height, 0.0))) }
         if w.entities[i].text is .Some(t) { things.push(("text ${t.value}", t.color.clone(), size_of_words(w.fonts, t))) }
+        // How many there are, and the middles and sizes of all.
+        let flecks: Vec<Fleck> = []
+        if w.entities[i].particles is .Some(x) {
+            if w.is_shown(i) { flecks = w.spray(i, x, sight).flecks() }
+            things.push(("particles ${flecks.len()}", if x.colors.len() > 0 { x.colors[0].clone() } else { "white" }, Vec3 {}))
+        }
         if things.len() == 0 || !w.is_shown(i) { continue }
         let p = w.place(i)
         for thing in things {
@@ -174,6 +183,10 @@ pub fn World.frame<G: std.Json + Part>(w: World<G>, width: u64, height: u64, lim
             if thing.0.starts_with("model ") { if w.box_of(i) is .Some((at, _)) { middle = at } }
             if thing.0.starts_with("sprite ") { if w.entities[i].sprite is .Some(s) { if s.faces_camera { middle = sight.facing(p) } } }
             let points = visible_points(middle, thing.2.times(0.5), sight)
+            if thing.0.starts_with("particles ") && flecks.len() > 0 {
+                points = []
+                for f in flecks { for corner in [f.x.add(f.y), f.x.sub(f.y), f.y.sub(f.x), f.x.add(f.y).times(-1.0)] { let v = sight.from_eye(f.at.add(corner.times(0.5))); if v.z >= sight.near { points.push(v) } } }
+            }
             let low = vec3(1000000000.0, 1000000000.0, 1000000000.0)
             let top = low.times(-1.0)
             for v in points {

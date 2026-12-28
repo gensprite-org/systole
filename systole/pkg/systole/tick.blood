@@ -56,6 +56,7 @@ pub fn advance<G: std.Json + Part + std.Clone + std.Storable>(mut w: World<G>, m
     }
     w.let_go_since(held)
     w.animate()
+    w.sprinkle()
     w.hear()
     w.tick += 1
     w.settle()
@@ -217,7 +218,7 @@ pub fn World.spawn<G: std.Json + Part>(mut w: World<G>, prefab: str, pos: Option
 }
 
 /// Removes an entity and everything that has it as a parent, however deep. Answers what was removed.
-pub fn World.delete<G>(mut w: World<G>, id: str) -> Vec<str> {
+pub fn World.delete<G: std.Json + Part>(mut w: World<G>, id: str) -> Vec<str> {
     let gone: Vec<str> = []
     if w.index_of(id) is .Some(_) { gone.push(id.clone()) } else { return gone }
     let next: u64 = 0
@@ -225,7 +226,10 @@ pub fn World.delete<G>(mut w: World<G>, id: str) -> Vec<str> {
         for e in w.entities { if e.parent == gone[next] && !gone.contains(e.id) { gone.push(e.id.clone()) } }
         next += 1
     }
+    let left: Vec<Entity<G>> = []
+    for g in gone { if w.index_of(g) is .Some(i) { if w.left_behind(i) is .Some(e) { left.push(e) } } }
     w.entities.retain { e => !gone.contains(e.id) }
+    for e in move left { w.entities.push(e) }
     gone
 }
 

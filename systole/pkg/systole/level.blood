@@ -92,6 +92,9 @@ fn placed_in(scene: std.json.Value, scenes: Option<std.json.Value>, open: Vec<st
 /// [[Doc]] keeps them. Answers what couldn't be shown, and why.
 pub fn World.show_scene<G: std.Json + Part>(mut w: World<G>, scene: std.json.Value, scenes: Option<std.json.Value> = .None) -> Vec<str> {
     let hidden: Vec<str> = []
+    // Particles fly on while something is dragged, instead of starting again with every change.
+    let flying: Map<str, Particles> = Map.new()
+    for e in w.entities { if e.particles is .Some(x) { if e.tags.contains(SHOWN) || e.tags.contains(SHOWN_PART) { flying.insert(e.id.clone(), x.clone()) } } }
     w.entities.retain { e => !e.tags.contains(SHOWN) && !e.tags.contains(SHOWN_PART) }
     let own = [e.id.clone() for e in w.entities]
     for p in placed(scene, scenes) {
@@ -100,8 +103,8 @@ pub fn World.show_scene<G: std.Json + Part>(mut w: World<G>, scene: std.json.Val
         // One thing to click on is enough for a whole copy.
         let is_seen = can_be_seen(p.whole)
         for part in p.parts { if can_be_seen(part) { is_seen = true } }
-        w.show_one(p.id, p.whole, SHOWN, !is_seen, mut hidden)
-        for part in p.parts { w.show_one(text_field(part, "id"), part, SHOWN_PART, false, mut hidden) }
+        w.show_one(p.id, p.whole, SHOWN, !is_seen, flying, mut hidden)
+        for part in p.parts { w.show_one(text_field(part, "id"), part, SHOWN_PART, false, flying, mut hidden) }
     }
     let ids = [e.id.clone() for e in w.entities]
     for i in 0..w.entities.len() { if w.entities[i].parent != "" && !ids.contains(w.entities[i].parent) { w.entities[i].parent = "" } }
@@ -111,13 +114,16 @@ pub fn World.show_scene<G: std.Json + Part>(mut w: World<G>, scene: std.json.Val
 fn can_be_seen(v: std.json.Value) -> bool { has_part(v, "mesh") || has_part(v, "model") || has_part(v, "sprite") || has_part(v, "text") }
 
 /// Shows a copy of one entity. With `marked` it gets a small box if it is somewhere.
-fn World.show_one<G: std.Json + Part>(mut w: World<G>, id: str, given: std.json.Value, tag: str, marked: bool, mut hidden: Vec<str>) {
+fn World.show_one<G: std.Json + Part>(mut w: World<G>, id: str, given: std.json.Value, tag: str, marked: bool, flying: Map<str, Particles>, mut hidden: Vec<str>) {
     let marker = if field(given, "camera") is .Some(_) { "#38bdf8" } else if field(given, "light") is .Some(_) { "yellow" } else { "gray" }
     // Its `tags`, what makes it move, and the components of the other game stay out.
     let v = empty_object()
     let mistakes: Vec<Problem> = []
     let whole = settled(given, id, mut mistakes)
-    for part in ["parent", "visible", "transform", "transform_2d", "mesh", "model", "animation", "sprite", "text", "light", "surroundings", "sky", "corners", "tones", "fog", "haze", "bounced", "sound", "collider"] { if field(whole, part) is .Some(x) { v = with_field(v, part, x.clone()) } }
+    for part in ["parent", "visible", "transform", "transform_2d", "mesh", "model", "animation", "sprite", "particles", "text", "light", "surroundings", "sky", "corners", "tones", "fog", "haze", "bounced", "sound", "collider"] { if field(whole, part) is .Some(x) {
+        // What comes out only once would take its entity along.
+        v = with_field(v, part, if part == "particles" { with_field(x, "once", .Bool { value: false }) } else { x.clone() })
+    } }
     let tags: Vec<std.json.Value> = [text_value(tag)]
     v = with_field(with_field(v, "id", text_value(id)), "tags", .List { items: tags.items })
     if marked && has_place(v) {
@@ -126,7 +132,10 @@ fn World.show_one<G: std.Json + Part>(mut w: World<G>, id: str, given: std.json.
         v = with_field(v, "mesh", with_field(with_field(with_field(empty_object(), "shape", text_value("cube")), "size", size), "color", text_value(marker)))
     }
     match try entity_from<G>(v, id) {
-        .Ok(e) => w.entities.push(e)
+        .Ok(e) => {
+            if flying.lookup(id) is .Some(old) { change(mut e.particles) { x => x.goes_on_from(old) } }
+            w.entities.push(e)
+        }
         .Err(why) => hidden.push(if why.problems.len() > 0 { "${why.problems[0].at}: ${why.problems[0].message}" } else { "$id: ${why.message}" })
     }
 }
