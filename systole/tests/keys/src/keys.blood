@@ -1,0 +1,37 @@
+namespace keys
+
+/// `counts` has how often an action began and ended. `actions` are those in the menu.
+@derive(std.Json, systole.Part) @std.Json(deny_unknown_fields)
+pub struct Play { is_open: bool = false, actions: Vec<str> = [], jumps: u64 = 0, landings: u64 = 0, shots: u64 = 0, zooms: u64 = 0, note: str = "" }
+
+@derive(std.Json, systole.Part) @std.Json(deny_unknown_fields) pub struct Parts { @std.Json(omit_empty) play: Option<Play> = .None }
+
+pub fn tick(mut w: systole.World<Parts>, input: systole.Input, mut cmd: systole.Commands) {
+    // The keys that the player chose the last time.
+    if w.tick == 0 { cmd.load_keys() }
+
+    let way = input.vector("left", "right", "down", "up")
+    let ship = w.only("play")
+    w.entities[ship].set_pos(w.entities[ship].pos().add(systole.vec3(way.x * 0.1, way.y * 0.1, 0.0)))
+
+    let note: Option<str> = .None
+    if input.act("bound") is .Some(b) {
+        cmd.save_keys()
+        let key = systole.text_field(b, "key")
+        let others = w.actions_on(key)
+        note = .Some(if key == "" { "Nothing changed" } else if others.len() > 1 { "${systole.key_label(key)} is for ${std.text.join(others, " and ")}" } else { "" })
+    }
+    if input.did("reset") { cmd.reset_keys(); cmd.save_keys(); note = .Some("") }
+
+    systole.change(mut w.entities[ship].game.play) { p =>
+        if input.was_pressed("menu") { p.is_open = !p.is_open }
+        if input.was_pressed("jump") { p.jumps += 1 }
+        if input.was_released("jump") { p.landings += 1 }
+        if input.was_pressed("shoot") { p.shots += 1 }
+        if input.was_pressed("zoom") { p.zooms += 1 }
+        if note is .Some(text) { p.note = text.clone() }
+        if input.was_pressed("tell") { cmd.log(std.json.encode(p)) }
+    }
+}
+
+pub fn main() -> u8 needs { std.sys.Stdio } { systole.run<Parts>(tick) }

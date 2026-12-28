@@ -162,7 +162,7 @@ Each problem names the entity and field:
 
 ### Snapshots
 
-A snapshot is the same format with everything filled in, plus `tick`, `next_id`, the random number state, the actions being held, what the interface is in the middle of, and how things press on each other. Prefab copies are written out in full, and the prefabs themselves are kept so that spawning still works. Snapshots live in the session's memory and end with it. They are for saving and restoring a run; the scene file remains the thing you edit.
+A snapshot is the same format with everything filled in, plus `tick`, `next_id`, the random number state, the actions and keys being held, the keys that the player has chosen, what the interface is in the middle of, and how things press on each other. Prefab copies are written out in full, and the prefabs themselves are kept so that spawning still works. Snapshots live in the session's memory and end with it. They are for saving and restoring a run; the scene file remains the thing you edit.
 
 ## 5. Built-in components
 
@@ -481,6 +481,7 @@ A `ui` is a tree of elements, like HTML, and Tailwind classes say where each one
 | `div` | Holds other elements, one below the other, or side by side with `flex`. The default. |
 | `text`, `image` | Words, which break into lines where they have to, and pictures |
 | `button`, `checkbox`, `slider`, `number`, `input`, `choice`, `list`, `color` | Controls |
+| `key` | A control that shows the keys of an `action`. After a click, the next key is the one for it. |
 | `timeline`, `curve` | Values that change over time, with marks to drag |
 | `pick`, `handles`, `outline`, `fly` | Tools that work in the world behind the interface; see section 11 |
 
@@ -493,6 +494,7 @@ A `ui` is a tree of elements, like HTML, and Tailwind classes say where each one
 | `each` | The path of a list. `items` are repeated for each `item`, and `{index}` counts them. |
 | `options`, `options_from` | What a `choice` or `list` offers |
 | `min`, `max`, `step` | Limits of a number |
+| `action` | The action of `project.json` that a `key` is about |
 
 `{match.score.points}` in a text or class shows a value of the world. `reveal` on a text says how many of its letters can be seen, like `"reveal": "{talk.speech.letters}"`. The others keep their room, so nothing moves while a text appears.
 
@@ -592,14 +594,14 @@ The world also offers `index_of(id)`, `only(component)`, `tagged(tag)`, `distanc
 
 ### Order of one tick
 
-1. Input for this tick is fixed. Controls write the values they stand for, and what was done to them is in `input.acts`.
+1. Input for this tick is fixed. The world looks up which actions the keys are for. Controls write the values they stand for, and what was done to them is in `input.acts`.
 2. Your `tick` runs. Physics happens when you call `physics`, and it returns what touched.
-3. `cmd` requests are applied in the order they were made: `spawn`, `delete`, `load_scene`, `play_sound`, `log`, `open`, `save`, `remember`, `recall`, `close_window`, `toggle_full_screen`.
+3. `cmd` requests are applied in the order they were made: `spawn`, `delete`, `load_scene`, `play_sound`, `log`, `open`, `save`, `remember`, `recall`, `close_window`, `toggle_full_screen`, `bind`, `reset_keys`, `listen`, `save_keys`, `load_keys`.
 4. The tick number goes up by one.
 
 If a tick fails, for example because it spawns a prefab that doesn't exist or a position stops being a number, the whole command is undone. Its log messages are kept, since they help to find the cause.
 
-`cmd.load_scene` keeps the tick number and held actions, and every entity with `"keep": true`, so a score survives a change of level. If the new scene has an entity with the same ID, that one is used. Something kept can't have a parent that is gone.
+`cmd.load_scene` keeps the tick number, held actions and the player's keys, and every entity with `"keep": true`, so a score survives a change of level. If the new scene has an entity with the same ID, that one is used. Something kept can't have a parent that is gone.
 
 **What a game remembers.** `cmd.remember("place", value)` keeps any JSON value under a name, even after the session has ended, and `cmd.recall("place")` asks for it. The answer comes in the next tick as the act `recalled`, whose value is `{ "name": "place", "value": … }`, with `null` if nothing was kept. The files are in `.systole/saves/SESSION/`, so sessions of the same game don't disturb each other. An exported game keeps them in the player's own folder. A recording keeps the answers that the game got, so replaying it gives the same result and changes no files.
 
@@ -666,7 +668,21 @@ Godot's defaults are others: there `disabled` is the default mode, and its bars 
   "actions": { "left": ["left", "a"], "right": ["right", "d"], "jump": ["space"] } }
 ```
 
-`input` offers `is_held` and `was_pressed` for actions, `pointer` for the mouse, `typed` for letters, and `did(id)` and `act(id)` for controls. `w.sight(width, height)` turns a pixel into a place in the world, see [API.md](API.md#from-the-mouse-to-the-world). A click on the interface doesn't also count as a click in the world. Each `systole input` counts as a new press. People press keys and agents send actions, and the game can't tell the difference.
+The names of keys are
+
+- letters, digits and the signs `` , . / - = ; ' [ ] \ ` ``
+- `space`, `enter`, `escape`, `tab`, `backspace`, `shift`, `control`, `alt`
+- `left`, `right`, `up`, `down`, `home`, `end`, `page_up`, `page_down`, `insert`, `delete`
+- `f1` to `f12`. In a browser, those that no action has stay with the browser.
+- `mouse_left`, `mouse_right`, `mouse_middle`, `wheel_up` and `wheel_down`. A turn of the wheel is down for two ticks, and one that goes on is one press.
+
+`input` offers `is_held`, `was_pressed`, `was_released`, `axis` and `vector` for actions, `pointer` for the mouse, `typed` for letters, and `did(id)` and `act(id)` for controls. `w.sight(width, height)` turns a pixel into a place in the world, see [API.md](API.md#from-the-mouse-to-the-world). A click on the interface doesn't also count as a click in the world. Each `systole input` counts as a new press. People press keys and agents send actions, and the game can't tell the difference.
+
+**Rebinding.** The keys in `project.json` are where a game starts. A player can choose others in a menu, with a control of the kind `key` or with `cmd.listen`, `cmd.bind` and `cmd.reset_keys`, and `cmd.save_keys` keeps them for the next time: see [API.md](API.md#keys-that-the-player-chooses). A choice is part of the world, as `rebound`, with only the actions that differ from `project.json`. So a snapshot has it, and a recording that is replayed uses the same keys. A recording also has the keys of `project.json` at the time, so it can still be replayed when those change.
+
+The world itself turns keys into actions, not the window. So `systole press space` does what the space bar does, also while the game waits for a new key, and a window, a tab and an exported page can't differ.
+
+There are no gamepads yet, and no combinations such as Control and S.
 
 ## 7. Same input, same result
 
@@ -721,6 +737,7 @@ Use `--session NAME` when more than one game is running. `systole help COMMAND` 
 | `systole until CONDITION --max N` | Steps until something is true, or exits with 1 after N ticks |
 | `systole play` / `systole pause` | Runs in real time in a window, with keyboard and mouse. Other commands keep working. |
 | `systole input ACTION [--ticks N]` | Holds an action for the next N ticks, 1 by default; 0 lets go |
+| `systole press KEY [--ticks N]` | Holds a key or a mouse button in the same way, for whatever actions have it now |
 | `systole act CONTROL [VALUE]` | Uses a control by name, as if by hand: `systole act volume 0.5` |
 | `systole point X,Y [--click]` | Moves the mouse. Also `--press`, `--release`, `--right` and `--scroll N`. |
 | `systole type TEXT [--key KEY]` | Types letters, or a key such as `enter` |
@@ -762,7 +779,7 @@ These change the running game only. To change a level for good, edit its scene f
 | `systole record FILE` / `systole replay FILE` | Saves everything done since the scene was loaded or the code was reloaded, then repeats it in a separate copy of the game and compares |
 | `systole reload` | Rebuilds the game code and carries on from the same tick; `--drop` leaves out what the new code no longer has |
 
-`record` can be decided on afterwards, because a session always remembers what was done. It keeps `step`, `until`, `input`, `act`, `point`, `type`, `canvas`, `patch`, `spawn`, `delete` and `expect`, and the files that an editor opened. `replay` compares the tick, the fingerprint and the outcome of each check, reports the first difference, and exits with 1 if there is one. `record` only overwrites files that are recordings.
+`record` can be decided on afterwards, because a session always remembers what was done. It keeps `step`, `until`, `input`, `press`, `act`, `point`, `type`, `canvas`, `patch`, `spawn`, `delete` and `expect`, and the files that an editor opened. `replay` compares the tick, the fingerprint and the outcome of each check, reports the first difference, and exits with 1 if there is one. `record` only overwrites files that are recordings.
 
 ### Conditions
 
@@ -858,8 +875,8 @@ There are two ways into a browser. `systole start --web` is for whoever makes th
 
 - **One program.** The game and what draws it are one WebAssembly file, because a page can't start a second program and wait for it. Its world is a `systole.Running`, as in a session, but gets its requests as values and not as text. The page calls the program once for each picture that the browser shows, and in between the program keeps its state.
 - **The same painter.** `web/bgpu` is a package with the name of bgpu and the functions of it that `pkg/view` uses. The page carries them out with WebGPU, in `web/page/gpu.js`. What the GPU is to make goes there as JSON. What it is to draw goes there as one list of numbers for each command encoder, so a picture takes few calls.
-- **What a window does,** `pkg/web` does here. What turns keys into actions, and what decides which ticks are due, is the same code: `systole.Hands`. So here, too, a game catches up on four ticks at most, and a slow computer plays slower.
-- **All files come first.** `game.json` lists what belongs to the game: its size on the screen, its actions, and each file with its length. The page brings all of it before the game begins and shows how far it is, because a tick that opens a file can't wait for it. The program finds files by their names in the page.
+- **What a window does,** `pkg/web` does here. What passes on keys, and what decides which ticks are due, is the same code: `systole.Hands`. So here, too, a game catches up on four ticks at most, and a slow computer plays slower.
+- **All files come first.** `game.json` lists what belongs to the game: its size on the screen, its actions with their keys, and each file with its length. The page brings all of it before the game begins and shows how far it is, because a tick that opens a file can't wait for it. The program finds files by their names in the page.
 - **Mouse, sound and typing** go through the same scripts as in the tab of a session. The sounds are mixed by the game's own program there too, in a worker.
 - **What a game keeps** is in the `localStorage` of the browser, under the title of the game. What `cmd.save` writes belongs to one build of the game and hides the file that came with it. What `cmd.remember` keeps is for all builds. If a browser keeps nothing, in a private window for example, it is kept until the page is closed.
 - **If the game crashes,** the page says so and names the function. The reason is in the browser's console.
@@ -1062,7 +1079,7 @@ With Blood 0.0.22 on an M2 Pro:
 - The player of the coin game falls, lands, walks and reaches a score of 3 at tick 113, using commands only. Replaying it, and going back to a snapshot and playing on, both give the same fingerprint. The recording is `systole/demos/coins/checks/three-coins.json`.
 - 90 tests of the libraries cover fonts, also damaged ones, sound files, mixing, sounds in the world, glTF files, clips, shadow maps, surfaces, what can be seen from where, scenes, transforms in 2D and 3D, data that exists once and is kept, messages about the old form, checking, saving, random numbers, the camera math, physics, pictures, Tailwind classes, layout, controls, undo and editing scenes.
 - 38 physics scenes have to go exactly as recorded, to the last bit after every one of 600 to 900 ticks: 24 flat ones and 14 in 3D. They fall, tip, slide over tiles, roll, bounce, stand as a tower and a pyramid, pass triggers, hit thin walls with up to 3,000 meters per second, touch 70 to 80 others at once, and pile up in heaps of 150 mixed things. The flat ones gave the same numbers in the C code of Box2D before it was taken out. 16 of them have new numbers since then: things turned in 2D are now found where they really are, and balls no longer catch on the edges between tiles. For the same reason and because fast things in 3D are now stopped where they really are, 4 of those in 3D have new numbers too.
-- `systole/tests/commands.sh` runs 617 commands through the real program, in parts that run at the same time: playing in 3D and flat, comparing pictures with saved ones, misspellings, broken scenes, code that doesn't compile, crashes, endless loops, changing code while the game runs, an interface, models with their clips and shadows, each effect alone and all together, and the level editor.
+- `systole/tests/commands.sh` runs 688 commands through the real program, in parts that run at the same time: playing in 3D and flat, comparing pictures with saved ones, misspellings, broken scenes, code that doesn't compile, crashes, endless loops, changing code while the game runs, an interface, a player who chooses other keys, models with their clips and shadows, each effect alone and all together, and the level editor.
 - In the level editor, a coin is moved once with the mouse and once with commands. Both save the same file, with one line changed. Undoing everything gives the first file again, letter for letter. Scenes with mistakes and files outside the game's folder are refused.
 - `systole/tests/busy.sh`, which `commands.sh` also runs, sends 40 commands at once, reloads twice at the same moment while more commands arrive, kills a caller in the middle of a request, starts one session twice at the same moment, and kills a session.
 - Two commands may build the same game at the same moment. The new program replaces the old one in a single step, so a game that starts just then always finds one.
@@ -1071,8 +1088,8 @@ With Blood 0.0.22 on an M2 Pro:
 - `systole/tests/installing.sh` makes a release of a copy of this repository, installs it into an empty home folder and plays a new game with it, in 35 checks. Damaged downloads, installing twice, and an update while a game is running are among them. `installing.ps1` does the same on Windows, in 12 checks.
 - `systole/tests/window.ps1` opens a window on Windows, presses keys in it, and fills the screen and goes back with F11.
 - `systole/tests/exporting.py` exports a game, moves it to another folder and plays it there with an empty home folder and without Blood, in 22 checks: that it has all files and licenses, goes to another scene, remembers something for the next run, closes itself, and leaves a reason when it crashes.
-- `systole/tests/pages.py` exports a game as a page, in 39 checks: that it has all files and licenses, and the code of other packages that the game uses, and that `--serve` gives a browser those files and no others.
-- `systole/tests/browser.cjs` plays exported pages in Chromium, in 53 checks: keys, the mouse and holding it, typing, a page of another shape, sound, files that a game saves and opens, what it remembers for the next visit, full screen, models, a game that ends itself, and what the page says when something goes wrong.
+- `systole/tests/pages.py` exports a game as a page, in 40 checks: that it has all files and licenses, and the code of other packages that the game uses, and that `--serve` gives a browser those files and no others.
+- `systole/tests/browser.cjs` plays exported pages in Chromium, in 68 checks: keys, choosing other keys, also ones that the browser has a use for, the mouse and holding it, typing, a page of another shape, sound, files that a game saves and opens, what it remembers for the next visit, full screen, models, a game that ends itself, and what the page says when something goes wrong.
 - `systole/tests/tab.cjs` does in Chromium what a player does with the tab of `systole start --web`, in 58 checks: keys, typing, the mouse and holding it, a tab of another shape, a browser that fails to send, a game that hangs, loading the page again, and closing the tab while the game plays. It also compares pictures with models and baked light with those of `systole shot`, and listens to what the page plays.
 - `systole/tests/in-tabs.cjs` runs another test with its games in tabs. All parts of `tests/commands.sh` pass that way, and so does `tests/busy.sh`.
 - `systole/tests/blurring.py` turns a camera and compares pictures with and without motion blur, in 31 checks: the world and what the player carries get a trace, and a mesh, a model, glass, sprites and words attached to the camera get none.
