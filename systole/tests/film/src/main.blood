@@ -19,10 +19,7 @@ fn draw_all(folder: str, assets: Vec<str>, width: u32, height: u32, stills: bool
     let times: Vec<u64> = []
     while (try std.sys.Fs.read("$folder/$n.json")).ok() is .Some(file) {
         let s = std.json.decode<systole.Scenery>(std.text.from_utf8_lossy(file))?
-        for name in p.wanted(s) { p.add_picture(d, name, systole_view.picture_file(assets, name)) }
-        for name in p.wanted_fonts(s) { p.add_font(name, systole_view.font_file(assets, name)) }
-        for name in p.wanted_models(s) { p.add_model(d, name, systole_view.model_file(assets, name)) }
-        if p.wanted_light(s) is .Some(name) { p.add_light(d, name, systole_view.light_file(assets, name)) }
+        p.bring(d, s, assets)
         let begin = std.perf.now_ns()
         p.paint(d, s, view, flat, width, height)
         if only_times { let _ = try d.poll(); times.push(std.perf.now_ns() - begin); n += 1; continue }

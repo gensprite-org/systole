@@ -150,6 +150,21 @@ test "a camera's effects are for its own picture" {
     assert lost is .Err(_)
 }
 
+/// Which groups of a picture are held, with a thing that hangs on `parent`.
+fn held_on(parent: str) -> Vec<bool> fails { Refusal } {
+    let thing = "{\"id\":\"tool\",\"parent\":\"$parent\",\"mesh\":{\"shape\":\"cube\"},\"sprite\":{\"image\":\"a.png\"},\"text\":{\"value\":\"a\"}}"
+    let w = load<TParts>(scene("{\"id\":\"player\"},{\"id\":\"eye\",\"parent\":\"player\",\"camera\":{}},{\"id\":\"hand\",\"parent\":\"eye\"},$thing"))?
+    let s = w.scenery(200, 100, [], { _, d => d.shape(.Cube, Place { at: Vec3 {}, x: vec3(1.0, 0.0, 0.0), y: vec3(0.0, 1.0, 0.0), z: vec3(0.0, 0.0, 1.0) }, ONE, "red") })?
+    [g.look.held for g in s.groups]
+}
+
+test "what hangs on the camera is held, and nothing else" {
+    let (hand, player) = (held_on("hand")?, held_on("player")?)
+    // The cube, another one that the game draws itself, the picture and the letter.
+    assert hand.len() == 4 && [h for h in hand if h].len() == 3 && !hand[1]
+    assert player.len() > 0 && !player.contains(true)
+}
+
 test "a scene only has the effects that it adds" {
     let w = load<TParts>(scene("{\"id\":\"eye\",\"camera\":{}},{\"id\":\"air\"},{\"id\":\"lamp\",\"light\":{\"kind\":\"point\",\"shadows\":true}}"))?
     let s = w.scenery(200, 100, [], { _, _ => })?
