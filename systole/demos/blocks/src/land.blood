@@ -1,0 +1,188 @@
+/// The land: which block is where, and the meshes that show it.
+///
+/// Nearly all of it follows from the seed, so a saved world has only what somebody has changed.
+namespace blocks
+
+/// What can be in a place.
+@derive(Copy, Eq, std.Json, systole.Part) @std.Json(rename_all: "snake_case")
+pub enum Block { Air, Grass, Earth, Stone, Sand, Trunk, Leaves, Flower, Planks, Bricks, Water }
+
+/// How high the world is, with nothing but air in the highest layer, how high the water stands, and how many blocks a piece of land has each way. Each piece is a mesh.
+pub const HIGH: i64 = 48
+pub const SEA: i64 = 12
+pub const PIECE: i64 = 16
+/// From how many blocks away a piece can be seen, measured to its middle. The fog in the scene hides everything a little before that.
+const VIEW: f64 = 104.0
+
+/// A block that somebody has put somewhere or taken away.
+@derive(Copy, std.Json, systole.Part) @std.Json(deny_unknown_fields)
+pub struct Edit { x: i64, y: i64, z: i64, block: Block }
+
+@derive(std.Json, systole.Part) @std.Json(deny_unknown_fields)
+pub struct Land { seed: u64 = 1, @std.Json(omit_empty) edits: Vec<Edit> = [] }
+
+/// Changes a block. There is one edit for each place, whatever happened there before.
+pub fn Land.put(mut l: Land, x: i64, y: i64, z: i64, block: Block) {
+    l.edits.retain { e => e.x != x || e.y != y || e.z != z }
+    l.edits.push(Edit { x, y, z, block })
+}
+
+/// A number from 0 to 1 that follows from a place and a seed.
+@overflow(wrap)
+fn luck(seed: u64, x: i64, z: i64) -> f64 {
+    // Places can be below zero, but these numbers can't.
+    let h = (x + 1073741824).to_u64() * 0x9E3779B97F4A7C15 + (z + 1073741824).to_u64() * 0xC2B2AE3D27D4EB4F + seed * 0x165667B19E3779F9
+    h = (h ^ (h >> 29)) * 0xBF58476D1CE4E5B9
+    h = (h ^ (h >> 32)) * 0x94D049BB133111EB
+    ((h ^ (h >> 31)) >> 11).to_f64() / 9007199254740992.0
+}
+
+/// Hills from 0 to 1 that are about `wide` blocks across.
+fn hills(seed: u64, x: i64, z: i64, wide: f64) -> f64 {
+    let (px, pz) = (x.to_f64() / wide, z.to_f64() / wide)
+    let (fx, fz) = (std.f64.floor(px), std.f64.floor(pz))
+    let (ax, az) = (fx.to_i64(), fz.to_i64())
+    let (u, v) = (std.f64.smoothstep(0.0, 1.0, px - fx), std.f64.smoothstep(0.0, 1.0, pz - fz))
+    std.f64.lerp(std.f64.lerp(luck(seed, ax, az), luck(seed, ax + 1, az), u), std.f64.lerp(luck(seed, ax, az + 1), luck(seed, ax + 1, az + 1), u), v)
+}
+
+/// How many blocks of ground there are in a place, before anybody has changed it.
+pub fn ground(seed: u64, x: i64, z: i64) -> i64 {
+    let far = hills(seed, x, z, 48.0)
+    (8.0 + far * far * 24.0 + hills(seed + 1, x, z, 17.0) * 7.0 + hills(seed + 2, x, z, 7.0) * 2.0).to_i64()
+}
+
+fn has_tree(seed: u64, x: i64, z: i64) -> bool { luck(seed + 3, x, z) < 0.011 && ground(seed, x, z) > SEA + 1 }
+
+/// All blocks above a square of the land.
+pub struct Area { x: i64, z: i64, wide: i64, blocks: Vec<Block> }
+
+fn Area.spot(a: Area, x: i64, y: i64, z: i64) -> Option<u64> {
+    if x < a.x || z < a.z || x >= a.x + a.wide || z >= a.z + a.wide || y < 0 || y >= HIGH { return .None }
+    .Some((((z - a.z) * a.wide + x - a.x) * HIGH + y).to_u64())
+}
+
+/// The block in a place. Below the world is stone, and around the area there is air.
+pub fn Area.at(a: Area, x: i64, y: i64, z: i64) -> Block { if a.spot(x, y, z) is .Some(n) { a.blocks[n] } else if y < 0 { .Stone } else { .Air } }
+
+fn Area.set(mut a: Area, x: i64, y: i64, z: i64, block: Block) { if a.spot(x, y, z) is .Some(n) { a.blocks[n] = block } }
+
+/// Works out the blocks of a square that begins at `x` and `z`.
+pub fn Land.area(l: Land, x: i64, z: i64, wide: i64) -> Area {
+    let a = Area { x, z, wide, blocks: Vec.filled((wide * wide * HIGH).to_u64(), Block.Air) }
+    for pz in z..z + wide { for px in x..x + wide {
+        let top = ground(l.seed, px, pz)
+        for y in 0..top { a.set(px, y, pz, if y < top - 4 { .Stone } else if top <= SEA + 1 { .Sand } else if y < top - 1 { .Earth } else { .Grass }) }
+        for y in top..SEA { a.set(px, y, pz, .Water) }
+        if top > SEA + 1 && luck(l.seed + 4, px, pz) < 0.02 { a.set(px, top, pz, .Flower) }
+    } }
+    // Leaves reach two blocks to each side, also from trees that stand outside.
+    for pz in z - 2..z + wide + 2 { for px in x - 2..x + wide + 2 {
+        if !has_tree(l.seed, px, pz) { continue }
+        let foot = ground(l.seed, px, pz)
+        let top = foot + 4 + (luck(l.seed + 5, px, pz) * 3.0).to_i64()
+        for y in top - 2..top + 2 { for dz in -2..=2i64 { for dx in -2..=2i64 {
+            let out = dx * dx + dz * dz
+            if out <= (if y >= top { 2 } else { 5 }) && a.at(px + dx, y, pz + dz) == .Air { a.set(px + dx, y, pz + dz, .Leaves) }
+        } } }
+        for y in foot..top { a.set(px, y, pz, .Trunk) }
+    } }
+    for e in l.edits { a.set(e.x, e.y, e.z, e.block) }
+    a
+}
+
+/// Whether somebody can stand on it, and whether it hides everything behind it.
+pub fn is_solid(block: Block) -> bool { match block { .Air | .Water | .Flower => false, _ => true } }
+fn hides(block: Block) -> bool { match block { .Air | .Water | .Flower | .Leaves => false, _ => true } }
+
+/// The tile of a block's side in `assets/blocks.png`.
+fn tile_of(block: Block, side: systole.Side) -> u64 {
+    match block {
+        .Grass => match side { .Top => 0, .Bottom => 2, _ => 1 }
+        .Trunk => match side { .Top | .Bottom => 6, _ => 5 }
+        .Earth => 2, .Stone => 3, .Sand => 4, .Leaves => 7, .Flower => 8, .Planks => 9, .Bricks => 10, _ => 11
+    }
+}
+
+/// How bright a corner of a block's side is. It is darker if there are blocks around the place in front of it.
+fn brightness(a: Area, x: i64, y: i64, z: i64, way: systole.Vec3, corner: systole.Vec3) -> f64 {
+    // The two directions along the side, toward this corner.
+    let (sx, sy, sz) = (if corner.x > 0.5 { 1i64 } else { -1 }, if corner.y > 0.5 { 1i64 } else { -1 }, if corner.z > 0.5 { 1i64 } else { -1 })
+    let (fx, fy, fz) = (x + way.x.to_i64(), y + way.y.to_i64(), z + way.z.to_i64())
+    let (one, two, both) = if way.x != 0.0 { (a.at(fx, fy + sy, fz), a.at(fx, fy, fz + sz), a.at(fx, fy + sy, fz + sz)) }
+        else if way.y != 0.0 { (a.at(fx + sx, fy, fz), a.at(fx, fy, fz + sz), a.at(fx + sx, fy, fz + sz)) }
+        else { (a.at(fx + sx, fy, fz), a.at(fx, fy + sy, fz), a.at(fx + sx, fy + sy, fz)) }
+    let closed = if is_solid(one) && is_solid(two) { 3.0 } else { (if is_solid(one) { 1.0 } else { 0.0 }) + (if is_solid(two) { 1.0 } else { 0.0 }) + (if is_solid(both) { 1.0 } else { 0.0 }) }
+    1.0 - closed * 0.2
+}
+
+/// Makes the mesh of a piece of land whose first block is at `x` and `z`. `a` has to reach one block farther to each side. With `wet` it
+/// is only the water, which can be seen through, and else everything but that.
+fn piece(a: Area, x: i64, z: i64, wet: bool, mut s: systole.Shape) {
+    if wet && !a.blocks.contains(.Water) { return }
+    // How far it is in `a.blocks` to the neighbor on each side, in the order of `SIDES`.
+    let steps: [i64; 6] = [0 - HIGH, HIGH, -1, 1, 0 - HIGH * a.wide, HIGH * a.wide]
+    for pz in 0..PIECE { for px in 0..PIECE { let column = ((z + pz - a.z) * a.wide + x + px - a.x) * HIGH; for y in 0..HIGH {
+        let block = a.blocks[(column + y).to_u64()]
+        if block is .Air || (block is .Water) != wet { continue }
+        let low = systole.vec3(px.to_f64(), y.to_f64(), pz.to_f64())
+        if block == .Flower {
+            s.tile(tile_of(block, .Front), 4, 4)
+            for (from_, to) in [(0.1f64, 0.9f64), (0.9, 0.1)] { s.quad([low.add(systole.vec3(0.1, 0.0, from_)), low.add(systole.vec3(0.9, 0.0, to)), low.add(systole.vec3(0.9, 0.9, to)), low.add(systole.vec3(0.1, 0.9, from_))]) }
+            continue
+        }
+        // The surface of water is a little lower than the shore.
+        let high = low.add(systole.vec3(1.0, if wet && a.at(x + px, y + 1, z + pz) != .Water { 0.85 } else { 1.0 }, 1.0))
+        for n in 0..6u64 {
+            let side = systole.SIDES[n]
+            if y == 0 && side == .Bottom { continue }
+            let beside = a.blocks[(column + y + steps[n]).to_u64()]
+            // Nobody can see this side.
+            if hides(beside) || (wet && beside is .Water) { continue }
+            let way = side.way()
+            s.tile(tile_of(block, side), 4, 4)
+            let shade: [f64; 4] = [1.0, 1.0, 1.0, 1.0]
+            if !wet { let corners = side.corners(systole.Vec3 {}, systole.ONE); for k in 0..4u64 { shade[k] = brightness(a, x + px, y, z + pz, way, corners[k]) } }
+            s.side(side, low, high, shade)
+        }
+    } } }
+}
+
+/// The piece that a block is in.
+fn piece_of(x: i64) -> i64 { std.f64.floor(x.to_f64() / PIECE.to_f64()).to_i64() }
+
+/// A number for each piece with edits in it or right beside it, which follows from all of them.
+fn Land.marks(l: Land) -> Map<str, u64> {
+    let out: Map<str, u64> = Map.new()
+    for e in l.edits {
+        for pz in piece_of(e.z - 1)..=piece_of(e.z + 1) { for px in piece_of(e.x - 1)..=piece_of(e.x + 1) {
+            let name = "$px $pz"
+            let mark = mixed(out.lookup(name) ?? 1, e)
+            out.insert(name, mark)
+        } }
+    }
+    out
+}
+
+@overflow(wrap)
+fn mixed(mark: u64, e: Edit) -> u64 {
+    let h = mark
+    for x in [e.x, e.y, e.z, tile_of(e.block, .Front).to_i64() + (if e.block == .Air { 100 } else { 0 })] { h = (h ^ (x + 1073741824).to_u64()) * 0x100000001B3 }
+    h
+}
+
+/// Draws the land around a place. The name of each mesh has everything in it that the mesh depends on, so one is made when it comes into
+/// sight or when a block in it has changed. For somebody who walks, they come one after the other, so no picture takes long.
+pub fn Land.draw(l: Land, mut d: systole.Draw, eye: systole.Vec3) {
+    let marks = l.marks()
+    let half = PIECE.to_f64() * 0.5
+    for pz in piece_of((eye.z - VIEW).to_i64())..=piece_of((eye.z + VIEW).to_i64()) { for px in piece_of((eye.x - VIEW).to_i64())..=piece_of((eye.x + VIEW).to_i64()) {
+        let (x, z) = (px * PIECE, pz * PIECE)
+        if systole.vec3(x.to_f64() + half - eye.x, 0.0, z.to_f64() + half - eye.z).length() > VIEW { continue }
+        let place = "$px $pz"
+        let name = "$place of ${l.seed}, ${marks.lookup(place) ?? 0}"
+        let at = systole.place_at(systole.vec3(x.to_f64(), 0.0, z.to_f64()))
+        d.made("land $name", at, texture: "blocks.png") { s => piece(l.area(x - 1, z - 1, PIECE + 2), x, z, false, mut s) }
+        d.made("water $name", at, texture: "blocks.png", color: "#ffffffb0") { s => piece(l.area(x - 1, z - 1, PIECE + 2), x, z, true, mut s) }
+    } }
+}

@@ -67,7 +67,8 @@ fn Painter.casters(p: Painter, s: systole.Scenery, data: [u8], starts: Vec<u64>,
     for i in 0..s.groups.len() {
         if !(s.groups[i].layer is .Solid) || !throws(s.groups[i].look.shadows) { continue }
         let at = starts[i]
-        while at < starts[i + 1] { out.push(Caster { ball: ball_at(data, at, half.times(-1.0), half), group: .Some(i), shown: 0, at, pose: .None }); at += THING_SIZE }
+        let (low, high) = if (try p.shapes.get_str(s.groups[i].look.shape)).ok() is .Some(x) { if x.is_made() { (x.low, x.high) } else { (half.times(-1.0), half) } } else { (half.times(-1.0), half) }
+        while at < starts[i + 1] { out.push(Caster { ball: ball_at(data, at, low, high), group: .Some(i), shown: 0, at, pose: .None }); at += THING_SIZE }
     }
     for x in stands { if throws(x.shadows) {
         let bones = p.models[x.built].file.joints.len()
