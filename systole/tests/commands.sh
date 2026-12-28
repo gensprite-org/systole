@@ -16,10 +16,11 @@ T=$(mktemp -d); export TMPDIR="$T"; unset XDG_RUNTIME_DIR; bad=0; n=0
 export MSYS=winsymlinks:nativestrict
 trap 'for s in coins meteors particles trouble models looks menu graphite mouse words sounds; do "$S" stop --session $s >/dev/null 2>&1; done; rm -rf "$T"' EXIT
 # The saved pictures were made on a Mac. Drivers on Linux smooth textures a little differently, so there 1 pixel in 100 may
-# differ, instead of 1 in 1000. The same holds the other way around for pictures that were made on Linux.
+# differ, instead of 1 in 1000. Pictures that were made on Linux may differ as much everywhere: another version of the same driver
+# draws edges differently too.
 FROM_LINUX=""
 close_enough() {
-  if [ "$(uname -s)" = Linux ]; then [ -z "$FROM_LINUX" ] || return 1; else [ -n "$FROM_LINUX" ] || return 1; fi
+  [ "$(uname -s)" = Linux ] || [ -n "$FROM_LINUX" ] || return 1
   set -- $(printf %s "$1" | sed -n 's/.*"different":\([0-9]*\),"pixels":\([0-9]*\),"new":"\([^"]*\)".*/\1 \2 \3/p')
   [ $# = 3 ] && [ $(($1 * 100)) -le "$2" ] && rm -f "$3"
 }
