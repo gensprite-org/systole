@@ -1,0 +1,396 @@
+/// Materials that a game writes itself: one file in WGSL with up to three functions, as in Godot. `vertex` moves the corners of a
+/// thing, `fragment` says what its surface is like, and `light` what a light does to it. What a file leaves out, the engine
+/// does as always.
+///
+/// Such a file has two kinds of lines that WGSL doesn't know: `uniform strength: f32 = 0.5;` for a value that a scene can
+/// set, and `varying sway: f32;` for one that `vertex` hands to the other two. Both are turned into variables here, on the
+/// same line, so that the lines of the file keep their numbers.
+namespace systole_view
+
+/// What a file with a material says, and what of the engine it changes.
+pub struct Written {
+    uniforms: Vec<systole.Uniform>
+    varyings: Vec<(str, str)>
+    has_vertex: bool
+    has_fragment: bool
+    has_light: bool
+    /// Whether what is behind it can be seen, whether it leaves out dots, whether it has more of a surface than its color,
+    /// whether light gets through it from behind, and whether it has bumps.
+    clear: bool
+    cuts: bool
+    surface: bool
+    thin: bool
+    bumps: bool
+    /// Whether it looks at the time or at the camera, so that it may be different in the next picture.
+    restless: bool
+    /// The file as WGSL.
+    code: str
+}
+
+/// What is wrong with a file. The first line is 1, and 0 stands for none.
+@derive(Eq, Show) pub struct Mistake { line: u64, message: str, hint: str = "" }
+
+/// The same on one line.
+pub fn Mistake.told(m: Mistake) -> str { "${if m.line > 0 { "line ${m.line}: " } else { "" }}${m.message}${if m.hint == "" { "" } else { "; ${m.hint}" }}" }
+
+/// A word, a number, or a single sign, and how many brackets are open before it.
+@derive(Copy) struct Token { at: u64, end: u64, is_word: bool, deep: u64 }
+
+fn is_letter(c: u8) -> bool { std.text.is_ascii_alnum(c) || c == '_' }
+
+/// The parts of a WGSL text, without its comments.
+fn tokens_of(text: str) -> Vec<Token> {
+    let b: [u8] = text
+    let out: Vec<Token> = Vec.with_capacity(b.len() / 4)
+    let (i, deep) = (0u64, 0u64)
+    while i < b.len() {
+        let c = b[i]
+        let next = if i + 1 < b.len() { b[i + 1] } else { 0 }
+        if c == ' ' || c == '\n' || c == '\t' || c == '\r' { i += 1; continue }
+        if c == '/' && next == '/' { while i < b.len() && b[i] != '\n' { i += 1 }; continue }
+        if c == '/' && next == '*' {
+            // These can be inside of each other.
+            let open: u64 = 1
+            i += 2
+            while i < b.len() && open > 0 {
+                let after = if i + 1 < b.len() { b[i + 1] } else { 0 }
+                if b[i] == '/' && after == '*' { open += 1; i += 2 } else if b[i] == '*' && after == '/' { open -= 1; i += 2 } else { i += 1 }
+            }
+            continue
+        }
+        let from = i
+        if std.text.is_ascii_digit(c) || (c == '.' && std.text.is_ascii_digit(next)) {
+            while i < b.len() && (is_letter(b[i]) || b[i] == '.' || ((b[i] == '-' || b[i] == '+') && (b[i - 1] == 'e' || b[i - 1] == 'E') && !(b[from] == '0' && b[from + 1] == 'x'))) { i += 1 }
+            out.push(Token { at: from, end: i, is_word: false, deep })
+            continue
+        }
+        if is_letter(c) {
+            while i < b.len() && is_letter(b[i]) { i += 1 }
+            out.push(Token { at: from, end: i, is_word: true, deep })
+            continue
+        }
+        if (c == '}' || c == ')') && deep > 0 { deep -= 1 }
+        // Other letters than those of English can only be in names, and none of those matter here.
+        i += 1
+        while i < b.len() && b[i] >= 128 { i += 1 }
+        out.push(Token { at: from, end: i, is_word: false, deep })
+        if c == '{' || c == '(' { deep += 1 }
+    }
+    out
+}
+
+fn Token.text(t: Token, all: str) -> str { all[t.at..t.end].clone() }
+
+fn is_one_of(word: str, words: [str]) -> bool { for x in words { if x == word { return true } }; false }
+
+/// The token with this number, or nothing after the last.
+fn word_at(all: str, tokens: Vec<Token>, i: u64) -> str { if i < tokens.len() { tokens[i].text(all) } else { "" } }
+
+fn line_at(text: str, at: u64) -> u64 {
+    let line: u64 = 1
+    for i in 0..std.num.min(at, text.len()) { if text.byte(i) == '\n' { line += 1 } }
+    line
+}
+
+fn mistake(text: str, at: u64, message: str, hint: str = "") -> Mistake { Mistake { line: line_at(text, at), message: message.clone(), hint: hint.clone() } }
+
+const UNIFORM_KINDS: [(str, systole.UniformKind); 11] = [
+    ("f32", .Number), ("i32", .Whole), ("u32", .Count), ("bool", .Bool), ("vec2<f32>", .Two), ("vec2f", .Two), ("vec3<f32>", .Three), ("vec3f", .Three), ("vec4<f32>", .Four), ("vec4f", .Four)
+    ("texture_2d<f32>", .Picture)
+]
+const KINDS_HINT: str = "it can be `f32`, `i32`, `u32`, `bool`, `vec2<f32>`, `vec3<f32>`, `vec4<f32>` or `texture_2d<f32>`"
+
+fn kind_of_uniform(name: str) -> Option<systole.UniformKind> {
+    for (known, kind) in UNIFORM_KINDS { if known == name { return .Some(kind) } }
+    .None
+}
+
+fn wgsl_name(k: systole.UniformKind) -> str { match k { .Number => "f32", .Whole => "i32", .Count => "u32", .Bool => "bool", .Two => "vec2<f32>", .Three => "vec3<f32>", .Four => "vec4<f32>", .Picture => "texture_2d<f32>" } }
+
+/// A number as it is written in WGSL, where `0.5f` and `3u` say what kind it is.
+fn number_of(word: str) -> Option<f64> {
+    let short = word.clone()
+    if !short.starts_with("0x") { for end in ["f", "h", "u", "i"] { if short.ends_with(end) { short = short[0..short.len() - 1].clone(); break } } }
+    if short.starts_with(".") { short = "0$short" }
+    if short.ends_with(".") { short = "${short}0" }
+    (try std.num.parse_f64(short)).ok()
+}
+
+/// What a uniform is until a scene says something else: a number, `true` or `false`, or a vector of numbers.
+fn start_of(text: str, tokens: Vec<Token>, from: u64, to: u64, kind: systole.UniformKind) -> Option<Vec<f64>> {
+    let words = [tokens[i].text(text) for i in from..to]
+    let out: Vec<f64> = [0.0, 0.0, 0.0, 0.0]
+    if kind is .Bool { if words.len() != 1 || (words[0] != "true" && words[0] != "false") { return .None }; out[0] = if words[0] == "true" { 1.0 } else { 0.0 }; return .Some(out) }
+    let numbers: Vec<f64> = []
+    let i: u64 = 0
+    if kind.width() > 1 {
+        // The name of its type, and what is in the brackets behind it.
+        let open: u64 = 0
+        while open < words.len() && words[open] != "(" { open += 1 }
+        let name = std.text.join(words.slice(0, open), "")
+        if open == words.len() || words[words.len() - 1] != ")" || (name != "vec${kind.width()}" && kind_of_uniform(name) != .Some(kind)) { return .None }
+        words = words.slice(open + 1, words.len() - 1)
+    }
+    while i < words.len() {
+        let by = if words[i] == "-" { i += 1; -1.0 } else { 1.0 }
+        if i >= words.len() { return .None }
+        let .Some(x) = number_of(words[i]) else { return .None }
+        numbers.push(x * by)
+        i += 1
+        if i < words.len() { if words[i] != "," { return .None }; i += 1 }
+    }
+    if numbers.len() == 1 { for k in 0..kind.width() { out[k] = numbers[0] }; return .Some(out) }
+    if numbers.len() != kind.width() { return .None }
+    for k in 0..numbers.len() { out[k] = numbers[k] }
+    .Some(out)
+}
+
+/// Whether something is written to at token `i`: the name, maybe one of its parts, and a sign for that.
+fn is_set(text: str, tokens: Vec<Token>, i: u64) -> bool {
+    let k = i + 1
+    if word_at(text, tokens, k) == "." { k += 2 }
+    if word_at(text, tokens, k) == "[" { while k < tokens.len() && word_at(text, tokens, k) != "]" { k += 1 }; k += 1 }
+    let (a, b) = (word_at(text, tokens, k), word_at(text, tokens, k + 1))
+    if a == "=" { return b != "=" || tokens[k].end != tokens[k + 1].at }
+    (a == "+" || a == "-" || a == "*" || a == "/") && b == "="
+}
+
+const NEEDS_NOTHING: str = "it takes nothing and gives nothing back, but changes what is written in capitals, such as `VERTEX` or `ALBEDO`"
+
+/// Reads a file with a material. That doesn't find out yet whether it is right: see [[check_material]].
+pub fn read_material(text: str) -> Written fails { Mistake } {
+    let tokens = tokens_of(text)
+    let w = nothing_written()
+    let (kept, sets_alpha, inside, pictures) = (0u64, false, "", 0u64)
+    let i: u64 = 0
+    while i < tokens.len() {
+        let t = tokens[i]
+        let word = t.text(text)
+        if t.deep == 0 { inside = if word == "fn" { word_at(text, tokens, i + 1) } else if word == "}" { "" } else { inside } }
+        if word == "@" {
+            let what = word_at(text, tokens, i + 1)
+            if is_one_of(what, ["vertex", "fragment", "compute", "group", "binding"]) { fail mistake(text, t.at, "`@$what` can't be used in a material", if what == "group" || what == "binding" { "write `uniform name: type;` for what the scene gives to it" } else { "write `fn vertex()`, `fn fragment()` or `fn light()`, and the engine does the rest" }) }
+        }
+        if !t.is_word { i += 1; continue }
+        if t.deep == 0 && (word == "uniform" || word == "varying") {
+            let end = i
+            while end < tokens.len() && word_at(text, tokens, end) != ";" { end += 1 }
+            let name = word_at(text, tokens, i + 1)
+            let shape = "write it like `${if word == "uniform" { "uniform strength: f32 = 0.5;" } else { "varying sway: f32;" }}`"
+            if end == tokens.len() || i + 3 >= end || !tokens[i + 1].is_word || word_at(text, tokens, i + 2) != ":" { fail mistake(text, t.at, "this `$word` isn't complete", shape) }
+            let k = i + 3
+            let kind_name = ""
+            while k < end && word_at(text, tokens, k) != ":" && word_at(text, tokens, k) != "=" { kind_name = kind_name.concat(word_at(text, tokens, k)); k += 1 }
+            let .Some(kind) = kind_of_uniform(kind_name) else { fail mistake(text, t.at, "`$name` can't be a `$kind_name`", if word == "uniform" { KINDS_HINT } else { "it can be `f32`, `vec2<f32>`, `vec3<f32>` or `vec4<f32>`" }) }
+            for (known, _, _) in BUILT_INS { if known == name { fail mistake(text, t.at, "`$name` is already something that every material has", "use another name") } }
+            let made = ""
+            if word == "varying" {
+                if kind is .Whole | .Count | .Bool | .Picture { fail mistake(text, t.at, "`$name` can't be a `$kind_name`", "it can be `f32`, `vec2<f32>`, `vec3<f32>` or `vec4<f32>`") }
+                if k != end { fail mistake(text, t.at, "a `varying` has nothing after its type", "set `$name` in `vertex()`") }
+                if w.varyings.len() == MOST_VARYINGS { fail mistake(text, t.at, "a material can have at most $MOST_VARYINGS `varying`", "put several numbers into one `vec4<f32>`") }
+                w.varyings.push((name.clone(), wgsl_name(kind)))
+                made = "var<private> $name: ${wgsl_name(kind)};"
+            } else {
+                let is_color = false
+                if word_at(text, tokens, k) == ":" {
+                    k += 1
+                    while k < end && word_at(text, tokens, k) != "=" {
+                        let hint = word_at(text, tokens, k)
+                        if hint != "source_color" { fail mistake(text, tokens[k].at, "there is no `$hint` for a `uniform`", "`source_color` says that it is a color; textures are looked up with `SAMPLER` or `SAMPLER_NEAREST`") }
+                        if !(kind is .Three | .Four | .Picture) { fail mistake(text, tokens[k].at, "a `$kind_name` can't be a color", "colors are `vec3<f32>`, `vec4<f32>` or `texture_2d<f32>`") }
+                        is_color = true
+                        k += 1
+                        if word_at(text, tokens, k) == "," { k += 1 }
+                    }
+                }
+                let start: Vec<f64> = []
+                if word_at(text, tokens, k) == "=" {
+                    if kind is .Picture { fail mistake(text, t.at, "a texture can't have a default", "it is white until the scene says which file it is") }
+                    let .Some(x) = start_of(text, tokens, k + 1, end, kind) else { fail mistake(text, t.at, "the default of `$name` must be a `$kind_name` made of plain numbers", if kind is .Bool { "write `true` or `false`" } else if kind.width() > 1 { "for example `${wgsl_name(kind)}(${"1.0, 0.5, 0.0, 1.0"[0..kind.width() * 5 - 2]})`" } else { "for example `0.5`" }) }
+                    start = x
+                }
+                if kind is .Picture {
+                    if pictures == MOST_OWN_PICTURES { fail mistake(text, t.at, "a material can have at most $MOST_OWN_PICTURES textures", "every GPU can use only so many at once") }
+                    made = "@group(3) @binding(${3 + pictures}) var $name: texture_2d<f32>;"
+                    pictures += 1
+                } else {
+                    if w.uniforms.len() - pictures == MOST_UNIFORMS { fail mistake(text, t.at, "a material can have at most $MOST_UNIFORMS uniforms", "put several numbers into one `vec4<f32>`") }
+                    made = "var<private> $name: ${wgsl_name(kind)};"
+                }
+                w.uniforms.push(systole.Uniform { name: name.clone(), kind, is_color, start })
+            }
+            // The file keeps its lines.
+            w.code = w.code.concat(text[kept..t.at]).concat(made).concat("\n".repeat(line_at(text, tokens[end].at) - line_at(text, t.at)))
+            kept = tokens[end].end
+            i = end + 1
+            continue
+        }
+        let before = if i > 0 { word_at(text, tokens, i - 1) } else { "" }
+        if before == "fn" && is_one_of(word, ["vertex", "fragment", "light"]) {
+            if word_at(text, tokens, i + 1) != "(" || word_at(text, tokens, i + 2) != ")" || word_at(text, tokens, i + 3) != "{" { fail mistake(text, t.at, "`fn $word` must be written `fn $word() { ... }`", NEEDS_NOTHING) }
+            match word { "vertex" => { w.has_vertex = true }, "fragment" => { w.has_fragment = true }, _ => { w.has_light = true } }
+        }
+        if word == "discard" { w.cuts = true }
+        if before != "." {
+            for (known, _, places) in BUILT_INS {
+                if known != word { continue }
+                // Other functions may be called from anywhere.
+                let here = match inside { "vertex" => "v", "fragment" => "f", "light" => "l", _ => "" }
+                if here != "" && !places.contains(here) { fail mistake(text, t.at, "`$word` can't be used in `$inside()`", "it is there in ${std.text.join([name.clone() for (letter, name) in [("v", "`vertex()`"), ("f", "`fragment()`"), ("l", "`light()`")] if places.contains(letter)], " and ")}") }
+            }
+            match word {
+                "ALPHA_SCISSOR_THRESHOLD" => { w.cuts = true }
+                "ALPHA" => { if is_set(text, tokens, i) { sets_alpha = true } }
+                "METALLIC" | "ROUGHNESS" | "SPECULAR" => { if is_set(text, tokens, i) { w.surface = true } }
+                "SPECULAR_LIGHT" => { w.surface = true }
+                "BACKLIGHT" => { w.thin = true }
+                "NORMAL_MAP" => { w.bumps = true }
+                "TIME" | "CAMERA_POSITION_WORLD" | "VIEW" | "FRAGCOORD" | "SCREEN_UV" => { w.restless = true }
+                _ => {}
+            }
+        }
+        i += 1
+    }
+    if !w.has_vertex && !w.has_fragment && !w.has_light { fail Mistake { line: 0, message: "it has no `fn vertex()`, `fn fragment()` or `fn light()`", hint: "a material has at least one of the three" } }
+    // As in Godot, what is cut isn't clear as well.
+    w.clear = sets_alpha && !w.cuts
+    w.code = w.code.concat(text[kept..text.len()])
+    w
+}
+
+/// A material that changes nothing.
+fn nothing_written() -> Written { Written { uniforms: [], varyings: [], has_vertex: false, has_fragment: false, has_light: false, clear: false, cuts: false, surface: false, thin: false, bumps: false, restless: false, code: "" } }
+
+/// The names that a WGSL text declares, except inside of functions.
+fn declared(text: str, tokens: Vec<Token>) -> Vec<str> {
+    let out: Vec<str> = []
+    for i in 0..tokens.len() {
+        if tokens[i].deep != 0 || !tokens[i].is_word { continue }
+        let word = tokens[i].text(text)
+        if is_one_of(word, ["fn", "struct", "const", "override", "alias"]) { out.push(word_at(text, tokens, i + 1)) }
+        if word == "var" {
+            let k = i + 1
+            if word_at(text, tokens, k) == "<" { while k < tokens.len() && word_at(text, tokens, k) != ">" { k += 1 }; k += 1 }
+            out.push(word_at(text, tokens, k))
+        }
+    }
+    out
+}
+
+/// What the names of the engine's shader begin with next to a material, so that a game can use any name for its own.
+const OURS: str = "systole_"
+
+/// A WGSL text whose own names all begin with [[OURS]], without its comments. Those in capitals that a material uses stay as they are.
+fn with_our_names(text: str) -> str {
+    let tokens = tokens_of(text)
+    let ours: Map<str, bool> = Map.new()
+    for name in declared(text, tokens) { ours.insert(name.clone(), true) }
+    for (name, _, _) in BUILT_INS { let _kept = ours.remove(name) }
+    for name in ["PI", "TAU", "E"] { let _kept = ours.remove(name) }
+    let out = std.bytes.Bytes.with_capacity(text.len())
+    let last: u64 = 0
+    for i in 0..tokens.len() {
+        let t = tokens[i]
+        // Between two parts nothing but a space or a new line matters.
+        if i > 0 && t.at > last { out.push_str(if text[last..t.at].contains("\n") { "\n" } else { " " }) }
+        if t.is_word && !(i > 0 && word_at(text, tokens, i - 1) == "@") && ours.contains(text[t.at..t.end]) { out.push_str(OURS) }
+        out.push_str(text[t.at..t.end])
+        last = t.end
+    }
+    out.to_str() ?? ""
+}
+
+/// The whole shader for a material, and how many lines come before those of the file.
+pub fn Written.shader(w: Written) -> (str, u64) {
+    let ours = SHADER.replace(PLAIN_POINT, "$PLAIN_POINT    OWN_VARYINGS_HERE\n").replace(PLAIN_SENT, "$PLAIN_SENT    OWN_SENDS_HERE\n")
+    if w.has_vertex { ours = ours.replace(PLAIN_MOVED, OWN_MOVED) }
+    if w.has_fragment || w.has_light { ours = ours.replace(PLAIN_MADE, OWN_MADE).replace(PLAIN_MADE_FLAT, OWN_MADE_FLAT).replace(PLAIN_SEEN, "return color;") }
+    if w.has_light || w.thin { ours = ours.replace(PLAIN_SIDE, OWN_SIDE) }
+    if w.has_light { ours = ours.replace(PLAIN_FALLS, OWN_FALLS).replace(PLAIN_AFTER, OWN_AFTER) }
+    else if w.thin { ours = ours.replace(PLAIN_FALLS, "$THIN_FALLS$PLAIN_FALLS") }
+    let names = ""
+    for (name, kind, _) in BUILT_INS { if kind != "" { names = names.concat("var<private> $name: $kind;\n") } }
+    ours = with_our_names("$ours\n$names$OWN_SHADER".replace("OWN_LIGHT_HERE", if w.has_light { OWN_LIGHT } else { "" }))
+    // From here on there are names of the game.
+    let (uniforms, varyings, sends, gets) = ("", "", "", "")
+    let slot = OWN_FIRST
+    for u in w.uniforms {
+        if u.kind is .Picture { continue }
+        let from = "${OURS}block[$slot]"
+        uniforms = uniforms.concat(match u.kind {
+            .Number => "${u.name} = bitcast<f32>($from.x);", .Whole => "${u.name} = bitcast<i32>($from.x);", .Count => "${u.name} = $from.x;", .Bool => "${u.name} = $from.x != 0u;"
+            .Two => "${u.name} = bitcast<vec2<f32>>($from.xy);", .Three => "${u.name} = bitcast<vec3<f32>>($from.xyz);", _ => "${u.name} = bitcast<vec4<f32>>($from);"
+        }).concat("\n")
+        slot += 1
+    }
+    for i in 0..w.varyings.len() {
+        let (name, kind) = w.varyings[i]
+        varyings = varyings.concat("@location(${FIRST_VARYING + i}) own_$i: $kind,\n")
+        sends = sends.concat("out.own_$i = $name;\n")
+        gets = gets.concat("$name = p.own_$i;\n")
+    }
+    ours = ours.replace("OWN_UNIFORMS_HERE", uniforms).replace("OWN_VARYINGS_HERE", varyings).replace("OWN_SENDS_HERE", sends).replace("OWN_GETS_HERE", gets)
+    ours = ours.replace("OWN_FRAGMENT_HERE", if w.has_fragment { "fragment();" } else { "" }).replace("OWN_BUMPS_HERE", if w.bumps { "NORMAL = ${OURS}bumped(p, NORMAL);" } else { "" })
+    // Browsers refuse to look up pictures where neighbors may do something else. Most of the time that is only a warning.
+    let all = "diagnostic(off, derivative_uniformity);\n$ours\n"
+    let lines = line_at(all, all.len()) - 1
+    (all.concat(w.code), lines)
+}
+
+/// Reads a file with a material and finds out whether a GPU will take it. The line of a mistake is that in the file.
+pub fn check_material(text: str) -> Written fails { Mistake } {
+    let w = read_material(text)?
+    let (all, before) = w.shader()
+    let why: Option<bnaga.wgsl.Error> = .None
+    try {
+        let m = bnaga.lower(bnaga.wgsl.parse(all, bnaga.wgsl.Options {})?)?
+        let _facts = bnaga.validate(m, bnaga.ValidationOptions {})?
+    } catch {
+        bnaga.wgsl.Error { message, labels, notes } => { why = .Some(bnaga.wgsl.Error { message: message.clone(), labels: labels.clone(), notes: notes.clone() }) }
+        bnaga.ValidationError { chain, labels } => { why = .Some(bnaga.ValidationError { chain: chain.clone(), labels: labels.clone() }.report()) }
+    }
+    if why is .Some(e) { fail told(e, all, before) }
+    w
+}
+
+/// A mistake that the compiler found, in the words of the file.
+fn told(e: bnaga.wgsl.Error, all: str, before: u64) -> Mistake {
+    let line: u64 = 0
+    let words: Vec<str> = [e.message.clone()]
+    for l in e.labels {
+        let at = line_at(all, l.span.start.to_u64())
+        if at <= before { continue }
+        if line == 0 { line = at - before }
+        if l.text != "" && !words.contains(l.text) { words.push(l.text.clone()) }
+    }
+    for n in e.notes { if !words.contains(n) { words.push(n.clone()) } }
+    Mistake { line, message: std.text.join(words, ": ").replace(OURS, "") }
+}
+
+// ---------------------------------------------------------------- the values of a scene
+
+/// What a game has to know about it.
+pub fn Written.info(w: Written, file: str) -> systole.MaterialInfo { systole.MaterialInfo { file: file.clone(), clear: w.clear, uniforms: w.uniforms.clone() } }
+
+/// The files that its textures come from, with the names of their uniforms.
+pub fn Written.pictures(w: Written, uniforms: std.json.Value) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    for u in w.uniforms { if u.kind is .Picture { let file = systole.text_field(uniforms, u.name); if file != "" { out.push((u.name.clone(), file)) } } }
+    out
+}
+
+/// The numbers of its uniforms as the shader reads them, four for each.
+fn Written.numbers(w: Written, uniforms: std.json.Value, mut out: Vec<u32>) {
+    for u in w.uniforms {
+        if u.kind is .Picture { continue }
+        let x = u.first()
+        if systole.field(uniforms, u.name) is .Some(v) { x = u.numbers(v) ?? u.first() }
+        for k in 0..4u64 { out.push(match u.kind { .Whole => x[k].to_i64().to_i32().cast_unsigned(), .Count | .Bool => x[k].to_u64().to_u32(), _ => x[k].to_f32().to_bits() }) }
+    }
+}
+
+/// A material from one of these folders, or a striking one in its place if it isn't there or can't be used.
+pub fn material_file(folders: Vec<str>, name: str) -> str needs { std.sys.Fs } {
+    for folder in folders { if (try std.sys.Fs.read_text(std.path.join(folder, name))).ok() is .Some(text) { return if (try check_material(text)) is .Ok(_) { text } else { NO_MATERIAL.clone() } } }
+    NO_MATERIAL.clone()
+}

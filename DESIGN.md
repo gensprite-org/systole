@@ -197,6 +197,7 @@ In a scene this is written like any text: `"bell": { "lifts": "lamp" }`. If ther
 - duplicate IDs, unknown prefabs, `parent` or `look_at` that points nowhere, parent loops
 - prefabs whose scene isn't there, has several roots, or is inside of itself
 - picture files that don't exist, and mistakes in a file with places for `copies`, with the row
+- shaders that don't exist or have a mistake, with its line, and values that don't fit their uniforms
 - in interfaces: unknown Tailwind classes, conditions and paths that lead nowhere, and controls without a name
 - no camera (a warning, because a game can run without one). A scene with only an interface needs none.
 
@@ -282,6 +283,7 @@ A score or a setting is a component on an ordinary entity:
 | `fogless` | false | Can be seen through the `fog`: the sky, the lights of a city, a lamp |
 | `shadows` | `full` | `cast` only throws them, `receive` only gets them, `off` does neither |
 | `surface` | `simple` | `full` gives it a dull shine, like stone or paint |
+| `material` | none | A shader that the game wrote: `{ "shader": "materials/toon.wgsl", "uniforms": { "steps": 3 } }`. See [Your own materials](API.md#your-own-materials). |
 
 **`model`: a 3D model from a file**
 
@@ -291,6 +293,8 @@ A score or a setting is a component on an ordinary entity:
 | `color` | `white` | Multiplied with the model's own colors |
 | `unlit`, `glow`, `fogless`, `shadows` | false, false, false, `full` | As for a `mesh` |
 | `surface` | `simple` | `simple` only uses the colors of its materials. `full` also uses their bumps, roughness, metal and glass. |
+| `material` | none | A shader that the game wrote, as for a `mesh`, for all of it |
+| `materials` | none | The same for single materials of the file: `[{ "of": "Leaves", "shader": "materials/tree.wgsl", "uniforms": {} }]` |
 | `hide` | none | Names of bones and materials that aren't shown. What hangs on a hidden bone is hidden too, such as a guitar. A wrong name is answered with those that exist. |
 | `paint` | none | Other pictures for its materials, such as another face: `[{ "material": "Face", "picture": "faces/angry.png" }]` |
 | `turns` | none | Bones that are turned on top of what the clip does, such as a head that looks up: `[{ "bone": "Head", "rot": { "x": 20 } }]`, in degrees around the bone's own axes |
@@ -323,7 +327,7 @@ The world only has this component, never the places. So 10,000 copies cost a tic
 - **The `models` of a kind go from near to far.** Each is for copies that are less than `until` meters away from the camera. Farther away than the last `until`, a copy isn't drawn and throws no shadow. A kind has 1 to 8 of them. Models for far away aren't made automatically.
 - **Nothing pops.** For the last 4 meters before an `until`, a copy is shown partly as the one model and partly as the next one, dot by dot, and so is its shadow. If a model is for less than 8 meters, half of its way is used for that. With `steady` in the camera's `effects` the dots blend into each other.
 - **Copies have no colliders,** so everything goes through them. What somebody can bump into stays an entity, or gets a few entities with only a `collider`. Game code can [read the places](API.md#copies) for rules of its own, such as which berries are near the player.
-- **One copy can't be changed by itself,** and `pick` doesn't find any. Something that moves, is picked up or falls over is an entity with a `model`. So is everything with a skeleton or clips: `systole check` refuses such a model here.
+- **One copy can't be changed by itself,** and `pick` doesn't find any. Something that moves, is picked up or falls over is an entity with a `model`. So is everything with a skeleton or clips: `systole check` refuses such a model here. Copies can't have a `material` of the game yet, so there is no wind in them.
 - `systole reload` reads a changed file again. `systole bake` counts copies as part of the scene, always with their first model.
 
 **`animation`: what a model is doing**
@@ -351,6 +355,7 @@ Game code uses `play("Walk")`, which goes over from the last clip within 0.2 sec
 | `faces_camera` | false | Always turns to the camera |
 | `glow` | false | Adds its light to what is behind it, for lamps and sparks |
 | `fogless` | false | Can be seen through the `fog` |
+| `material` | none | A shader that the game wrote, as for a `mesh` |
 
 **`particles`: many small pictures that fly and fade**
 
@@ -948,7 +953,7 @@ systole stop
 `systole reload` does this:
 
 1. Builds the new game program next to the old one. The game can be used during the build. If the build fails, the old code keeps running and the compiler's message is returned.
-2. Reads `project.json` again and starts the new program.
+2. Reads `project.json` and the shaders of the game again, and starts the new program. If a shader has a mistake, the old code and the old shaders keep running.
 3. Gives it the running world, checked like a scene.
 4. Switches over if the world fits. Otherwise the old code keeps running.
 
@@ -1030,7 +1035,7 @@ The program of the coin game is 2.6 MB, and 1.0 MB as a server sends it with gzi
 
 The viewer supports the components in section 5 and nothing more: light with shadows and fog, models with skeletons, textures, transparency sorted by distance, sprites and text. Shaders are written once in WGSL, and bgpu translates them for each system. Objects with the same shape and picture are drawn together, so "20 coins" is one draw. The same holds for copies of a model without a skeleton, and of a mesh that the game has made.
 
-**What can't be seen isn't drawn.** Around each thing there is a ball, and before the picture and before each shadow map it is looked up which balls are in what the camera or the light sees. The others are left out, so a thing behind the camera costs nothing in the picture, but still throws its shadow into it. Those next to each other in the list are drawn together. Of large parts of a model, with more than 10,000 triangles, only the pieces that can be seen are drawn. Models that move are always drawn, because they can leave the ball that they are in at rest.
+**What can't be seen isn't drawn.** Around each thing there is a ball, and before the picture and before each shadow map it is looked up which balls are in what the camera or the light sees. The others are left out, so a thing behind the camera costs nothing in the picture, but still throws its shadow into it. Those next to each other in the list are drawn together. Of large parts of a model, with more than 10,000 triangles, only the pieces that can be seen are drawn. Models that move are always drawn, because they can leave the ball that they are in at rest. So is everything with a [shader of the game](#shaders-of-a-game) that moves corners, because nobody knows how far.
 
 **`copies` are looked at by the cell.** The viewer sorts the places of a file by kind and by cell, with cells that are near each other mostly next to each other, and puts them into a buffer. It is only written again when the entity is moved, or when `systole reload` has read the file again. Which models are drawn of a cell follows from how far away its nearest and its farthest copy are. The GPU works out the rest: a copy that goes over from one model to another leaves out a part of its dots, by its own distance from the camera, and the other model draws exactly those. Shadow maps go by the distance from the camera, too, not from the light. Those of a lamp and of the sky are kept as long as the same cells show the same models. Only while copies within their reach are going over they are drawn again: those of a lamp whenever the camera has moved half a meter, and those of the sky every 4 meters, because their dots are large.
 
@@ -1068,6 +1073,19 @@ There is one shader for light. What a scene doesn't use is left out of it when i
 
 `demos/courtyard` is a small scene with everything on, to start your own from. Its columns are copies of a scene, `scenes/column.json`. Its keys 1 to 7 turn each effect off and on.
 
+### Shaders of a game
+
+A game can write materials of its own, as in Godot: one file with `vertex()`, `fragment()` and `light()`, of which it needs at least one, and values that the scene sets. [API.md](API.md#your-own-materials) lists everything they can use.
+
+- **The engine's shader stays the only one.** It has a few places where nothing happens. For a material, the functions of the game are put there, and what they don't need is left out. So a material gets shadows, many lights, fog, baked light and all effects without doing anything for them, and one that only has `vertex()` looks as before.
+- **A shadow does what its thing does.** Corners that `vertex()` moves are moved for shadows too, and `discard` leaves holes in them.
+- **It is checked before anything is drawn.** Reading the file finds wrong names, types and places. Then bnaga checks all of it, as it does for the engine's own shader. Mistakes are told with the line in the file of the game. A shader that can't be used never gets to a browser, which would only say so in its console.
+- **Nothing changes for others.** A scene without materials gets the same shader as before, and draws the same picture to the last bit.
+- **Things with the same file and the same values are drawn together.** Each different set of values is one more draw.
+- **Baked light doesn't know them.** `systole bake` uses the color and the picture that a thing has in the scene, not what its shader makes of them.
+
+`demos/grove` shows what this is good for: trees whose trunks bend and whose leaves flutter, grass that gusts run over, and a pond. The wind is in three shader files and 30 lines of the game, not in the engine.
+
 Without `bounced`, light doesn't bounce: `inside` is one number for the whole scene. With it, light bounces off what stood still when it was baked. A door that opens doesn't let more of it in.
 
 | System | Route | State today |
@@ -1092,7 +1110,7 @@ Two rules hold for all of them:
 1. **Off until a scene adds it.** A new effect is one more component, or one more field of the thing it belongs to, and never changes scenes that don't have it. So it is always clear from a scene what it pays for. What looks good without any work is the example project that a new game starts from: `demos/courtyard` has everything on. Sprites, text and interfaces always keep the exact colors they were given.
 2. **Pictures stay repeatable.** Bounced light and some smoothing build up over several frames. `systole shot` starts them from nothing and draws a fixed number of frames until the picture has settled, so the same world always gives the same picture and `--compare` keeps working. None of it can change the world.
 
-**1. A good look. Partly built** on 25 December 2026: surfaces from glTF files, light from the sky, darker corners, shadows of lamps, exposure, film-like tones and bloom; and with the `camera` curve colors brighter than white, automatic exposure, soft shadows of the sun, a real sky and haze. Still missing are materials for a `mesh` with their names, and a `coat`. The goal is the look of the sample scenes of Unreal and Unity's HDRP. With the effects of the example project, three cubes and a floor should already look like a photo of a model, not like a diagram:
+**1. A good look. Partly built** on 25 December 2026: surfaces from glTF files, light from the sky, darker corners, shadows of lamps, exposure, film-like tones and bloom; and with the `camera` curve colors brighter than white, automatic exposure, soft shadows of the sun, a real sky and haze. Shaders of a game came on 28 December. Still missing are materials for a `mesh` with their names, and a `coat`. The goal is the look of the sample scenes of Unreal and Unity's HDRP. With the effects of the example project, three cubes and a floor should already look like a photo of a model, not like a diagram:
 
 - **Physically based materials (PBR).** A surface is described by what it is, and then looks right in any light: `color`, `metal`, `roughness`, `glow`, and a clear `coat`, as on car paint.
 - **Light from the sky.** It lights everything from all sides and shows in shiny things.
@@ -1116,12 +1134,12 @@ Much of what makes those sample scenes impressive is their detailed models and s
 ```json
 { "id": "camera", "transform": {}, "camera": {}, "effects": [
   { "kind": "bloom", "strength": 0.3 },
-  { "shader": "effects/heat.wgsl", "values": { "amount": 0.5 } }
+  { "shader": "effects/heat.wgsl", "uniforms": { "amount": 0.5 } }
 ] }
 ```
 
 - Built in: bloom, smooth edges, motion blur, vignette and grain, which exist, and depth of field, which doesn't yet. Colors are graded in `tones`. Without the `camera` curve, bloom works on the finished picture, so it doesn't know how much brighter than white something was. Motion blur only knows how the camera moves, not how things do. So it leaves out what is attached to the camera, but blurs somebody whom the camera follows. `corners` and `tones` stay components, because they are part of how light is calculated.
-- Your own effect is one WGSL file in `effects/`. It gets the picture, the depth, the time in ticks and its `values`. It is checked with the scene, and a mistake is reported with its line. `systole reload` reads it again.
+- Your own effect is one WGSL file in `effects/`. It gets the picture, the depth, the time and its `uniforms`, written as for a [material](#shaders-of-a-game). It is checked with the scene, and a mistake is reported with its line. `systole reload` reads it again.
 - Interfaces are drawn after the effects, so text stays sharp.
 
 **3. Virtual shadows.** These replace today's maps: one very large shadow map per light, in small pages, for point lights too. Only pages that can be seen are drawn, and they are kept until something in them moves.
@@ -1224,9 +1242,9 @@ Animation and generated shapes used to be a step here. They were taken out on 24
 With Blood 0.0.22 on an M2 Pro:
 
 - The player of the coin game falls, lands, walks and reaches a score of 3 at tick 113, using commands only. Replaying it, and going back to a snapshot and playing on, both give the same fingerprint. The recording is `systole/demos/coins/checks/three-coins.json`.
-- 205 tests of the libraries cover meshes made in code, copies, fonts, also damaged ones, sound files, mixing, sounds in the world, glTF files, clips, shadow maps, surfaces, what can be seen from where, which lamps show in haze, scenes, transforms in 2D and 3D, data that exists once and is kept, messages about the old form, checking, saving, random numbers, the camera math, physics, pictures, Tailwind classes, layout, controls, particles, undo and editing scenes.
+- 216 tests of the libraries cover meshes made in code, copies, fonts, also damaged ones, sound files, mixing, sounds in the world, glTF files, clips, shadow maps, surfaces, shaders of a game, what can be seen from where, which lamps show in haze, scenes, transforms in 2D and 3D, data that exists once and is kept, messages about the old form, checking, saving, random numbers, the camera math, physics, pictures, Tailwind classes, layout, controls, particles, undo and editing scenes.
 - 38 physics scenes have to go exactly as recorded, to the last bit after every one of 600 to 900 ticks: 24 flat ones and 14 in 3D. They fall, tip, slide over tiles, roll, bounce, stand as a tower and a pyramid, pass triggers, hit thin walls with up to 3,000 meters per second, touch 70 to 80 others at once, and pile up in heaps of 150 mixed things. The flat ones gave the same numbers in the C code of Box2D before it was taken out. 16 of them have new numbers since then: things turned in 2D are now found where they really are, and balls no longer catch on the edges between tiles. For the same reason and because fast things in 3D are now stopped where they really are, 4 of those in 3D have new numbers too.
-- `systole/tests/commands.sh` runs more than 900 commands through the real program, in parts that run at the same time: playing in 3D and flat, scenes as prefabs, digging and building in a world of blocks, comparing pictures with saved ones, meshes made in code and mistakes in them, misspellings, broken scenes, code that doesn't compile, crashes, endless loops, changing code while the game runs, an interface, a player who chooses other keys, models with their clips and shadows, copies, each effect alone and all together, lamps that shine through haze past a pillar, particles, and the level editor.
+- `systole/tests/commands.sh` runs more than 1,000 commands through the real program, in parts that run at the same time: playing in 3D and flat, scenes as prefabs, digging and building in a world of blocks, comparing pictures with saved ones, meshes made in code and mistakes in them, misspellings, broken scenes, code that doesn't compile, crashes, endless loops, changing code while the game runs, an interface, a player who chooses other keys, models with their clips and shadows, copies, each effect alone and all together, lamps that shine through haze past a pillar, particles, shaders that a game wrote, also changed or broken while it runs, and the level editor.
 - `systole/tests/forest` has what is tested about `copies`: plants that an entity moves, turns and colors look the same as entities whose parent does that; so do they in a scene that is used as a prefab, and in haze with a beam of light in front of them; plants in the middle of going over from one model to another match a saved picture, and the same ones leave out the same dots every time; every mistake in a file is told with its row; a changed file counts after `systole reload`; light bounces off copies; and the game code finds them. 13 tests of the libraries check that the world and the description of a picture are as large with 5,000 copies as with three, that every copy is in one cell, that no dot is missing or drawn twice between two models, and when a shadow map is still good.
 - In the level editor, a coin is moved once with the mouse and once with commands. Both save the same file, with one line changed. Undoing everything gives the first file again, letter for letter. Scenes with mistakes and files outside the game's folder are refused.
 - `systole/tests/busy.sh`, which `commands.sh` also runs, sends 40 commands at once, reloads twice at the same moment while more commands arrive, kills a caller in the middle of a request, starts one session twice at the same moment, stops a session while another folder has one with the same name, and kills sessions.
@@ -1237,10 +1255,10 @@ With Blood 0.0.22 on an M2 Pro:
 - `systole/tests/window.ps1` opens a window on Windows, presses keys in it, and fills the screen and goes back with F11.
 - `systole/tests/exporting.py` exports a game, moves it to another folder and plays it there with an empty home folder and without Blood, in 24 checks: that it has all files and licenses, also the models that only a file with copies names, goes to another scene, remembers something for the next run, closes itself, and leaves a reason when it crashes.
 - `systole/tests/pages.py` exports a game as a page, in 40 checks: that it has all files and licenses, and the code of other packages that the game uses, and that `--serve` gives a browser those files and no others.
-- `systole/tests/browser.cjs` plays exported pages in Chromium, in 71 checks: keys, choosing other keys, also ones that the browser has a use for, the mouse and holding it, typing, a page of another shape, sound, files that a game saves and opens, what it remembers for the next visit, full screen, models, 10,000 copies, a game that ends itself, and what the page says when something goes wrong.
-- `systole/tests/tab.cjs` does in Chromium what a player does with the tab of `systole start --web`, in 72 checks: keys, typing, the mouse and holding it, a tab of another shape, a browser that fails to send, a game that hangs, loading the page again, and closing the tab while the game plays. It also compares pictures with models, particles, meshes made in code and baked light with those of `systole shot`, and copies with entities, and listens to what the page plays.
+- `systole/tests/browser.cjs` plays exported pages in Chromium, in 78 checks: files that get lost on their way, keys, choosing other keys, also ones that the browser has a use for, the mouse and holding it, typing, a page of another shape, sound, files that a game saves and opens, what it remembers for the next visit, full screen, models, 10,000 copies, shaders of a game, a game that ends itself, and what the page says when something goes wrong.
+- `systole/tests/tab.cjs` does in Chromium what a player does with the tab of `systole start --web`, in 79 checks: keys, typing, the mouse and holding it, a tab of another shape, a browser that fails to send, a game that hangs, loading the page again, and closing the tab while the game plays. It also compares pictures with models, particles, meshes made in code, baked light and shaders that are changed meanwhile with those of `systole shot`, and copies with entities, and listens to what the page plays.
 - `systole/tests/in-tabs.cjs` runs another test with its games in tabs. All parts of `tests/commands.sh` pass that way, and so does `tests/busy.sh`.
-- `systole/tests/blurring.py` turns a camera and compares pictures with and without motion blur, in 35 checks: the world and what the player carries get a trace, and a mesh, a model, glass, sprites, particles and words attached to the camera get none.
+- `systole/tests/blurring.py` turns a camera and compares pictures with and without motion blur, in 51 checks: the world and what the player carries get a trace, and a mesh, a model, glass, sprites, particles, words and things with shaders of a game get none if they are attached to the camera.
 - `systole/tests/hearing.py` opens a window for three seconds and listens to a recording of what it plays: a loop, a different tone on each side, and a short beep. Reading Ogg Vorbis was compared with ffmpeg on 12 pieces of music, and no number was off by more than 2 of 32,768. `hum.ogg` was made with `oggenc`: ffmpeg's own Vorbis encoder lets tones falter, and its fast decoder can differ from the format's description, which `-cpuflags 0` avoids.
 - The font of the tests is our own: `systole/tests/make-font.py` makes it.
 

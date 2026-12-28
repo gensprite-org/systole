@@ -399,6 +399,92 @@ pub fn draw(w: systole.World<Parts>, mut d: systole.Draw) {
 
 A color is `#rrggbb`, `#rrggbbaa`, or one of white, black, gray, silver, red, green, blue, yellow, orange, purple, pink, brown, gold, cyan, magenta, lime and navy.
 
+## Your own materials
+
+A material is one file in `assets/`, written in [WGSL](https://www.w3.org/TR/WGSL/), with up to three functions, as in Godot: `vertex()` moves corners, `fragment()` says what the surface is like, and `light()` says how a light falls on it. What is left out stays as it is without a material. Light, shadows, fog and all effects go on working.
+
+```wgsl
+// assets/materials/flag.wgsl
+uniform strength: f32 = 1.0;
+uniform tint: vec3<f32> : source_color = vec3<f32>(0.9, 0.2, 0.1);
+uniform gusts: texture_2d<f32>;
+varying high: f32;
+
+fn vertex() {
+    let gust = textureSampleLevel(gusts, SAMPLER, NODE_POSITION_WORLD.xz / 40.0 - TIME * 0.1, 0.0).r;
+    high = sin(VERTEX.x * 4.0 - TIME * 5.0) * gust * strength;
+    VERTEX.z += high * 0.2;
+}
+
+fn fragment() {
+    ALBEDO = tint * (1.0 + high * 0.2);
+    ROUGHNESS = 0.8;
+}
+
+fn light() {
+    // Three steps of light, as in a drawing.
+    let bright = max(dot(NORMAL, LIGHT), 0.0) * ATTENUATION;
+    DIFFUSE_LIGHT += ceil(bright * 3.0) / 3.0 * LIGHT_COLOR / PI;
+}
+```
+
+A `mesh`, `sprite` or `model` gets it with `material`:
+
+```json
+{ "id": "flag", "transform": {}, "mesh": { "shape": "cube", "material": { "shader": "materials/flag.wgsl", "uniforms": { "strength": 2, "tint": "gold", "gusts": "gusts.png" } } } }
+```
+
+For one of the materials that a model came with, a `model` has `"materials": [{ "of": "Leaves", "shader": "materials/tree.wgsl" }]`. The file still gets the colors and pictures of the model.
+
+Game code can change the values:
+
+```blood
+pub fn World.set_uniform<G: Part, T: std.Json>(mut w: World<G>, i: u64, name: str, value: T)
+```
+
+`w.set_uniform(i, "strength", 2.5f64)` takes a number, `true` or `false`, a `Vec2` or `Vec3`, a color such as `"gold"`, or the name of a picture. The values are part of the world, so they are saved, and seen by `systole get`.
+
+| In the file | What it is |
+|---|---|
+| `uniform name: type = default;` | A value that a scene can set: `f32`, `i32`, `u32`, `bool`, `vec2<f32>`, `vec3<f32>`, `vec4<f32>` or `texture_2d<f32>`. Without a default it is 0, and a texture is white. |
+| `: source_color` after the type | It is a color. A scene can then write `"gold"` or `"#rrggbb"`. A texture with colors needs it too; one with heights or directions must not have it. |
+| `varying name: type;` | Set in `vertex()`, and known between the corners in `fragment()` and `light()` |
+| `SAMPLER`, `SAMPLER_NEAREST` | For reading textures: `textureSample(gusts, SAMPLER, UV)`, and `textureSampleLevel(gusts, SAMPLER, UV, 0.0)` in `vertex()`. Both repeat the texture; the second one keeps its pixels sharp. |
+
+You can add functions, structs and constants of your own. The names in capitals are those of Godot:
+
+| Name | Type | Where | Meaning |
+|---|---|---|---|
+| `VERTEX`, `NORMAL` | `vec3<f32>` | `vertex` | A corner and its direction, in meters along the axes of the thing. After its bones, if it has any. Change them to move it. |
+| `VERTEX`, `NORMAL` | `vec3<f32>` | `fragment`, `light` | Where the surface is in the world, and where it faces. `fragment` can change `NORMAL`. |
+| `UV`, `COLOR` | `vec2<f32>`, `vec4<f32>` | all | The place in a picture, and the color of the thing times that of the corner |
+| `TIME` | `f32` | all | Seconds that the game has played. It stands still while the game is paused, and starts over after an hour. |
+| `MODEL_MATRIX`, `NODE_POSITION_WORLD` | `mat4x4<f32>`, `vec3<f32>` | `vertex` | Where the thing is |
+| `CAMERA_POSITION_WORLD` | `vec3<f32>` | all | Where the camera is, also while a shadow is drawn |
+| `VIEW` | `vec3<f32>` | `fragment`, `light` | The direction to the camera |
+| `FRAGCOORD`, `SCREEN_UV`, `FRONT_FACING` | `vec4<f32>`, `vec2<f32>`, `bool` | `fragment`, `light` | The pixel, where that is in the picture from 0 to 1, and whether it is the front |
+| `ALBEDO`, `ALPHA` | `vec3<f32>`, `f32` | `fragment` | The color, which starts with that of the thing and its picture. Setting `ALPHA` makes it clear. |
+| `ALPHA_SCISSOR_THRESHOLD` | `f32` | `fragment` | What has less `ALPHA` than this is cut out, also from the shadow. `discard` does the same. |
+| `METALLIC`, `ROUGHNESS`, `SPECULAR` | `f32` | `fragment` | From 0 to 1. A file that sets one of them has a `full` surface. |
+| `EMISSION`, `BACKLIGHT` | `vec3<f32>` | `fragment` | Its own light, and how much light gets through it from behind, as through a leaf |
+| `NORMAL_MAP`, `NORMAL_MAP_DEPTH` | `vec3<f32>`, `f32` | `fragment` | A bump from a texture, and how strong it is |
+| `LIGHT`, `LIGHT_COLOR`, `ATTENUATION` | `vec3<f32>`, `vec3<f32>`, `f32` | `light` | The direction to the light, its color, and how much of it arrives here. Shadows are already part of `ATTENUATION`. |
+| `LIGHT_IS_DIRECTIONAL` | `bool` | `light` | Whether it is a sun |
+| `DIFFUSE_LIGHT`, `SPECULAR_LIGHT` | `vec3<f32>` | `light` | Add to these. The first one is multiplied with `ALBEDO` afterwards. `light()` runs once for each light. |
+| `PI`, `TAU`, `E` | `f32` | all | |
+
+What differs from Godot:
+
+- The language is WGSL: `let` can't be changed later, `var` can, and types come after names. `VERTEX.xz += ...` doesn't exist, only `VERTEX.x += ...` or a whole new `VERTEX`.
+- `fragment` and `light` work in the space of the world, not in that of the camera.
+- There is no `render_mode`. `unlit`, `glow`, `shadows` and `surface` are fields in the scene. On something `unlit` or with `glow`, `light()` isn't used.
+
+Particles, and meshes that a game [makes in code](#meshes-made-in-code), can't have a material of this kind yet.
+
+A file can have 3 textures, 61 other uniforms and 8 `varying`. `systole check` reports a mistake with its file and line, and `systole reload` reads the files again while the game goes on. If one of them has a mistake, everything keeps running as before. `systole shot` reads the files each time, and draws in pink what has a shader that can't be used.
+
+`demos/grove` has three of them: trees, grass and a pond in the wind.
+
 ## Meshes made in code
 
 For everything whose shape isn't known before the game runs: the ground of a world of blocks, mountains, roads, a rock that looks different each time.

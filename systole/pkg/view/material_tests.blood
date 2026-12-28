@@ -1,0 +1,96 @@
+namespace systole_view
+
+const LEAVES: str = "// Leaves in the wind.
+uniform strength: f32 = 0.5;
+uniform tint: vec3<f32> : source_color = vec3<f32>(1.0, 0.5, 0.0);
+uniform noise: texture_2d<f32>;
+uniform steps: i32 = 3; varying sway: f32;
+
+fn wave(at: vec3<f32>) -> f32 { return sin(TIME * 2.0 + at.x) * strength; }
+
+fn vertex() {
+    sway = wave(NODE_POSITION_WORLD);
+    VERTEX.x += sway * VERTEX.y;
+}
+
+fn fragment() {
+    ALBEDO *= tint * textureSample(noise, SAMPLER, UV * f32(steps)).rgb;
+    if (UV.x > 0.9) { discard; }
+    ROUGHNESS = 0.8;
+    BACKLIGHT = vec3<f32>(0.2, 0.4, 0.1) * abs(sway);
+}
+
+fn light() {
+    DIFFUSE_LIGHT += max(dot(NORMAL, LIGHT), 0.0) * ATTENUATION * LIGHT_COLOR / PI;
+}
+"
+
+fn trouble(text: str) -> str { match try check_material(text) { .Ok(_) => "none", .Err(m) => "${m.line}: ${m.message}${if m.hint == "" { "" } else { " (${m.hint})" }}" } }
+
+test "each place where a material comes in is in the shader exactly once" {
+    for line in [PLAIN_MOVED, PLAIN_MADE, PLAIN_MADE_FLAT, PLAIN_SEEN, PLAIN_POINT, PLAIN_SENT, PLAIN_SIDE, PLAIN_FALLS, PLAIN_AFTER] {
+        assert SHADER.split(line).len() == 2
+    }
+}
+
+test "a material says what it has and changes" {
+    let w = check_material(LEAVES)?
+    assert [u.name.clone() for u in w.uniforms] == ["strength", "tint", "noise", "steps"]
+    assert w.uniforms[0].start[0] == 0.5 && w.uniforms[3].start[0] == 3.0 && w.uniforms[1].is_color && w.info("a.wgsl").uniforms.len() == 4
+    assert w.varyings == [("sway", "f32")]
+    assert w.has_vertex && w.has_fragment && w.has_light && w.cuts && !w.clear && w.surface && w.thin && !w.bumps
+    // The file keeps its lines.
+    assert w.code.split("\n").len() == LEAVES.split("\n").len()
+}
+
+test "each function works without the others" {
+    for text in [
+        "fn vertex() { VERTEX.y += sin(TIME); }", "fn fragment() { ALBEDO = vec3<f32>(1.0, 0.0, 0.0); ALPHA = 0.5; }", "fn light() { SPECULAR_LIGHT += LIGHT_COLOR * ATTENUATION * ALBEDO; }"
+        "fn fragment() { NORMAL_MAP = vec3<f32>(UV, 1.0); NORMAL_MAP_DEPTH = 2.0; BACKLIGHT = vec3<f32>(1.0); ALPHA_SCISSOR_THRESHOLD = 0.5; }"
+    ] { assert trouble(text) == "none" }
+    assert (check_material("fn fragment() { ALPHA = 0.5; }")?).clear
+    assert !(check_material("fn fragment() { if (ALPHA == 0.5) { ALBEDO *= 2.0; } }")?).clear
+    assert trouble(NO_MATERIAL) == "none"
+}
+
+test "a game can use the names of the engine's shader for its own things" {
+    assert trouble("uniform grain: f32; struct Scene { look: f32 }\nfn lit(place: f32) -> f32 { return place + grain; }\nfn fragment() { let s = Scene(lit(1.0)); ALBEDO = vec3<f32>(s.look); }") == "none"
+}
+
+test "a game can't use what is only the engine's" {
+    assert trouble("fn fragment() {\n    ALBEDO = scene.top.rgb;\n}").starts_with("2: ")
+}
+
+test "mistakes are told with their line" {
+    assert trouble("fn fragment() {\n    ALBEDO = vec3<f32>(1.0);\n    ROUGHNESS = roughnes;\n}") == "3: no definition in scope for identifier: `roughnes`: unknown identifier"
+    assert trouble("uniform a: f32;\n\nfn fragment() { ALBEDO = a; }").starts_with("3: ")
+    assert trouble("fn fragment() { ALBEDO = vec3<f32>(1.0) }").starts_with("1: ")
+    assert trouble("// nothing").starts_with("0: it has no `fn vertex()`")
+    assert trouble("fn vertex() { ALBEDO = vec3<f32>(1.0); }") == "1: `ALBEDO` can't be used in `vertex()` (it is there in `fragment()` and `light()`)"
+    assert trouble("\n@fragment fn main() {}").starts_with("2: `@fragment` can't be used in a material")
+    assert trouble("fn vertex(c: f32) { }").starts_with("1: `fn vertex` must be written `fn vertex() { ... }`")
+}
+
+test "uniforms are checked" {
+    let rest = "\nfn vertex() {}"
+    assert trouble("uniform a: mat4x4<f32>;$rest").starts_with("1: `a` can't be a `mat4x4<f32>` (it can be `f32`")
+    assert trouble("uniform a = 1.0;$rest").starts_with("1: this `uniform` isn't complete")
+    assert trouble("uniform a: vec3<f32> = 1.0;$rest").contains("for example `vec3<f32>(1.0, 0.5, 0.0)`")
+    assert trouble("uniform a: f32 : hint_range = 1.0;$rest").starts_with("1: there is no `hint_range`")
+    assert trouble("uniform UV: f32;$rest").starts_with("1: `UV` is already something")
+    assert trouble("uniform a: texture_2d<f32>; uniform b: texture_2d<f32>; uniform c: texture_2d<f32>;\nuniform d: texture_2d<f32>;$rest").starts_with("2: a material can have at most 3 textures")
+    assert trouble("uniform a: vec2f = vec2f(-1.0, 2.); uniform b: bool = true; uniform c: u32 = 7u; uniform d: vec4<f32> = vec4(.5);$rest") == "none"
+}
+
+test "the values of a scene are checked and packed" {
+    let w = check_material(LEAVES)?
+    let good = std.json.decode<std.json.Value>("{\"strength\":2,\"tint\":\"#ffffff\",\"noise\":\"n.png\",\"steps\":-4}")?
+    assert systole.wrong_uniforms(w.uniforms, "leaves.wgsl", good, "x").len() == 0
+    assert w.pictures(good) == [("noise", "n.png")]
+    let out: Vec<u32> = []
+    w.numbers(good, mut out)
+    assert out.len() == 12 && std.f32.from_bits(out[0]) == 2.0 && std.f32.from_bits(out[5]) == 1.0 && out[8] == 4294967292
+    let bad = std.json.decode<std.json.Value>("{\"strenght\":2,\"tint\":\"orangy\",\"steps\":1.5}")?
+    let wrong = systole.wrong_uniforms(w.uniforms, "leaves.wgsl", bad, "x")
+    assert wrong.len() == 3 && wrong[0].at == "x.strenght" && wrong[0].hint == "did you mean `strength`?" && wrong[2].message == "this must be a whole number, not 1.5"
+}

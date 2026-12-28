@@ -43,11 +43,7 @@ fn draw_off_screen(s: systole.Scenery, assets: Vec<str>, size: (u64, u64)) -> Im
     let (width, height) = (size.0.to_u32(), size.1.to_u32())
     let format = bgpu_types.TextureFormat.Rgba8UnormSrgb
     let p = Painter.new(d, format)
-    for name in p.wanted(s) { p.add_picture(d, name, picture_file(assets, name)) }
-    for name in p.wanted_fonts(s) { p.add_font(name, font_file(assets, name)) }
-    for name in p.wanted_copies(s) { p.add_copies(name, copies_file(assets, name)) }
-    for name in p.wanted_models(s) { p.add_model(d, name, model_file(assets, name)) }
-    if p.wanted_light(s) is .Some(name) { p.add_light(d, name, light_file(assets, name)) }
+    p.bring(d, s, assets)
     let target = d.create_texture(size: .{ width: width, height: height }, format: format, usage: bgpu_types.TextureUsages.RENDER_ATTACHMENT | bgpu_types.TextureUsages.COPY_SRC, view_formats: [format.remove_srgb_suffix()])
     let (on, flat) = (d.create_view(target), d.create_view(target, format: .Some(format.remove_srgb_suffix())))
     for i in 0..turns(s) { if i > 0 { p.repeat() }; p.paint(d, s, on, flat, width, height) }

@@ -138,6 +138,8 @@ fn Project.asset_text(p: Project, path: str) -> str needs { std.sys.Fs } fails {
 
 fn is_model(file: str) -> bool { file.ends_with(".glb") || file.ends_with(".gltf") }
 
+fn is_material(file: str) -> bool { file.ends_with(".wgsl") }
+
 fn is_sound(file: str) -> bool { file.ends_with(".wav") || file.ends_with(".ogg") }
 
 /// The names of all files in the `assets/` of a game's folder, sorted.
@@ -167,6 +169,61 @@ pub fn Project.models(p: Project) -> Vec<systole.ModelInfo> needs { std.sys.Fs }
         for name in assets_in(dir) { if is_model(name) && !before.contains(name) { if (try systole_view.read_model(std.path.join(std.path.join(dir, "assets"), name), false)).ok() is .Some(m) { out.push(m.info(name)) } } }
     }
     out
+}
+
+/// What is in the files with materials that the game wrote. Those that can't be used are there too, with the reason.
+pub fn Project.materials(p: Project) -> Vec<systole.MaterialInfo> needs { std.sys.Fs } {
+    let dirs: Vec<str> = [p.dir.clone()]
+    if p.edits is .Some(e) { if e.dir != p.dir { dirs.push(e.dir.clone()) } }
+    let out: Vec<systole.MaterialInfo> = []
+    for dir in dirs {
+        let before = [m.file.clone() for m in out]
+        for name in assets_in(dir) { if is_material(name) && !before.contains(name) { out.push(match try read_own_material(std.path.join(std.path.join(dir, "assets"), name)) { .Ok(m) => m.info(name), .Err(why) => systole.MaterialInfo { file: name.clone(), trouble: why.told() } }) } }
+    }
+    out
+}
+
+fn read_own_material(path: str) -> systole_view.Written needs { std.sys.Fs } fails { systole_view.Mistake } {
+    let text: str = try { std.sys.Fs.read_text(path)? } catch {
+        std.sys.IoError { path: _, kind } => fail systole_view.Mistake { line: 0, message: io_words(std.sys.IoError { path: path.clone(), kind }) }
+        std.Malformed { .. } => fail systole_view.Mistake { line: 0, message: "it isn't a text file" }
+    }
+    systole_view.check_material(text)?
+}
+
+/// What is wrong with the materials of a scene: with their files, with the values for them, and with the pictures among those.
+pub fn Project.material_problems(p: Project, pictures: Vec<systole.Picture>) -> Vec<systole.Problem> needs { std.sys.Fs } {
+    let problems: Vec<systole.Problem> = []
+    // Many things can have the same material, and it takes time to read one. One that can't be used counts once.
+    let read: Map<str, Option<systole_view.Written>> = Map.new()
+    for x in pictures {
+        if !x.at.ends_with(".shader") { continue }
+        if !read.contains(x.file) {
+            let path = (try p.file("assets/${x.file}")).ok() ?? ""
+            if path == "" || !(std.sys.Fs.exists(path) ?? false) {
+                problems.push(systole.Problem { code: "no_material", at: x.at.clone(), message: "there is no material `assets/${x.file}`", hint: systole.hint_for(x.file, [f.clone() for f in assets_in(p.dir) if is_material(f)]) })
+                read.insert(x.file.clone(), .None)
+            } else {
+                match try read_own_material(path) {
+                    .Ok(m) => read.insert(x.file.clone(), .Some(m))
+                    .Err(why) => {
+                        problems.push(systole.Problem { code: "bad_material", at: if why.line > 0 { "assets/${x.file} line ${why.line}" } else { "assets/${x.file}" }, message: "can't use this material: ${why.message}", hint: why.hint.clone() })
+                        read.insert(x.file.clone(), .None)
+                    }
+                }
+            }
+        }
+        let .Some(.Some(m)) = read.lookup(x.file) else { continue }
+        if x.uniforms == "" { continue }
+        let given = std.json.decode<std.json.Value>(x.uniforms) ?? .Null
+        let place = x.at[0..x.at.len() - 6]
+        for y in systole.wrong_uniforms(m.info(x.file).uniforms, x.file, given, "${place}uniforms") { problems.push(y.clone()) }
+        for (name, file) in m.pictures(given) {
+            let path = (try p.file("assets/$file")).ok() ?? ""
+            if path == "" || !(std.sys.Fs.exists(path) ?? false) { problems.push(systole.Problem { code: "no_picture", at: "${place}uniforms.$name", message: "there is no picture `assets/$file`", hint: "" }) }
+        }
+    }
+    problems
 }
 
 /// The same for sounds, but only for the game's own.
@@ -236,9 +293,10 @@ fn read_copies_in(path: str, shown: str) -> systole.CopyFile needs { std.sys.Fs 
 
 /// A problem for each picture or model that a scene uses and that isn't there or can't be used.
 pub fn Project.missing_pictures(p: Project, pictures: Vec<systole.Picture>) -> Vec<systole.Problem> needs { std.sys.Fs } {
-    let problems: Vec<systole.Problem> = []
+    let problems = p.material_problems(pictures)
     let seen: Vec<str> = []
     for picture in pictures {
+        if picture.at.ends_with(".shader") { continue }
         if picture.action != "" {
             if (try systole.check_action(p.actions, picture.action)) is .Err(why) { problems.push(systole.Problem { code: why.code.clone(), at: picture.at.clone(), message: why.message.clone(), hint: why.hint.clone() }) }
             continue

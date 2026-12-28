@@ -1,0 +1,29 @@
+/// A grove in the wind. Left and right go around it, up and down make the wind stronger and weaker.
+namespace grove
+
+/// How strongly the wind blows. The materials are told whenever that changes.
+@derive(std.Json, systole.Part) @std.Json(deny_unknown_fields) pub struct Wind { strength: f64 }
+@derive(std.Json, systole.Part) @std.Json(deny_unknown_fields) pub struct Parts { @std.Json(omit_empty) wind: Option<Wind> = .None }
+
+const MOST: f64 = 3.0
+
+pub fn tick(mut w: systole.World<Parts>, input: systole.Input, mut cmd: systole.Commands) {
+    let more: f64 = (if input.is_held("stormier") { 0.02 } else { 0.0 }) - (if input.is_held("calmer") { 0.02 } else { 0.0 })
+    let strength: Option<f64> = .None
+    for i in 0..w.entities.len() {
+        if w.entities[i].game.wind is .Some(old) && more != 0.0 {
+            let now = std.f64.clamp(old.strength + more, 0.0, MOST)
+            w.entities[i].game.wind = .Some(Wind { strength: now })
+            strength = .Some(now)
+        }
+        if w.entities[i].id == "stand" {
+            let rot = w.entities[i].rot()
+            rot.y += (if input.is_held("right") { 0.8 } else { 0.0 }) - (if input.is_held("left") { 0.8 } else { 0.0 })
+            w.entities[i].set_rot(rot)
+        }
+    }
+    let .Some(now) = strength else { return }
+    for i in 0..w.entities.len() { if w.entities[i].has_tag("windy") { w.set_uniform(i, "strength", now) } }
+}
+
+pub fn main() -> u8 needs { std.sys.Stdio } { systole.run<Parts>(tick) }

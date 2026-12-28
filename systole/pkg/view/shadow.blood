@@ -55,6 +55,9 @@ fn ball_at(data: [u8], at: u64, low: systole.Vec3, high: systole.Vec3) -> Ball {
     Ball { at: middle.add(systole.vec3(m[3], m[7], m[11])), radius }
 }
 
+/// Nobody knows how far a material moves the corners of something, so there it gets some room.
+fn Ball.larger(b: Ball, moves: bool) -> Ball { if moves { Ball { at: b.at, radius: b.radius * 1.25 + 0.5 } } else { b } }
+
 fn whole(v: f64, step: f64) -> f64 { std.f64.floor(v / step) * step }
 
 /// Something that throws shadows: the ball around it, which group or model it belongs to, where its row begins, and if it has
@@ -63,26 +66,34 @@ fn whole(v: f64, step: f64) -> f64 { std.f64.floor(v / step) * step }
 /// Copies from the same cell are one of these together. Then `patch` says which ones they are, and `ball` is around all of them.
 @derive(Copy) struct Caster { ball: Ball, group: Option<u64> = .None, shown: u64 = 0, at: u64 = 0, pose: Option<(u64, u64)> = .None, patch: Option<PatchSeen> = .None }
 
-fn Painter.casters(p: Painter, s: systole.Scenery, data: [u8], starts: Vec<u64>, stands: Vec<Stands>, balls: Vec<Ball>) -> Vec<Caster> {
+fn Painter.casters(p: Painter, s: systole.Scenery, data: [u8], starts: Vec<u64>, stands: Vec<Stands>, balls: Vec<Ball>, worn: Wardrobe) -> Vec<Caster> {
     let out: Vec<Caster> = []
     for i in 0..s.groups.len() {
         if !(s.groups[i].layer is .Solid) || !throws(s.groups[i].look.shadows) { continue }
-        for k in starts[i] / THING_SIZE..starts[i + 1] / THING_SIZE { out.push(Caster { ball: balls[k], group: .Some(i), at: k * THING_SIZE }) }
+        let moves = if worn.groups[i] is .Some(n) { worn.all[n].moves } else { false }
+        let (_, low, high) = p.box_of_group(s, i)
+        for k in starts[i] / THING_SIZE..starts[i + 1] / THING_SIZE { let at = k * THING_SIZE; out.push(Caster { ball: if moves { ball_at(data, at, low, high).larger(true) } else { balls[k] }, group: .Some(i), at }) }
     }
     for x in stands { if throws(x.shadows) {
         let bones = p.models[x.built].file.joints.len()
-        for k in 0..x.many { let at = x.thing + k * THING_SIZE; out.push(Caster { ball: if bones == 0 { balls[at / THING_SIZE] } else { ball_at(data, at, p.models[x.built].file.low, p.models[x.built].file.high) }, group: .None, shown: x.shown, at, pose: if bones > 0 { .Some((x.pose, bones * 48)) } else { .None } }) }
+        let moves = p.is_moved(x, worn)
+        for k in 0..x.many { let at = x.thing + k * THING_SIZE; out.push(Caster { ball: if bones == 0 && !moves { balls[at / THING_SIZE] } else { ball_at(data, at, p.models[x.built].file.low, p.models[x.built].file.high).larger(moves) }, group: .None, shown: x.shown, at, pose: if bones > 0 { .Some((x.pose, bones * 48)) } else { .None } }) }
     } }
     out
 }
 
 /// Everything about it that its shadow in the map of a lamp or of the sky depends on.
-fn Caster.describe(c: Caster, mut out: Vec<u8>, s: systole.Scenery, data: [u8], poses: [u8], for_: For) {
+fn Caster.describe(c: Caster, mut out: Vec<u8>, s: systole.Scenery, data: [u8], poses: [u8], worn: Wardrobe, for_: For) {
     if c.patch is .Some(x) { x.describe(mut out, s, for_); return }
     for b in data[c.at..c.at + 48] { out.push(b) }
     if c.pose is .Some((at, long)) { for b in poses[at..at + long] { out.push(b) } }
     let name = if c.group is .Some(i) { s.groups[i].look.shape.clone() } else { "${s.shown[c.shown].file} ${std.text.join(s.shown[c.shown].hide, " ")}" }
     for b in std.bytes.of_str(name) { out.push(b) }
+    if worn.all.len() == 0 { return }
+    if c.group is .Some(i) { if worn.groups[i] is .Some(n) { for b in worn.all[n].key { out.push(b) } }; return }
+    let (all, single) = worn.shown[c.shown]
+    if all is .Some(n) { for b in worn.all[n].key { out.push(b) } }
+    for (of, n) in single { for b in std.bytes.of_str(of) { out.push(b) }; for b in worn.all[n].key { out.push(b) } }
 }
 
 /// Farther from the camera than this many meters it isn't checked how much of the sky can be seen.

@@ -6,8 +6,8 @@ namespace systole
 pub enum Request {
     /// Sets up the project. Comes first.
     Open { actions: Vec<Action>, width: u64, height: u64, @std.Json(omit_empty) stretch: Option<Stretch> = .None }
-    /// Tells what is in the project's models, fonts and sounds. Comes before a scene is loaded.
-    Assets { models: Vec<ModelInfo>, fonts: Vec<FontInfo>, sounds: Vec<SoundInfo> }
+    /// Tells what is in the project's models, fonts, sounds and materials. Comes before a scene is loaded.
+    Assets { models: Vec<ModelInfo>, fonts: Vec<FontInfo>, sounds: Vec<SoundInfo>, @std.Json(omit_empty) materials: Vec<MaterialInfo> = [] }
     Check { scene: str }
     /// With `drop`, fields that this code doesn't have are left out instead of being mistakes.
     Load { scene: str, drop: bool = false }
@@ -91,6 +91,7 @@ pub struct Running<G> {
     models: Vec<ModelInfo>
     fonts: Vec<FontInfo>
     sounds: Vec<SoundInfo>
+    materials: Vec<MaterialInfo> = []
     /// What was read from the files that `copies` name. The world only has it while a request is answered: see [[Running.answer]].
     copy_files: Vec<CopyFile> = []
 }
@@ -112,7 +113,7 @@ pub fn Running.answer<G: std.Json + Part + std.Clone + std.Storable>(mut r: Runn
             r.canvas = r.stretch.canvas(width, height, (width.to_f64(), height.to_f64()))
             return "{}"
         }
-        .Assets { models, fonts, sounds } => { r.models = models.clone(); r.fonts = fonts.clone(); r.sounds = sounds.clone(); return "{}" }
+        .Assets { models, fonts, sounds, materials } => { r.models = models.clone(); r.fonts = fonts.clone(); r.sounds = sounds.clone(); r.materials = materials.clone(); return "{}" }
         .Schema => { return std.json.encode(schema<G>()) }
         .Check { scene } => {
             let e = expand<G>(scene, scene_files(scene))
@@ -127,6 +128,7 @@ pub fn Running.answer<G: std.Json + Part + std.Clone + std.Storable>(mut r: Runn
             w.models = r.models.clone()
             w.fonts = r.fonts.clone()
             w.sounds = r.sounds.clone()
+            w.materials = r.materials.clone()
             w.usual = if r.stretch.is_usual() { .None } else { .Some(r.canvas) }
             // It comes from other settings.
             if !r.stretch.varies() { w.canvas = .None }
@@ -296,6 +298,7 @@ pub fn World.patch<G: std.Json + Part>(mut w: World<G>, id: str, change: std.jso
     if problems.len() > 0 { fail Refusal.of_all("bad_change", "the change", problems) }
     let e = entity_from<G>(merge(w.entities[i].value_of(), change), id)?
     check_entity_links(w, e)?
+    check_entity_materials(w, e)?
     if field(change, "ui") is .Some(_) { if e.ui is .Some(u) {
         let pictures: Vec<Picture> = []
         check_ui<G>(u, "$id.ui", false, mut problems, mut pictures)

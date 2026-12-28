@@ -99,7 +99,7 @@ fn cell_of(at: systole.Vec3, low: systole.Vec3) -> u64 {
 }
 
 /// A place from its three rows.
-fn place_of(m: Vec<f64>) -> systole.Place { systole.Place { at: systole.vec3(m[3], m[7], m[11]), x: systole.vec3(m[0], m[4], m[8]), y: systole.vec3(m[1], m[5], m[9]), z: systole.vec3(m[2], m[6], m[10]) } }
+fn as_place(m: Vec<f64>) -> systole.Place { systole.Place { at: systole.vec3(m[3], m[7], m[11]), x: systole.vec3(m[0], m[4], m[8]), y: systole.vec3(m[1], m[5], m[9]), z: systole.vec3(m[2], m[6], m[10]) } }
 
 /// Sorts copies into cells: their rows as the GPU gets them, and a patch for each kind in each cell. `boxes` has the box around each model of
 /// each kind.
@@ -198,7 +198,7 @@ fn Painter.ready_laid(mut p: Painter, d: bgpu.Device, c: systole.CopiesShown, ta
         boxes.push(own)
     }
     let m = c.place
-    let (rows, patches) = patches_of(p.copy_files[f], place_of(m), boxes)
+    let (rows, patches) = patches_of(p.copy_files[f], as_place(m), boxes)
     p.laid_count += 1
     for i in 0..p.laid.len() { if p.laid[i].file == c.file && !taken.contains(i) {
         d.write_buffer(p.laid[i].rows, 0, rows)
