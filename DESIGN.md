@@ -396,9 +396,39 @@ The first visible camera in the list is used.
 
 | Field | Default | Meaning |
 |---|---|---|
-| `shape` | `box` | Or `sphere`, whose diameter is `size.x` |
+| `shape` | `box` | Or `sphere`, `capsule` or `convex` |
 | `size` | 1, 1, 1 | Matches `mesh.size`, so a default cube fits a default box. Multiplied by `scale`. |
 | `trigger` | false | Reports touches without blocking |
+| `points` | none | The corners of a `convex` one, around the entity |
+| `layers` | none | The names of the layers that it is on. Without one it is on `default`. |
+| `mask` | none | The names of the layers that it touches. Without one it touches all. |
+
+#### What colliders can be
+
+- A `box` is as large as `size`.
+- A `sphere` has `size.x` as its diameter. Like a capsule, it doesn't catch on the edges between the tiles of a floor.
+- A `capsule` is a post with round ends, and stands along `y`: `size.x` is how wide it is, and `size.y` how high, with its ends. If it isn't higher than wide, it is a ball. It suits characters: it doesn't catch on the edges between the tiles of a floor. There is no `mesh` of this shape, so draw a model or a `cylinder` with it.
+- A `convex` one is wrapped tightly around `points`, like a cloth that is pulled tight. So it has no dents. It takes 4 to 32 points in 3D and 3 to 8 in 2D, in any order. They are multiplied by `size`, so `size` 2, 2, 2 makes it twice as large. This is a ramp:
+
+```json
+{ "id": "ramp", "transform": {}, "collider": { "shape": "convex", "points": [{ "z": -1 }, { "x": 4, "z": -1 }, { "x": 4, "y": 2, "z": -1 }, { "z": 1 }, { "x": 4, "z": 1 }, { "x": 4, "y": 2, "z": 1 }] } }
+```
+
+Something with dents takes several entities, each with a convex part of it. If it has to move as one, that isn't possible yet, because a body can't have a parent.
+
+A `convex` body turns around the middle of its weight, wherever its points are. Its `vel` is the speed of that middle.
+
+#### Layers
+
+A layer is just a name, such as `ground`, `player` or `enemy`. It needs no list anywhere: it is there as soon as a collider is on it. Two things touch if each of them has a layer that is in the `mask` of the other, or the other has no `mask`. So it is enough if one of the two leaves the other out. Here, enemies walk through each other but stand on the ground, and touch the player:
+
+```json
+"collider": { "shape": "capsule", "layers": ["enemy"], "mask": ["ground", "player"] }
+```
+
+A trigger reports only what it would touch in this way. [Rays](API.md#rays) can be told which layers they hit. These layers have nothing to do with the `layer` of a `transform_2d`, which says what is drawn in front of what.
+
+All masks of a world together can name up to 63 layers. A misspelled name isn't noticed, because any name is allowed.
 
 **`body`: moves under physics**
 
@@ -548,7 +578,7 @@ pub fn tick(mut w: systole.World<Parts>, input: systole.Input, mut cmd: systole.
 pub fn main() -> u8 needs { std.sys.Stdio } { systole.run<Parts>(tick) }
 ```
 
-`systole.physics` moves things in 3D. A 2D game calls `systole.physics_2d` instead, which leaves layers alone. A game without physics calls neither. `pkg/box` holds both: `flat/` is the port of Box2D, and `solid.blood` hands 3D things to bbox3d.
+`systole.physics` moves things in 3D. A 2D game calls `systole.physics_2d` instead, which leaves the `layer` of a `transform_2d` alone. A game without physics calls neither. `pkg/box` holds both: `flat/` is the port of Box2D, and `solid.blood` hands 3D things to bbox3d.
 
 In game code, your own components are under `game`, because `Parts` is a type of your own: `e.game.spin`. In scenes, commands and conditions there is no `game`.
 
@@ -994,7 +1024,7 @@ Each step ends with something an agent can check.
 
 1. **World without graphics. Built.** Scenes, prefabs, checking, `tick`, and the commands that don't need a picture. *Done when* the coin scene in section 4 can be played to a score of 3 with commands, and replaying it gives the same fingerprint.
 2. **Reload. Built.** *Done when* a code edit takes effect at the same tick, and a build error or crash leaves the game usable.
-3. **Physics. Built.** Boxes, spheres, triggers and gravity. First with Box3D and Box2D in C, since 24 December 2026 in Blood. *Done when* the player lands on the floor and collects coins by touching them.
+3. **Physics. Built.** Boxes, spheres, triggers and gravity, and later capsules, convex shapes, layers and rays. First with Box3D and Box2D in C, since 24 December 2026 in Blood. *Done when* the player lands on the floor and collects coins by touching them.
 4. **Viewer on Mac. Built.** Shapes, sprites, text, lights, `shot` and `--window`. *Done when* the coin scene matches a saved picture.
 5. **Interfaces and editor parts. Built.** Scenes with a `ui`, Tailwind classes, selecting, handles, undo and saving. *Done when* a small level editor made from them can move a coin and save the scene, once with the mouse and once with commands, and both give the same file.
 6. **All data are components. Built.** As section 5 describes: optional transforms in 2D or 3D, and no separate `state`. *Done when* an entity can have either transform or neither, a score lives on an entity, is found with `w.only`, and survives a change of level, wrong combinations are reported with a hint, and all scenes, recordings and tests use the new form.
@@ -1029,7 +1059,7 @@ With Blood 0.0.22 on an M2 Pro:
 
 - The player of the coin game falls, lands, walks and reaches a score of 3 at tick 113, using commands only. Replaying it, and going back to a snapshot and playing on, both give the same fingerprint. The recording is `systole/demos/coins/checks/three-coins.json`.
 - 90 tests of the libraries cover fonts, also damaged ones, sound files, mixing, sounds in the world, glTF files, clips, shadow maps, surfaces, what can be seen from where, scenes, transforms in 2D and 3D, data that exists once and is kept, messages about the old form, checking, saving, random numbers, the camera math, physics, pictures, Tailwind classes, layout, controls, undo and editing scenes.
-- 38 physics scenes have to go exactly as recorded, to the last bit after every one of 600 to 900 ticks: 24 flat ones and 14 in 3D. They fall, tip, slide over tiles, roll, bounce, stand as a tower and a pyramid, pass triggers, hit thin walls with up to 3,000 meters per second, touch 70 to 80 others at once, and pile up in heaps of 150 mixed things. The flat ones gave the same numbers in the C code of Box2D before it was taken out.
+- 38 physics scenes have to go exactly as recorded, to the last bit after every one of 600 to 900 ticks: 24 flat ones and 14 in 3D. They fall, tip, slide over tiles, roll, bounce, stand as a tower and a pyramid, pass triggers, hit thin walls with up to 3,000 meters per second, touch 70 to 80 others at once, and pile up in heaps of 150 mixed things. The flat ones gave the same numbers in the C code of Box2D before it was taken out. 16 of them have new numbers since then: things turned in 2D are now found where they really are, and balls no longer catch on the edges between tiles. For the same reason and because fast things in 3D are now stopped where they really are, 4 of those in 3D have new numbers too.
 - `systole/tests/commands.sh` runs 617 commands through the real program, in parts that run at the same time: playing in 3D and flat, comparing pictures with saved ones, misspellings, broken scenes, code that doesn't compile, crashes, endless loops, changing code while the game runs, an interface, models with their clips and shadows, each effect alone and all together, and the level editor.
 - In the level editor, a coin is moved once with the mouse and once with commands. Both save the same file, with one line changed. Undoing everything gives the first file again, letter for letter. Scenes with mistakes and files outside the game's folder are refused.
 - `systole/tests/busy.sh`, which `commands.sh` also runs, sends 40 commands at once, reloads twice at the same moment while more commands arrive, kills a caller in the middle of a request, starts one session twice at the same moment, and kills a session.
