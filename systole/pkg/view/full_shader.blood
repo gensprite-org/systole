@@ -23,7 +23,8 @@ fn whole_uv(@builtin(vertex_index) n: u32) -> Spot {
 }
 
 fn brightness(c: vec3<f32>) -> f32 { return dot(c, vec3<f32>(0.2126, 0.7152, 0.0722)); }
-fn is_held(mark: f32) -> bool { return mark < 0.75; }
+// Whether more of a pixel is what the camera holds than is the world.
+fn is_held(mark: f32) -> bool { return mark < 0.5; }
 
 // ---- Haze ----
 
@@ -406,7 +407,8 @@ fn smear(p: Spot) -> @location(0) vec4<f32> {
     let top = (scene.frame.xy + scene.frame.zw - 0.5) / size;
     for (var i = 0u; i < 14u; i += 1u) {
         let c = textureSampleLevel(now, soft, clamp(p.uv + moved * ((f32(i) + turned) / 14.0 - 0.5), low, top), 0.0);
-        if (c.a < 0.98) { continue; }
+        // What the camera holds leaves no trace on the world. Behind its glass only what is seen through it too is mixed, so its edges stay.
+        if (abs(c.a - here.a) > 0.04) { continue; }
         sum += c.rgb;
         count += 1.0;
     }
