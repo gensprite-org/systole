@@ -1,11 +1,9 @@
-/// Draws the same picture again and again, and waits for the GPU each time.
+/// Draws the same picture again and again, and waits for the GPU each time. `PICTURES` in the environment says how often.
 namespace frames
-
-const TIMES: u64 = 400
 
 fn ms(ns: u64) -> str { let us = ns / 1000; let rest = "${us % 1000}"; while rest.len() < 3 { rest = "0$rest" }; "${us / 1000}.$rest ms" }
 
-fn measure(text: str, assets: str, width: u32, height: u32) needs { systole_view.Painting, std.sys.Stdio } fails { bgpu.Error, bgpu_core.WaitIdleError, std.json.Bad } {
+fn measure(text: str, assets: str, width: u32, height: u32, times: u64) needs { systole_view.Painting, std.sys.Stdio } fails { bgpu.Error, bgpu_core.WaitIdleError, std.json.Bad } {
     let begin = std.perf.now_ns()
     let s = std.json.decode<systole.Scenery>(text)?
     say("reading the description: ${ms(std.perf.now_ns() - begin)}")
@@ -26,21 +24,29 @@ fn measure(text: str, assets: str, width: u32, height: u32) needs { systole_view
     let view = d.create_view(target)
     let flat = d.create_view(target, format: .Some(format.remove_srgb_suffix()))
     let (all, cpu): (Vec<u64>, Vec<u64>) = ([], [])
-    for i in 0..TIMES + 20 {
+    // The first ones still make what the later ones use.
+    let warm = std.num.min(times, 20)
+    for i in 0..times + warm {
         begin = std.perf.now_ns()
         p.paint(d, s, view, flat, width, height)
+        // Some maps are kept, so the first picture takes more of them than the later ones.
+        if i < 2 { say(counted(if i == 0 { "the first picture" } else { "a later one" }, p.work())) }
         let sent = std.perf.now_ns() - begin
         let _ = d.poll()?
-        // The first ones still make what the later ones use.
-        if i >= 20 { all.push(std.perf.now_ns() - begin); cpu.push(sent) }
+        if i >= warm { all.push(std.perf.now_ns() - begin); cpu.push(sent) }
     }
     all.sort()
     cpu.sort()
-    say("drawing at $width x $height: usually ${ms(all[TIMES / 2])}, slowest hundredth ${ms(all[TIMES * 99 / 100])}; of that ${ms(cpu[TIMES / 2])} before the GPU starts")
+    say("drawing at $width x $height: usually ${ms(all[times / 2])}, slowest hundredth ${ms(all[times * 99 / 100])}; of that ${ms(cpu[times / 2])} before the GPU starts")
     // As a window does it: the next picture is prepared while the GPU still draws the last one.
     begin = std.perf.now_ns()
-    for i in 0..TIMES { p.paint(d, s, view, flat, width, height); if i % 4 == 3 { let _ = d.poll()? } }
-    say("one after the other without waiting: ${ms((std.perf.now_ns() - begin) / TIMES)} each")
+    for i in 0..times { p.paint(d, s, view, flat, width, height); if i % 4 == 3 { let _ = d.poll()? } }
+    say("one after the other without waiting: ${ms((std.perf.now_ns() - begin) / times)} each")
+}
+
+fn counted(what: str, w: systole_view.Work) -> str {
+    let depth = if w.depth.copies > 0 { ", for its depth ${w.depth.copies} with ${w.depth.triangles}" } else { "" }
+    "$what: ${w.picture.copies} things with ${w.picture.triangles} triangles$depth, and in ${w.map_count} maps of shadows ${w.maps.copies} with ${w.maps.triangles}"
 }
 
 fn say(line: str) needs { std.sys.Stdio } { std.sys.Stdio.eprintln(line) }
@@ -53,5 +59,5 @@ fn start() -> u8 needs { systole_view.Painting, std.sys.Stdio } {
     let args = std.os.args()
     let text = std.text.from_utf8_lossy(std.sys.Fs.read(args[args.len() - 4]) ?? [])
     let (width, height) = (std.num.parse_u32(args[args.len() - 2]) ?? 1280, std.num.parse_u32(args[args.len() - 1]) ?? 720)
-    try { measure(text, args[args.len() - 3], width, height)?; 0 } catch { _ => { say("can't draw"); 1 } }
+    try { measure(text, args[args.len() - 3], width, height, std.num.max(std.num.parse_u64(std.sys.Env.var("PICTURES") ?? "") ?? 400, 1))?; 0 } catch { _ => { say("can't draw"); 1 } }
 }

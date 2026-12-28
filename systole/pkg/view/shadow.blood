@@ -61,17 +61,17 @@ fn whole(v: f64, step: f64) -> f64 { std.f64.floor(v / step) * step }
 /// bones, where their places begin.
 @derive(Copy) struct Caster { ball: Ball, group: Option<u64>, shown: u64, at: u64, pose: Option<(u64, u64)> }
 
-fn Painter.casters(p: Painter, s: systole.Scenery, data: [u8], starts: Vec<u64>, stands: Vec<Stands>) -> Vec<Caster> {
+fn Painter.casters(p: Painter, s: systole.Scenery, data: [u8], starts: Vec<u64>, stands: Vec<Stands>, balls: Vec<Ball>) -> Vec<Caster> {
     let out: Vec<Caster> = []
     let half = systole.vec3(0.5, 0.5, 0.5)
     for i in 0..s.groups.len() {
         if !(s.groups[i].layer is .Solid) || !throws(s.groups[i].look.shadows) { continue }
-        let at = starts[i]
-        while at < starts[i + 1] { out.push(Caster { ball: ball_at(data, at, half.times(-1.0), half), group: .Some(i), shown: 0, at, pose: .None }); at += THING_SIZE }
+        let known = is_built_in(s.groups[i].look.shape)
+        for k in starts[i] / THING_SIZE..starts[i + 1] / THING_SIZE { let at = k * THING_SIZE; out.push(Caster { ball: if known { balls[k] } else { ball_at(data, at, half.times(-1.0), half) }, group: .Some(i), shown: 0, at, pose: .None }) }
     }
     for x in stands { if throws(x.shadows) {
         let bones = p.models[x.built].file.joints.len()
-        for k in 0..x.many { let at = x.thing + k * THING_SIZE; out.push(Caster { ball: ball_at(data, at, p.models[x.built].file.low, p.models[x.built].file.high), group: .None, shown: x.shown, at, pose: if bones > 0 { .Some((x.pose, bones * 48)) } else { .None } }) }
+        for k in 0..x.many { let at = x.thing + k * THING_SIZE; out.push(Caster { ball: if bones == 0 { balls[at / THING_SIZE] } else { ball_at(data, at, p.models[x.built].file.low, p.models[x.built].file.high) }, group: .None, shown: x.shown, at, pose: if bones > 0 { .Some((x.pose, bones * 48)) } else { .None } }) }
     } }
     out
 }
@@ -140,19 +140,6 @@ fn sight_rows(eye: Vec<f32>) -> Vec<f32> {
 
 /// Without a fourth row nothing gets smaller with the distance.
 fn row_of(rows: Vec<f32>, i: u64) -> [f64; 4] { if i * 4 < rows.len() { [rows[i * 4].to_f64(), rows[i * 4 + 1].to_f64(), rows[i * 4 + 2].to_f64(), rows[i * 4 + 3].to_f64()] } else { [0.0, 0.0, 0.0, 1.0] } }
-
-/// Whether some of a ball may be in what a camera or a light with these rows sees.
-fn is_in_sight(rows: Vec<f32>, b: Ball) -> bool {
-    let last = row_of(rows, 3)
-    for (i, by) in [(0u64, 1.0f64), (0, -1.0), (1, 1.0), (1, -1.0), (2, 1.0), (2, -1.0)] {
-        let r = row_of(rows, i)
-        // Depths begin at 0, everything else at -1.
-        let more = if i == 2 && by > 0.0 { 0.0 } else { 1.0 }
-        let v = systole.vec3(last[0] * more + r[0] * by, last[1] * more + r[1] * by, last[2] * more + r[2] * by)
-        if v.dot(b.at) + last[3] * more + r[3] * by < 0.0 - v.length() * b.radius { return false }
-    }
-    true
-}
 
 /// A sun sees what the camera sees up to `most` meters away, as far as there is anything that throws shadows, and whatever is on
 /// the way there.

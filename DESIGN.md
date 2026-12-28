@@ -874,6 +874,8 @@ The program of the coin game is 2.6 MB, and 1.0 MB as a server sends it with gzi
 
 The viewer supports the components in section 5 and nothing more: light with shadows and fog, models with skeletons, textures, transparency sorted by distance, sprites and text. Shaders are written once in WGSL, and bgpu translates them for each system. Objects with the same shape and picture are drawn together, so "20 coins" is one draw. The same holds for copies of a model without a skeleton.
 
+**What can't be seen isn't drawn.** Around each thing there is a ball, and before the picture and before each shadow map it is looked up which balls are in what the camera or the light sees. The others are left out, so a thing behind the camera costs nothing in the picture, but still throws its shadow into it. Those next to each other in the list are drawn together. Of large parts of a model, with more than 10,000 triangles, only the pieces that can be seen are drawn. Models that move are always drawn, because they can leave the ball that they are in at rest.
+
 A light with shadows first draws what it sees into a map of 2,048 by 2,048 dots. A spot sees its cone. A sun sees what the camera sees, up to 60 meters away. If there is more behind that, the first sun has a second map with larger dots, for up to 400 meters. Edges are softened a little. The game itself only knows the time of each clip; the viewer works out where the bones are.
 
 **Effects are separate, and off until a scene adds them,** as in Godot's `Environment`. A scene without any has colors, lights and the shadows it asks for.

@@ -37,7 +37,8 @@ const BUILT_IN: [str; 5] = ["quad", "plane", "cube", "sphere", "cylinder"]
 
 fn is_built_in(name: str) -> bool { for b in BUILT_IN { if b == name { return true } }; false }
 
-struct Shape { corners: bgpu.Buffer, count: u64, clear: bool }
+/// `low` and `high` are the box around it.
+struct Shape { corners: bgpu.Buffer, count: u64, clear: bool, low: systole.Vec3, high: systole.Vec3 }
 /// A picture that ends at its edges, and the same one repeated.
 /// `clear` if light gets through some of its dots.
 @derive(Copy) struct Dressed { view: bgpu.TextureView, once: bgpu.BindGroup, repeated: bgpu.BindGroup, clear: bool }
@@ -151,7 +152,12 @@ pub struct Painter {
     lasting: Option<Lasting>
     boxes: Option<Boxes>
     before: Before
+    /// What the last picture was made of.
+    work: Work
 }
+
+/// What the GPU got to draw for the last picture.
+pub fn Painter.work(p: Painter) -> Work { p.work }
 
 fn blend(source: bgpu_types.BlendFactor, other: bgpu_types.BlendFactor) -> bgpu_types.BlendState {
     bgpu_types.BlendState {
@@ -310,7 +316,7 @@ pub fn Painter.new(d: bgpu.Device, format: bgpu_types.TextureFormat) -> Painter 
         things: things_buffer(d, room), room
         poses, pose_group: pose_group(d, pose_layout, poses), pose_room: POSE_SIZE
         size: (1, 1), has_around: false, samples, flat_samples, depth, nearby: (white, white), look_group: .None, smooth_group: .None, effects: .None, small: .None
-        full_layout: full_layout(d), full_module: .None, fill_haze: .None, full: .None, lasting: .None, boxes: .None, before: Before { turn: 0, count: 0, which: 0, again: false, was: [], came: [] }
+        full_layout: full_layout(d), full_module: .None, fill_haze: .None, full: .None, lasting: .None, boxes: .None, before: Before { turn: 0, count: 0, which: 0, again: false, was: [], came: [] }, work: Work {}
     }
     for name in BUILT_IN { p.add_shape(d, name, bgpu.bytes_of(corners_of(name))) }
     p.add_picture(d, "", Image { width: 1, height: 1, pixels: [255, 255, 255, 255] })
@@ -361,7 +367,13 @@ fn Painter.add_shape(mut p: Painter, d: bgpu.Device, name: str, corners: [u8]) n
     if corners.len() < CORNER_SIZE * 3 { return }
     let clear = false
     for i in 0..corners.len() / CORNER_SIZE { if std.f32.from_bits(std.bytes.load_u32_le(corners, i * CORNER_SIZE + 44)) < 1.0 { clear = true; break } }
-    let made = Shape { corners: d.create_buffer_init(contents: corners, usage: bgpu_types.BufferUsages.VERTEX), count: corners.len() / CORNER_SIZE, clear }
+    let (low, high) = (systole.vec3(-0.5, -0.5, -0.5), systole.vec3(0.5, 0.5, 0.5))
+    if !is_built_in(name) { for i in 0..corners.len() / CORNER_SIZE {
+        let v = systole.vec3(number_at(corners, i * CORNER_SIZE), number_at(corners, i * CORNER_SIZE + 4), number_at(corners, i * CORNER_SIZE + 8))
+        low = systole.vec3(std.f64.min(low.x, v.x), std.f64.min(low.y, v.y), std.f64.min(low.z, v.z))
+        high = systole.vec3(std.f64.max(high.x, v.x), std.f64.max(high.y, v.y), std.f64.max(high.z, v.z))
+    } }
+    let made = Shape { corners: d.create_buffer_init(contents: corners, usage: bgpu_types.BufferUsages.VERTEX), count: corners.len() / CORNER_SIZE, clear, low, high }
     if (try p.shapes.get_str(name)).ok() is .Some(old) { d.drop(old.corners) }
     p.shapes.insert(name.clone(), made)
 }
@@ -617,7 +629,8 @@ fn Painter.paint_in(mut p: Painter, d: bgpu.Device, s: systole.Scenery, target: 
     }
 
     // What throws shadows. The lights, and what those with shadows see.
-    let casters = p.casters(s, data.view_of(), starts, stands)
+    let balls = p.balls(s, data.view_of(), starts, stands)
+    let casters = p.casters(s, data.view_of(), starts, stands, balls)
     let lookers: Vec<u8> = Vec.with_capacity((EYE_LOOKER + 1) * 256)
     for _ in 0..(EYE_LOOKER + 1) * 256 { lookers.push(0) }
     let count = std.num.min(s.lights.len() / LIGHT_NUMBERS, MAX_LIGHTS)
@@ -759,7 +772,8 @@ fn Painter.paint_in(mut p: Painter, d: bgpu.Device, s: systole.Scenery, target: 
     d.write_buffer(p.lists.1, 0, bgpu.bytes_of(lights_in_blocks(eye, lights, count)))
 
     let encoder = d.create_command_encoder()
-    let drawing = Drawing { data: data.view_of().to_vec(), starts, stands }
+    let drawing = Drawing { data: data.view_of().to_vec(), starts, stands, balls }
+    p.work = Work { map_count: maps.len() + today.len() + stale.len() * 6 }
     for i in 0..maps.len() { p.draw_map(d, mut encoder, s, drawing, p.maps.views[i], i, .Map, maps[i]) }
     for i in today { p.draw_map(d, mut encoder, s, drawing, p.skies.views[i], SKY_LOOKERS + i, .Map, [p.sky_rows[i * 12 + k] for k in 0..12u64]) }
     for i in stale { for side in 0..6u64 {
@@ -767,14 +781,14 @@ fn Painter.paint_in(mut p: Painter, d: bgpu.Device, s: systole.Scenery, target: 
         for k in 0..3u64 { own[8 + k] = if side / 2 == k { if side % 2 == 0 { 1.0 } else { -1.0 } } else { 0.0 } }
         p.draw_map(d, mut encoder, s, drawing, p.lamps.views[i * 6 + side], LAMP_LOOKERS + i * 6 + side, .Lamp, spot_map(own, LAMP_HALF).0)
     } }
-    let seen = [s.eye[i] for i in 0..16u64]
+    let view_ = Edges.of([s.eye[i] for i in 0..16u64], SPARE_DOTS * 2.0 / std.f64.max(std.f64.min(wide, high), 1.0))
     if has_around {
         // First only how deep everything is. That tells what is around each pixel, and spares drawing what is hidden.
         let pass = encoder.begin_render_pass(color_attachments: [], depth_stencil_attachment: .Some(.{ view: p.depth, depth_ops: .Some(.{ load: .Clear(1.0) }) }))
         pass.set_viewport(left.to_f32(), top.to_f32(), wide.to_f32(), high.to_f32(), 0.0, 1.0)
         pass.set_scissor_rect(left.to_u32(), top.to_u32(), wide.to_u32(), high.to_u32())
         pass.set_bind_group(0, p.looker_group, [(EYE_LOOKER * 256).to_u32()])
-        p.draw_deep(d, mut pass, s, drawing, .Ahead, seen)
+        p.draw_deep(d, mut pass, s, drawing, .Ahead, view_)
         pass.end(mut encoder)
         for (name, target_, group) in [("look_around", p.nearby.0, p.look_group), ("smooth_around", p.nearby.1, p.smooth_group)] {
             let .Some(g) = group else { continue }
@@ -811,7 +825,7 @@ fn Painter.paint_in(mut p: Painter, d: bgpu.Device, s: systole.Scenery, target: 
     let shown = false
     for i in 0..first {
         let g = s.groups[i].look.clone()
-        if !shown && !(s.groups[i].layer is .Solid) { shown = true; p.draw_models(mut pass, d, s, drawing, light) }
+        if !shown && !(s.groups[i].layer is .Solid) { shown = true; p.draw_models(mut pass, d, s, drawing, light, view_) }
         let number = (drawing.starts[i + 1] - drawing.starts[i]) / THING_SIZE
         let .Some(shape) = (try p.shapes.get_str(g.shape)).ok() else { continue }
         let .Some(picture) = (try p.pictures.get_str(if g.picture.starts_with(systole.FONT_PICTURE) { systole.FONT_PICTURE } else { g.picture })).ok() else { continue }
@@ -827,9 +841,9 @@ fn Painter.paint_in(mut p: Painter, d: bgpu.Device, s: systole.Scenery, target: 
         pass.set_bind_group(1, if g.repeats { picture.repeated } else { picture.once })
         pass.set_vertex_buffer(0, shape.corners)
         pass.set_vertex_buffer(1, p.things, drawing.starts[i], .Some(number * THING_SIZE))
-        pass.draw(0..shape.count, 0..number)
+        for (a, b) in p.ranges_in(s, drawing, i, shape, view_) { pass.draw(0..shape.count, a..b); p.work.add(.Picture, b - a, (b - a) * (shape.count / 3)) }
     }
-    if !shown { p.draw_models(mut pass, d, s, drawing, light) }
+    if !shown { p.draw_models(mut pass, d, s, drawing, light, view_) }
     pass.end(mut encoder)
     if full { p.finish_full(d, mut encoder, s, drawn, s.background, if has_over { .None } else { .Some(target) }) }
     if world is .Some(_) { p.draw_effects(d, mut encoder, s.effects, drawn, if has_over { .None } else { .Some(target) }) }
@@ -887,7 +901,35 @@ fn is_mirrored(m: Vec<f64>) -> bool { m[0] * (m[5] * m[10] - m[6] * m[9]) - m[1]
 fn Light.on(l: Light, lit: bool, shadows: bool, surface: bool) -> Light { if lit { Light { shadows, surface, around: l.around, curve: l.curve, soft: l.soft, bounced: l.bounced } } else { Light {} } }
 
 /// What there is to draw: a row for each thing, where those of each group start, and the models.
-struct Drawing { data: Vec<u8>, starts: Vec<u64>, stands: Vec<Stands> }
+/// `balls` has the ball around each thing.
+struct Drawing { data: Vec<u8>, starts: Vec<u64>, stands: Vec<Stands>, balls: Vec<Ball> }
+
+/// The ball around each thing. Letters, sprites and other clear things are taken to be everywhere: they are so small that it isn't worth asking.
+/// So are models that move, because they can leave the box that they are in at rest.
+fn Painter.balls(p: Painter, s: systole.Scenery, data: [u8], starts: Vec<u64>, stands: Vec<Stands>) -> Vec<Ball> {
+    let out: Vec<Ball> = Vec.with_capacity(data.len() / THING_SIZE)
+    for i in 0..s.groups.len() {
+        let shape: Option<Shape> = if s.groups[i].layer is .Solid { (try p.shapes.get_str(s.groups[i].look.shape)).ok() } else { .None }
+        for k in starts[i] / THING_SIZE..starts[i + 1] / THING_SIZE { out.push(if shape is .Some(x) { ball_at(data, k * THING_SIZE, x.low, x.high) } else { EVERYWHERE }) }
+    }
+    for x in stands {
+        for k in 0..x.many { out.push(if p.models[x.built].file.joints.len() == 0 { ball_at(data, x.thing + k * THING_SIZE, p.models[x.built].file.low, p.models[x.built].file.high) } else { EVERYWHERE }) }
+    }
+    out
+}
+
+/// Which things of a group are in a view, counted from its first one.
+fn Painter.ranges_in(p: Painter, s: systole.Scenery, drawing: Drawing, i: u64, shape: Shape, view_: Edges) -> Vec<(u64, u64)> {
+    let (first, end) = (drawing.starts[i] / THING_SIZE, drawing.starts[i + 1] / THING_SIZE)
+    if !(s.groups[i].layer is .Solid) { return [(0, end - first)] }
+    [(a - first, b - first) for (a, b) in view_.ranges(drawing.balls, first, end, gap_for(shape.count / 3))]
+}
+
+/// The same for the copies of a model.
+fn Painter.copies_in(p: Painter, drawing: Drawing, x: Stands, view_: Edges) -> Vec<(u64, u64)> {
+    let first = x.thing / THING_SIZE
+    [(a - first, b - first) for (a, b) in view_.ranges(drawing.balls, first, first + x.many, gap_for(p.models[x.built].triangles))]
+}
 
 /// Makes what depends on the size of the target.
 fn Painter.resize(mut p: Painter, d: bgpu.Device, width: u32, height: u32, has_around: bool, full: bool) needs { Gpu } {
@@ -934,12 +976,12 @@ fn put_looker(mut out: Vec<u8>, slot: u64, rows: Vec<f32>) {
 fn Painter.draw_map(mut p: Painter, d: bgpu.Device, mut encoder: bgpu.CommandEncoder, s: systole.Scenery, drawing: Drawing, map: bgpu.TextureView, slot: u64, for_: For, rows: Vec<f32>) needs { Gpu } {
     let pass = encoder.begin_render_pass(color_attachments: [], depth_stencil_attachment: .Some(.{ view: map, depth_ops: .Some(.{ load: .Clear(1.0) }) }))
     pass.set_bind_group(0, p.looker_group, [(slot * 256).to_u32()])
-    p.draw_deep(d, mut pass, s, drawing, for_, rows)
+    p.draw_deep(d, mut pass, s, drawing, for_, Edges.of(rows, SPARE_DOTS * 2.0 / std.num.min(SKY_SIDE, LAMP_SIDE).to_f64()))
     pass.end(mut encoder)
 }
 
 /// Draws only how deep things are: those that throw shadows, or before the picture all those that hide what is behind them.
-fn Painter.draw_deep(mut p: Painter, d: bgpu.Device, mut pass: bgpu.RenderPass, s: systole.Scenery, drawing: Drawing, for_: For, rows: Vec<f32>) needs { Gpu } {
+fn Painter.draw_deep(mut p: Painter, d: bgpu.Device, mut pass: bgpu.RenderPass, s: systole.Scenery, drawing: Drawing, for_: For, view_: Edges) needs { Gpu } {
     let is_ahead = for_ is .Ahead
     pass.set_pipeline(p.pipeline(d, Kind { vertex: "thrown", fragment: "", mix: .Hide, for_ }))
     for k in 0..s.groups.len() {
@@ -951,43 +993,50 @@ fn Painter.draw_deep(mut p: Painter, d: bgpu.Device, mut pass: bgpu.RenderPass, 
         if is_ahead { let .Some(picture) = (try p.pictures.get_str(g.picture)).ok() else { continue }; if picture.clear || shape.clear { continue } }
         pass.set_vertex_buffer(0, shape.corners)
         pass.set_vertex_buffer(1, p.things, drawing.starts[k], .Some(number * THING_SIZE))
-        pass.draw(0..shape.count, 0..number)
+        for (a, b) in p.ranges_in(s, drawing, k, shape, view_) { pass.draw(0..shape.count, a..b); p.work.add(for_, b - a, (b - a) * (shape.count / 3)) }
     }
     for x in drawing.stands { if !x.clear && (is_ahead || throws(x.shadows)) {
+        let copies = p.copies_in(drawing, x, view_)
+        for (a, b) in copies { p.work.add(for_, b - a, 0) }
         for piece in p.models[x.built].pieces.clone() {
             if piece.clear || (is_ahead && piece.holes) || p.is_hidden(s, x, piece) { continue }
             pass.set_pipeline(p.pipeline(d, Kind { vertex: if piece.bones is .Some(_) { "thrown_bones" } else { "thrown" }, fragment: "", mix: .Hide, hidden: if is_ahead { hidden_side(piece, x) } else { .Nothing }, for_ }))
-            p.draw_piece(mut pass, piece, x, drawing.data, rows)
+            p.draw_piece(mut pass, piece, x, drawing.data, view_, copies, for_)
         }
     } }
 }
 
 fn hidden_side(piece: Piece, x: Stands) -> Hidden { if piece.two_sided { .Nothing } else if x.mirrored { .Front } else { .Back } }
 
-/// Draws a piece, or of a large one only what can be seen from where `rows` look.
-fn Painter.draw_piece(p: Painter, mut pass: bgpu.RenderPass, piece: Piece, x: Stands, data: Vec<u8>, rows: Vec<f32>) {
+/// Draws a piece of these `copies`, and of a large one only what can be seen in the view.
+fn Painter.draw_piece(mut p: Painter, mut pass: bgpu.RenderPass, piece: Piece, x: Stands, data: Vec<u8>, view_: Edges, copies: Vec<(u64, u64)>, for_: For) {
+    if copies.len() == 0 { return }
     pass.set_vertex_buffer(0, piece.corners)
     pass.set_vertex_buffer(1, p.things, x.thing, .Some(x.many * THING_SIZE))
     if piece.bones is .Some(b) { pass.set_vertex_buffer(2, b); pass.set_bind_group(2, p.pose_group, [x.pose.to_u32()]) }
     pass.set_index_buffer(piece.order, .Uint32)
-    if piece.runs.0 == piece.runs.1 || x.many > 1 { pass.draw_indexed(0..piece.count, 0, 0..x.many); return }
-    // Those next to each other are drawn together.
-    let (first, last) = (0u64, 0u64)
-    for i in piece.runs.0..piece.runs.1 {
-        let run = p.models[x.built].runs[i]
-        if !is_in_sight(rows, ball_at(data, x.thing, run.low, run.high)) { continue }
-        if run.first != last { if last > first { pass.draw_indexed(first..last, 0, 0..1) }; first = run.first }
-        last = run.first + run.count
-    }
-    if last > first { pass.draw_indexed(first..last, 0, 0..1) }
+    if piece.runs.0 == piece.runs.1 { for (a, b) in copies { pass.draw_indexed(0..piece.count, 0, a..b); p.work.add(for_, 0, (b - a) * (piece.count / 3)) }; return }
+    // Each copy shows other parts of itself. Those next to each other are drawn together.
+    for (a, b) in copies { for k in a..b {
+        let (first, last) = (0u64, 0u64)
+        for i in piece.runs.0..piece.runs.1 {
+            let run = p.models[x.built].runs[i]
+            if !view_.sees(ball_at(data, x.thing + k * THING_SIZE, run.low, run.high)) { continue }
+            if run.first != last { if last > first { pass.draw_indexed(first..last, 0, k..k + 1) }; first = run.first }
+            last = run.first + run.count
+            p.work.add(for_, 0, run.count / 3)
+        }
+        if last > first { pass.draw_indexed(first..last, 0, k..k + 1) }
+    } }
 }
 
 /// All models: first what is solid, then what is far behind it, then what can be seen through.
-fn Painter.draw_models(mut p: Painter, mut pass: bgpu.RenderPass, d: bgpu.Device, s: systole.Scenery, drawing: Drawing, light: Light) needs { Gpu } {
-    let rows = [s.eye[i] for i in 0..16u64]
+fn Painter.draw_models(mut p: Painter, mut pass: bgpu.RenderPass, d: bgpu.Device, s: systole.Scenery, drawing: Drawing, light: Light, view_: Edges) needs { Gpu } {
+    let seen = [p.copies_in(drawing, x, view_) for x in drawing.stands]
+    for copies in seen { for (a, b) in copies { p.work.add(.Picture, b - a, 0) } }
     let full = is_full(s)
     for clear in [false, true] {
-        for x in drawing.stands { for piece in p.models[x.built].pieces.clone() {
+        for n in 0..drawing.stands.len() { let x = drawing.stands[n]; for piece in p.models[x.built].pieces.clone() {
             if (piece.clear || x.clear) != clear || p.is_hidden(s, x, piece) { continue }
             let fragment = if x.glows { "glowing" } else if piece.lit && x.lit { "lit" } else { "plain" }
             pass.set_pipeline(p.pipeline(d, Kind {
@@ -996,7 +1045,7 @@ fn Painter.draw_models(mut p: Painter, mut pass: bgpu.RenderPass, d: bgpu.Device
                 full, haze: full && has_haze(s), held: x.held
             }))
             pass.set_bind_group(1, p.stuff_of(d, s, x, piece))
-            p.draw_piece(mut pass, piece, x, drawing.data, rows)
+            p.draw_piece(mut pass, piece, x, drawing.data, view_, seen[n], .Picture)
         } }
         if !clear && s.look.len() == 16 && s.look[6] > 0.5 { pass.set_pipeline(p.pipeline(d, Kind { vertex: "whole_picture", fragment: "sky_behind", mix: .Solid, full, haze: has_haze(s) })); pass.draw(0..3) }
     }

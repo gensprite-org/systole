@@ -1,5 +1,7 @@
 #!/usr/bin/env python3
-"""How fast a game's first scene is: tests/frames.py FOLDER [WIDTH HEIGHT]. Needs `bin/systole` and `blood` on the PATH."""
+"""How fast a game's first scene is, or another one: tests/frames.py FOLDER [WIDTH HEIGHT [SCENE]]. Needs `bin/systole` and `blood`
+on the PATH. It also counts what the GPU gets to draw. With PICTURES=1 in front it does little else, for computers without a graphics
+card."""
 import json, os, subprocess, sys, tempfile, time
 import wire
 
@@ -9,6 +11,7 @@ with tempfile.TemporaryDirectory() as tmp:
     env = {**os.environ, "TMPDIR": tmp}; env.pop("XDG_RUNTIME_DIR", None)
     run = lambda *a: json.loads(subprocess.run([S, *a], capture_output=True, text=True, env=env).stdout)
     name = run("start", folder)["data"]["session"]
+    if len(sys.argv) > 4: run("load", sys.argv[4])["data"]
     def ask(what):
         c = wire.connect(tmp, name); c.sendall((json.dumps(what) + "\n").encode()); data = b""
         while not data.endswith(b"\n"): data += c.recv(1 << 20)
