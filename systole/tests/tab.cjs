@@ -48,6 +48,13 @@ async function main() {
     return reply
   }
 
+  // Does something with a key, and waits until the tab has told the session. On a busy computer that takes a while.
+  const told = async (what, act) => {
+    const answered = page.waitForResponse(r => r.url().endsWith('/beat') && r.request().postData()?.includes(what))
+    await act()
+    await answered
+  }
+
   const parts = { playing, stretching, looking, shading, hearing }
   for (const name of process.argv.length > 2 ? process.argv.slice(2) : Object.keys(parts)) { await parts[name](); await page.close() }
   await browser.close()
@@ -78,8 +85,7 @@ async function main() {
     await looksRight('the tab shows what `systole shot` draws', 800, 600)
     // Drawing without a graphics card is slow.
     await page.setViewportSize({ width: 320, height: 240 })
-    await page.keyboard.press('c')
-    await pause(100)
+    await told('"pressed":["c"]', () => page.keyboard.press('c'))
     check('keys do nothing while the game stands still', (await run()).presses === 0)
 
     check('it plays', (await systole(['play'])).ok)
@@ -88,8 +94,7 @@ async function main() {
     await page.keyboard.down('ArrowUp')
     const a = (await until(run, r => r.presses > 1)).held, b = (await until(run, r => r.held > a)).held
     check('a key is held until it goes up', b > a, [a, b])
-    await page.keyboard.up('ArrowUp')
-    await pause(200)
+    await told('"released":["up"]', () => page.keyboard.up('ArrowUp'))
     const c = (await run()).held
     await pause(200)
     check('and not longer', (await run()).held === c)
