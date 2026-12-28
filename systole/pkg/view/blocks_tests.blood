@@ -62,3 +62,14 @@ test "no light is missing in a block that it gets to, and most blocks have few" 
         assert flat || all < BLOCKS * 12
     }
 }
+
+test "only lamps that show in haze are looked at for it, as bright as they are there" {
+    let lights: Vec<f32> = []
+    // A sun, a point that leaves out a tag, a spot, and a point that doesn't show.
+    for kind in [0.0f32, 65.0, 2.0, 1.0] { for k in 0..LIGHT_NUMBERS { lights.push(if k == 3 { kind } else { 2.0 }) } }
+    let out = lamps_in_haze(lights, [1.0f32, 0.5, 1.0, 0.0])
+    assert out.len() == 2 * LIGHT_NUMBERS
+    assert [out[k] for k in 0..8u64] == [2.0f32, 2.0, 2.0, 65.0, 1.0, 1.0, 1.0, 2.0]
+    assert out[LIGHT_NUMBERS + 3] == 2.0 && out[LIGHT_NUMBERS + 4] == 2.0
+    assert lamps_in_haze(lights, [1.0f32, 0.0, 0.0, 0.0]).len() == 0
+}

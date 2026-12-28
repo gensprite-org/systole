@@ -48,6 +48,17 @@ fn edges(mid: f64, half: f64, near: f64, far: f64, moved: f64) -> (f64, f64) {
     (low / (if low < 0.0 { near } else { far }) + moved, high / (if high > 0.0 { near } else { far }) + moved)
 }
 
+/// Only the lamps that show in haze, each as bright as it does there. `shows` has how much for each light.
+fn lamps_in_haze(lights: [f32], shows: [f32]) -> Vec<f32> {
+    let out: Vec<f32> = []
+    for i in 0..shows.len() {
+        let own = lights[i * LIGHT_NUMBERS..(i + 1) * LIGHT_NUMBERS]
+        if shows[i] <= 0.0 || own[3].to_u32() % 4 == 0 { continue }
+        for k in 0..LIGHT_NUMBERS { out.push(if k >= 4 && k < 7 { own[k] * shows[i] } else { own[k] }) }
+    }
+    out
+}
+
 /// A bit for each light in each block that some of its light may get to: block after block, `words_for(count)` numbers for each.
 /// Suns shine everywhere. `eye` has the rows of the camera and its place.
 fn lights_in_blocks(eye: [f32], lights: [f32], count: u64) -> Vec<u32> {
