@@ -6,7 +6,7 @@ One tick of physics in 2D and in 3D, all in Blood.
 |---|---|
 | `box.blood` | What both have in common: things, touches and `step` |
 | `ray.blood` | Where a ray gets to a thing, in 2D and 3D |
-| `edge.blood` | Lets capsules slide over tiles without catching on their edges |
+| `edge.blood` | Lets balls and capsules go over tiles without catching on their edges |
 | `solid.blood` | 3D: makes a world of bbox3d (`pkg/bbox3d`), lets it take one step and reads the answer |
 | `flat/` | 2D: the parts of [Box2D](https://box2d.org) v3.2.0 by Erin Catto that Systole uses, rewritten from C. Its MIT licence is in `LICENSE-Box2D` |
 
@@ -30,8 +30,8 @@ Keep the order of the sums. `(a + b) + c` and `a + (b + c)` round differently, a
 way than before. Two tests notice:
 
 - `scene_tests.blood` knows how 24 flat scenes and 14 in 3D have to go, to the last bit. All the flat ones went the same way in
-  Box2D's C code once. 15 of them, the heaps and mazes with turned boxes, have new numbers since then: a mistake of ours let
-  things fall through turned boxes.
+  Box2D's C code once. 16 of them have new numbers since then: a mistake of ours let things fall through turned boxes, and
+  balls caught on the edges between tiles.
 - `shape_tests.blood` knows what Box2D's C code says about 9,000 shapes, 48,000 touches and 24,000 ways.
 
 If a change is meant to move things differently, put in the new numbers that the test prints.

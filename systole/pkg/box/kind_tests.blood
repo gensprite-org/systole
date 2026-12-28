@@ -211,6 +211,82 @@ test "a capsule slides over tiles as if they were one floor" {
     } } } }
 }
 
+test "a ball rolls and slides over tiles as if they were one floor" {
+    for flat in [true, false] { for convex in [false, true] { for (x, z) in [(0.7f32, 0.0f32), (5.0, 0.0), (5.0, 1.3), (22.0, 3.0), (3.0, 3.0)] { for (radius, friction) in [(0.5f32, 0.0f32), (0.5, 0.5), (0.1, 0.0), (0.1, 0.5)] {
+        if flat && z != 0.0 { continue }
+        let corners: Vec<[f32; 3]> = []
+        let pieces = tiles(flat, convex, mut corners)
+        let t = thing(0.1, radius, 0.2, radius, radius, radius, BODY | ROUND)
+        t.vel = [x, 0.0, z]
+        t.friction = friction
+        pieces.push(t)
+        let whole: Vec<Thing> = [thing(17.5, -0.5, 4.5, 20.0, 0.5, 7.0, 0), t]
+        let _ = go_on(mut pieces, corners, 80, flat)
+        let _ = go_on(mut whole, [], 80, flat)
+        let (a, b) = (pieces[pieces.len() - 1], whole[1])
+        assert about(a.pos[0], b.pos[0], 0.05) && about(a.pos[1], b.pos[1], 0.0005) && about(a.pos[2], b.pos[2], 0.005)
+    } } } }
+}
+
+/// A slope up to a ridge at 0, 0 and down again, in one piece or in two that meet there.
+fn roof(steep: f32, flat: bool, whole: bool, mut corners: Vec<[f32; 3]>) -> Vec<Thing> {
+    let low = -6.0 * steep
+    let halves: Vec<Vec<[f32; 2]>> = if whole { [[[-6.0f32, low - 1.0], [6.0, low - 1.0], [6.0, low], [0.0, 0.0], [-6.0, low]]] } else { [[[-6.0f32, low - 1.0], [0.0, low - 1.0], [0.0, 0.0], [-6.0, low]], [[6.0f32, low - 1.0], [0.0, low - 1.0], [0.0, 0.0], [6.0, low]]] }
+    let all: Vec<Thing> = []
+    for half in halves {
+        let t = thing(0.0, 0.0, 0.0, 0.5, 0.5, 0.5, 0)
+        let points: Vec<[f32; 3]> = []
+        for p in half { if flat { points.push([p[0], p[1], 0.0]) } else { points.push([p[0], p[1], -3.0]); points.push([p[0], p[1], 3.0]) } }
+        wrapped(mut t, mut corners, points)
+        all.push(t)
+    }
+    all
+}
+
+test "a ridge between two slopes holds balls and capsules like one in a single piece" {
+    for flat in [true, false] { for kind in [ROUND, CAPSULE | UPRIGHT] { for steep in [0.03f32, 0.1, 0.3] { for x in [0.0f32, 0.3, 1.0, 5.0] {
+        let high: f32 = if kind == ROUND { 0.5 } else { 0.9 }
+        let ends: Vec<[f32; 3]> = []
+        for whole in [true, false] {
+            let corners: Vec<[f32; 3]> = []
+            let things = roof(steep, flat, whole, mut corners)
+            let t = thing(if x == 0.0 { 0.0 } else { -0.4 }, high + 0.02, 0.0, if kind == ROUND { 0.5 } else { 0.3 }, high, 0.5, BODY | kind)
+            t.vel[0] = x
+            things.push(t)
+            for k in 0..60u64 {
+                let _ = go_on(mut things, corners, 1, flat)
+                let p = things[things.len() - 1].pos
+                assert p[1] + p[0].abs() * steep - high > -0.002
+            }
+            ends.push(things[things.len() - 1].pos)
+        }
+        assert about(ends[0][0], ends[1][0], 0.001) && about(ends[0][1], ends[1][1], 0.001)
+    } } } }
+}
+
+test "nothing gets through a wall of tiles, however fast it is and wherever it hits" {
+    for flat in [true, false] { for kind in [ROUND, CAPSULE, UPRIGHT] { for speed in [20.0f32, 90.0, 500.0] { for aside in [0.0f32, 7.0, -60.0] {
+        let things = tiles(flat, false, mut [])
+        for t in mut things { t.half[1] = 0.05; t.pos[1] = -0.05 }
+        let first = things.len()
+        for i in 0..40u64 {
+            let t = thing(13.0 + i.to_f32() * 0.25, 3.0 + (i % 7).to_f32(), if flat { 0.0 } else { 3.0 + (i % 9).to_f32() * 0.25 }, 0.1, if kind == ROUND { 0.1 } else { 0.3 }, 0.1, BODY | kind)
+            t.vel = [aside, -speed, if flat { 0.0 } else { aside * 0.05 }]
+            t.layers = 2
+            t.mask = 1
+            things.push(t)
+        }
+        for k in 0..20u64 {
+            let _ = go_on(mut things, [], 1, flat)
+            for i in first..things.len() {
+                let p = things[i].pos
+                // The floor ends at -2.5 and at 37.5.
+                assert p[0] < -2.4 || p[0] > 37.4 || p[1] > 0.0
+            }
+        }
+    } } } }
+}
+
 test "a capsule still stands on the edge of a cliff, slides off it, and bumps into steps" {
     for flat in [true, false] {
         let start = thing(0.0, 0.9, 0.0, 0.3, 0.9, 0.3, BODY | CAPSULE | UPRIGHT)

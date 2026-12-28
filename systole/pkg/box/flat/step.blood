@@ -176,7 +176,7 @@ fn close_pairs(solids: Vec<Solid>, things: Vec<Thing>) -> Vec<(u64, u64)> {
 }
 
 /// How two solids touch, of which `a` comes first in `meeting`, with the forces that they pressed on each other with in the last tick.
-fn contact(a: Solid, b: Solid, things: Vec<Thing>, corners: Vec<[f32; 3]>, covers: Vec<Around>, old: Vec<Touch>) -> Contact {
+fn contact(a: Solid, b: Solid, things: Vec<Thing>, corners: Vec<[f32; 3]>, covers: Still, old: Vec<Touch>) -> Contact {
     let (ta, tb) = (things[a.thing], things[b.thing])
     let m = meeting(a.shape, b.shape, a.place.sees(b.place))
     m.normal = a.place.q.turn(m.normal)
@@ -184,8 +184,8 @@ fn contact(a: Solid, b: Solid, things: Vec<Thing>, corners: Vec<[f32; 3]>, cover
     // A ball may lie on a seam, but a box may not.
     let boxy = ta.flags & (BODY | ROUND) == BODY || tb.flags & (BODY | ROUND) == BODY
     if m.count > 0 && boxy && is_seam(ta, tb, corners, m.normal) { m.count = 0 }
-    // The capsule comes second.
-    if m.count == 1 && covers.len() > 0 {
+    // The ball or capsule comes second.
+    if m.count == 1 && covers.all.len() > 0 {
         let p = a.place.at(m.points[0].a)
         if is_covered(things, corners, true, covers, a.thing, b.thing, [p.x, p.y, 0.0], [m.normal.x, m.normal.y, 0.0]) { m.count = 0 }
     }

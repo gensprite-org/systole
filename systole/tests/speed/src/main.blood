@@ -34,6 +34,19 @@ fn solid(wide: u64, apart: f32) -> Vec<systole_box.Thing> {
     all
 }
 
+/// 1000 balls that roll over 1024 tiles.
+fn rolling(is_flat: bool) -> Vec<systole_box.Thing> {
+    let all: Vec<systole_box.Thing> = []
+    let wide: u64 = if is_flat { 1024 } else { 32 }
+    for i in 0..1024u64 { all.push(thing([(i % wide).to_f32(), -0.5, (i / wide).to_f32()], [0.5, 0.5, 0.5], 0)) }
+    for i in 0..1000u64 {
+        let ball = thing([(i % wide).to_f32() + 0.3, 0.4, (i / wide).to_f32()], [0.4, 0.4, 0.4], systole_box.BODY | systole_box.ROUND)
+        ball.vel = [if i / wide % 2 == 0 { 1.0 } else { -1.0 }, 0.0, 0.0]
+        all.push(ball)
+    }
+    all
+}
+
 /// The same bodies, every third one a capsule, and every third one convex with eight corners.
 fn mixed(move all: Vec<systole_box.Thing>, is_flat: bool, mut corners: Vec<[f32; 3]>) -> Vec<systole_box.Thing> {
     for i in 0..8u64 {
@@ -75,9 +88,11 @@ pub fn main() -> u8 needs { std.sys.Stdio } {
     let corners: Vec<[f32; 3]> = []
     let heap = mixed(flat(40, 1.1), true, mut corners)
     measure("flat, a heap with capsules and convex things, 40 wide", heap, true, 600, corners)
+    measure("flat, balls that roll over tiles", rolling(true), true, 300)
     measure("3D, one layer on the ground", solid(32, 1.2), false, 300)
     measure("3D, a heap, 10 by 10", solid(10, 1.1), false, 300)
     measure("3D, a deep heap, 6 by 6", solid(6, 1.1), false, 300)
+    measure("3D, balls that roll over tiles", rolling(false), false, 300)
     let solid_corners: Vec<[f32; 3]> = []
     let solid_heap = mixed(solid(10, 1.1), false, mut solid_corners)
     measure("3D, a heap with capsules and convex things, 10 by 10", solid_heap, false, 300, solid_corners)

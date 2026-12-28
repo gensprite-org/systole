@@ -89,19 +89,33 @@ fn is_solid_seam(a: Thing, b: Thing, corners: Vec<[f32; 3]>, normal: [f32; 3]) -
 }
 
 /// What Systole decides while the world takes its step. `whose` tells which thing a shape is of.
-struct Rules { things: Vec<Thing>, corners: Vec<[f32; 3]>, still: Vec<Around>, whose: Vec<u64> }
+struct Rules { things: Vec<Thing>, corners: Vec<[f32; 3]>, still: Still, whose: Vec<u64> }
 impl bbox3d.StepHooks for Rules {
     /// Only bodies say how rough they are. Against anything else that is all that counts.
     fn mix_friction(mut self_: Rules, friction_a: f32, material_a: u64, friction_b: f32, material_b: u64) -> f32 {
         if material_a == STILL { friction_b } else if material_b == STILL { friction_a } else { std.f32.sqrt(friction_a * friction_b) }
     }
     fn pre_solve(mut self_: Rules, shape_a: bbox3d.ShapeId, shape_b: bbox3d.ShapeId, point: bbox3d.Pos, normal: bbox3d.Vec3) -> bool {
-        let a = self_.whose[(shape_a.index1 - 1).to_u64()]
         let b = self_.whose[(shape_b.index1 - 1).to_u64()]
-        let at = [point.x, point.y, point.z]
-        if is_covered(self_.things, self_.corners, false, self_.still, a, b, at, list(normal)) || is_covered(self_.things, self_.corners, false, self_.still, b, a, at, list(normal.neg())) { return false }
-        !is_solid_seam(self_.things[a], self_.things[b], self_.corners, list(normal))
+        self_.touches(self_.whose[(shape_a.index1 - 1).to_u64()], b, self_.things[b], point, normal)
     }
+    /// Something fast can be a meter away from where the tick began, so what counts is where it is when it touches.
+    fn pre_stop(mut self_: Rules, shape_a: bbox3d.ShapeId, shape_b: bbox3d.ShapeId, point: bbox3d.Pos, normal: bbox3d.Vec3, at: bbox3d.WorldTransform) -> bool {
+        let b = self_.whose[(shape_b.index1 - 1).to_u64()]
+        let there = self_.things[b]
+        there.pos = [at.p.x, at.p.y, at.p.z]
+        there.rot = [at.q.v.x, at.q.v.y, at.q.v.z, at.q.s]
+        self_.touches(self_.whose[(shape_a.index1 - 1).to_u64()], b, there, point, normal)
+    }
+}
+
+/// Whether the things `a` and `b` really touch, with `b` where `there` is.
+fn Rules.touches(r: Rules, a: u64, b: u64, there: Thing, point: bbox3d.Pos, normal: bbox3d.Vec3) -> bool {
+    let at = [point.x, point.y, point.z]
+    if is_covered(r.things, r.corners, false, r.still, a, b, at, list(normal)) || is_covered(r.things, r.corners, false, r.still, b, a, at, list(normal.neg())) { return false }
+    // A ball may lie on a seam, but a box may not.
+    let boxy = r.things[a].flags & (BODY | ROUND) == BODY || there.flags & (BODY | ROUND) == BODY
+    !boxy || !is_solid_seam(r.things[a], there, r.corners, list(normal))
 }
 
 /// The points of a thing, all around which it is `Thing.thickness` thick.
@@ -164,7 +178,7 @@ fn solid_steps(mut things: Vec<Thing>, corners: Vec<[f32; 3]>, old: Vec<Touch>, 
             angular_velocity: vec_of(t.spin), gravity_scale: t.gravity, enable_contact_recycling: false, fixed_rotation: t.is(UPRIGHT), user_data: i
         })?
         let def = bbox3d.ShapeDef {
-            density: t.density, enable_pre_solve_events: !t.is(ROUND) && t.is(BODY)
+            density: t.density, enable_pre_solve_events: t.is(BODY)
             material: bbox3d.SurfaceMaterial { friction: t.friction, restitution: t.bounce, user_material_id: if t.is(BODY) { 0 } else { STILL }, rolling_resistance: if t.is(ROUND | CAPSULE) { ROLL } else { 0.0 } }
             filter: bbox3d.Filter { category_bits: t.layers, mask_bits: t.mask }
         }

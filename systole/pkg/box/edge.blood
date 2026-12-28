@@ -1,7 +1,9 @@
 /// Edges that nothing can touch, because another thing covers them.
 ///
-/// A capsule that slides over a floor of tiles would catch on the edge of every next tile, and hop or slow down, although all of
-/// them are equally high. So it doesn't touch an edge that is covered by something else that never moves.
+/// A ball that rolls over a floor of tiles would catch on the edge of every next tile, and hop or slow down, although all of them
+/// are equally high. The same goes for a capsule. So they don't touch an edge that is covered by something else that never moves.
+/// The ridge between two slopes isn't covered, although each of them ends at the other: there, neither reaches above the plane in
+/// which a ball touches the edge.
 namespace systole_box
 
 /// One side of a thing: which way it faces, and how far it is from the thing's place in that direction.
@@ -33,8 +35,8 @@ fn Thing.sides(t: Thing, corners: Vec<[f32; 3]>, flat: bool) -> Vec<Side> {
     all
 }
 
-/// If something touches an edge at `p`, where the thing faces `normal`: the place one centimeter beyond that edge and as much
-/// below the side that it lies on the most.
+/// If something touches an edge at `p`, where the thing faces `normal`: the place one centimeter beyond that edge, in the plane in
+/// which they touch.
 fn Thing.beyond_edge(t: Thing, corners: Vec<[f32; 3]>, flat: bool, p: [f32; 3], normal: [f32; 3]) -> Option<[f32; 3]> {
     let all = t.sides(corners, flat)
     if all.len() == 0 { return .None }
@@ -52,9 +54,8 @@ fn Thing.beyond_edge(t: Thing, corners: Vec<[f32; 3]>, flat: bool, p: [f32; 3], 
         at = at.sub(top.facing.scale(top.facing.dot(at) - top.far))
         for s in others { at = at.sub(s.facing.scale(s.facing.dot(at) - s.far)) }
     }
-    at = at.sub(top.facing.scale(0.01))
-    for s in others { at = at.add(s.facing.scale(0.01)) }
-    .Some(list(at.add(vec_of(t.pos))))
+    let beyond = lean.sub(n.scale(lean.dot(n))).normalize()
+    .Some(list(at.add(beyond.scale(0.01)).add(vec_of(t.pos))))
 }
 
 /// Whether the place is in the thing.
@@ -70,31 +71,42 @@ fn Thing.holds(t: Thing, corners: Vec<[f32; 3]>, flat: bool, p: [f32; 3]) -> boo
     true
 }
 
-/// Whether `who` is a capsule that only touches a covered edge of `wall`, which faces it with `normal` at `p`. `still` has the
-/// boxes around everything that never moves, sorted.
-fn is_covered(things: Vec<Thing>, corners: Vec<[f32; 3]>, flat: bool, still: Vec<Around>, wall: u64, who: u64, p: [f32; 3], normal: [f32; 3]) -> bool {
-    if things[wall].is(BODY) || !things[who].is(BODY) || !things[who].is(CAPSULE) { return false }
+/// The boxes around everything that never moves, from left to right, and how wide the widest of them is.
+struct Still { all: Vec<Around>, widest: f32 }
+
+/// Whether `who` is a ball or a capsule that only touches a covered edge of `wall`, which faces it with `normal` at `p`.
+fn is_covered(things: Vec<Thing>, corners: Vec<[f32; 3]>, flat: bool, still: Still, wall: u64, who: u64, p: [f32; 3], normal: [f32; 3]) -> bool {
+    if things[wall].is(BODY) || !things[who].is(BODY) || !things[who].is(ROUND | CAPSULE) { return false }
     let .Some(q) = things[wall].beyond_edge(corners, flat, p, normal) else { return false }
-    for (_, i) in meetings([Around { low: q, high: q, index: 0 }], still) {
-        if i != wall && things[i].meets(things[who]) && things[i].holds(corners, flat, q) { return true }
+    let spot = Around { low: q, high: q, index: 0 }
+    let (k, end) = (0u64, still.all.len())
+    while k < end {
+        let middle = (k + end) / 2
+        if still.all[middle].low[0] < q[0] - still.widest { k = middle + 1 } else { end = middle }
+    }
+    while k < still.all.len() && still.all[k].low[0] <= q[0] {
+        let i = still.all[k].index
+        if i != wall && arounds_meet(spot, still.all[k]) && things[i].meets(things[who]) && things[i].holds(corners, flat, q) { return true }
+        k += 1
     }
     false
 }
 
-/// The boxes around everything that never moves, for `is_covered`. There are none if there is no capsule that does.
-fn covers(things: Vec<Thing>, corners: Vec<[f32; 3]>, flat: bool, near: Vec<bool>) -> Vec<Around> {
-    let still: Vec<Around> = []
+/// The boxes around everything that never moves, for `is_covered`. There are none if no ball or capsule does.
+fn covers(things: Vec<Thing>, corners: Vec<[f32; 3]>, flat: bool, near: Vec<bool>) -> Still {
+    let still = Still { all: [], widest: 0.0 }
     let needed = false
-    for t in things { if t.is(BODY) && t.is(CAPSULE) && !t.is(TRIGGER) { needed = true } }
+    for t in things { if t.is(BODY) && t.is(ROUND | CAPSULE) && !t.is(TRIGGER) { needed = true } }
     if !needed { return still }
     for i in 0..things.len() {
         let t = things[i]
         if !near[i] || t.is(BODY) || t.is(TRIGGER) { continue }
         if flat {
             let b = t.boxed(corners, i, ZERO, 0.0).box
-            still.push(Around { low: [b.low.x, b.low.y, 0.0], high: [b.high.x, b.high.y, 0.0], index: i })
-        } else { still.push(around(t, corners, i, [0.0, 0.0, 0.0], 0.0)) }
+            still.all.push(Around { low: [b.low.x, b.low.y, 0.0], high: [b.high.x, b.high.y, 0.0], index: i })
+        } else { still.all.push(around(t, corners, i, [0.0, 0.0, 0.0], 0.0)) }
     }
-    sort_around(mut still)
+    for b in still.all { still.widest = most(still.widest, b.high[0] - b.low[0]) }
+    sort_around(mut still.all)
     still
 }
