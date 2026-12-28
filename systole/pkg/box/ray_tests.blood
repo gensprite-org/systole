@@ -1,0 +1,65 @@
+/// Rays from all around against every kind of thing.
+namespace systole_box
+
+/// Whether the point is on or in the thing, grown by `more`.
+fn holds(t: Thing, corners: Vec<[f32; 3]>, flat: bool, p: [f32; 3], more: f32) -> bool {
+    if flat {
+        let near = Nearest {}
+        let s = t.shape(corners)
+        let (d, _) = distance(s, circle(t.turn().turn_back(vec2(p[0], p[1])), 0.0), Place { p: ZERO, q: UNTURNED }, mut near)
+        return d <= s.radius + more
+    }
+    let all = solid_corners(t, corners)
+    let point: [bbox3d.Vec3; 1] = [quat_of(t.rot).inv_rotate(vec_of(p))]
+    let cache = bbox3d.SimplexCache {}
+    bbox3d.shape_distance(bbox3d.ShapeProxy.new(all[..], 0.0), bbox3d.ShapeProxy.new(point[..], 0.0), bbox3d.Transform.IDENTITY, false, mut cache).distance <= t.thickness() + more
+}
+
+fn further(from: [f32; 3], way: [f32; 3], d: f32) -> [f32; 3] { [from[0] + way[0] * d, from[1] + way[1] * d, from[2] + way[2] * d] }
+
+fn dot(a: [f32; 3], b: [f32; 3]) -> f32 { a[0] * b[0] + a[1] * b[1] + a[2] * b[2] }
+
+/// Shoots at a thing from everywhere, and looks along each ray for where it really gets to it. Answers how many did.
+fn shoot(kind: u32, flat: bool, mut s: u32) -> u64 {
+    let met: u64 = 0
+    for round in 0..40u64 {
+        let corners: Vec<[f32; 3]> = []
+        let t = thing(0.0, 0.0, 0.0, 0.2 + chance(mut s), 0.2 + chance(mut s) * 1.5, 0.2 + chance(mut s), kind)
+        if kind == CONVEX {
+            for i in 0..(if flat { 8u64 } else { 12 }) { corners.push([chance(mut s) * 2.0 - 0.5, chance(mut s) * 2.0 - 1.0, if flat { 0.0 } else { chance(mut s) * 2.0 - 1.0 }]) }
+            t.count = corners.len().to_u32()
+        }
+        if flat {
+            let q = Turn { c: chance(mut s) - 0.5, s: chance(mut s) - 0.5 }.unit()
+            t.rot = [0.0, 0.0, q.s, q.c]
+        } else { spun(mut t, mut s) }
+        for shot in 0..25u64 {
+            let from: [f32; 3] = [chance(mut s) * 6.0 - 3.0, chance(mut s) * 6.0 - 3.0, if flat { 0.0 } else { chance(mut s) * 6.0 - 3.0 }]
+            let to: [f32; 3] = [chance(mut s) * 2.0 - 1.0, chance(mut s) * 2.0 - 1.0, if flat { 0.0 } else { chance(mut s) * 2.0 - 1.0 }]
+            let way = list(vec_of(to).sub(vec_of(from)).normalize())
+            let found = t.ray(corners, flat, from, way, 8.0)
+            if holds(t, corners, flat, from, 0.0) { assert found is .None; continue }
+            // The first step on the way that is inside. A ray that only grazes the thing may find nothing.
+            let first: Option<f32> = .None
+            for i in 0..800u64 { if first is .None && holds(t, corners, flat, further(from, way, i.to_f32() * 0.01), -0.0001) { first = .Some(i.to_f32() * 0.01) } }
+            let .Some(hit) = found else { assert first is .None; continue }
+            met += 1
+            assert (dot(hit.normal, hit.normal) - 1.0).abs() < 0.001
+            assert dot(hit.normal, way) <= 0.0001
+            let at = further(from, way, hit.distance)
+            assert holds(t, corners, flat, at, 0.001)
+            assert !holds(t, corners, flat, further(at, hit.normal, 0.01), 0.001)
+            if first is .Some(d) { assert hit.distance <= d + 0.001 && hit.distance > d - 0.02 }
+            // One that ends before gets nowhere.
+            assert t.ray(corners, flat, from, way, hit.distance - 0.01) is .None
+        }
+    }
+    met
+}
+
+test "rays get to the surface of everything, and to nothing that they begin in" {
+    for flat in [true, false] { for kind in [0u32, ROUND, CAPSULE, CONVEX] {
+        let seed: u32 = 77
+        assert shoot(kind, flat, mut seed) > 300
+    } }
+}

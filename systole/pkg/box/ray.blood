@@ -1,0 +1,97 @@
+/// Rays against single things.
+namespace systole_box
+
+/// Where a ray gets to something: how far from its start, and which way the surface faces there.
+@derive(Copy)
+pub struct Strike { distance: f32, normal: [f32; 3] }
+
+/// Where a ray gets to the thing, unless it begins inside of it. It begins at `from`, as seen from `t.pos`, and goes along `way`,
+/// which has the length 1, for `far` meters. In 2D only x and y count. Numbers are exact if `from` is near the thing.
+pub fn Thing.ray(t: Thing, corners: Vec<[f32; 3]>, flat: bool, from: [f32; 3], way: [f32; 3], far: f32) -> Option<Strike> {
+    if flat {
+        let q = t.turn()
+        let .Some((distance, n)) = t.shape(corners).ray(q.turn_back(vec2(from[0], from[1])), q.turn_back(vec2(way[0], way[1])), far) else { return .None }
+        let normal = q.turn(n)
+        return .Some(Strike { distance, normal: [normal.x, normal.y, 0.0] })
+    }
+    let q = quat_of(t.rot)
+    let (origin, along) = (q.inv_rotate(vec_of(from)), q.inv_rotate(vec_of(way)))
+    let input = bbox3d.RayCastInput { origin, translation: along, max_fraction: far }
+    let hit = if t.is(ROUND) { bbox3d.Sphere { center: bbox3d.Vec3 {}, radius: t.half[0] }.ray_cast(input) }
+        else if t.is(CAPSULE) { let h = t.straight(); bbox3d.Capsule { center1: bbox3d.Vec3 { x: 0.0, y: -h, z: 0.0 }, center2: bbox3d.Vec3 { x: 0.0, y: h, z: 0.0 }, radius: t.half[0] }.ray_cast(input) }
+        else if t.is(CONVEX) { hull_of(t, corners).ray_cast(input) }
+        else { return box_ray(q, t.half, list(origin), list(along), far) }
+    // Nothing faces it where it begins inside.
+    if !hit.hit || !(hit.normal.length_squared() > 0.0) { return .None }
+    .Some(Strike { distance: hit.fraction, normal: list(q.rotate(hit.normal)) })
+}
+
+fn box_ray(q: bbox3d.Quat, half: [f32; 3], from: [f32; 3], way: [f32; 3], far: f32) -> Option<Strike> {
+    let (enter, leave) = (-1.0f32, far)
+    let normal: [f32; 3] = [0.0, 0.0, 0.0]
+    for i in 0..3u64 {
+        if way[i] == 0.0 { if size(from[i]) > half[i] { return .None }; continue }
+        let side: f32 = if way[i] > 0.0 { -1.0 } else { 1.0 }
+        let (a, b) = ((side * half[i] - from[i]) / way[i], (-side * half[i] - from[i]) / way[i])
+        if a > enter {
+            enter = a
+            normal = [0.0, 0.0, 0.0]
+            normal[i] = side
+        }
+        leave = least(leave, b)
+    }
+    if enter < 0.0 || enter > leave { return .None }
+    .Some(Strike { distance: enter, normal: list(q.rotate(vec_of(normal))) })
+}
+
+/// How far a ray goes until it gets to the shape, and which way that faces there. There is no such place if it begins inside.
+fn Shape.ray(s: Shape, from: Vec2, way: Vec2, far: f32) -> Option<(f32, Vec2)> {
+    if s.count > 2 {
+        let (enter, leave) = (-1.0f32, far)
+        let normal = ZERO
+        for i in 0..s.count {
+            let ahead = s.facing[i].dot(s.corner[i].minus(from))
+            let speed = s.facing[i].dot(way)
+            if speed == 0.0 { if ahead < 0.0 { return .None } }
+            else if speed > 0.0 { leave = least(leave, ahead / speed) }
+            else if ahead / speed > enter {
+                enter = ahead / speed
+                normal = s.facing[i]
+            }
+        }
+        return if enter < 0.0 || enter > leave { .None } else { .Some((enter, normal)) }
+    }
+    // What it gets to first: one of the round ends, or one of the sides between them.
+    let first: Option<(f32, Vec2)> = .None
+    let best = far
+    for i in 0..s.count {
+        let to = from.minus(s.corner[i])
+        if to.dot(to) < s.radius * s.radius { return .None }
+        let middle = -to.dot(way)
+        let across = to.go(middle, way)
+        let square = s.radius * s.radius - across.dot(across)
+        if square < 0.0 { continue }
+        let d = middle - std.f32.sqrt(square)
+        if d < 0.0 || d > best { continue }
+        best = d
+        first = .Some((d, to.go(d, way).unit()))
+    }
+    if s.count == 2 {
+        let along = s.corner[1].minus(s.corner[0])
+        let long = along.length()
+        let axis = along.unit()
+        let to = from.minus(s.corner[0])
+        let beside = to.dot(axis)
+        if beside >= 0.0 && beside <= long && size(to.dot(s.facing[0])) < s.radius { return .None }
+        for i in 0..2u64 {
+            let speed = s.facing[i].dot(way)
+            if speed >= 0.0 { continue }
+            let d = (s.radius - s.facing[i].dot(to)) / speed
+            let at = beside + d * axis.dot(way)
+            if d < 0.0 || d > best || at < 0.0 || at > long { continue }
+            best = d
+            first = .Some((d, s.facing[i]))
+        }
+    }
+    first
+}

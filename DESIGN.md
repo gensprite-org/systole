@@ -313,6 +313,8 @@ The first visible camera in the list is used.
 
 `from` and `reach` are for `bloom`. With the `camera` curve the order in the list doesn't matter: they are done in the order in which they happen in a camera.
 
+For `motion_blur`, `strength` is the part of the time between two pictures for which the shutter is open: 0.5 is like film, and with 1 it never closes. **What is attached to the camera stays sharp,** such as a tool in the player's hand. For that its `parent` is the camera, or something whose parent is, and so on. What only has the same parent as the camera gets blurred. The world behind held glass is blurred too, unless the glass covers more than half of it.
+
 **`light`**
 
 | Field | Default | Meaning |
@@ -396,9 +398,39 @@ The first visible camera in the list is used.
 
 | Field | Default | Meaning |
 |---|---|---|
-| `shape` | `box` | Or `sphere`, whose diameter is `size.x` |
+| `shape` | `box` | Or `sphere`, `capsule` or `convex` |
 | `size` | 1, 1, 1 | Matches `mesh.size`, so a default cube fits a default box. Multiplied by `scale`. |
 | `trigger` | false | Reports touches without blocking |
+| `points` | none | The corners of a `convex` one, around the entity |
+| `layers` | none | The names of the layers that it is on. Without one it is on `default`. |
+| `mask` | none | The names of the layers that it touches. Without one it touches all. |
+
+#### What colliders can be
+
+- A `box` is as large as `size`.
+- A `sphere` has `size.x` as its diameter. Like a capsule, it doesn't catch on the edges between the tiles of a floor.
+- A `capsule` is a post with round ends, and stands along `y`: `size.x` is how wide it is, and `size.y` how high, with its ends. If it isn't higher than wide, it is a ball. It suits characters: it doesn't catch on the edges between the tiles of a floor. There is no `mesh` of this shape, so draw a model or a `cylinder` with it.
+- A `convex` one is wrapped tightly around `points`, like a cloth that is pulled tight. So it has no dents. It takes 4 to 32 points in 3D and 3 to 8 in 2D, in any order. They are multiplied by `size`, so `size` 2, 2, 2 makes it twice as large. This is a ramp:
+
+```json
+{ "id": "ramp", "transform": {}, "collider": { "shape": "convex", "points": [{ "z": -1 }, { "x": 4, "z": -1 }, { "x": 4, "y": 2, "z": -1 }, { "z": 1 }, { "x": 4, "z": 1 }, { "x": 4, "y": 2, "z": 1 }] } }
+```
+
+Something with dents takes several entities, each with a convex part of it. If it has to move as one, that isn't possible yet, because a body can't have a parent.
+
+A `convex` body turns around the middle of its weight, wherever its points are. Its `vel` is the speed of that middle.
+
+#### Layers
+
+A layer is just a name, such as `ground`, `player` or `enemy`. It needs no list anywhere: it is there as soon as a collider is on it. Two things touch if each of them has a layer that is in the `mask` of the other, or the other has no `mask`. So it is enough if one of the two leaves the other out. Here, enemies walk through each other but stand on the ground, and touch the player:
+
+```json
+"collider": { "shape": "capsule", "layers": ["enemy"], "mask": ["ground", "player"] }
+```
+
+A trigger reports only what it would touch in this way. [Rays](API.md#rays) can be told which layers they hit. These layers have nothing to do with the `layer` of a `transform_2d`, which says what is drawn in front of what.
+
+All masks of a world together can name up to 63 layers. A misspelled name isn't noticed, because any name is allowed.
 
 **`body`: moves under physics**
 
@@ -548,7 +580,7 @@ pub fn tick(mut w: systole.World<Parts>, input: systole.Input, mut cmd: systole.
 pub fn main() -> u8 needs { std.sys.Stdio } { systole.run<Parts>(tick) }
 ```
 
-`systole.physics` moves things in 3D. A 2D game calls `systole.physics_2d` instead, which leaves layers alone. A game without physics calls neither. `pkg/box` holds both: `flat/` is the port of Box2D, and `solid.blood` hands 3D things to bbox3d.
+`systole.physics` moves things in 3D. A 2D game calls `systole.physics_2d` instead, which leaves the `layer` of a `transform_2d` alone. A game without physics calls neither. `pkg/box` holds both: `flat/` is the port of Box2D, and `solid.blood` hands 3D things to bbox3d.
 
 In game code, your own components are under `game`, because `Parts` is a type of your own: `e.game.spin`. In scenes, commands and conditions there is no `game`.
 
@@ -943,7 +975,7 @@ Much of what makes those sample scenes impressive is their detailed models and s
 ] }
 ```
 
-- Built in: bloom, smooth edges, motion blur, vignette and grain, which exist, and depth of field, which doesn't yet. Colors are graded in `tones`. Without the `camera` curve, bloom works on the finished picture, so it doesn't know how much brighter than white something was. Motion blur only knows how the camera moves, not how things do. `corners` and `tones` stay components, because they are part of how light is calculated.
+- Built in: bloom, smooth edges, motion blur, vignette and grain, which exist, and depth of field, which doesn't yet. Colors are graded in `tones`. Without the `camera` curve, bloom works on the finished picture, so it doesn't know how much brighter than white something was. Motion blur only knows how the camera moves, not how things do. So it leaves out what is attached to the camera, but blurs somebody whom the camera follows. `corners` and `tones` stay components, because they are part of how light is calculated.
 - Your own effect is one WGSL file in `effects/`. It gets the picture, the depth, the time in ticks and its `values`. It is checked with the scene, and a mistake is reported with its line. `systole reload` reads it again.
 - Interfaces are drawn after the effects, so text stays sharp.
 
@@ -1010,7 +1042,7 @@ Each step ends with something an agent can check.
 
 1. **World without graphics. Built.** Scenes, prefabs, checking, `tick`, and the commands that don't need a picture. *Done when* the coin scene in section 4 can be played to a score of 3 with commands, and replaying it gives the same fingerprint.
 2. **Reload. Built.** *Done when* a code edit takes effect at the same tick, and a build error or crash leaves the game usable.
-3. **Physics. Built.** Boxes, spheres, triggers and gravity. First with Box3D and Box2D in C, since 24 December 2026 in Blood. *Done when* the player lands on the floor and collects coins by touching them.
+3. **Physics. Built.** Boxes, spheres, triggers and gravity, and later capsules, convex shapes, layers and rays. First with Box3D and Box2D in C, since 24 December 2026 in Blood. *Done when* the player lands on the floor and collects coins by touching them.
 4. **Viewer on Mac. Built.** Shapes, sprites, text, lights, `shot` and `--window`. *Done when* the coin scene matches a saved picture.
 5. **Interfaces and editor parts. Built.** Scenes with a `ui`, Tailwind classes, selecting, handles, undo and saving. *Done when* a small level editor made from them can move a coin and save the scene, once with the mouse and once with commands, and both give the same file.
 6. **All data are components. Built.** As section 5 describes: optional transforms in 2D or 3D, and no separate `state`. *Done when* an entity can have either transform or neither, a score lives on an entity, is found with `w.only`, and survives a change of level, wrong combinations are reported with a hint, and all scenes, recordings and tests use the new form.
@@ -1045,7 +1077,7 @@ With Blood 0.0.22 on an M2 Pro:
 
 - The player of the coin game falls, lands, walks and reaches a score of 3 at tick 113, using commands only. Replaying it, and going back to a snapshot and playing on, both give the same fingerprint. The recording is `systole/demos/coins/checks/three-coins.json`.
 - 124 tests of the libraries cover meshes made in code, fonts, also damaged ones, sound files, mixing, sounds in the world, glTF files, clips, shadow maps, surfaces, what can be seen from where, scenes, transforms in 2D and 3D, data that exists once and is kept, messages about the old form, checking, saving, random numbers, the camera math, physics, pictures, Tailwind classes, layout, controls, undo and editing scenes.
-- 38 physics scenes have to go exactly as recorded, to the last bit after every one of 600 to 900 ticks: 24 flat ones and 14 in 3D. They fall, tip, slide over tiles, roll, bounce, stand as a tower and a pyramid, pass triggers, hit thin walls with up to 3,000 meters per second, touch 70 to 80 others at once, and pile up in heaps of 150 mixed things. The flat ones gave the same numbers in the C code of Box2D before it was taken out.
+- 38 physics scenes have to go exactly as recorded, to the last bit after every one of 600 to 900 ticks: 24 flat ones and 14 in 3D. They fall, tip, slide over tiles, roll, bounce, stand as a tower and a pyramid, pass triggers, hit thin walls with up to 3,000 meters per second, touch 70 to 80 others at once, and pile up in heaps of 150 mixed things. The flat ones gave the same numbers in the C code of Box2D before it was taken out. 16 of them have new numbers since then: things turned in 2D are now found where they really are, and balls no longer catch on the edges between tiles. For the same reason and because fast things in 3D are now stopped where they really are, 4 of those in 3D have new numbers too.
 - `systole/tests/commands.sh` runs 667 commands through the real program, in parts that run at the same time: playing in 3D and flat, digging and building in a world of blocks, comparing pictures with saved ones, meshes made in code and mistakes in them, misspellings, broken scenes, code that doesn't compile, crashes, endless loops, changing code while the game runs, an interface, models with their clips and shadows, each effect alone and all together, and the level editor.
 - In the level editor, a coin is moved once with the mouse and once with commands. Both save the same file, with one line changed. Undoing everything gives the first file again, letter for letter. Scenes with mistakes and files outside the game's folder are refused.
 - `systole/tests/busy.sh`, which `commands.sh` also runs, sends 40 commands at once, reloads twice at the same moment while more commands arrive, kills a caller in the middle of a request, starts one session twice at the same moment, and kills a session.
@@ -1059,6 +1091,7 @@ With Blood 0.0.22 on an M2 Pro:
 - `systole/tests/browser.cjs` plays exported pages in Chromium, in 53 checks: keys, the mouse and holding it, typing, a page of another shape, sound, files that a game saves and opens, what it remembers for the next visit, full screen, models, a game that ends itself, and what the page says when something goes wrong.
 - `systole/tests/tab.cjs` does in Chromium what a player does with the tab of `systole start --web`, in 64 checks: keys, typing, the mouse and holding it, a tab of another shape, a browser that fails to send, a game that hangs, loading the page again, and closing the tab while the game plays. It also compares pictures with models, meshes made in code and baked light with those of `systole shot`, and listens to what the page plays.
 - `systole/tests/in-tabs.cjs` runs another test with its games in tabs. All parts of `tests/commands.sh` pass that way, and so does `tests/busy.sh`.
+- `systole/tests/blurring.py` turns a camera and compares pictures with and without motion blur, in 31 checks: the world and what the player carries get a trace, and a mesh, a model, glass, sprites and words attached to the camera get none.
 - `systole/tests/hearing.py` opens a window for three seconds and listens to a recording of what it plays: a loop, a different tone on each side, and a short beep. Reading Ogg Vorbis was compared with ffmpeg on 12 pieces of music, and no number was off by more than 2 of 32,768. `hum.ogg` was made with `oggenc`: ffmpeg's own Vorbis encoder lets tones falter, and its fast decoder can differ from the format's description, which `-cpuflags 0` avoids.
 - The font of the tests is our own: `systole/tests/make-font.py` makes it.
 
@@ -1173,7 +1206,7 @@ Typical time for one tick with 1,000 bodies, in milliseconds. At 60 ticks per se
 
 Not tested: browsers with a graphics card, Firefox and Safari, and Windows with a graphics card or speakers. The workflow `test` on GitHub runs all tests on macOS, Linux and Windows for every pull request. On Windows, `playing.py` hung once and `hearing.py` once got no recording from its window. Neither happened again in more than 100 repetitions each, and we don't know why they did. Both tests now say more if it happens again. The saved pictures of `models` were made on a Mac. On Linux, 1 pixel in 100 may differ from them instead of 1 in 1,000, because drivers there smooth textures a little differently.
 
-To run the tests, with `blood` on the PATH and from the `systole/` folder: `tests/commands.sh`, then `blood test pkg/box pkg/bbox3d pkg/systole pkg/view pkg/type pkg/sound pkg/web pkg/printed`, `python3 tests/playing.py`, `python3 tests/hearing.py`, `python3 tests/exporting.py`, `python3 tests/pages.py`, `python3 tests/api.py` and `tests/installing.sh`. Together they take about two minutes, building included. `node tests/browser.cjs`, `node tests/tab.cjs` and `node tests/in-tabs.cjs tests/commands.sh coins` need Playwright with its Chromium.
+To run the tests, with `blood` on the PATH and from the `systole/` folder: `tests/commands.sh`, then `blood test pkg/box pkg/bbox3d pkg/systole pkg/view pkg/type pkg/sound pkg/web pkg/printed`, `python3 tests/playing.py`, `python3 tests/hearing.py`, `python3 tests/blurring.py`, `python3 tests/exporting.py`, `python3 tests/pages.py`, `python3 tests/api.py` and `tests/installing.sh`. Together they take about two minutes, building included. `node tests/browser.cjs`, `node tests/tab.cjs` and `node tests/in-tabs.cjs tests/commands.sh coins` need Playwright with its Chromium.
 
 **Making a release.** Set `VERSION` in `systole/pkg/cli/new.blood` and get that into `main`. Then start the workflow `release` on GitHub, under Actions. It runs `tools/release.sh` on macOS, Linux and Windows, which builds `systole` from that commit and packs it with all licenses and with the code that pages are built from. What comes out is collected in a draft under Releases, and nobody else sees it until you publish it there. `tools/release.sh` also works by hand, for the system that it runs on. The tag has to be `v` and the version, because `systole new` writes it into the `package.blood` of new games, and into the links to the documentation in their `AGENTS.md`. A new version of Blood has to be set in `workspace.blood`, `new.blood`, `install.sh` and `install.ps1`; the script refuses if they differ.
 

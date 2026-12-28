@@ -1,0 +1,119 @@
+/// Thousands of flat shapes, and how they weigh, touch and first touch on their way. All numbers wanted here are those that Box2D's
+/// C code answers for the same shapes, to the last bit.
+namespace systole_box
+
+fn mix_f(mut sum: u64, f: f32) { mix(mut sum, (f + 0.0).to_bits()) }
+fn mix_v(mut sum: u64, v: Vec2) {
+    mix_f(mut sum, v.x)
+    mix_f(mut sum, v.y)
+}
+fn point(mut s: u32, scale: f32, x: f32, y: f32) -> Vec2 {
+    let a = chance(mut s)
+    let b = chance(mut s)
+    vec2(a * scale - x, b * scale - y)
+}
+fn turned(mut s: u32) -> Turn {
+    let v = point(mut s, 1.0, 0.5, 0.5)
+    Turn { c: v.x, s: v.y }.unit()
+}
+
+/// A shape with as many corners as chance wants if `corners` is 3, or else with that many.
+fn some_shape(corners: u64, mut s: u32) -> Shape {
+    if corners == 1 {
+        let middle = point(mut s, 1.0, 0.5, 0.5)
+        return circle(middle, chance(mut s) * 0.5 + 0.05)
+    }
+    if corners == 2 {
+        let a = point(mut s, 1.0, 0.5, 0.5)
+        let b = point(mut s, 1.0, 0.5, -0.6)
+        return capsule(a, b, chance(mut s) * 0.5 + 0.05)
+    }
+    loop {
+        let points: Vec<Vec2> = []
+        for i in 0..3 + (chance(mut s) * 5.99).to_u64() { points.push(point(mut s, 2.0, 0.7, 0.75)) }
+        if polygon(points) is .Some(p) { return p }
+    }
+}
+
+test "flat shapes are made and weigh like in Box2D" {
+    let went: Vec<str> = []
+    for corners in 1..4u64 {
+        let sum: u64 = 0xcbf29ce484222325
+        let s = (10 + corners).to_u32()
+        for i in 0..3000u64 {
+            let a = some_shape(corners, mut s)
+            if corners == 3 {
+                mix(mut sum, a.count.to_u32())
+                for k in 0..a.count { mix_v(mut sum, a.corner[k]); mix_v(mut sum, a.facing[k]) }
+                mix_v(mut sum, a.middle)
+            }
+            let m = a.mass(1.7)
+            mix_f(mut sum, m.mass)
+            mix_f(mut sum, m.inertia)
+            mix_v(mut sum, m.middle)
+            let (near, far) = a.reach(m.middle)
+            mix_f(mut sum, near)
+            mix_f(mut sum, far)
+            let p = point(mut s, 20.0, 0.0, 0.0)
+            let b = a.bounds(Place { p, q: turned(mut s) }, 0.02)
+            mix_v(mut sum, b.low)
+            mix_v(mut sum, b.high)
+        }
+        went.push("$sum")
+    }
+    same(went, ["5501961356517870081", "3438924073001244569", "14105057757395234699"])
+}
+
+const TWO: [(u64, u64); 6] = [(3, 3), (3, 2), (3, 1), (2, 2), (2, 1), (1, 1)]
+
+test "flat shapes touch like in Box2D" {
+    let went: Vec<str> = []
+    for k in 0..6u64 {
+        let sum: u64 = 0xcbf29ce484222325
+        let s = (101 + k).to_u32()
+        let (one, two) = (0u64, 0u64)
+        for i in 0..8000u64 {
+            let a = some_shape(TWO[k].0, mut s)
+            let b = some_shape(TWO[k].1, mut s)
+            let p = point(mut s, 4.0, 2.0, 2.0)
+            let at = Place { p, q: turned(mut s) }
+            // Some are not turned, and of the capsules some are the same, so that they lie along each other.
+            if i % 4 == 0 { at.q = UNTURNED }
+            if k == 3 && i % 8 < 2 { b = a }
+            let m = meeting(a, b, at)
+            mix(mut sum, m.count)
+            if m.count > 0 { mix_v(mut sum, m.normal) }
+            for j in 0..m.count.to_u64() {
+                mix_v(mut sum, m.points[j].a)
+                mix_f(mut sum, m.points[j].gap)
+                mix(mut sum, m.points[j].id)
+            }
+            if m.count == 1 { one += 1 }
+            if m.count == 2 { two += 1 }
+        }
+        went.push("$one $two $sum")
+    }
+    same(went, ["0 2365 16553209009349005215", "175 2284 528718482174318719", "1347 0 477454062865573115", "929 1362 2575181233535314802", "1286 0 12266868046029223457", "644 0 17993469161095454885"])
+}
+
+test "flat shapes stop each other like in Box2D" {
+    let went: Vec<str> = []
+    for k in 0..6u64 {
+        let sum: u64 = 0xcbf29ce484222325
+        let s = (201 + k).to_u32()
+        let hits: u64 = 0
+        for i in 0..4000u64 {
+            let a = some_shape(TWO[k].0, mut s)
+            let b = some_shape(TWO[k].1, mut s)
+            let v: [Vec2; 4] = [ZERO, ZERO, ZERO, ZERO]
+            for j in 0..4u64 { v[j] = point(mut s, 8.0, 4.0, 4.0) }
+            let q: [Turn; 4] = [UNTURNED, UNTURNED, UNTURNED, UNTURNED]
+            for j in 0..4u64 { q[j] = turned(mut s) }
+            let t = first_touch(a, Way { from: v[0], to: v[1], turned: q[0], turned_to: q[1], middle: vec2(0.1, 0.2) }, b, Way { from: v[2], to: v[3], turned: q[2], turned_to: q[3], middle: vec2(-0.1, 0.3) }, 1.0)
+            mix_f(mut sum, t)
+            if t > 0.0 && t < 1.0 { hits += 1 }
+        }
+        went.push("$hits $sum")
+    }
+    same(went, ["915 7748462114579983628", "929 10725253123566932105", "684 4986872547052265923", "972 10660906597230998516", "829 15271534954010505841", "501 17661116631209498844"])
+}

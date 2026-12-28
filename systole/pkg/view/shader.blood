@@ -343,9 +343,10 @@ fn leaves_out(number: f32) -> bool {
 // Whether the picture keeps the brightness of everything until it is finished, and whether there is haze.
 override IS_FULL: bool = false;
 override HAS_HAZE: bool = false;
-// What the camera holds moves with it. A mark in the picture says so, because nothing is mixed there: 1 is for everything else.
+// What the camera holds moves with it. A mark in the picture, where others keep how clear a color is, says how much of a pixel is
+// the world: 1 is all of it, and 0 is only what the camera holds. What is clear, or has soft edges, is mixed into it.
 override IS_HELD: bool = false;
-fn solid_mark() -> f32 { return select(1.0, 0.5, IS_FULL && IS_HELD); }
+fn solid_mark() -> f32 { return select(1.0, 0.0, IS_FULL && IS_HELD); }
 
 // A number from 0 to 1 that differs a lot between neighbors, and from picture to picture.
 fn speckle(pixel: vec2<f32>) -> f32 {
@@ -435,7 +436,12 @@ fn glowing(p: Point) -> @location(0) vec4<f32> {
         let away = dot(p.world - scene.camera.xyz, scene.sight_forward.xyz);
         left *= (through_haze(vec3<f32>(1.0), p.position.xy, p.world, away) - through_haze(vec3<f32>(0.0), p.position.xy, p.world, away)).g;
     }
-    return vec4<f32>(color.rgb * select(1.0, scene.sky_horizon.w, IS_FULL), color.a * left);
+    let shine = color.rgb * select(1.0, scene.sky_horizon.w, IS_FULL);
+    let part = color.a * left;
+    if (!IS_HELD) { return vec4<f32>(shine, part); }
+    // Its black parts can't be seen, so it covers as much as it is bright. The light that it adds stays the same.
+    let most = min(max(shine.r, max(shine.g, shine.b)) * part, 1.0);
+    return vec4<f32>(shine * part / max(most, 0.0001), most);
 }
 
 // Light as the numbers that pictures are stored with. Interfaces are mixed as such numbers, like in a browser.
