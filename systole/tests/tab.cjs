@@ -248,6 +248,14 @@ async function main() {
     await systole(['stop'])
     await page.close()
 
+    const sparks = await show(['start', 'tests/particles', '--web'])
+    check('a game with particles starts', sparks.ok && sparks.data.warnings.length === 0, sparks)
+    for (const what of [['step', '150'], ['input', 'pop'], ['input', 'shoot'], ['step', '14']]) await systole(what)
+    await looksRight('the tab shows the same particles', 960, 540)
+    check('nothing went wrong in the tab with particles', page.said.length === 0, page.said)
+    await systole(['stop'])
+    await page.close()
+
     await show(['start', 'tests/looks', '--web'])
     const light = path.join(home, 'tests/looks/assets/lit-by-a-tab.light')
     try {
@@ -307,7 +315,7 @@ async function main() {
 }
 
 main().catch(e => { wrong++; console.log(e) }).finally(async () => {
-  for (const name of ['trouble', 'models', 'looks', 'sounds']) await systole(['stop', '--session', name]).catch(() => {})
+  for (const name of ['trouble', 'models', 'particles', 'looks', 'sounds']) await systole(['stop', '--session', name]).catch(() => {})
   fs.rmSync(temporary, { recursive: true, force: true })
   console.log(`tab: ${checks} checks, ${wrong} wrong`)
   process.exit(wrong ? 1 : 0)

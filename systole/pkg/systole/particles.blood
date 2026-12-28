@@ -1,0 +1,336 @@
+/// Particles. The world only keeps where an entity was and how many had come out by then. Everything else about a particle follows
+/// from its number: what it looks like, and where it is at any time. So a saved world has the same ones, a rewound one goes back along
+/// the same way, and a thousand of them are as quick to save and to send to the viewer as one.
+namespace systole
+
+/// Of one entity, only so many are drawn, the newest ones.
+pub const MOST_PARTICLES: u64 = 20000
+/// The built-in pictures for those without an `image`.
+pub const SOFT_DOT: str = "*soft"
+pub const ROUND_DOT: str = "*round"
+const RADIANS: f64 = 0.017453292519943295
+
+/// How long the one that lives longest is there.
+fn Particles.longest(p: Particles) -> f64 { std.f64.max(p.life, 0.0) * (1.0 + std.f64.clamp(p.life_varies, 0.0, 1.0)) }
+
+/// Whether none are there, as far as can be told without looking at each.
+fn Particles.is_empty(p: Particles) -> bool { p.path.len() < 2 || p.path[0].born == p.path[p.path.len() - 1].born }
+
+/// Whether more will come out by themselves.
+fn Particles.goes_on(p: Particles) -> bool { p.on && (p.rate > 0.0 || p.burst > 0) }
+
+/// Takes over what another one has in the air. A burst only comes again when nothing is left of the last one.
+fn Particles.goes_on_from(mut p: Particles, old: Particles) {
+    if !old.is_empty() { p.burst = 0 }
+    p.time = old.time
+    p.born = old.born
+    p.path = old.path.clone()
+}
+
+fn Particles.look(p: Particles) -> Look {
+    let look = Look.board(if p.image != "" { p.image } else { match p.dot { .Soft => SOFT_DOT, .Round => ROUND_DOT, .Square => "" } })
+    look.glows = p.glow
+    look.fogless = p.fogless
+    look
+}
+
+fn between(a: f64, b: f64, by: f64) -> f64 { a + (b - a) * by }
+fn Vec3.toward(a: Vec3, b: Vec3, by: f64) -> Vec3 { a.add(b.sub(a).times(by)) }
+
+/// Angles between two others, each the short way around.
+fn turned_toward(a: Vec3, b: Vec3, by: f64) -> Vec3 {
+    let d = b.sub(a)
+    let short = vec3(d.x - std.f64.round(d.x / 360.0) * 360.0, d.y - std.f64.round(d.y / 360.0) * 360.0, d.z - std.f64.round(d.z / 360.0) * 360.0)
+    a.add(short.times(by))
+}
+
+/// Notes how many there have been by now, and where they come out. As long as that goes on evenly, two notes are enough: the last one
+/// is moved. While it doesn't, ten in a second are, unless that could be seen.
+fn Particles.note(mut p: Particles, now: Birth) {
+    let n = p.path.len()
+    if n >= 2 {
+        let (a, last) = (p.path[n - 2], p.path[n - 1])
+        if last.time > a.time {
+            let by = (last.time - a.time) / (now.time - a.time)
+            let count = std.f64.abs(between(a.born, now.born, by) - last.born)
+            let way = a.pos.toward(now.pos, by).sub(last.pos).length()
+            let turn = turned_toward(last.rot, turned_toward(a.rot, now.rot, by), 1.0).sub(last.rot).length()
+            let size = if p.sizes.len() > 0 { std.f64.abs(p.sizes[0]) } else { 0.0 }
+            if (count < 0.000001 && way < 0.000001 && turn < 0.000001) || (now.time - a.time < 0.101 && count < 0.1 && way < size * 0.05 && turn < 2.0) {
+                p.path[n - 1] = now
+                return
+            }
+        }
+    }
+    p.path.push(now)
+}
+
+/// Where an entity is in the world, and how it is turned.
+fn World.standing<G>(w: World<G>, i: u64) -> (Vec3, Vec3) {
+    if w.entities[i].parent == "" { return (w.entities[i].pos(), w.entities[i].rot()) }
+    let p = w.place(i)
+    // Rounded, so that it is the same on every computer.
+    let tiny = 1000000.0
+    (vec3(std.f64.round(p.at.x * tiny) / tiny, std.f64.round(p.at.y * tiny) / tiny, std.f64.round(p.at.z * tiny) / tiny), angles_in(p))
+}
+
+/// The angles that [[turned]] makes the directions of a place from.
+fn angles_in(p: Place) -> Vec3 {
+    let (x, y, z) = (p.x.unit(), p.y.unit(), p.z.unit())
+    let up = std.f64.clamp(0.0 - z.y, -1.0, 1.0)
+    // Looking straight up or down, turning around y and around z are the same thing.
+    if std.f64.abs(up) > 0.9999999 { return vec3(fine(std.f64.asin(up) / RADIANS), fine(std.f64.atan2(0.0 - x.z, x.x) / RADIANS), 0.0) }
+    vec3(fine(std.f64.asin(up) / RADIANS), fine(std.f64.atan2(z.x, z.z) / RADIANS), fine(std.f64.atan2(x.y, y.y) / RADIANS))
+}
+
+/// Moves all particles on by one tick, and takes away the entities whose last ones are gone.
+fn World.sprinkle<G: std.Json + Part>(mut w: World<G>) {
+    let tick = 1.0 / TICKS_PER_SECOND.to_f64()
+    let over: Vec<str> = []
+    for i in 0..w.entities.len() {
+        let .Some(p) = std.mem.take(mut w.entities[i].particles) else { continue }
+        let (pos, rot) = if p.attached { (Vec3 {}, Vec3 {}) } else { w.standing(i) }
+        p.born = std.f64.max(p.born, 0.0)
+        if p.path.len() == 0 { p.path.push(Birth { time: p.time, born: p.born, pos, rot }) }
+        p.time += tick
+        // More than are drawn never have to come out at once.
+        let most = MOST_PARTICLES.to_f64()
+        if p.on { p.born += std.f64.clamp(p.rate * tick, 0.0, most) }
+        p.note(Birth { time: p.time, born: p.born, pos, rot })
+        if p.on && p.burst > 0 {
+            p.born += std.f64.min(p.burst.to_f64(), most)
+            p.burst = 0
+            p.path.push(Birth { time: p.time, born: p.born, pos, rot })
+        }
+        if p.stops_in > 0.0 {
+            p.stops_in -= tick
+            if p.stops_in < 0.000001 { p.stops_in = 0.0; p.on = false }
+        }
+        // What came out before this is gone.
+        let old = p.time - p.longest()
+        let gone: u64 = 0
+        while gone + 2 < p.path.len() && p.path[gone + 1].time <= old { gone += 1 }
+        if gone > 0 { p.path = p.path.slice(gone, p.path.len()) }
+        if p.once && !p.goes_on() && p.is_empty() { over.push(w.entities[i].id.clone()) }
+        w.entities[i].particles = .Some(p)
+    }
+    for id in over { let _gone = w.delete(id) }
+}
+
+/// What is still in the air when an entity goes whose particles linger: an entity of its own, until the last one is gone.
+fn World.left_behind<G: std.Json + Part>(mut w: World<G>, i: u64) -> Option<Entity<G>> {
+    let .Some(p) = w.entities[i].particles.clone() else { return .None }
+    if !p.linger || p.is_empty() || !w.is_shown(i) { return .None }
+    let id = "particles-${w.next_id}"
+    while w.index_of(id) is .Some(_) { w.next_id += 1; id = "particles-${w.next_id}" }
+    w.next_id += 1
+    let (pos, rot) = w.standing(i)
+    let at = w.place(i)
+    let scale = vec3(at.x.length(), at.y.length(), at.z.length())
+    p.seed = w.luck_of(i, p)
+    p.on = false
+    p.once = true
+    p.linger = false
+    let whole = with_field(with_field(empty_object(), "id", text_value(id)), "particles", to_value(p))
+    whole = if w.entities[i].is_flat() {
+        with_field(whole, "transform_2d", to_value(Transform2d { pos: Vec2 { x: pos.x, y: pos.y }, rot: rot.z, scale: Vec2 { x: scale.x, y: scale.y }, layer: pos.z }))
+    } else { with_field(whole, "transform", to_value(Transform { pos, rot, scale })) }
+    (try entity_from<G>(whole, id)).ok()
+}
+
+/// The number that makes the particles of an entity differ from those of others.
+@overflow(wrap)
+fn World.luck_of<G>(w: World<G>, i: u64, p: Particles) -> u32 {
+    if p.seed != 0 { return p.seed }
+    let h: u32 = 2166136261
+    for k in 0..w.entities[i].id.len() { h = (h ^ std.text.byte(w.entities[i].id, k).to_u32()) * 16777619 }
+    h ^= (w.seed & 4294967295).to_u32()
+    if h == 0 { 1 } else { h }
+}
+
+/// Random numbers for one particle. They are always the same for the same particle, however often it is drawn.
+@derive(Copy) struct Luck { state: u64 }
+
+@overflow(wrap)
+fn Luck.of(seed: u32, n: u64) -> Luck { Luck { state: ((seed.to_u64() << 32) ^ n) * 0x9e3779b97f4a7c15 } }
+
+/// At least 0 and less than 1.
+@overflow(wrap)
+fn Luck.unit(mut l: Luck) -> f64 {
+    l.state += 0x9e3779b97f4a7c15
+    let z = l.state
+    z = (z ^ (z >> 30)) * 0xbf58476d1ce4e5b9
+    z = (z ^ (z >> 27)) * 0x94d049bb133111eb
+    ((z ^ (z >> 31)) >> 11).to_f64() / 9007199254740992.0
+}
+
+/// From -1 up to 1.
+fn Luck.side(mut l: Luck) -> f64 { l.unit() * 2.0 - 1.0 }
+
+/// All that is needed to draw the particles of an entity: the component, where the entity is, and what looks at it.
+@derive(std.Json) pub struct Spray {
+    of: Particles
+    seed: u32
+    /// In a flat game they stay in their layer.
+    flat: bool
+    at: Vec3, x: Vec3, y: Vec3, z: Vec3
+    /// The camera: where it is and its directions, and whether things keep their size far away.
+    eye: Vec3, right: Vec3, up: Vec3, forward: Vec3
+    even: bool
+}
+
+fn World.spray<G>(w: World<G>, i: u64, p: Particles, sight: Sight) -> Spray {
+    let at = w.place(i)
+    Spray { of: p.clone(), seed: w.luck_of(i, p), flat: w.entities[i].is_flat(), at: at.at, x: at.x, y: at.y, z: at.z, eye: sight.eye.at, right: sight.eye.right, up: sight.eye.up, forward: sight.eye.forward, even: sight.flat }
+}
+
+/// One particle as it is now: where its middle is, its two sides, as long as they are, and how far away it is.
+@derive(Copy) struct Fleck { n: u64, away: f64, at: Vec3, x: Vec3, y: Vec3, color: Rgba, part: Part4 }
+
+/// How far something has come after `t` seconds, and how fast it is by then. `pull` speeds it up, and the air slows it down.
+fn flown(vel: Vec3, pull: Vec3, wind: Vec3, drag: f64, t: f64) -> (Vec3, Vec3) {
+    if drag < 0.0001 { return (vel.times(t).add(pull.times(t * t * 0.5)), vel.add(pull.times(t))) }
+    // The speed at which the air holds it back as much as it is pulled.
+    let end = wind.add(pull.times(1.0 / drag))
+    let left = std.f64.exp(0.0 - drag * t)
+    let more = vel.sub(end)
+    (end.times(t).add(more.times((1.0 - left) / drag)), end.add(more.times(left)))
+}
+
+/// Between which two of `count` things, evenly spread over a life, the part `age` of it is, and how far from the first to the second.
+fn stops(count: u64, age: f64) -> (u64, u64, f64) {
+    if count < 2 { return (0, 0, 0.0) }
+    let x = std.f64.clamp(age, 0.0, 1.0) * (count - 1).to_f64()
+    let i = std.num.min(std.f64.floor(x).to_u64(), count - 2)
+    (i, i + 1, x - i.to_f64())
+}
+
+fn Rgba.toward(a: Rgba, b: Rgba, by: f64) -> Rgba {
+    let t = by.to_f32()
+    Rgba { r: a.r + (b.r - a.r) * t, g: a.g + (b.g - a.g) * t, b: a.b + (b.b - a.b) * t, a: a.a + (b.a - a.a) * t }
+}
+
+/// A direction of length 1 in a cone around `middle`, which is `spread` degrees wide. In a flat game it stays flat.
+fn in_cone(mut luck: Luck, middle: Vec3, spread: f64, flat: bool) -> Vec3 {
+    let half = std.f64.clamp(spread, 0.0, 360.0) * 0.5 * RADIANS
+    let along = middle.unit()
+    if along.length() == 0.0 { return along }
+    if flat {
+        let (s, c) = std.f64.sin_cos(std.f64.atan2(along.y, along.x) + half * luck.side())
+        return vec3(c, s, 0.0)
+    }
+    // Every direction in it is as likely as any other.
+    let c = between(1.0, std.f64.cos(std.f64.min(half, 3.141592653589793)), luck.unit())
+    let s = std.f64.sqrt(std.f64.max(1.0 - c * c, 0.0))
+    let (round_s, round_c) = std.f64.sin_cos(luck.unit() * 6.283185307179586)
+    let side = along.cross(if std.f64.abs(along.y) < 0.9 { vec3(0.0, 1.0, 0.0) } else { vec3(1.0, 0.0, 0.0) }).unit()
+    along.times(c).add(side.times(s * round_c)).add(along.cross(side).times(s * round_s))
+}
+
+/// All that are there now. Those that don't glow come from far to near.
+fn Spray.flecks(s: Spray) -> Vec<Fleck> {
+    let out: Vec<Fleck> = []
+    let longest = s.of.longest()
+    if longest <= 0.0 { return out }
+    let colors = [color_of(c) for c in s.of.colors]
+    if colors.len() == 0 { colors.push(color_of("white")) }
+    let tints = [color_of(c) for c in s.of.tints]
+    let here = Place { at: s.at, x: s.x, y: s.y, z: s.z }
+    let (wide, high, deep) = (s.x.length(), s.y.length(), s.z.length())
+    let pull = vec3(0.0, 0.0 - GRAVITY * s.of.gravity, 0.0)
+    let (columns, rows) = (std.num.clamp(s.of.columns, 1, 1000), std.num.clamp(s.of.rows, 1, 1000))
+    let cells = columns * rows
+    let k = s.of.path.len()
+    // From the newest one back, until they are too old.
+    while k >= 2 && out.len() < MOST_PARTICLES {
+        k -= 1
+        let (a, b) = (s.of.path[k - 1], s.of.path[k])
+        if s.of.time - b.time >= longest { break }
+        let (first, n) = (std.f64.max(std.f64.ceil(a.born), 0.0), std.f64.ceil(b.born))
+        while n > first && out.len() < MOST_PARTICLES {
+            n -= 1.0
+            let by = std.f64.clamp((n - a.born) / (b.born - a.born), 0.0, 1.0)
+            let t = std.f64.max(s.of.time - between(a.time, b.time, by), 0.0)
+            if t >= longest { break }
+            let luck = Luck.of(s.seed, n.to_u64())
+            let life = s.of.life * (1.0 + std.f64.clamp(s.of.life_varies, 0.0, 1.0) * luck.side())
+            if t >= life { continue }
+            let age = t / life
+            let start = if s.of.attached { here } else {
+                let p = turned(if a.rot == b.rot { a.rot } else { turned_toward(a.rot, b.rot, by) })
+                Place { at: a.pos.toward(b.pos, by), x: p.x.times(wide), y: p.y.times(high), z: p.z.times(deep) }
+            }
+            let at = start.point(vec3(s.of.area.x * 0.5 * luck.side(), s.of.area.y * 0.5 * luck.side(), s.of.area.z * 0.5 * luck.side()))
+            let speed = s.of.speed * (1.0 + s.of.speed_varies * luck.side())
+            let vel = start.direction(in_cone(mut luck, s.of.direction, s.of.spread, s.flat).times(speed))
+            let (way, now) = flown(vel, pull, s.of.wind, std.f64.max(s.of.drag, 0.0), t)
+            at = at.add(way)
+            // To and fro, each in its own time, and never away from where it started at first.
+            let (when_x, when_y, when_z) = (luck.unit() * 6.283185307179586, luck.unit() * 6.283185307179586, luck.unit() * 6.283185307179586)
+            let pace = between(1.5, 4.0, luck.unit())
+            if s.of.sway != 0.0 {
+                let to = vec3(std.f64.sin(when_x + t * pace) - std.f64.sin(when_x), (std.f64.sin(when_y + t * pace * 1.3) - std.f64.sin(when_y)) * 0.4, if s.flat { 0.0 } else { std.f64.sin(when_z + t * pace * 0.9) - std.f64.sin(when_z) })
+                at = at.add(to.times(s.of.sway * 0.5))
+            }
+            let (small, large, grown) = stops(s.of.sizes.len(), age)
+            let size = if s.of.sizes.len() == 0 { 0.2 } else { between(s.of.sizes[small], s.of.sizes[large], grown) }
+            size *= 1.0 + s.of.size_varies * luck.side()
+            let (i, j, mix) = stops(colors.len(), age)
+            let color = colors[i].toward(colors[j], mix)
+            let pick = luck.unit()
+            if tints.len() > 0 {
+                let c = tints[std.num.min((pick * tints.len().to_f64()).to_u64(), tints.len() - 1)]
+                color = Rgba { r: color.r * c.r, g: color.g * c.g, b: color.b * c.b, a: color.a * c.a }
+            }
+            let turn = (s.of.rot_varies * luck.side() + s.of.spin * luck.side() * t) * RADIANS
+            let through = if s.of.cells is .Life { age } else { luck.unit() }
+            let cell = std.num.min((through * cells.to_f64()).to_u32(), cells - 1)
+            let (x, y, longer) = s.sides(at, now, turn)
+            let to = at.sub(s.eye)
+            out.push(Fleck { n: n.to_u64(), away: if s.even { to.dot(s.forward) } else { to.length() }, at, x: x.times(size * wide), y: y.times(size * high + longer), color, part: cell_part(columns, rows, cell) })
+        }
+    }
+    if !s.of.glow { out.sort_by { a, b => if a.away > b.away { .Less } else if a.away < b.away { .Greater } else if a.n < b.n { .Less } else { .Greater } } }
+    out
+}
+
+/// The directions of a particle's two sides, turned to the camera, and how much longer it is because it flies.
+fn Spray.sides(s: Spray, at: Vec3, vel: Vec3, turn: f64) -> (Vec3, Vec3, f64) {
+    if s.of.stretch > 0.0 {
+        let back = if s.even { s.forward.times(-1.0) } else { s.eye.sub(at).unit() }
+        let across = vel.sub(back.times(vel.dot(back)))
+        let far = across.length()
+        if far > 0.000001 { let y = across.times(1.0 / far); return (y.cross(back), y, far * s.of.stretch) }
+    }
+    if turn == 0.0 { return (s.right, s.up, 0.0) }
+    let (sine, cosine) = std.f64.sin_cos(turn)
+    (s.right.times(cosine).add(s.up.times(sine)), s.up.times(cosine).sub(s.right.times(sine)), 0.0)
+}
+
+/// The 20 numbers for each of them, as in a [[Group]].
+pub fn Spray.rows(s: Spray) -> Vec<u8> {
+    let pile = Pile.of(Look.board(""))
+    let back = s.forward.times(-1.0)
+    for f in s.flecks() { pile.add(Place { at: f.at, x: f.x, y: f.y, z: back }, f.color, f.part) }
+    pile.data
+}
+
+/// Says so if particles can't do what a scene asks for. A prefab is only looked at once.
+fn warn_about_particles(prefabs: std.json.Value, entities: Vec<std.json.Value>, ids: Vec<str>, mut warnings: Vec<Problem>) {
+    let seen: Vec<str> = []
+    let all: Vec<(str, std.json.Value)> = []
+    if prefabs is .Object { keys, values } { for i in 0..keys.len() { if field(values[i], "particles") is .Some(v) { all.push(("prefabs.${keys[i]}", v.clone())) } } }
+    for i in 0..entities.len() { if field(entities[i], "particles") is .Some(v) { all.push((ids[i].clone(), v.clone())) } }
+    for (id, v) in all {
+        let text = std.json.encode(v)
+        if seen.contains(text) { continue }
+        seen.push(text.clone())
+        let .Ok(p) = try std.json.decode<Particles>(text) else { continue }
+        let at = "$id.particles"
+        if p.on && p.rate <= 0.0 && p.burst == 0 && p.born == 0.0 { warnings.push(problem("no_effect", at, "nothing comes out of these particles", "add \"rate\": 20 for so many in a second, or \"burst\": 20 for so many at once")) }
+        if p.once && p.on && p.rate > 0.0 && p.stops_in <= 0.0 { warnings.push(problem("no_effect", "$at.once", "these particles never end, so `once` does nothing", "add \"stops_in\": 1, or use \"burst\" instead of \"rate\"")) }
+        if p.wind.length() > 0.0 && p.drag <= 0.0 { warnings.push(problem("no_effect", "$at.wind", "the `wind` only takes along what has `drag`", "add \"drag\": 1")) }
+        let most = p.rate * p.life + p.burst.to_f64()
+        if most > MOST_PARTICLES.to_f64() { warnings.push(problem("too_many", at, "about ${round(most, 1.0)} particles would be there at once, and only the newest $MOST_PARTICLES are drawn", "lower `rate`, `burst` or `life`")) }
+    }
+}

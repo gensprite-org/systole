@@ -40,6 +40,9 @@ pub fn placed(scene: std.json.Value) -> Vec<Placed> {
 /// stay, and win if an ID is used twice, so start theirs with `editor`. Answers what couldn't be shown, and why.
 pub fn World.show_scene<G: std.Json + Part>(mut w: World<G>, scene: std.json.Value) -> Vec<str> {
     let hidden: Vec<str> = []
+    // Particles fly on while something is dragged, instead of starting again with every change.
+    let flying: Map<str, Particles> = Map.new()
+    for e in w.entities { if e.particles is .Some(x) { if e.tags.contains(SHOWN) { flying.insert(e.id.clone(), x.clone()) } } }
     w.entities.retain { e => !e.tags.contains(SHOWN) }
     let own = [e.id.clone() for e in w.entities]
     for p in placed(scene) {
@@ -49,7 +52,10 @@ pub fn World.show_scene<G: std.Json + Part>(mut w: World<G>, scene: std.json.Val
         let v = empty_object()
         let mistakes: Vec<Problem> = []
         let whole = settled(p.whole, p.id, mut mistakes)
-        for part in ["parent", "visible", "transform", "transform_2d", "mesh", "model", "animation", "sprite", "text", "light", "surroundings", "sky", "corners", "tones", "fog", "haze", "bounced", "sound", "collider"] { if field(whole, part) is .Some(x) { v = with_field(v, part, x.clone()) } }
+        for part in ["parent", "visible", "transform", "transform_2d", "mesh", "model", "animation", "sprite", "particles", "text", "light", "surroundings", "sky", "corners", "tones", "fog", "haze", "bounced", "sound", "collider"] { if field(whole, part) is .Some(x) {
+            // What comes out only once would take its entity along.
+            v = with_field(v, part, if part == "particles" { with_field(x, "once", .Bool { value: false }) } else { x.clone() })
+        } }
         let tags: Vec<std.json.Value> = [text_value(SHOWN)]
         v = with_field(with_field(v, "id", text_value(p.id)), "tags", .List { items: tags.items })
         if has_place(v) && field(v, "mesh") is .None && field(v, "model") is .None && field(v, "sprite") is .None && field(v, "text") is .None {
@@ -58,7 +64,10 @@ pub fn World.show_scene<G: std.Json + Part>(mut w: World<G>, scene: std.json.Val
             v = with_field(v, "mesh", with_field(with_field(with_field(empty_object(), "shape", text_value("cube")), "size", size), "color", text_value(marker)))
         }
         match try entity_from<G>(v, p.id) {
-            .Ok(e) => w.entities.push(e)
+            .Ok(e) => {
+                if flying.lookup(p.id) is .Some(old) { change(mut e.particles) { x => x.goes_on_from(old) } }
+                w.entities.push(e)
+            }
             .Err(why) => hidden.push(if why.problems.len() > 0 { "${why.problems[0].at}: ${why.problems[0].message}" } else { "${p.id}: ${why.message}" })
         }
     }

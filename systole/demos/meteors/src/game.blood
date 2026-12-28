@@ -123,6 +123,8 @@ fn hits(mut w: systole.World<Parts>, mut cmd: systole.Commands, mut r: Round) {
             gone.push(hit.id.clone())
             gone.push(hit.other.clone())
             r.points += 1
+            // These go away by themselves.
+            cmd.spawn("sparks", w.entities[a].pos())
             let (at, vel) = (w.entities[b].pos(), w.entities[b].vel())
             let turn = w.random.between(0.0, 6.283185307179586)
             for n in 0..m.pieces {
@@ -133,6 +135,7 @@ fn hits(mut w: systole.World<Parts>, mut cmd: systole.Commands, mut r: Round) {
         if w.entities[a].game.ship is .Some(ship) && ship.safe == 0 {
             gone.push(hit.other.clone())
             r.lives -= 1
+            cmd.spawn("crash", w.entities[a].pos())
             systole.change(mut w.entities[a].game.ship) { s => s.safe = 120 }
             if r.lives == 0 { w.entities[a].visible = false; break }
         }
