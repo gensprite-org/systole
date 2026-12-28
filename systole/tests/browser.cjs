@@ -1,8 +1,8 @@
 #!/usr/bin/env node
 // Plays exported pages in a real browser: the coin game, one that is told what a player does, one that ends by itself, and one with
-// models. Pictures are compared with those of the native build.
+// models, and one in which the player chooses the keys. Pictures are compared with those of the native build.
 // Needs bin/systole, `blood` on the PATH, and Playwright with its Chromium. Run from anywhere: node tests/browser.cjs
-// or only a part of it, which is `coins`, `trouble`, `exported`, `stretched`, `courtyard` or `materials`: node tests/browser.cjs coins
+// or only a part of it, which is `coins`, `trouble`, `exported`, `stretched`, `courtyard`, `materials` or `keys`: node tests/browser.cjs coins
 const { launch, holdsMouse, record, differences, print, settled } = require('./launch.cjs')
 const { spawn } = require('child_process')
 const fs = require('fs'), os = require('os'), path = require('path')
@@ -287,7 +287,62 @@ async function main() {
     await page.close()
   }
 
-  const parts = { coins, trouble: troubled, exported: twice, stretched, courtyard, materials }
+  // A player who chooses other keys. The page is 320 by 180, and the game 800 by 600 in its middle.
+  async function keys() {
+    const address = await exported('tests/keys')
+    const player = await browser.newContext(), page = await open(address, undefined, player)
+    const at = (x, y) => [40 + x * 0.3, y * 0.3]
+    const tap = async key => { await page.keyboard.press(key); await pass(page, 2) }
+    const play = async () => { await tap('t'); return JSON.parse(/\{.*/.exec(page.told.at(-1) ?? '')?.[0] ?? '{}') }
+    // Whether the browser would still do what it does with this key, such as loading the page again.
+    const isLeft = code => page.evaluate(code => {
+      const left = dispatchEvent(new KeyboardEvent('keydown', { code, key: code, cancelable: true }))
+      dispatchEvent(new KeyboardEvent('keyup', { code, key: code })); pass(2)
+      return left
+    }, code)
+    // A click that begins and ends between two ticks.
+    const click = async (button, x, y) => { await page.mouse.move(...at(x, y)); await page.mouse.down({ button }); await page.mouse.up({ button }); await pass(page, 2) }
+
+    await pass(page, 2)
+    check('F5 stays with the browser at first', await isLeft('F5') && (await play()).jumps === 0)
+    await click('left', 10, 10)
+    check('a click is a key', (await play()).shots === 1, await play())
+    await tap('Escape')
+    await click('left', 470, 315)
+    check('a click in the menu is none', (await play()).shots === 1)
+    // That was the new key, too.
+    check('the next key is the one for the action', (await play()).note === 'T is for jump and tell', await play())
+    await click('left', 470, 315)
+    check('F5 can be a key', !await isLeft('F5') && (await play()).note === '', await play())
+    const jumps = async what => { const before = (await play()).jumps; await what(); return (await play()).jumps - before }
+    check('and belongs to the game then', await jumps(async () => { if (await isLeft('F5')) throw new Error('F5 is left to the browser') }) === 1)
+    check('but the others do not', await isLeft('F6') && await isLeft('F12'))
+
+    // It is kept for the next visit.
+    await page.close()
+    const again = await open(address, undefined, player)
+    await pass(again, 2)
+    check('the key is there again', !await again.evaluate(() => { const left = dispatchEvent(new KeyboardEvent('keydown', { code: 'F5', key: 'F5', cancelable: true })); pass(2); return left }))
+    await again.evaluate(() => { dispatchEvent(new KeyboardEvent('keyup', { code: 'F5', key: 'F5' })) })
+    await again.keyboard.press('t'); await pass(again, 2)
+    check('and works', JSON.parse(/\{.*/.exec(again.told.at(-1) ?? '')?.[0] ?? '{}').jumps === 1, again.told)
+
+    // Quick clicks of the other buttons aren't lost.
+    for (const [button, name] of [['right', 'Mouse right'], ['middle', 'Mouse middle']]) {
+      const here = await open(address, undefined, await browser.newContext())
+      const press = async (x, y, button) => { await here.mouse.move(...at(x, y)); await here.mouse.down({ button }); await here.mouse.up({ button }); await pass(here, 2) }
+      await pass(here, 2); await here.keyboard.press('Escape'); await pass(here, 2)
+      await press(470, 315, 'left'); await press(10, 10, button); await press(10, 10, button)
+      await here.keyboard.press('t'); await pass(here, 2)
+      const told = JSON.parse(/\{.*/.exec(here.told.at(-1) ?? '')?.[0] ?? '{}')
+      check(`${name} can be a key`, told.jumps === 1 && told.landings === 1, told)
+      check('nothing went wrong', here.said.length === 0, here.said)
+      await here.close()
+    }
+    check('nothing went wrong', again.said.length === 0 && await trouble(again) === '', [again.said, await trouble(again)])
+  }
+
+  const parts = { coins, trouble: troubled, exported: twice, stretched, courtyard, materials, keys }
   const wanted = process.argv.length > 2 ? process.argv.slice(2) : Object.keys(parts)
   // In twos, because each one builds its game first.
   const next = async () => { for (let name; (name = wanted.shift());) await parts[name]().catch(e => { wrong++; console.log(`WRONG: ${name} stopped:`, e) }) }

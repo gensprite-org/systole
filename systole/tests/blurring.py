@@ -38,10 +38,10 @@ def scene(strength, more, effects):
 
 END = ".exe" if wire.WINDOWS else ""
 with tempfile.TemporaryDirectory() as tmp:
-    building = [subprocess.Popen(["blood", "build", name + ".main", "-o", f"{tmp}/{name}{END}"], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True) for name in ("models", "film")]
-    for b in building:
-        said = b.communicate()[0]
-        if b.returncode: print("WRONG: a program doesn't build:", said[-3000:]); sys.exit(1)
+    # One after the other: two builds at once sometimes take the sources away from each other.
+    for name in ("models", "film"):
+        b = subprocess.run(["blood", "build", name + ".main", "-o", f"{tmp}/{name}{END}"], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+        if b.returncode: print("WRONG: a program doesn't build:", b.stdout[-3000:]); sys.exit(1)
 
     def last_picture(strength, more, effects=[], assets="tests/models/assets"):
         """The third picture of a camera that turns by 3 degrees from each to the next, 4 bytes for each dot."""

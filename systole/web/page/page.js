@@ -67,8 +67,6 @@ async function run() {
   let answer, wish = ''
   screen = await openScreen({
     gpu, module, sounds, canvas: at('canvas'), hint: at('#hint'),
-    // Without a use for it in the game, this key is the browser's own way to fill the screen.
-    left: about.actions.some(a => a.keys.includes('f11')) ? [] : ['f11'],
     imports: {
       systole_say: (from, n) => stop(text(from, n)),
       systole_log: (from, n) => console.log(text(from, n)),

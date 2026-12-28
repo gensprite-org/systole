@@ -5,7 +5,7 @@ namespace systole
 @derive(std.Json) @std.Json(tag: "do", rename_all: "snake_case", deny_unknown_fields)
 pub enum Request {
     /// Sets up the project. Comes first.
-    Open { actions: Vec<str>, width: u64, height: u64, @std.Json(omit_empty) stretch: Option<Stretch> = .None }
+    Open { actions: Vec<Action>, width: u64, height: u64, @std.Json(omit_empty) stretch: Option<Stretch> = .None }
     /// Tells what is in the project's models, fonts, sounds and materials. Comes before a scene is loaded.
     Assets { models: Vec<ModelInfo>, fonts: Vec<FontInfo>, sounds: Vec<SoundInfo>, @std.Json(omit_empty) materials: Vec<MaterialInfo> = [] }
     Check { scene: str }
@@ -14,6 +14,8 @@ pub enum Request {
     Step { ticks: u64 = 1 }
     Until { condition: str, max: u64 }
     Input { action: str, ticks: u64 = 1 }
+    /// The same for a key or a mouse button, whatever actions have it: see [[World.press_key]].
+    Key { key: str, ticks: u64 = 1 }
     /// Moves the mouse. `press` and `release` are for the left button; `right` says whether the right one is down. `dx` and `dy`
     /// are how far it moved, which counts while the game holds it.
     Point { x: f64, y: f64, press: bool = false, release: bool = false, right: bool = false, scroll: f64 = 0.0, dx: f64 = 0.0, dy: f64 = 0.0 }
@@ -68,7 +70,9 @@ const MAX_LOG: u64 = 1000
 
 @derive(std.Json) struct CheckData { entities: u64, warnings: Vec<Problem>, pictures: Vec<Picture>, @std.Json(omit_empty) dropped: Vec<str> = [] }
 @derive(std.Json) struct KeepData { hash: str, @std.Json(raw) world: str }
-@derive(std.Json) struct StatusData { entities: u64, held: Vec<Hold> }
+/// `rebound` has the actions for which the player has chosen other keys, and `listening` is the one that waits for a key.
+@derive(std.Json) struct StatusData { entities: u64, held: Vec<Hold>, @std.Json(omit_empty) rebound: Vec<Action> = [], @std.Json(omit_empty) listening: str = "" }
+@derive(std.Json) struct KeyData { actions: Vec<str> }
 @derive(Copy, std.Json) struct StepData { steps: u64, logs: u64 }
 @derive(std.Json) struct UntilData { met: bool, steps: u64, actual: std.json.Value, @std.Json(omit_empty) why: str = "" }
 @derive(std.Json) struct ExpectData { met: bool, actual: std.json.Value, @std.Json(omit_empty) why: str = "" }
@@ -80,7 +84,7 @@ pub struct Running<G> {
     world: Option<World<G>>
     log: Vec<LogLine>
     dropped: u64
-    actions: Vec<str>
+    actions: Vec<Action>
     /// The size of the picture until a window says something else.
     canvas: Canvas
     stretch: Stretch = Stretch {}
@@ -118,6 +122,7 @@ pub fn Running.answer<G: std.Json + Part + std.Clone + std.Storable>(mut r: Runn
             let d = if drop { without_unknown<G>(scene) } else { Dropped { text: scene.clone(), dropped: [] } }
             let e = expand<G>(d.text)
             let w = build<G>(e)?
+            w.actions = r.actions.clone()
             w.models = r.models.clone()
             w.fonts = r.fonts.clone()
             w.sounds = r.sounds.clone()
@@ -169,9 +174,17 @@ pub fn Running.answer<G: std.Json + Part + std.Clone + std.Storable>(mut r: Runn
         }
         .Input { action, ticks } => {
             if ticks > 0 { check_ticks(ticks)? }
-            if !r.actions.contains(action) { fail Refusal { code: "unknown_action", at: action.clone(), message: "there is no action `$action`", hint: if r.actions.len() == 0 { "add it to `actions` in project.json" } else { hint_for(action, r.actions) } } }
+            check_action(r.actions, action)?
             w.hold(action, ticks)
             "{}"
+        }
+        .Key { key, ticks } => {
+            if ticks > 0 { check_ticks(ticks)? }
+            check_key(key)?
+            let actions = w.actions_on(key)
+            if w.listening is .Some(l) { actions = [l.action.clone()] }
+            w.press_key(key, ticks)
+            std.json.encode(KeyData { actions })
         }
         .Point { x, y, press, release, right, scroll, dx, dy } => {
             for v in [x, y, scroll, dx, dy] { if !std.f64.is_finite(v) { fail Refusal { code: "bad_request", message: "the mouse can't go there" } } }
@@ -243,7 +256,7 @@ fn look_only<G: std.Json + Part>(w: World<G>, request: Request, width: u64, heig
             std.json.encode(KeepData { hash: fingerprint_of(world), world })
         }
         .Hash => std.json.encode(with_field(empty_object(), "hash", text_value(fingerprint(w))))
-        .Status => std.json.encode(StatusData { entities: w.entities.len(), held: w.held.clone() })
+        .Status => std.json.encode(StatusData { entities: w.entities.len(), held: w.holds(), rebound: w.rebound.clone(), listening: if w.listening is .Some(l) { l.action.clone() } else { "" } })
         _ => fail Refusal { code: "bad_request", message: "the game can't do that" }
     }
 }
@@ -330,7 +343,6 @@ pub fn check_json(path: str, text: str) fails { Refusal } {
     width: u64
     height: u64
     @std.Json(omit_empty) stretch: Option<Stretch> = .None
-    actions: Vec<Action>
     /// What the game is asked before its first scene is loaded.
     first: Vec<Request>
     scene: str

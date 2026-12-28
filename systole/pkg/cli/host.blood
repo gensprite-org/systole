@@ -30,7 +30,12 @@ pub enum Ask {
 @derive(std.Json) struct Done { request: systole.Request, tick: u64, @std.Json(omit_empty) hash: str = "", @std.Json(omit_empty) met: Option<bool> = .None, @std.Json(omit_empty) files: Vec<FileSeen> = [] }
 
 /// A run that can be repeated: a world, and everything that was done to it since.
-@derive(std.Json) struct Recording { systole_recording: u32, scene: str, start: std.json.Value, commands: Vec<Done> }
+@derive(std.Json) struct Recording {
+    systole_recording: u32, scene: str
+    /// The keys in project.json at the time, because a player's keys mean something else once those are changed.
+    @std.Json(omit_empty) actions: Vec<systole.Action> = []
+    start: std.json.Value, commands: Vec<Done>
+}
 
 /// `code` counts reloads: what was done with older code can't be recorded as if the present code had done it.
 struct Snapshot { world: str, scene: str, start: str, history: Vec<Done>, code: u64 }
@@ -94,7 +99,7 @@ struct Live {
 
 /// Whether a request belongs in a recording: it changes the world, or it checks it.
 fn is_recorded(r: systole.Request) -> bool {
-    r is .Step { .. } | .Until { .. } | .Input { .. } | .Point { .. } | .Type { .. } | .Canvas { .. } | .Act { .. } | .Patch { .. } | .Spawn { .. } | .Delete { .. } | .Expect { .. }
+    r is .Step { .. } | .Until { .. } | .Input { .. } | .Key { .. } | .Point { .. } | .Type { .. } | .Canvas { .. } | .Act { .. } | .Patch { .. } | .Spawn { .. } | .Delete { .. } | .Expect { .. }
 }
 
 fn met_of(data: str) -> Option<bool> {
@@ -245,17 +250,16 @@ fn Host.quick(mut h: Host, request: systole.Request) needs { Hosting } fails { s
 fn Host.pause(mut h: Host) needs { Hosting } fails { systole.Refusal } {
     if !h.live.playing { return }
     h.live.playing = false
-    for r in h.live.hands.let_go(h.project.actions) { h.quick(r)? }
+    for r in h.live.hands.let_go() { h.quick(r)? }
     h.settle()?
 }
 
 /// Runs the ticks that are due.
 fn Host.catch_up(mut h: Host, b: systole.Beat, passed: u64) needs { Hosting } fails { systole.Refusal } {
-    for r in h.live.hands.before(h.project.actions, b) { h.quick(r)? }
+    for r in h.live.hands.before(b) { h.quick(r)? }
     let due = h.live.hands.due(passed)
     if due == 0 { return }
     h.quick(.Step { ticks: due })?
-    for r in h.live.hands.after() { h.quick(r)? }
     if h.loose >= systole.TICKS_PER_SECOND { h.settle()? }
 }
 
@@ -413,7 +417,7 @@ fn Host.record(mut h: Host, file: str) -> str needs { Hosting } fails { systole.
         if !old.starts_with("{\"systole_recording\":") { fail refuse("conflict", file, "`$file` exists and isn't a recording, so it was left alone", "choose another file name") }
     }
     // One command per line, so that two recordings can be compared by eye.
-    let text = "{\"systole_recording\":1,\n\"scene\":${std.json.encode(h.scene)},\n\"start\":${h.start},\n\"commands\":["
+    let text = "{\"systole_recording\":1,\n\"scene\":${std.json.encode(h.scene)},\n\"actions\":${std.json.encode(h.project.actions)},\n\"start\":${h.start},\n\"commands\":["
     for i in 0..h.history.len() { text = text.concat(if i == 0 { "\n" } else { ",\n" }).concat(std.json.encode(h.history[i])) }
     text = text.concat("\n]}\n")
     if (try std.sys.write_text(file, text)) is .Err(e) { fail refuse("no_file", file, "can't write `$file`: ${io_words(e)}", "") }
@@ -428,8 +432,10 @@ fn Host.replay(mut h: Host, file: str) -> str needs { Hosting } fails { systole.
         .Err(_) => fail refuse("bad_recording", file, "`$file` isn't a recording", "make one with `systole record FILE`")
     }
     if r.systole_recording != 1 { fail refuse("bad_recording", file, "this engine can't read version ${r.systole_recording} of recordings", "") }
-    let g = Game.start(mut h.tab, h.program, h.project, "${h.errors}-replay", h.patience)?
-    let result = try repeat(mut g, mut h.tab, r, h.project)
+    let project = h.project.clone()
+    if r.actions.len() > 0 { project.actions = r.actions.clone() }
+    let g = Game.start(mut h.tab, h.program, project, "${h.errors}-replay", h.patience)?
+    let result = try repeat(mut g, mut h.tab, r, project)
     Game.end(move g, mut h.tab)
     match result { .Ok(data) => std.json.encode(data), .Err(why) => fail why }
 }

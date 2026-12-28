@@ -198,7 +198,7 @@ fn World.use_interface<G: std.Json + Part>(mut w: World<G>, width: f64, height: 
     if (p.down || p.pressed) && u.grab != "" { if position_of(flat, u.grab) is .Some(g) { w.drag(flat[g], sight, mut u, mut d, p) } }
     if u.grab != "" { used.on_ui = true }
     if p.released {
-        if u.grab != "" { if position_of(flat, u.grab) is .Some(g) { if flat[g].ui.kind is .Button && flat[g].seen_at(p.x, p.y) {
+        if u.grab != "" { if position_of(flat, u.grab) is .Some(g) { if flat[g].ui.kind is .Key && flat[g].seen_at(p.x, p.y) { let _known = try w.listen(flat[g].ui.action) } else if flat[g].ui.kind is .Button && flat[g].seen_at(p.x, p.y) {
             if flat[g].path != "" && flat[g].options.len() > 0 { d.acts.push(Act { id: flat[g].name(), value: fitting<G>(flat[g].path, flat[g].options[0]), path: flat[g].path.clone(), stroke: d.stroke }) }
             else { d.tell(flat[g], .Null) }
         } } }
@@ -216,7 +216,7 @@ fn World.use_interface<G: std.Json + Part>(mut w: World<G>, width: f64, height: 
     for l in flat { if l.ui.kind is .Fly {
         let .Some(i) = w.index_of(l.path) else { continue }
         let (dx, dy) = if p.right && u.last.len() == 2 { (p.x - u.last[0], p.y - u.last[1]) } else { (0.0f64, 0.0f64) }
-        let held = if used.typing { [] } else { [h.action.clone() for h in w.held] }
+        let held = if used.typing { [] } else { [h.action.clone() for h in w.holds()] }
         if w.flown(i, dx, dy, if used.on_ui { 0.0 } else { p.scroll }, held) is .Some((pos, rot)) {
             let flat = w.entities[i].is_flat()
             let to = with_field(with_field(empty_object(), "pos", handle_value(pos, "move", flat)), "rot", handle_value(rot, "turn", flat))
@@ -365,6 +365,7 @@ pub fn World.act<G: std.Json + Part + std.Clone>(mut w: World<G>, id: str, value
     }
     let .Some(l) = found else { fail Refusal { code: "unknown_control", at: id.clone(), message: "there is no control `$id` right now", hint: if names.len() == 0 { "nothing in this scene has a `ui` with controls that are shown" } else { hint_for(id, names) } } }
     let given = l.accept<G>(w, value)?
+    if l.ui.kind is .Key { w.listening = .Some(Listening { action: l.ui.action.clone(), key: shown(given) }); return }
     let path = if value is .Object { .. } && l.ui.kind is .Timeline { "" } else { l.path.clone() }
     if path != "" && !(given is .Null) { let trial = w.clone(); trial.write(path, given)? }
     let u = w.ui.clone() ?? UiState {}
@@ -392,6 +393,12 @@ fn Laid.accept<G: std.Json + Part>(l: Laid, w: World<G>, v: std.json.Value) -> s
             number_value(x)
         }
         .Color => if is_color(shown(v)) { v.clone() } else { fail needs_value(l, "a color, like `red` or `#ff8800`") }
+        .Key => {
+            check_action(w.actions, l.ui.action)?
+            if v is .Null { fail needs_value(l, "a key, like `space`") }
+            check_key(shown(v))?
+            text_value(shown(v))
+        }
         .Input => if v is .Null { fail needs_value(l, "text") } else { fitting<G>(l.path, shown(v)) }
         .Choice | .List => {
             if !l.options.contains(shown(v)) { fail Refusal { code: "wrong_value", at: l.name(), message: "`${shown(v)}` isn't one of the options of `${l.name()}`", hint: hint_for(shown(v), l.options) } }

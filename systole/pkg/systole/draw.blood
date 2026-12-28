@@ -65,6 +65,8 @@ namespace systole
     /// How many seconds the game has been running, if a material may want to know. After an hour it starts over, because the numbers of a
     /// GPU aren't fine enough for more.
     @std.Json(omit_empty) time: Option<f64> = .None
+    /// The function keys that the game has a use for. A browser keeps the others, which reload the page and the like.
+    @std.Json(omit_empty) function_keys: Vec<str> = []
     /// How it fits a window, unless that is as usual.
     @std.Json(omit_empty) stretch: Option<Stretch> = .None
 }
@@ -480,6 +482,7 @@ pub fn World.scenery<G: std.Json + Part>(w: World<G>, width: u64, height: u64, k
         shown: d.shown, groups, models: d.models, fonts: [FontFiles { name: d.fonts[i].name.clone(), files: d.fonts[i].files.clone() } for i in d.used_fonts], sounds: w.heard()
         holds_mouse: if w.pointer is .Some(p) { p.held is .Some(_) } else { false }
         time: if has_own { .Some((w.tick % (TICKS_PER_SECOND * 3600)).to_f64() / TICKS_PER_SECOND.to_f64()) } else { .None }
+        function_keys: w.function_keys()
     }
 }
 

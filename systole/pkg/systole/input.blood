@@ -4,12 +4,23 @@ namespace systole
 /// `typed` has the letters typed since the last tick, and `enter`, `backspace`, `tab`, `escape`, `left`, `right`, `up` and
 /// `down` for those keys. `acts` is what was done to controls of the interface. While the mouse is over the interface, `on_ui` is
 /// true and `pointer` reports no presses; while something is being typed in, `typed` is empty.
-pub struct Input { held: Vec<str>, pressed: Vec<str>, pointer: Pointer = Pointer {}, typed: Vec<str> = [], acts: Vec<Act> = [], on_ui: bool = false }
+pub struct Input { held: Vec<str>, pressed: Vec<str>, released: Vec<str> = [], pointer: Pointer = Pointer {}, typed: Vec<str> = [], acts: Vec<Act> = [], on_ui: bool = false }
 
 /// Whether the action is down during this tick.
 pub fn Input.is_held(i: Input, action: str) -> bool { i.held.contains(action) }
 /// Whether the action went down in this very tick.
 pub fn Input.was_pressed(i: Input, action: str) -> bool { i.pressed.contains(action) }
+/// Whether the action was down in the last tick and no longer is.
+pub fn Input.was_released(i: Input, action: str) -> bool { i.released.contains(action) }
+
+/// Two actions that go opposite ways, as a number: -1, 0 or 1. It is 0 if both are down.
+pub fn Input.axis(i: Input, negative: str, positive: str) -> f64 { (if i.is_held(positive) { 1.0 } else { 0.0 }) - (if i.is_held(negative) { 1.0 } else { 0.0 }) }
+/// Four actions as a direction, with x to the right and y up. It is never longer than 1, so going diagonally isn't faster.
+pub fn Input.vector(i: Input, left: str, right: str, down: str, up: str) -> Vec2 {
+    let (x, y) = (i.axis(left, right), i.axis(down, up))
+    let long = std.f64.max(std.f64.sqrt(x * x + y * y), 1.0)
+    Vec2 { x: x / long, y: y / long }
+}
 
 /// The value that a control was given during this tick, if anything was done to it. For buttons it is `null`.
 pub fn Input.act(i: Input, id: str) -> Option<std.json.Value> {
@@ -33,6 +44,11 @@ pub enum Order {
     Recall { name: str }
     Window { wish: str }
     HoldMouse { on: bool }
+    Bind { action: str, keys: Vec<str> }
+    ResetKeys { action: str }
+    Listen { action: str }
+    SaveKeys
+    LoadKeys
 }
 
 pub struct Commands { orders: Vec<Order> }
@@ -59,3 +75,16 @@ pub fn Commands.close_window(mut c: Commands) { c.orders.push(.Window { wish: "c
 pub fn Commands.hold_mouse(mut c: Commands, on: bool) { c.orders.push(.HoldMouse { on }) }
 /// Lets the window fill the whole screen, or makes it a window again. In a window of X11 nothing happens yet.
 pub fn Commands.toggle_full_screen(mut c: Commands) { c.orders.push(.Window { wish: "full-screen" }) }
+
+/// Gives an action other keys and mouse buttons than in project.json, from the next tick on. Without any, only `systole input` can
+/// use it. Two actions may share a key: [[World.actions_on]] finds out.
+pub fn Commands.bind(mut c: Commands, action: str, keys: Vec<str>) { c.orders.push(.Bind { action: action.clone(), keys: keys.clone() }) }
+/// Gives an action the keys of project.json again, or all actions if none is named.
+pub fn Commands.reset_keys(mut c: Commands, action: str = "") { c.orders.push(.ResetKeys { action: action.clone() }) }
+/// Makes the next key or mouse button that the player presses the only one for this action. Until then no action and no control hears
+/// of keys. The game is told with the act `bound`, which has the `action` and the `key`. Escape changes nothing, and `key` is `null` then.
+pub fn Commands.listen(mut c: Commands, action: str) { c.orders.push(.Listen { action: action.clone() }) }
+/// Keeps the keys that the player has chosen for the next time that the game is started.
+pub fn Commands.save_keys(mut c: Commands) { c.orders.push(.SaveKeys) }
+/// Brings back the keys that were kept, or those of project.json if there are none. Call it in the first tick.
+pub fn Commands.load_keys(mut c: Commands) { c.orders.push(.LoadKeys) }
