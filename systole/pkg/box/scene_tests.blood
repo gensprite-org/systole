@@ -1,4 +1,6 @@
-/// How scenes have to go, to the last bit, after every one of their ticks. The flat ones went the same way in Box2D's C code.
+/// How scenes have to go, to the last bit, after every one of their ticks. The flat ones went the same way in Box2D's C code,
+/// except for the 16 in the tests "sliding", "many things on one", "heaps of all kinds of things" and "a maze of walls". They got
+/// new numbers when a mistake with turned boxes was corrected, and when balls stopped catching on the edges between tiles.
 namespace systole_box
 
 const DT: f32 = 0.016_666_668
@@ -27,13 +29,13 @@ fn spun(mut t: Thing, mut s: u32) {
 fn mix(mut sum: u64, x: u32) { sum = (sum ^ x.to_u64()).wrapping_mul(0x100000001b3) }
 
 /// Lets the things go on for some ticks and sums up every bit of every tick.
-fn goes(start: Vec<Thing>, ticks: u64, flat: bool) -> str {
+fn goes(start: Vec<Thing>, ticks: u64, flat: bool, corners: Vec<[f32; 3]> = []) -> str {
     let things = start.clone()
     let touches: Vec<Touch> = []
     let sum: u64 = 0xcbf29ce484222325
     let (met, passed) = (0u64, 0u64)
     for tick in 0..ticks {
-        touches = step(mut things, touches, flat, DT, 9.81) ?? []
+        touches = step(mut things, corners, touches, flat, DT, 9.81) ?? []
         for t in things {
             for k in 0..3u64 { mix(mut sum, t.pos[k].to_bits()); mix(mut sum, t.vel[k].to_bits()); mix(mut sum, t.spin[k].to_bits()) }
             for k in 0..4u64 { mix(mut sum, t.rot[k].to_bits()) }
@@ -79,7 +81,7 @@ test "flat: sliding, also over a floor of tiles, and rolling" {
         start.push(t)
     }
     all.push(goes(start, 600, true))
-    same(all, ["10567 0 15897066349231141945"])
+    same(all, ["10115 0 5074446348124717505"])
 }
 
 test "flat: bouncing" {
@@ -114,7 +116,7 @@ test "flat: many things on one, which touches more than there are colors" {
         start.push(t)
     }
     all.push(goes(start, 600, true))
-    same(all, ["52727 0 7332852990253114788"])
+    same(all, ["52755 0 3462148242636106071"])
 }
 
 test "flat: triggers, whatever goes through them" {
@@ -170,7 +172,7 @@ test "flat: heaps of all kinds of things" {
         }
         all.push(goes(start, 600, true))
     }
-    same(all, ["113014 3999 8434492913722951135", "107116 6764 3052257657831105406", "108294 9225 10834499399683949941", "108065 7204 11623542986486765382", "99660 8505 4103686350234696929", "112068 6288 96353707009317148", "108218 5926 6319777784242799942", "120126 8425 3505419335072351983"])
+    same(all, ["113705 3979 15097495232262411919", "107082 4659 7274875650988359906", "111811 9798 400622464203729828", "111872 6226 2636229789579956202", "100611 7645 1518977627721824677", "114594 5938 6780631825316858833", "109440 7432 8730334923268496118", "116310 8002 12813310034960087521"])
 }
 
 test "flat: a maze of walls, with things that stay fast" {
@@ -196,7 +198,7 @@ test "flat: a maze of walls, with things that stay fast" {
         }
         all.push(goes(start, 600, true))
     }
-    same(all, ["5127 0 6434492464729476726", "5045 0 7604994872786641665", "4875 0 13132680622888775196", "5247 0 12390303233008281840", "5870 0 10588706251859813918", "4932 0 17567544394183783833"])
+    same(all, ["4689 0 3527525784354949316", "5109 0 14506915325504622607", "5089 0 2481942585180379881", "5266 0 16554433163913874362", "5976 0 12488907948974496084", "5606 0 17651215383984225177"])
 }
 
 test "3D: falling and tipping over" {
@@ -224,7 +226,7 @@ test "3D: sliding over tiles, and rolling" {
         sliding.push(t)
     }
     all.push(goes(sliding, 600, false))
-    same(all, ["15040 0 9113968839071446113"])
+    same(all, ["14707 0 3465651528852126373"])
 }
 
 test "3D: bouncing" {
@@ -292,7 +294,7 @@ test "3D: at thin walls" {
         }
         all.push(goes(walls, 600, false))
     }
-    same(all, ["3923 0 5146954929750283895", "4821 0 12678527633316299491", "1456 0 7798410671701127234", "1131 0 16448744857000501883"])
+    same(all, ["3923 0 5146954929750283895", "4837 0 17815827284361302643", "1456 0 7798410671701127234", "1131 0 16448744857000501883"])
 }
 
 /// 150 mixed things that fall between walls.
@@ -315,7 +317,7 @@ fn heap_goes(seed: u32) -> str {
     goes(heap, 600, false)
 }
 
-test "3D: a heap of 150 mixed things, 1 of 4" { same([heap_goes(1)], ["84875 6935 10638344933804979263"]) }
+test "3D: a heap of 150 mixed things, 1 of 4" { same([heap_goes(1)], ["85327 7517 11538301851820527945"]) }
 test "3D: a heap of 150 mixed things, 2 of 4" { same([heap_goes(2)], ["91304 8281 1858747761218881105"]) }
-test "3D: a heap of 150 mixed things, 3 of 4" { same([heap_goes(3)], ["90731 13138 15836224531931661458"]) }
+test "3D: a heap of 150 mixed things, 3 of 4" { same([heap_goes(3)], ["90716 13138 14808282161051053416"]) }
 test "3D: a heap of 150 mixed things, 4 of 4" { same([heap_goes(4)], ["76765 10402 9234162945314424965"]) }

@@ -1,0 +1,369 @@
+/// Capsules, convex things and layers.
+namespace systole_box
+
+/// Makes a thing convex, with these corners.
+fn wrapped(mut t: Thing, mut corners: Vec<[f32; 3]>, points: Vec<[f32; 3]>) {
+    t.flags = t.flags | CONVEX
+    t.first = corners.len().to_u32()
+    t.count = points.len().to_u32()
+    for p in points { corners.push(p) }
+}
+/// The corners of a box, `half` to each side of `middle`.
+fn box_corners(middle: [f32; 3], half: [f32; 3], flat: bool) -> Vec<[f32; 3]> {
+    let all: Vec<[f32; 3]> = []
+    for i in 0..(if flat { 4u64 } else { 8 }) {
+        all.push([middle[0] + (if i & 1 != 0 { half[0] } else { -half[0] }), middle[1] + (if i & 2 != 0 { half[1] } else { -half[1] }), middle[2] + (if i & 4 != 0 { half[2] } else { -half[2] })])
+    }
+    all
+}
+/// Lets the things go on for some ticks and answers what touches at the end.
+fn go_on(mut things: Vec<Thing>, corners: Vec<[f32; 3]>, ticks: u64, flat: bool, gravity: f32 = 9.81) -> Vec<Touch> {
+    let touches: Vec<Touch> = []
+    for tick in 0..ticks { touches = step(mut things, corners, touches, flat, DT, gravity) ?? [] }
+    touches
+}
+fn about(a: f32, b: f32, by: f32) -> bool { size(a - b) <= by }
+/// Where a point of a thing is in the world.
+fn there(t: Thing, p: [f32; 3], flat: bool) -> [f32; 3] {
+    if !flat { return list(vec_of(t.pos).add(quat_of(t.rot).rotate(vec_of(p)))) }
+    let v = t.at().plus(t.turn().turn(vec2(p[0], p[1])))
+    [v.x, v.y, 0.0]
+}
+
+test "a capsule stands, falls over and rolls, and a short one is a ball" {
+    for flat in [true, false] {
+        let things: Vec<Thing> = [thing(0.0, -0.5, 0.0, 40.0, 0.5, 40.0, 0), thing(-9.0, 1.2, 0.0, 0.3, 1.0, 0.3, BODY | CAPSULE | UPRIGHT), thing(0.0, 1.5, 0.0, 0.3, 1.0, 0.3, BODY | CAPSULE), thing(9.0, 0.5, 0.0, 0.3, 0.1, 0.3, BODY | CAPSULE)]
+        things[2].rot = [0.0, 0.0, 0.1, 0.995]
+        things[3].vel[0] = 1.0
+        let _ = go_on(mut things, [], 90, flat)
+        // One that stays upright has its middle half of its height over the ground.
+        assert about(things[1].pos[1], 1.0, 0.01)
+        assert things[3].pos[0] > 9.5 && about(things[3].pos[1], 0.3, 0.01)
+        let _ = go_on(mut things, [], 500, flat)
+        assert about(things[2].pos[1], 0.3, 0.01)
+    }
+}
+
+test "a convex box goes like a box" {
+    for flat in [true, false] {
+        let corners: Vec<[f32; 3]> = []
+        let half: [f32; 3] = [0.5, 0.3, 0.4]
+        let things: Vec<Thing> = [thing(0.0, -0.5, 0.0, 40.0, 0.5, 40.0, 0), thing(-3.0, 1.0, 0.0, 0.5, 0.3, 0.4, BOX), thing(3.0, 1.0, 0.0, 9.0, 9.0, 9.0, BOX)]
+        wrapped(mut things[2], mut corners, box_corners([0.0, 0.0, 0.0], half, flat))
+        for i in 1..3u64 { things[i].vel[0] = 2.0 }
+        let touches = go_on(mut things, corners, 120, flat)
+        assert touches.len() == 2
+        for k in 0..3u64 { assert about(things[1].pos[k] + (if k == 0 { 6.0f32 } else { 0.0 }), things[2].pos[k], if flat { 0.0001 } else { 0.01 }) }
+        assert things[1].pos[0] > -2.9 && about(things[1].pos[1], 0.3, 0.006)
+    }
+}
+
+test "a convex thing turns around the middle of its weight, and that is what has its speed" {
+    for flat in [true, false] {
+        let corners: Vec<[f32; 3]> = []
+        let half: [f32; 3] = [0.5, 0.3, 0.4]
+        let off: [f32; 3] = [0.7, -0.4, if flat { 0.0 } else { 0.5 }]
+        // The same box twice. The second one's place is not in its middle.
+        let things: Vec<Thing> = [thing(0.0, 0.0, 0.0, 0.5, 0.3, 0.4, BOX), thing(-0.7, 100.4, if flat { 0.0 } else { -0.5 }, 1.0, 1.0, 1.0, BOX)]
+        wrapped(mut things[1], mut corners, box_corners(off, half, flat))
+        for i in 0..2u64 {
+            things[i].vel = [3.0, 4.0, 0.0]
+            things[i].spin = [0.0, 0.0, 5.0]
+        }
+        let _ = go_on(mut things, corners, 60, flat)
+        let middle = there(things[1], off, flat)
+        assert about(things[0].pos[0], middle[0], 0.001) && about(things[0].pos[1] + 100.0, middle[1], 0.001) && about(things[0].pos[2], middle[2], 0.001)
+        assert about(things[0].pos[0], 3.0, 0.01)
+        for k in 0..3u64 { assert about(things[0].vel[k], things[1].vel[k], 0.001) && about(things[0].spin[k], things[1].spin[k], 0.001) }
+        for k in 0..4u64 { assert about(things[0].rot[k], things[1].rot[k], 0.001) }
+    }
+}
+
+test "convex things push each other without making speed out of nothing" {
+    for flat in [true, false] {
+        let corners: Vec<[f32; 3]> = []
+        let s: u32 = 5
+        let things: Vec<Thing> = []
+        for i in 0..2u64 {
+            let t = thing(i.to_f32() * 3.0, 0.0, 0.0, 1.0, 1.0, 1.0, BOX)
+            t.vel[0] = if i == 0 { 4.0 } else { -4.0 }
+            let points: Vec<[f32; 3]> = []
+            for k in 0..8u64 { points.push([chance(mut s) + 0.1, chance(mut s) - 0.5, if flat { 0.0 } else { chance(mut s) - 0.5 }]) }
+            wrapped(mut t, mut corners, points)
+            things.push(t)
+        }
+        let met = false
+        let touches: Vec<Touch> = []
+        let start = things.clone()
+        for tick in 0..120u64 {
+            touches = step(mut things, corners, touches, flat, DT, 0.0) ?? []
+            if touches.len() > 0 { met = true }
+        }
+        assert met
+        // What one gains the other loses, so both changes point along one line.
+        let a = vec_of(things[0].vel).sub(vec_of(start[0].vel))
+        let b = vec_of(things[1].vel).sub(vec_of(start[1].vel))
+        assert a.length() > 0.1 && b.length() > 0.1
+        assert about(a.normalize().dot(b.normalize()), -1.0, 0.001)
+    }
+}
+
+test "convex things that are flat like paper still do something" {
+    for flat in [true, false] {
+        let corners: Vec<[f32; 3]> = []
+        let things: Vec<Thing> = [thing(0.0, -0.5, 0.0, 40.0, 0.5, 40.0, 0), thing(0.0, 1.0, 0.0, 1.0, 1.0, 1.0, BOX), thing(5.0, 1.0, 0.0, 1.0, 1.0, 1.0, BOX)]
+        wrapped(mut things[1], mut corners, [[-1.0, 0.0, -1.0], [1.0, 0.0, -1.0], [1.0, 0.0, 1.0], [-1.0, 0.0, 1.0]])
+        wrapped(mut things[2], mut corners, [[0.0, 0.0, 0.0]])
+        let _ = go_on(mut things, corners, 120, flat)
+        for i in 1..3u64 { assert things[i].is_finite() && about(things[i].pos[1], 0.0, 0.02) }
+    }
+}
+
+test "only things with layers that both of them touch meet" {
+    for flat in [true, false] { for fast in [false, true] {
+        // Each of these falls on a floor of its own.
+        let layers: Vec<(u64, u64, u64, u64)> = [(1, std.u64.MAX, 1, std.u64.MAX), (2, 4, 4, 2), (2, 4, 4, 8), (8, 4, 4, 2), (2, 4, 1, std.u64.MAX), (6, 1, 1, 4)]
+        let things: Vec<Thing> = []
+        for i in 0..layers.len() {
+            let (a, a_mask, b, b_mask) = layers[i]
+            let floor = thing(i.to_f32() * 5.0, 0.0, 0.0, 1.0, 0.05, 1.0, 0)
+            let t = thing(i.to_f32() * 5.0, 1.0, 0.0, 0.2, 0.2, 0.2, if i % 2 == 0 { BOX } else { BALL })
+            if fast { t.vel[1] = -200.0 }
+            floor.layers = b
+            floor.mask = b_mask
+            t.layers = a
+            t.mask = a_mask
+            things.push(floor)
+            things.push(t)
+        }
+        let touches = go_on(mut things, [], 60, flat)
+        let stopped: Vec<bool> = []
+        for i in 0..layers.len() { stopped.push(things[2 * i + 1].pos[1] > 0.0) }
+        assert stopped == [true, true, false, false, false, true]
+        // One that was fast may just be bouncing back a bit.
+        if !fast { assert touches.len() == 3 }
+    } }
+}
+
+test "triggers only notice the layers that they touch" {
+    for flat in [true, false] {
+        let gate = thing(0.0, 0.0, 0.0, 1.0, 1.0, 1.0, GATE)
+        gate.layers = 2
+        gate.mask = 4
+        let things: Vec<Thing> = [gate]
+        for (layers, mask) in [(4u64, 2u64), (4, 1), (1, 2), (4, std.u64.MAX)] {
+            let t = thing(0.0, 0.0, 0.0, 0.1, 0.1, 0.1, BALL)
+            t.layers = layers
+            t.mask = mask
+            things.push(t)
+        }
+        let seen: Vec<u32> = []
+        for t in step(mut things, [], [], flat, DT, 0.0) ?? [] { if t.trigger != 0 { seen.push(t.b) } }
+        assert seen == [1, 4]
+    }
+}
+
+test "everything lands on a turned ramp, wherever it falls" {
+    for flat in [true, false] { for kind in [0u32, CAPSULE, CONVEX] { for x in [-6.0f32, -3.0, 0.0, 3.0, 6.0] {
+        let corners: Vec<[f32; 3]> = []
+        // It goes up to the right by 45 degrees. A capsule lies down for that.
+        let up: f64 = 0.785398163397448
+        let ramp = thing(0.0, 0.0, 0.0, 10.0, 0.5, 2.0, kind)
+        if kind == CAPSULE {
+            ramp.half = [0.5, 10.0, 0.5]
+            up = -up
+        }
+        if kind == CONVEX { wrapped(mut ramp, mut corners, box_corners([0.0, 0.0, 0.0], [10.0, 0.5, 2.0], flat)) }
+        let half = if flat { up } else { up * 0.5 }
+        ramp.rot = [0.0, 0.0, std.f64.sin(half).to_f32(), std.f64.cos(half).to_f32()]
+        let things: Vec<Thing> = [ramp, thing(x, x + 2.0, 0.0, 0.3, 0.3, 0.3, BALL)]
+        let _ = go_on(mut things, corners, 45, flat)
+        assert things[1].pos[0] < x - 0.3
+        // The top of the ramp and then the ball, both across.
+        assert about(things[1].pos[1] - things[1].pos[0], 0.8 * 1.414_213_5, 0.02)
+    } } }
+}
+
+/// Tiles of 1 meter, 40 in a row and in 3D as many rows, whose tops are at 0.
+fn tiles(flat: bool, convex: bool, mut corners: Vec<[f32; 3]>) -> Vec<Thing> {
+    let all: Vec<Thing> = []
+    for x in 0..40u64 { for z in 0..(if flat { 1u64 } else { 14 }) {
+        let t = thing(x.to_f32() - 2.0, -0.5, z.to_f32() - 2.0, 0.5, 0.5, 0.5, 0)
+        if convex { wrapped(mut t, mut corners, box_corners([0.0, 0.0, 0.0], [0.5, 0.5, 0.5], flat)) }
+        all.push(t)
+    } }
+    all
+}
+
+test "a capsule slides over tiles as if they were one floor" {
+    for flat in [true, false] { for convex in [false, true] { for (x, z) in [(0.7f32, 0.0f32), (5.0, 0.0), (5.0, 1.3), (22.0, 3.0), (3.0, 3.0)] { for lies in [false, true] {
+        if flat && z != 0.0 { continue }
+        let corners: Vec<[f32; 3]> = []
+        let things = tiles(flat, convex, mut corners)
+        let t = thing(0.1, if lies { 0.3 } else { 0.9 }, 0.2, 0.3, 0.9, 0.3, BODY | CAPSULE | UPRIGHT)
+        if lies { t.rot = if flat { [0.0, 0.0, 1.0, 0.0] } else { [0.0, 0.0, 0.707_106_77, 0.707_106_77] } }
+        t.vel = [x, 0.0, z]
+        t.friction = 0.0
+        things.push(t)
+        let _ = go_on(mut things, corners, 80, flat)
+        let end = things[things.len() - 1]
+        assert about(end.vel[0], x, 0.001) && about(end.vel[2], z, 0.001) && about(end.pos[1], if lies { 0.3 } else { 0.9 }, 0.003)
+    } } } }
+}
+
+test "a ball rolls and slides over tiles as if they were one floor" {
+    for flat in [true, false] { for convex in [false, true] { for (x, z) in [(0.7f32, 0.0f32), (5.0, 0.0), (5.0, 1.3), (22.0, 3.0), (3.0, 3.0)] { for (radius, friction) in [(0.5f32, 0.0f32), (0.5, 0.5), (0.1, 0.0), (0.1, 0.5)] {
+        if flat && z != 0.0 { continue }
+        let corners: Vec<[f32; 3]> = []
+        let pieces = tiles(flat, convex, mut corners)
+        let t = thing(0.1, radius, 0.2, radius, radius, radius, BODY | ROUND)
+        t.vel = [x, 0.0, z]
+        t.friction = friction
+        pieces.push(t)
+        let whole: Vec<Thing> = [thing(17.5, -0.5, 4.5, 20.0, 0.5, 7.0, 0), t]
+        let _ = go_on(mut pieces, corners, 80, flat)
+        let _ = go_on(mut whole, [], 80, flat)
+        let (a, b) = (pieces[pieces.len() - 1], whole[1])
+        assert about(a.pos[0], b.pos[0], 0.05) && about(a.pos[1], b.pos[1], 0.0005) && about(a.pos[2], b.pos[2], 0.005)
+    } } } }
+}
+
+/// A slope up to a ridge at 0, 0 and down again, in one piece or in two that meet there.
+fn roof(steep: f32, flat: bool, whole: bool, mut corners: Vec<[f32; 3]>) -> Vec<Thing> {
+    let low = -6.0 * steep
+    let halves: Vec<Vec<[f32; 2]>> = if whole { [[[-6.0f32, low - 1.0], [6.0, low - 1.0], [6.0, low], [0.0, 0.0], [-6.0, low]]] } else { [[[-6.0f32, low - 1.0], [0.0, low - 1.0], [0.0, 0.0], [-6.0, low]], [[6.0f32, low - 1.0], [0.0, low - 1.0], [0.0, 0.0], [6.0, low]]] }
+    let all: Vec<Thing> = []
+    for half in halves {
+        let t = thing(0.0, 0.0, 0.0, 0.5, 0.5, 0.5, 0)
+        let points: Vec<[f32; 3]> = []
+        for p in half { if flat { points.push([p[0], p[1], 0.0]) } else { points.push([p[0], p[1], -3.0]); points.push([p[0], p[1], 3.0]) } }
+        wrapped(mut t, mut corners, points)
+        all.push(t)
+    }
+    all
+}
+
+test "a ridge between two slopes holds balls and capsules like one in a single piece" {
+    for flat in [true, false] { for kind in [ROUND, CAPSULE | UPRIGHT] { for steep in [0.03f32, 0.1, 0.3] { for x in [0.0f32, 0.3, 1.0, 5.0] {
+        let high: f32 = if kind == ROUND { 0.5 } else { 0.9 }
+        let ends: Vec<[f32; 3]> = []
+        for whole in [true, false] {
+            let corners: Vec<[f32; 3]> = []
+            let things = roof(steep, flat, whole, mut corners)
+            let t = thing(if x == 0.0 { 0.0 } else { -0.4 }, high + 0.02, 0.0, if kind == ROUND { 0.5 } else { 0.3 }, high, 0.5, BODY | kind)
+            t.vel[0] = x
+            things.push(t)
+            for k in 0..60u64 {
+                let _ = go_on(mut things, corners, 1, flat)
+                let p = things[things.len() - 1].pos
+                assert p[1] + p[0].abs() * steep - high > -0.002
+            }
+            ends.push(things[things.len() - 1].pos)
+        }
+        assert about(ends[0][0], ends[1][0], 0.001) && about(ends[0][1], ends[1][1], 0.001)
+    } } } }
+}
+
+test "nothing gets through a wall of tiles, however fast it is and wherever it hits" {
+    for flat in [true, false] { for kind in [ROUND, CAPSULE, UPRIGHT] { for speed in [20.0f32, 90.0, 500.0] { for aside in [0.0f32, 7.0, -60.0] {
+        let things = tiles(flat, false, mut [])
+        for t in mut things { t.half[1] = 0.05; t.pos[1] = -0.05 }
+        let first = things.len()
+        for i in 0..40u64 {
+            let t = thing(13.0 + i.to_f32() * 0.25, 3.0 + (i % 7).to_f32(), if flat { 0.0 } else { 3.0 + (i % 9).to_f32() * 0.25 }, 0.1, if kind == ROUND { 0.1 } else { 0.3 }, 0.1, BODY | kind)
+            t.vel = [aside, -speed, if flat { 0.0 } else { aside * 0.05 }]
+            t.layers = 2
+            t.mask = 1
+            things.push(t)
+        }
+        for k in 0..20u64 {
+            let _ = go_on(mut things, [], 1, flat)
+            for i in first..things.len() {
+                let p = things[i].pos
+                // The floor ends at -2.5 and at 37.5.
+                assert p[0] < -2.4 || p[0] > 37.4 || p[1] > 0.0
+            }
+        }
+    } } } }
+}
+
+test "a capsule still stands on the edge of a cliff, slides off it, and bumps into steps" {
+    for flat in [true, false] {
+        let start = thing(0.0, 0.9, 0.0, 0.3, 0.9, 0.3, BODY | CAPSULE | UPRIGHT)
+        // The cliff ends at 0.
+        let cliff = thing(-5.0, -5.0, 0.0, 5.0, 5.0, 5.0, 0)
+        for (x, falls) in [(-0.05f32, false), (0.1, false), (0.2, true)] {
+            let things: Vec<Thing> = [cliff, start]
+            things[1].pos[0] = x
+            let _ = go_on(mut things, [], 90, flat)
+            // Where it is not too steep, friction holds it, a bit lower than on the ground.
+            assert (things[1].pos[1] < 0.0) == falls && (falls || about(things[1].pos[1], 0.6 + std.f32.sqrt(0.09 - most(x, 0.0) * most(x, 0.0)), 0.01))
+        }
+        // A step of half its radius, next to the cliff.
+        let things: Vec<Thing> = [cliff, thing(5.0, -4.85, 0.0, 5.0, 5.0, 5.0, 0), start]
+        things[2].pos[0] = -1.0
+        things[2].vel[0] = 2.0
+        let _ = go_on(mut things, [], 60, flat)
+        assert things[2].vel[0] < 1.5
+    }
+}
+
+/// A mixed heap of all kinds between walls, some of which don't touch each other, and gates.
+fn new_heap(seed: u32, many: u64, flat: bool) -> (Vec<Thing>, Vec<[f32; 3]>) {
+    let s = seed
+    let corners: Vec<[f32; 3]> = []
+    let things: Vec<Thing> = [thing(0.0, -0.5, 0.0, 12.0, 0.5, 12.0, 0), thing(0.0, 1.0, 0.0, 5.0, 0.3, 5.0, GATE)]
+    // A ramp, and a round pillar that lies on the ground.
+    let ramp = thing(-4.0, 0.0, 0.0, 1.0, 1.0, 1.0, 0)
+    wrapped(mut ramp, mut corners, if flat { [[-2.0, 0.0, 0.0], [2.0, 0.0, 0.0], [-2.0, 1.5, 0.0]] } else { [[-2.0, 0.0, -3.0], [2.0, 0.0, -3.0], [-2.0, 1.5, -3.0], [-2.0, 0.0, 3.0], [2.0, 0.0, 3.0], [-2.0, 1.5, 3.0]] })
+    things.push(ramp)
+    let pillar = thing(4.0, 0.2, 0.0, 0.5, 2.0, 0.5, CAPSULE)
+    pillar.rot = [0.0, 0.0, 0.707_106_77, 0.707_106_77]
+    things.push(pillar)
+    for i in 0..many {
+        let kind = [0u32, ROUND, CAPSULE, CONVEX, CAPSULE | UPRIGHT, CONVEX][(chance(mut s) * 5.99).to_u64()]
+        let t = thing(chance(mut s) * 12.0 - 6.0, 2.0 + i.to_f32() * 0.25, if flat { 0.0 } else { chance(mut s) * 4.0 - 2.0 }, 0.15 + chance(mut s) * 0.3, 0.2 + chance(mut s) * 0.7, 0.15 + chance(mut s) * 0.3, BODY | kind)
+        if kind == CONVEX {
+            let points: Vec<[f32; 3]> = []
+            for k in 0..(if flat { 3 + i % 6 } else { 5 + i % 9 }) { points.push([chance(mut s) - 0.3, chance(mut s) - 0.6, if flat { 0.0 } else { chance(mut s) - 0.5 }]) }
+            wrapped(mut t, mut corners, points)
+        }
+        if flat {
+            let q = Turn { c: chance(mut s) - 0.5, s: chance(mut s) - 0.5 }.unit()
+            if kind != CAPSULE | UPRIGHT { t.rot = [0.0, 0.0, q.s, q.c] }
+        } else if kind != CAPSULE | UPRIGHT { spun(mut t, mut s) }
+        t.vel = [chance(mut s) * 8.0 - 4.0, 0.0, 0.0]
+        t.bounce = if i % 5 == 0 { 0.6 } else { 0.0 }
+        // A third of them is on a layer that another third doesn't touch.
+        if i % 3 == 1 { t.layers = 2 }
+        if i % 3 == 2 { t.mask = std.u64.MAX ^ 2 }
+        things.push(t)
+    }
+    (things, corners)
+}
+fn new_heap_goes(seed: u32, flat: bool) -> str {
+    let (things, corners) = new_heap(seed, 60, flat)
+    goes(things, 300, flat, corners)
+}
+
+test "flat: heaps with capsules, convex things and layers" { same([new_heap_goes(1, true), new_heap_goes(2, true), new_heap_goes(3, true)], ["18740 5653 9349506425293663077", "19440 6756 4568330948886715089", "19527 6436 11696589960578637793"]) }
+test "3D: a heap with capsules, convex things and layers" { same([new_heap_goes(4, false)], ["13689 5221 14928167986114751089"]) }
+
+test "in a heap nothing sinks into the ground, and all comes to rest" {
+    for flat in [true, false] { for seed in 1..4u32 {
+        let (things, corners) = new_heap(seed, 60, flat)
+        let _ = go_on(mut things, corners, 900, flat)
+        let looked: u64 = 0
+        for t in things[4..] {
+            let q = quat_of(t.rot)
+            let up = if flat { [t.turn().s, t.turn().c, 0.0f32] } else { [q.rotate(bbox3d.Vec3 { x: 1.0, y: 0.0, z: 0.0 }).y, q.rotate(bbox3d.Vec3 { x: 0.0, y: 1.0, z: 0.0 }).y, q.rotate(bbox3d.Vec3 { x: 0.0, y: 0.0, z: 1.0 }).y] }
+            let (lowest, _) = t.span(corners, up)
+            let speed = vec_of(t.vel).length()
+            // Some roll off the ground, which has an end.
+            if t.pos[0] > 12.0 || t.pos[0] < -12.0 || t.pos[2] > 12.0 || t.pos[2] < -12.0 { continue }
+            assert t.pos[1] + lowest > -0.02 && speed < 1.0
+            looked += 1
+        }
+        assert looked > 40
+    } }
+}

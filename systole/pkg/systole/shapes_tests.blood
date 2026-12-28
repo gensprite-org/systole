@@ -1,0 +1,144 @@
+namespace systole
+
+fn hits_of(mut w: World<TParts>, ticks: u64, flat: bool) -> Vec<Hit> { if flat { after_2d(mut w, ticks) } else { after(mut w, ticks) } }
+fn ray(x: f64, y: f64, z: f64, along: Vec3) -> Ray { Ray { from_: vec3(x, y, z), along } }
+const DOWN: Vec3 = Vec3 { y: -1.0 }
+const RIGHT: Vec3 = Vec3 { x: 1.0 }
+/// What a ray hits, 3D or flat, and "" for nothing.
+fn met(w: World<TParts>, flat: bool, r: Ray, far: f64, mask: Vec<str> = [], triggers: bool = false) -> str {
+    let found = if flat { w.raycast_2d(r, far, mask, triggers) } else { w.raycast(r, far, mask, triggers) }
+    if found is .Some(h) { "${h.id} ${std.f64.round(h.distance * 1000.0) / 1000.0}" } else { "" }
+}
+
+test "a capsule stands on its round end, and one that isn't higher than wide is a ball" {
+    for flat in [false, true] {
+        let w = world_in(flat, "$FLOOR,{\"id\":\"hero\",\"transform\":{\"pos\":{\"y\":2}},\"collider\":{\"shape\":\"capsule\",\"size\":{\"x\":0.6,\"y\":1.8}},\"body\":{\"turns\":false}},{\"id\":\"flat\",\"transform\":{\"pos\":{\"x\":5,\"y\":2}},\"collider\":{\"shape\":\"capsule\",\"size\":{\"x\":1,\"y\":0.2}},\"body\":{}},{\"id\":\"tall\",\"transform\":{\"pos\":{\"x\":-5,\"y\":3},\"scale\":{\"x\":2,\"y\":0.5,\"z\":9}},\"collider\":{\"shape\":\"capsule\",\"size\":{\"x\":0.25,\"y\":4}},\"body\":{\"turns\":false}}")?
+        let hits = hits_of(mut w, 90, flat)
+        assert about(w.entities[1].pos().y, 0.9, 0.006) && about(w.entities[2].pos().y, 0.5, 0.006) && about(w.entities[3].pos().y, 1.0, 0.006)
+        assert hits.len() == 6
+    }
+}
+
+test "a character that is a capsule slides over tiles, and along a wall of blocks" {
+    for flat in [false, true] {
+        let tiles = std.text.join([ "{\"x\":$i,\"y\":-0.5}" for i in 0..12u64 ], ",")
+        let blocks = std.text.join([ "{\"x\":12,\"y\":${i.to_f64() + 0.5}}" for i in 0..6u64 ], ",")
+        let w = world_in(flat, "{\"id\":\"tile\",\"at\":[$tiles],\"collider\":{}},{\"id\":\"block\",\"at\":[$blocks],\"collider\":{}},{\"id\":\"hero\",\"transform\":{\"pos\":{\"y\":0.5}},\"collider\":{\"shape\":\"capsule\",\"size\":{\"x\":0.5,\"y\":1}},\"body\":{\"turns\":false,\"friction\":0,\"vel\":{\"x\":5}}},{\"id\":\"faller\",\"transform\":{\"pos\":{\"x\":11.25,\"y\":5.5}},\"collider\":{\"shape\":\"capsule\",\"size\":{\"x\":0.5,\"y\":1}},\"body\":{\"turns\":false,\"friction\":0,\"gravity\":1}}")?
+        for i in 0..60u64 {
+            w.entities[19].set_vel(vec3(3.0, w.entities[19].vel().y, 0.0))
+            hits_of(mut w, 1, flat)
+        }
+        // Nothing slows it down on the ground, or on its way down while it presses against the wall.
+        assert about(w.entities[18].pos().x, 5.0, 0.001) && about(w.entities[18].pos().y, 0.5, 0.001)
+        assert about(w.entities[19].pos().x, 11.25, 0.02) && about(w.entities[19].vel().y, -9.81, 0.05)
+    }
+}
+
+test "something convex is as large as its points, size, scale and parent say, also when it is mirrored" {
+    for flat in [false, true] {
+        // A ramp of 45 degrees, up to the right. The second one goes up to the left, and is twice as large.
+        let points = "[{\"x\":0,\"z\":-1},{\"x\":2,\"z\":-1},{\"x\":2,\"y\":2,\"z\":-1},{\"x\":0,\"z\":1},{\"x\":2,\"z\":1},{\"x\":2,\"y\":2,\"z\":1}]"
+        let w = world_in(flat, "{\"id\":\"base\",\"transform\":{\"pos\":{\"y\":1}}},{\"id\":\"one\",\"parent\":\"base\",\"collider\":{\"shape\":\"convex\",\"points\":$points}},{\"id\":\"two\",\"transform\":{\"pos\":{\"x\":-3},\"scale\":{\"x\":-1,\"y\":1,\"z\":1}},\"collider\":{\"shape\":\"convex\",\"points\":$points,\"size\":{\"x\":2,\"y\":2,\"z\":2}}}")?
+        if flat { w.entities[1].transform_2d = .Some(Transform2d {}) }
+        assert met(w, flat, ray(1.5, 10.0, 0.0, DOWN), 100.0) == "one 7.5"
+        assert met(w, flat, ray(0.5, 10.0, 0.0, DOWN), 100.0) == "one 8.5"
+        assert met(w, flat, ray(-0.1, 10.0, 0.0, DOWN), 100.0) == ""
+        assert met(w, flat, ray(-4.0, 10.0, 0.0, DOWN), 100.0) == "two 9.0"
+        assert met(w, flat, ray(-6.0, 10.0, 0.0, DOWN), 100.0) == "two 7.0"
+        let .Some(h) = (if flat { w.raycast_2d(ray(-6.0, 10.0, 0.0, DOWN), 100.0) } else { w.raycast(ray(-6.0, 10.0, 0.0, DOWN), 100.0) }) else { assert false; return }
+        assert about(h.normal.x, 0.70711, 0.0001) && about(h.normal.y, 0.70711, 0.0001) && about(h.point.x, -6.0, 0.0001) && about(h.point.y, 3.0, 0.0001)
+        assert h.index == 2
+    }
+}
+
+test "layers and masks say what touches what" {
+    for flat in [false, true] {
+        let w = world_in(flat, "{\"id\":\"floor\",\"transform\":{\"pos\":{\"y\":-0.5}},\"collider\":{\"size\":{\"x\":40,\"y\":1,\"z\":9},\"layers\":[\"ground\"]}},{\"id\":\"plain\",\"transform\":{\"pos\":{\"x\":-9,\"y\":1}},\"collider\":{},\"body\":{}},{\"id\":\"ghost\",\"transform\":{\"pos\":{\"x\":-6,\"y\":1}},\"collider\":{\"mask\":[\"walls\"]},\"body\":{}},{\"id\":\"walker\",\"transform\":{\"pos\":{\"x\":-3,\"y\":1}},\"collider\":{\"mask\":[\"walls\",\"ground\"]},\"body\":{}},{\"id\":\"low\",\"transform\":{\"pos\":{\"x\":3,\"y\":1}},\"collider\":{\"layers\":[\"enemy\"],\"mask\":[\"ground\"]},\"body\":{}},{\"id\":\"on-low\",\"transform\":{\"pos\":{\"x\":3,\"y\":2.5}},\"collider\":{\"layers\":[\"enemy\",\"flying\"]},\"body\":{}},{\"id\":\"gate\",\"transform\":{\"pos\":{\"x\":0,\"y\":0.5}},\"collider\":{\"size\":{\"x\":30,\"y\":0.5,\"z\":9},\"trigger\":true,\"mask\":[\"enemy\"]}}")?
+        let hits = hits_of(mut w, 120, flat)
+        assert [ std.f64.round(e.pos().y * 10.0) / 10.0 > 0.0 for e in w.entities ][1..5].to_vec() == [true, false, true, true]
+        // `low` only wants the ground, so what falls on it goes through it to the floor.
+        assert about(w.entities[5].pos().y, 0.5, 0.01)
+        // The gate isn't on the ground either, so `low` doesn't touch it.
+        assert [ h.id.clone() for h in hits if h.trigger && h.other == "gate" ] == ["on-low"]
+    }
+}
+
+test "new fields of colliders are only written down when they are used, and saved with the rest" {
+    let text = "{\"id\":\"a\",\"transform\":{},\"collider\":{\"shape\":\"sphere\"}}"
+    assert !world(text)?.entities[0].text_of().contains("points") && !world(text)?.entities[0].text_of().contains("mask")
+    let w = world("{\"id\":\"a\",\"transform\":{},\"collider\":{\"shape\":\"convex\",\"points\":[{\"x\":-1},{\"x\":1},{\"y\":1},{\"z\":1}],\"layers\":[\"a\"],\"mask\":[\"b\",\"c\"]}}")?
+    let again = load<TParts>(save(w)?)?
+    assert again.entities[0].text_of() == w.entities[0].text_of() && again.entities[0].text_of().contains("\"mask\":[\"b\",\"c\"]")
+}
+
+test "a ray finds the first collider on its way" {
+    for flat in [false, true] {
+        let w = world_in(flat, "$FLOOR,{\"id\":\"box\",\"transform\":{\"pos\":{\"x\":4,\"y\":1},\"rot\":{\"z\":90}},\"collider\":{\"size\":{\"x\":2,\"y\":1,\"z\":1},\"layers\":[\"wall\"]}},{\"id\":\"ball\",\"transform\":{\"pos\":{\"x\":8,\"y\":1}},\"collider\":{\"shape\":\"sphere\",\"size\":{\"x\":2}}},{\"id\":\"pill\",\"transform\":{\"pos\":{\"x\":-5,\"y\":2}},\"collider\":{\"shape\":\"capsule\",\"size\":{\"x\":1,\"y\":4}}},{\"id\":\"gate\",\"transform\":{\"pos\":{\"x\":2,\"y\":1}},\"collider\":{\"trigger\":true,\"layers\":[\"wall\"]}},{\"id\":\"score\"}")?
+        assert met(w, flat, ray(0.0, 1.0, 0.0, RIGHT), 100.0) == "box 3.5"
+        // The way can have any length, and nothing farther than `far` counts.
+        assert met(w, flat, ray(0.0, 1.0, 0.0, RIGHT.times(0.001)), 3.5001) == "box 3.5" && met(w, flat, ray(0.0, 1.0, 0.0, RIGHT.times(50.0)), 3.49) == ""
+        assert met(w, flat, ray(0.0, 1.0, 0.0, RIGHT), 100.0, [], true) == "gate 1.5"
+        assert met(w, flat, ray(0.0, 1.0, 0.0, RIGHT), 100.0, ["default"]) == "ball 7.0"
+        assert met(w, flat, ray(0.0, 1.0, 0.0, RIGHT), 100.0, ["wall"], true) == "gate 1.5" && met(w, flat, ray(0.0, 1.0, 0.0, RIGHT), 100.0, ["water"]) == ""
+        // It leaves what it begins in.
+        assert met(w, flat, ray(4.0, 1.0, 0.0, RIGHT), 100.0) == "ball 3.0" && met(w, flat, ray(8.0, 1.0, 0.0, RIGHT), 100.0) == ""
+        assert met(w, flat, ray(-5.0, 9.0, 0.0, DOWN), 100.0) == "pill 5.0" && met(w, flat, ray(0.0, 2.0, 0.0, RIGHT.times(-1.0)), 100.0) == "pill 4.5"
+        assert met(w, flat, ray(0.0, 3.0, 0.0, DOWN), 100.0) == "floor 3.0"
+        for r in [ray(0.0, 1.0, 0.0, Vec3 {}), ray(0.0, 1.0, 0.0, vec3(std.f64.NAN, 1.0, 0.0)), ray(std.f64.INFINITY, 1.0, 0.0, RIGHT)] { assert met(w, flat, r, 100.0) == "" }
+        assert met(w, flat, ray(0.0, 1.0, 0.0, RIGHT), std.f64.INFINITY) == "box 3.5" && met(w, flat, ray(0.0, 1.0, 0.0, RIGHT), std.f64.NAN) == ""
+        // Things in 3D and flat things don't get in each other's way.
+        assert met(w, !flat, ray(0.0, 1.0, 0.0, RIGHT), 100.0) == ""
+    }
+}
+
+test "rays are exact far away from everything" {
+    for flat in [false, true] {
+        let w = world_in(flat, "{\"id\":\"wall\",\"transform\":{\"pos\":{\"x\":100000,\"y\":100000}},\"collider\":{\"size\":{\"x\":0.1,\"y\":2,\"z\":2}}}")?
+        let .Some(h) = (if flat { w.raycast_2d(ray(0.0, 100000.5, 0.0, RIGHT), 1000000.0) } else { w.raycast(ray(0.0, 100000.5, 0.0, RIGHT), 1000000.0) }) else { assert false; return }
+        assert about(h.distance, 99999.95, 0.00001) && about(h.point.x, 99999.95, 0.00001) && h.point.y == 100000.5 && h.normal.x == -1.0
+    }
+}
+
+test "a flat ray doesn't care about layers of drawing or the depth of its start" {
+    let w = world_in(true, "{\"id\":\"wall\",\"transform\":{\"pos\":{\"x\":5,\"z\":7}},\"collider\":{}}")?
+    assert met(w, true, ray(0.0, 0.0, -30.0, vec3(3.0, 0.0, 4.0)), 4.6) == "wall 4.5"
+    let .Some(h) = w.raycast_2d(ray(0.0, 0.0, -30.0, RIGHT), 9.0) else { assert false; return }
+    assert h.point.z == 0.0 && about(h.point.x, 4.5, 0.00001)
+}
+
+/// Points on a ball, along a line that winds around it from below.
+fn points(n: u64) -> str {
+    let all: Vec<str> = []
+    for i in 0..n {
+        let (a, y) = (i.to_f64() * 2.4, (i.to_f64() + 0.5) * 2.0 / n.to_f64() - 1.0)
+        let r = std.f64.sqrt(1.0 - y * y)
+        all.push("{\"x\":${r * std.f64.cos(a)},\"y\":$y,\"z\":${r * std.f64.sin(a)}}")
+    }
+    std.text.join(all, ",")
+}
+
+test "a collider with the wrong points is refused, in words that help" {
+    for (collider, wanted) in [
+        ("{\"shape\":\"convex\"}", "missing_field a.collider.points")
+        ("{\"shape\":\"convex\",\"points\":[{},{\"x\":1},{\"y\":1}]}", "wrong_value a.collider.points")
+        ("{\"shape\":\"convex\",\"points\":[{},{\"x\":1},{\"y\":1},{\"x\":1,\"y\":1}]}", "wrong_value a.collider.points")
+        ("{\"shape\":\"convex\",\"points\":[${points(33)}]}", "wrong_value a.collider.points")
+        ("{\"shape\":\"capsule\",\"points\":[{}]}", "conflict a.collider.points")
+        ("{\"points\":[{\"w\":1}]}", "unknown_field a.collider.points.0.w")
+        ("{\"shape\":\"capsul\"}", "wrong_value a.collider.shape")
+        ("{\"shape\":\"convex\",\"points\":[${points(32)}]}", "")
+        ("{\"shape\":\"convex\",\"points\":[{},{\"x\":1},{\"y\":1},{\"z\":1}],\"mask\":[\"a\"],\"layers\":[\"b\"]}", "")
+    ] { assert std.text.join(codes(scene("{\"id\":\"a\",\"transform\":{},\"collider\":$collider}")), ",") == wanted }
+    for (list, wanted) in [("{},{\"x\":1},{\"y\":1}", ""), ("{},{\"x\":1}", "wrong_value a.collider.points"), ("{},{\"x\":1},{\"x\":2}", "wrong_value a.collider.points"), (points(9), "wrong_value a.collider.points")] {
+        assert std.text.join(codes(scene("{\"id\":\"a\",\"transform_2d\":{},\"collider\":{\"shape\":\"convex\",\"points\":[$list]}}")), ",") == wanted
+    }
+}
+
+test "the mouse picks a capsule and something convex where they are" {
+    let w = world("{\"id\":\"eye\",\"transform\":{\"pos\":{\"z\":10}},\"camera\":{\"kind\":\"orthographic\",\"height\":10}},{\"id\":\"pill\",\"transform\":{\"pos\":{\"x\":-3}},\"collider\":{\"shape\":\"capsule\",\"size\":{\"x\":1,\"y\":3}}},{\"id\":\"ramp\",\"collider\":{\"shape\":\"convex\",\"points\":[{\"x\":2},{\"x\":4},{\"x\":4,\"y\":2},{\"x\":4,\"z\":1}]}}")?
+    w.settle()
+    let .Some((at, size)) = w.box_of(2) else { assert false; return }
+    assert at.at == vec3(3.0, 1.0, 0.5) && size == vec3(2.0, 2.0, 1.0)
+    let .Some((_, pill)) = w.box_of(1) else { assert false; return }
+    assert pill == vec3(1.0, 3.0, 1.0)
+}

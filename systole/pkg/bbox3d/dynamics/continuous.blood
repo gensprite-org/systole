@@ -41,8 +41,11 @@ priv fn impact_fraction<H: StepHooks>(w: World, mut hooks: H, fast: i32, fast_sw
         max_fraction: fraction,
     })
     if !(0.0 < output.fraction && output.fraction < fraction) { return fraction }
-    if either & SHAPE_PRE_SOLVE_EVENTS != 0 && !hooks.pre_solve(w.shape_id(other), w.shape_id(fast), base.offset(output.point), output.normal) {
-        return fraction
+    if either & SHAPE_PRE_SOLVE_EVENTS != 0 {
+        let q = fast_sweep.q1.nlerp(fast_sweep.q2, output.fraction)
+        let origin = fast_sweep.c1.lerp(fast_sweep.c2, output.fraction).sub(q.rotate(fast_sweep.local_center))
+        let at = WorldTransform { p: base.offset(origin), q: q }
+        if !hooks.pre_stop(w.shape_id(other), w.shape_id(fast), base.offset(output.point), output.normal, at) { return fraction }
     }
     output.fraction
 }

@@ -7,8 +7,9 @@ namespace systole
 
 /// What has to be the same for things to be drawn in one go: the shape, the picture on it and whether that is repeated,
 /// whether light falls on it, whether it adds its color to what is behind it, whether the fog leaves it alone, what it
-/// has to do with shadows, and what its surface is like. `tags` has a bit for each tag that a light asks for.
-@derive(Eq, std.Json) pub struct Look { shape: str, picture: str, repeats: bool = false, lit: bool = false, glows: bool = false, fogless: bool = false, shadows: Shadows = .Off, surface: Surface = .Simple, tags: u64 = 0 }
+/// has to do with shadows, and what its surface is like. `tags` has a bit for each tag that a light asks for. What is `held`
+/// is attached to the camera.
+@derive(Eq, std.Json) pub struct Look { shape: str, picture: str, repeats: bool = false, lit: bool = false, glows: bool = false, fogless: bool = false, shadows: Shadows = .Off, surface: Surface = .Simple, tags: u64 = 0, held: bool = false }
 
 /// A model from a file, as it is to be shown: three rows of its place, its color, and what it is doing. Of what it did
 /// `before`, the part `mix` is left. Bones and materials named in `hide` are left out.
@@ -113,17 +114,25 @@ pub struct Draw {
     round_box: Option<(f64, f64, f64, f64)>
     /// What the element that is being drawn does to the shape of things.
     bend: Option<Bend>
+    /// Whether what is being drawn is attached to the camera.
+    held: bool
     /// The fonts of the project, and which of them were used.
     fonts: Vec<FontInfo>
     used_fonts: Vec<u64>
 }
 
 pub fn Draw.on(move sight: Sight, width: u64, height: u64, known: Vec<str>, fonts: Vec<FontInfo> = []) -> Draw {
-    Draw { width: width.to_f64(), height: height.to_f64(), sight, solid: [], clear: [], over: [], shown: [], models: [], known: known.clone(), cut: .None, round_box: .None, bend: .None, fonts: fonts.clone(), used_fonts: [] }
+    Draw { width: width.to_f64(), height: height.to_f64(), sight, solid: [], clear: [], over: [], shown: [], models: [], known: known.clone(), cut: .None, round_box: .None, bend: .None, held: false, fonts: fonts.clone(), used_fonts: [] }
 }
 
 /// Adds one thing to the world part of the picture.
 fn Draw.put(mut d: Draw, look: Look, at: Place, color: Rgba, part: Part4, see_through: bool) {
+    if d.held && !look.held {
+        let own = look.clone()
+        own.held = true
+        d.put(own, at, color, part, see_through)
+        return
+    }
     if see_through || color.a < 1.0 {
         let away = at.at.sub(d.sight.eye.at)
         d.clear.push(Glass { distance: if d.sight.flat { away.dot(d.sight.eye.forward) } else { away.length() }, look: look.clone(), at, color, part })
@@ -287,6 +296,7 @@ fn Draw.world<G>(mut d: Draw, w: World<G>) {
         if !has_any || !w.is_shown(i) { continue }
         let p = w.place(i)
         let tags = tag_bits(asked, w.entities[i].tags)
+        d.held = w.is_held(i, d.sight.camera)
         if w.entities[i].mesh is .Some(m) {
             let look = Look { shape: wire_name(m.shape), picture: m.texture.clone(), repeats: m.tiles != Vec2 { x: 1.0, y: 1.0 }, lit: !m.unlit && !m.glow, glows: m.glow, fogless: m.fogless, shadows: if m.glow { .Off } else { m.shadows }, surface: m.surface, tags }
             d.put(look, sized(p, m.size, m.shape is .Plane), color_of(m.color), Part4 { left: 0.0, top: 0.0, right: m.tiles.x, bottom: m.tiles.y }, m.glow)
@@ -296,7 +306,7 @@ fn Draw.world<G>(mut d: Draw, w: World<G>) {
             let a = w.entities[i].animation.clone() ?? Animation { clip: "" }
             let mix = if a.fade > 0.0 { std.f64.clamp(a.fading / a.fade, 0.0, 1.0) } else { 0.0 }
             let place: Vec<f64> = [p.x.x, p.y.x, p.z.x, p.at.x, p.x.y, p.y.y, p.z.y, p.at.y, p.x.z, p.y.z, p.z.z, p.at.z]
-            d.shown.push(ModelShown { file: m.file.clone(), place, color: [c.r, c.g, c.b, c.a], lit: !m.unlit, shadows: m.shadows, clip: a.clip.clone(), time: a.time, before: a.before.clone(), before_time: a.before_time, mix, glows: m.glow, fogless: m.fogless, surface: m.surface, hide: m.hide.clone(), paint: m.paint.clone(), turns: m.turns.clone(), tags, held: w.is_held(i, d.sight.camera) })
+            d.shown.push(ModelShown { file: m.file.clone(), place, color: [c.r, c.g, c.b, c.a], lit: !m.unlit, shadows: m.shadows, clip: a.clip.clone(), time: a.time, before: a.before.clone(), before_time: a.before_time, mix, glows: m.glow, fogless: m.fogless, surface: m.surface, hide: m.hide.clone(), paint: m.paint.clone(), turns: m.turns.clone(), tags, held: d.held })
         }
         if w.entities[i].sprite is .Some(s) {
             let look = Look.board(s.image)
@@ -306,6 +316,7 @@ fn Draw.world<G>(mut d: Draw, w: World<G>) {
         }
         if w.entities[i].text is .Some(t) { d.words(t.value, p, t.size, t.color, t.font, t.weight) }
     }
+    d.held = false
 }
 
 fn sprite_part(s: Sprite) -> Part4 {
