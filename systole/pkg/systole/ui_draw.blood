@@ -41,7 +41,7 @@ fn Draw.interface<G>(mut d: Draw, w: World<G>, flat: Vec<Laid>) {
         let over = hovered == l.key || hovered.starts_with("${l.key}.")
         if over {
             let faint = l.style.opacity
-            l.style = style_of(l.ui.kind, l.ui.class, Moment { hover: true, active: state.grab == l.key || state.open == l.key, focus: state.focus == l.key, real: d.fonts.len() > 0 })
+            l.style = style_of(l.ui.kind, l.ui.class, Moment { hover: true, active: l.waits || state.grab == l.key || state.open == l.key, focus: state.focus == l.key, real: d.fonts.len() > 0 })
             l.style.opacity = faint
         }
         d.cut = .Some(l.cut)
@@ -146,13 +146,13 @@ fn Draw.slider(mut d: Draw, l: Laid, c: ScreenBox, lit: bool, held: bool) {
     d.in_box(number, c, c.width - 8.0 - width_in(d.fonts, number, v.lettering()), v, s.color)
 }
 
-/// The controls that hold a value in a box: `number`, `input`, `color` and `choice`.
+/// The controls that hold a value in a box: `number`, `input`, `color`, `choice` and `key`.
 fn Draw.entry(mut d: Draw, l: Laid, c: ScreenBox, state: UiState) {
     let s = l.style.for_values()
     let line = s.size
     d.surface(c, s)
     let typing = state.focus == l.key
-    let text = if typing { state.draft.clone() } else { shown(l.value) }
+    let text = if typing { state.draft.clone() } else if l.ui.kind is .Key { l.lines[0].clone() } else { shown(l.value) }
     let side = match l.ui.kind { .Number => 48.0, .Color => 30.0, .Choice => 24.0, _ => 0.0 }
     let cut = d.cut
     d.cut = .Some(l.cut.both(ScreenBox { x: c.x + 1.0, y: c.y, width: std.f64.max(c.width - side - 3.0, 0.0), height: c.height }))
