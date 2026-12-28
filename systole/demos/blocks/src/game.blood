@@ -1,0 +1,153 @@
+/// A world of blocks in the first person. Click to hold the mouse, then dig with its left button and build with the right one. The keys 1
+/// to 7 choose what to build with.
+namespace blocks
+
+/// Somebody who walks through the land. `pos` of the entity is where their eyes are, and `vel` is in blocks per second.
+@derive(Copy, std.Json, systole.Part) @std.Json(deny_unknown_fields)
+pub struct Walker { vel: systole.Vec3 = systole.Vec3 {}, yaw: f64 = 0.0, pitch: f64 = 0.0, on_ground: bool = false, holds: Block = .Planks, was_right: bool = false }
+
+@derive(std.Json, systole.Part) @std.Json(deny_unknown_fields)
+pub struct Parts {
+    @std.Json(omit_empty) land: Option<Land> = .None
+    @std.Json(omit_empty) walker: Option<Walker> = .None
+}
+
+const SPEED: f64 = 5.0
+const JUMP: f64 = 8.4
+const GRAVITY: f64 = 25.0
+/// Half of how wide a person is, how high the eyes are, and how much is above them.
+const HALF: f64 = 0.3
+const EYES: f64 = 1.62
+const HEAD: f64 = 0.18
+/// How far one can reach, in blocks.
+const REACH: f64 = 5.0
+/// What can be built with the keys 1 to 7.
+const CHOICES: [(str, Block); 7] = [("one", .Planks), ("two", .Bricks), ("three", .Stone), ("four", .Earth), ("five", .Sand), ("six", .Trunk), ("seven", .Leaves)]
+
+fn block_at(x: f64) -> i64 { std.f64.floor(x).to_i64() }
+
+/// Whether a person whose eyes are at `p` would be inside of a block.
+fn is_stuck(a: Area, p: systole.Vec3) -> bool {
+    for y in block_at(p.y - EYES)..=block_at(p.y + HEAD) { for z in block_at(p.z - HALF)..=block_at(p.z + HALF) { for x in block_at(p.x - HALF)..=block_at(p.x + HALF) {
+        if is_solid(a.at(x, y, z)) { return true }
+    } } }
+    false
+}
+
+/// Moves a person by one tick, first up or down, then along x and z. What is in the way stops only that direction, so one slides along
+/// walls.
+fn walk(a: Area, mut p: systole.Vec3, mut m: Walker) {
+    let by = m.vel.times(systole.TICK)
+    // Just next to a block, but not in it.
+    let gap = 0.001
+    let up = p
+    up.y += by.y
+    m.on_ground = false
+    if !is_stuck(a, up) { p = up } else {
+        if by.y < 0.0 { m.on_ground = true; p.y = std.f64.floor(up.y - EYES) + 1.0 + EYES + gap } else { p.y = std.f64.floor(up.y + HEAD) - HEAD - gap }
+        m.vel.y = 0.0
+    }
+    let along = p
+    along.x += by.x
+    if !is_stuck(a, along) { p = along } else if by.x != 0.0 { p.x = if by.x > 0.0 { std.f64.floor(along.x + HALF) - HALF - gap } else { std.f64.floor(along.x - HALF) + 1.0 + HALF + gap } }
+    along = p
+    along.z += by.z
+    if !is_stuck(a, along) { p = along } else if by.z != 0.0 { p.z = if by.z > 0.0 { std.f64.floor(along.z + HALF) - HALF - gap } else { std.f64.floor(along.z - HALF) + 1.0 + HALF + gap } }
+}
+
+/// A block that somebody looks at, and the empty place in front of it.
+@derive(Copy) struct Target { x: i64, y: i64, z: i64, before: (i64, i64, i64) }
+
+/// Goes from block to block along a line until there is something.
+fn look(a: Area, from_: systole.Vec3, along: systole.Vec3) -> Option<Target> {
+    let at: [i64; 3] = [block_at(from_.x), block_at(from_.y), block_at(from_.z)]
+    let (start, way) = ([from_.x, from_.y, from_.z], [along.x, along.y, along.z])
+    // How far it is to the next block each way, and from one to the next.
+    let next: [f64; 3] = [std.f64.INFINITY, std.f64.INFINITY, std.f64.INFINITY]
+    let step = next
+    for k in 0..3u64 { if way[k] != 0.0 {
+        step[k] = std.f64.abs(1.0 / way[k])
+        next[k] = (if way[k] > 0.0 { at[k].to_f64() + 1.0 - start[k] } else { start[k] - at[k].to_f64() }) * step[k]
+    } }
+    loop {
+        let k: u64 = if next[0] < next[1] && next[0] < next[2] { 0 } else if next[1] < next[2] { 1 } else { 2 }
+        if next[k] > REACH { return .None }
+        let before = (at[0], at[1], at[2])
+        at[k] += if way[k] > 0.0 { 1 } else { -1 }
+        next[k] += step[k]
+        let block = a.at(at[0], at[1], at[2])
+        if block != .Air && block != .Water { return .Some(Target { x: at[0], y: at[1], z: at[2], before }) }
+    }
+}
+
+/// The land around a person, as far as they can walk in a tick or reach.
+fn around(l: Land, p: systole.Vec3) -> Area { l.area(block_at(p.x) - 7, block_at(p.z) - 7, 15) }
+
+fn forward(e: systole.Entity<Parts>) -> systole.Vec3 { systole.turned(e.rot()).direction(systole.vec3(0.0, 0.0, -1.0)) }
+
+pub fn tick(mut w: systole.World<Parts>, input: systole.Input, mut cmd: systole.Commands) {
+    let (l, i) = (w.only("land"), w.only("walker"))
+    let .Some(m) = w.entities[i].game.walker else { return }
+    let .Some(land) = w.entities[l].game.land else { return }
+    let p = w.entities[i].pos()
+    let near = around(land, p)
+
+    let held = input.pointer.held is .Some(_)
+    if input.pointer.held is .Some(by) { m.yaw -= by.x * 0.12; m.pitch = std.f64.clamp(m.pitch - by.y * 0.12, -89.0, 89.0) }
+    else if input.pointer.pressed { cmd.hold_mouse(true) }
+    if input.was_pressed("let-go") { cmd.hold_mouse(false) }
+    w.entities[i].set_rot(systole.vec3(m.pitch, m.yaw, 0.0))
+    for (key, block) in CHOICES { if input.was_pressed(key) { m.holds = block } }
+
+    let go = systole.Vec3 {}
+    if input.is_held("forward") { go.z -= 1.0 }
+    if input.is_held("back") { go.z += 1.0 }
+    if input.is_held("left") { go.x -= 1.0 }
+    if input.is_held("right") { go.x += 1.0 }
+    let way = systole.turned(systole.vec3(0.0, m.yaw, 0.0)).direction(go.unit()).times(SPEED)
+    let swims = near.at(block_at(p.x), block_at(p.y - EYES * 0.5), block_at(p.z)) == .Water
+    m.vel = systole.vec3(way.x, if swims { std.f64.max(m.vel.y - GRAVITY * 0.2 * systole.TICK, -2.0) } else { std.f64.max(m.vel.y - GRAVITY * systole.TICK, -40.0) }, way.z)
+    if input.is_held("jump") { if swims { m.vel.y = 3.0 } else if m.on_ground { m.vel.y = JUMP } }
+    walk(near, mut p, mut m)
+    w.entities[i].set_pos(p)
+
+    let digs = held && input.pointer.pressed
+    let builds = held && input.pointer.right && !m.was_right
+    m.was_right = input.pointer.right
+    if digs || builds { if look(near, p, forward(w.entities[i])) is .Some(t) {
+        let next = land.clone()
+        if digs { next.put(t.x, t.y, t.z, .Air) } else { next.put(t.before.0, t.before.1, t.before.2, m.holds) }
+        // Nobody can wall themselves in.
+        if t.before.1 < HIGH - 1 && !is_stuck(around(next, p), p) { w.entities[l].game.land = .Some(next) }
+    } }
+    w.entities[i].game.walker = .Some(m)
+}
+
+pub fn draw(w: systole.World<Parts>, mut d: systole.Draw) {
+    let i = w.only("walker")
+    let .Some(m) = w.entities[i].game.walker else { return }
+    let .Some(land) = w.entities[w.only("land")].game.land else { return }
+    let p = w.entities[i].pos()
+    land.draw(mut d, p)
+
+    // A frame around the block that a click would dig out.
+    if look(around(land, p), p, forward(w.entities[i])) is .Some(t) {
+        d.made("frame", systole.place_at(systole.vec3(t.x.to_f64(), t.y.to_f64(), t.z.to_f64())), color: "#101418", unlit: true) { s =>
+            let (a, b, thin) = (-0.004f64, 1.004f64, 0.018f64)
+            for (u, v) in [(a, a), (a, b - thin), (b - thin, a), (b - thin, b - thin)] {
+                s.box(systole.vec3(a, u, v), systole.vec3(b, u + thin, v + thin))
+                s.box(systole.vec3(u, a, v), systole.vec3(u + thin, b, v + thin))
+                s.box(systole.vec3(u, v, a), systole.vec3(u + thin, v + thin, b))
+            }
+        }
+    }
+    // What the walker holds.
+    let hand = w.place(i).around(systole.turned(systole.vec3(12.0, 35.0, 0.0)))
+    hand.at = w.place(i).point(systole.vec3(0.46, -0.36, -0.75))
+    d.made("hand ${tile_of(m.holds, .Front)}", hand, texture: "blocks.png", shadows: .Off) { s => for side in systole.SIDES { s.tile(tile_of(m.holds, side), 4, 4); s.side(side, systole.vec3(-0.085, -0.085, -0.085), systole.vec3(0.085, 0.085, 0.085)) } }
+
+    d.box(d.width * 0.5 - 9.0, d.height * 0.5 - 1.0, 18.0, 2.0, "#ffffffc0")
+    d.box(d.width * 0.5 - 1.0, d.height * 0.5 - 9.0, 2.0, 18.0, "#ffffffc0")
+}
+
+pub fn main() -> u8 needs { std.sys.Stdio } { systole.run_drawn<Parts>(tick, draw) }

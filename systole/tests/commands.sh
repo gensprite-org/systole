@@ -6,7 +6,7 @@ cd "$(dirname "$0")/.." || exit 1
 S="${SYSTOLE_UNDER_TEST:-$PWD/bin/systole}"; HOME_DIR="$PWD"
 if [ -z "$1" ]; then
   mkdir -p bin && blood build systole_cli.main -o bin/systole || exit 1
-  pids=""; for part in coins meteors pictures models trouble files reload parts menu keys graphite words sounds editor busy; do "$0" $part & pids="$pids $!"; done
+  pids=""; for part in coins meteors pictures made blocks models trouble files reload parts menu keys graphite words sounds editor busy; do "$0" $part & pids="$pids $!"; done
   wrong=0; for p in $pids; do wait $p || wrong=1; done
   exit $wrong
 fi
@@ -14,7 +14,7 @@ fi
 T=$(mktemp -d); export TMPDIR="$T"; unset XDG_RUNTIME_DIR; bad=0; n=0
 # Without this, `ln -s` makes copies on Windows.
 export MSYS=winsymlinks:nativestrict
-trap 'for s in coins meteors trouble models looks menu keys graphite mouse words sounds; do "$S" stop --session $s >/dev/null 2>&1; done; rm -rf "$T"' EXIT
+trap 'for s in coins meteors trouble models looks made blocks menu keys graphite mouse words sounds; do "$S" stop --session $s >/dev/null 2>&1; done; rm -rf "$T"' EXIT
 # The saved pictures were made on a Mac. Drivers on Linux smooth textures a little differently, so there 1 pixel in 100 may
 # differ, instead of 1 in 1000.
 close_enough() {
@@ -266,6 +266,62 @@ want 0 '"different":0' shot "$T/c.png" --compare
 want 2 "can't hold light" patch ball '{"bounced":{"file":"../../API.md"}}'
 want 0 '' stop
 rm -f tests/looks/assets/baked-by-a-test.light
+}
+
+made() {
+# Meshes that a game makes in code: against a saved picture, after a change, and with mistakes in them.
+want 0 '"entities":3' start tests/made
+want 0 '"met":true' shot tests/made/made.png --compare
+want 0 '' shot "$T/a.png"
+want 0 '' patch maker '{"meshes":{"blocks":3}}'
+want 1 '"met":false' shot "$T/a.png" --compare
+want 0 '' patch maker '{"meshes":{"wrong":"tile"}}'
+want 2 'the mesh `mistake`: it asks for tile 16 of a sheet with 4 by 4 tiles' shot "$T/b.png"
+want 0 '' patch maker '{"meshes":{"wrong":"corner"}}'
+want 2 '"bad_mesh"' shot "$T/b.png"
+want 0 '' patch maker '{"meshes":{"blocks":6,"wrong":""}}'
+want 0 '"different":0' shot "$T/a.png" --compare
+# Light bounces off them too, and gets through their holes.
+want 0 '' patch maker '{"corners":{},"surroundings":{"sky_shadows":true},"tones":{"curve":"camera"},"bounced":{"file":"baked-by-a-test.light","size":{"x":12,"y":4,"z":12},"step":2}}'
+want 0 '' shot "$T/dark.png"
+want 0 '"places":72' bake --rays 64
+want 1 '"met":false' shot "$T/dark.png" --compare
+want 0 '' stop
+rm -f tests/made/assets/baked-by-a-test.light
+}
+
+blocks() {
+# The world of blocks: walk, dig a block out and put another one there. Its land follows from the seed.
+want 0 '"warnings":[]' start demos/blocks
+want 0 '"tick":10' step 10
+want 0 '"met":true' expect 'player.walker.on_ground == true'
+want 0 '' shot "$T/a.png"
+want 0 '' snapshot before
+want 0 '' point 640,360 --click
+want 0 '' step
+want 0 '' point 0,0 --by 0,300
+want 0 '' step
+want 0 '{"seed":7}' get land.land
+want 0 '' point 0,0 --click
+want 0 '' step
+want 0 '"block":"air"' get land.land.edits
+want 1 '"met":false' shot "$T/a.png" --compare
+want 0 '' input two
+want 0 '' point 0,0 --right
+want 0 '' step 10
+want 0 '"block":"bricks"' get land.land.edits
+want 0 '"met":true' expect 'player.walker.holds == bricks'
+# It takes a step of one block with a jump, and a wall stops it.
+want 0 '' input forward --ticks 200
+want 0 '' input jump --ticks 200
+want 0 '' step 200
+want 0 '"met":true' expect 'player.transform.pos.z < 48'
+want 0 '' record "$T/walk.json"
+want 0 '"same":true' replay "$T/walk.json"
+want 0 '' restore before
+want 0 '"different":0' shot "$T/a.png" --compare
+want 0 '"messages":[]' log
+want 0 '' stop
 }
 
 meteors() {
@@ -824,6 +880,6 @@ want 2 'did you mean `beep.wav`' step
 want 0 '' stop
 }
 
-case "$1" in coins|meteors|pictures|models|trouble|files|reload|parts|menu|keys|graphite|words|sounds|editor) "$1";; busy) exec tests/busy.sh;; *) echo "parts: coins, meteors, pictures, models, trouble, files, reload, parts, menu, keys, graphite, words, sounds, editor, busy"; exit 2;; esac
+case "$1" in coins|meteors|pictures|made|blocks|models|trouble|files|reload|parts|menu|keys|graphite|words|sounds|editor) "$1";; busy) exec tests/busy.sh;; *) echo "parts: coins, meteors, pictures, made, blocks, models, trouble, files, reload, parts, menu, keys, graphite, words, sounds, editor, busy"; exit 2;; esac
 echo "$1: $n commands, $bad wrong"
 [ $bad = 0 ]
