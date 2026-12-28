@@ -54,6 +54,12 @@ pub trait StepHooks {
 
     /// Whether a contact that touches is solved in this step, if one of its shapes asks for it.
     fn pre_solve(mut self_: Self, shape_a: ShapeId, shape_b: ShapeId, point: Pos, normal: Vec3) -> bool { true }
+
+    /// Added for Systole. Whether a fast shape, `shape_b`, is stopped by what it meets on its way through this step. Its body is
+    /// `at` this place then, and not yet where the step began or ends.
+    fn pre_stop(mut self_: Self, shape_a: ShapeId, shape_b: ShapeId, point: Pos, normal: Vec3, at: WorldTransform) -> bool {
+        self_.pre_solve(shape_a, shape_b, point, normal)
+    }
 }
 
 /// Decides nothing: what `World.step` uses.

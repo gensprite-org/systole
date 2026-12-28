@@ -169,7 +169,8 @@ test "something that starts inside a wall is pushed out" {
 
 test "colliders follow their parent, turns and size" {
     let w = world("{\"id\":\"base\",\"transform\":{\"pos\":{\"x\":10},\"rot\":{\"y\":90},\"scale\":{\"x\":2,\"y\":2,\"z\":2}}},{\"id\":\"wall\",\"parent\":\"base\",\"transform\":{\"pos\":{\"z\":1}},\"collider\":{\"size\":{\"x\":4,\"y\":1,\"z\":0.5}}}")?
-    let t = w.thing(1, w.entities[1].collider ?? Collider {}, false)
+    let corners: Vec<[f32; 3]> = []
+    let t = w.thing(1, w.entities[1].collider.clone() ?? Collider {}, false, mut corners)
     assert about(t.pos[0].to_f64(), 12.0, 0.0001) && about(t.half[0].to_f64(), 4.0, 0.0001) && about(t.half[1].to_f64(), 1.0, 0.0001) && about(t.half[2].to_f64(), 0.5, 0.0001)
 }
 

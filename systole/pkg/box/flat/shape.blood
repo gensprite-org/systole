@@ -1,44 +1,186 @@
-/// Rectangles and circles, and how two of them touch. From `geometry.c`, `shape.c` and `manifold.c` of Box2D v3.2.0, under
-/// the MIT licence in `LICENSE-Box2D`.
+/// Circles, capsules and polygons, and how two of them touch. From `geometry.c`, `hull.c`, `shape.c` and `manifold.c` of Box2D
+/// v3.2.0, under the MIT licence in `LICENSE-Box2D`.
 namespace systole_box
 
 /// How far things may sink into each other, in meters. Exactly touching would be too hard to keep up.
 const SLOP: f32 = 0.005
 /// How close things have to be to get ready for touching.
 const SOON: f32 = 4.0 * SLOP
+const NO_CORNERS: [Vec2; 8] = [ZERO, ZERO, ZERO, ZERO, ZERO, ZERO, ZERO, ZERO]
 
-/// A rectangle around its middle, or a circle with the radius `half.x`.
+/// A polygon with `count` corners, which go around counterclockwise, that is `radius` thicker on all sides. With one corner it is
+/// a circle, and with two a capsule.
 @derive(Copy)
-struct Shape { round: bool, half: Vec2 }
-
-/// The corners, counterclockwise from the bottom left.
-@inline(always)
-fn Shape.corners(s: Shape) -> [Vec2; 4] {
-    let h = s.half
-    [vec2(-h.x, -h.y), vec2(h.x, -h.y), vec2(h.x, h.y), vec2(-h.x, h.y)]
+struct Shape {
+    corner: [Vec2; 8]
+    /// Which way each side faces. Side `i` goes from corner `i` to the next.
+    facing: [Vec2; 8]
+    count: u64
+    radius: f32
+    middle: Vec2
 }
-/// Which way each side faces. Side `i` goes from corner `i` to the next.
-const FACING: [Vec2; 4] = [Vec2 { x: 0.0, y: -1.0 }, Vec2 { x: 1.0, y: 0.0 }, Vec2 { x: 0.0, y: 1.0 }, Vec2 { x: -1.0, y: 0.0 }]
+
+fn circle(at: Vec2, radius: f32) -> Shape { Shape { corner: [at, ZERO, ZERO, ZERO, ZERO, ZERO, ZERO, ZERO], facing: NO_CORNERS, count: 1, radius, middle: at } }
+
+/// Everything that is no farther than `radius` from the line between two points.
+fn capsule(p: Vec2, q: Vec2, radius: f32) -> Shape {
+    if q.minus(p).dot(q.minus(p)) <= SLOP * SLOP { return circle(p.toward(q, 0.5), radius) }
+    let side = q.minus(p).unit().right()
+    Shape { corner: [p, q, ZERO, ZERO, ZERO, ZERO, ZERO, ZERO], facing: [side, side.negative(), ZERO, ZERO, ZERO, ZERO, ZERO, ZERO], count: 2, radius, middle: p.toward(q, 0.5) }
+}
+
+/// A rectangle, `h` to each side of `m`.
+fn rectangle(m: Vec2, h: Vec2) -> Shape {
+    Shape {
+        corner: [vec2(m.x - h.x, m.y - h.y), vec2(m.x + h.x, m.y - h.y), vec2(m.x + h.x, m.y + h.y), vec2(m.x - h.x, m.y + h.y), ZERO, ZERO, ZERO, ZERO]
+        facing: [vec2(0.0, -1.0), vec2(1.0, 0.0), vec2(0.0, 1.0), vec2(-1.0, 0.0), ZERO, ZERO, ZERO, ZERO]
+        count: 4
+        radius: 0.0
+        middle: m
+    }
+}
+
+/// The points of a polygon that are found so far.
+@derive(Copy)
+struct Points { at: [Vec2; 8] = NO_CORNERS, count: u64 = 0 }
+fn Points.add(mut p: Points, v: Vec2) {
+    p.at[p.count] = v
+    p.count += 1
+}
+/// Takes one out, and puts the last one in its place.
+fn Points.take(mut p: Points, i: u64) -> Vec2 {
+    let v = p.at[i]
+    p.count -= 1
+    p.at[i] = p.at[p.count]
+    v
+}
+/// The one that is farthest from `from`.
+fn Points.farthest_from(p: Points, from: Vec2) -> u64 {
+    let best: u64 = 0
+    let far: f32 = -1.0
+    for i in 0..p.count {
+        let d = p.at[i].minus(from)
+        if d.dot(d) > far {
+            best = i
+            far = d.dot(d)
+        }
+    }
+    best
+}
+
+/// Adds the corners to the right of the way from `p` to `q`.
+fn add_corners(p: Vec2, q: Vec2, points: Points, mut found: Points) {
+    if points.count == 0 { return }
+    let way = q.minus(p).unit()
+    let right = Points {}
+    let best: u64 = 0
+    let far = points.at[0].minus(p).cross(way)
+    for i in 0..points.count {
+        let d = points.at[i].minus(p).cross(way)
+        if d > far {
+            best = i
+            far = d
+        }
+        if d > 0.0 { right.add(points.at[i]) }
+    }
+    if far < 2.0 * SLOP { return }
+    let corner = points.at[best]
+    add_corners(p, corner, right, mut found)
+    found.add(corner)
+    add_corners(corner, q, right, mut found)
+}
+
+/// The polygon around up to eight points, without corners that change next to nothing. There is none if they are all on a line.
+fn polygon(points: Vec<Vec2>) -> Option<Shape> {
+    if points.len() < 3 || points.len() > 8 { return .None }
+    let box = Bounds { low: points[0], high: points[0] }
+    let left = Points {}
+    for v in points {
+        box = box.around(Bounds { low: v, high: v })
+        let is_new = true
+        for j in 0..left.count {
+            let d = v.minus(left.at[j])
+            if d.dot(d) < 0.25 * SLOP * SLOP { is_new = false }
+        }
+        if is_new { left.add(v) }
+    }
+    if left.count < 3 { return .None }
+    // Two that are corners for sure, and then what is on each side of the line between them.
+    let p = left.take(left.farthest_from(box.middle()))
+    let q = left.take(left.farthest_from(p))
+    let way = q.minus(p).unit()
+    let (one, other) = (Points {}, Points {})
+    for i in 0..left.count {
+        let d = left.at[i].minus(p).cross(way)
+        if d >= 2.0 * SLOP { one.add(left.at[i]) } else if d <= -2.0 * SLOP { other.add(left.at[i]) }
+    }
+    let c = Points {}
+    c.add(p)
+    add_corners(p, q, one, mut c)
+    c.add(q)
+    add_corners(q, p, other, mut c)
+    let i: u64 = 0
+    while i < c.count && c.count > 2 {
+        let (a, b) = ((i + 1) % c.count, (i + 2) % c.count)
+        if c.at[a].minus(c.at[i]).cross(c.at[b].minus(c.at[i]).unit()) > 2.0 * SLOP {
+            i += 1
+            continue
+        }
+        // This one is on the line between its neighbours. Without it others may be too.
+        for j in a..c.count - 1 { c.at[j] = c.at[j + 1] }
+        c.count -= 1
+        i = 0
+    }
+    if c.count < 3 { return .None }
+
+    let s = Shape { corner: c.at, facing: NO_CORNERS, count: c.count, radius: 0.0, middle: ZERO }
+    for i in 0..s.count { s.facing[i] = s.corner[s.after(i)].minus(s.corner[i]).right().unit() }
+    let area: f32 = 0.0
+    for i in 1..s.count - 1 {
+        let a = s.corner[i].minus(s.corner[0])
+        let b = s.corner[i + 1].minus(s.corner[0])
+        let part = 0.5 * a.cross(b)
+        s.middle = s.middle.go(part * (1.0 / 3.0), a.plus(b))
+        area += part
+    }
+    s.middle = s.corner[0].plus(s.middle.times(1.0 / area))
+    .Some(s)
+}
+
+/// The corner after this one.
+@inline(always)
+fn Shape.after(s: Shape, i: u64) -> u64 { if i + 1 < s.count { i + 1 } else { 0 } }
 
 /// The shape's weight, and how hard it is to turn around `middle`.
 @derive(Copy)
 struct Mass { mass: f32, inertia: f32, middle: Vec2 }
 
 fn Shape.mass(s: Shape, density: f32) -> Mass {
-    if s.round {
-        let square = s.half.x * s.half.x
+    let square = s.radius * s.radius
+    if s.count == 1 {
         let mass = density * PI * square
-        return Mass { mass, inertia: mass * 0.5 * square, middle: ZERO }
+        return Mass { mass, inertia: mass * 0.5 * square, middle: s.middle }
     }
-    let c = s.corners()
+    if s.count == 2 {
+        // A circle that is cut in two, and a rectangle between the halves.
+        let long = s.corner[1].minus(s.corner[0]).length()
+        let ends = density * (PI * s.radius * s.radius)
+        let between = density * (2.0 * s.radius * long)
+        // How far the middle of a half circle is from where it is cut.
+        let off = 4.0 * s.radius / (3.0 * PI)
+        let h = 0.5 * long
+        let inertia = ends * (0.5 * square + h * h + 2.0 * h * off) + between * (4.0 * square + long * long) / 12.0
+        return Mass { mass: ends + between, inertia, middle: vec2(0.5 * (s.corner[0].x + s.corner[1].x), 0.5 * (s.corner[0].y + s.corner[1].y)) }
+    }
+    let first = s.corner[0]
     let middle = ZERO
     let area: f32 = 0.0
     let inertia: f32 = 0.0
     let third: f32 = 1.0 / 3.0
-    // Two triangles from the first corner.
-    for i in 1..3u64 {
-        let a = c[i].minus(c[0])
-        let b = c[i + 1].minus(c[0])
+    // All triangles from the first corner.
+    for i in 1..s.count - 1 {
+        let a = s.corner[i].minus(first)
+        let b = s.corner[i + 1].minus(first)
         let d = a.cross(b)
         area += 0.5 * d
         middle = middle.go(0.5 * d * third, a.plus(b))
@@ -48,42 +190,31 @@ fn Shape.mass(s: Shape, density: f32) -> Mass {
     }
     let mass = density * area
     middle = middle.times(1.0 / area)
-    Mass { mass, inertia: density * inertia - mass * middle.dot(middle), middle: c[0].plus(middle) }
+    Mass { mass, inertia: density * inertia - mass * middle.dot(middle), middle: first.plus(middle) }
 }
 
 /// From `middle`, how far away its nearest side and its farthest point are. The nearest side is always seen from its own middle.
 fn Shape.reach(s: Shape, middle: Vec2) -> (f32, f32) {
-    if s.round { return (s.half.x, ZERO.minus(middle).length() + s.half.x) }
-    let near: f32 = 100_000.0
+    let near: f32 = if s.count > 2 { 100_000.0 } else { 0.0 }
     let far: f32 = 0.0
-    let c = s.corners()
-    for i in 0..4u64 {
-        near = least(near, FACING[i].dot(c[i].minus(ZERO)))
-        let d = c[i].minus(middle)
+    for i in 0..s.count {
+        if s.count > 2 { near = least(near, s.facing[i].dot(s.corner[i].minus(s.middle))) }
+        let d = s.corner[i].minus(middle)
         far = most(far, d.dot(d))
     }
-    (near, std.f32.sqrt(far))
+    (near + s.radius, std.f32.sqrt(far) + s.radius)
 }
 
 /// The space it takes up at a place, and `extra` around it.
 fn Shape.bounds(s: Shape, at: Place, extra: f32) -> Bounds {
-    let low = at.p
-    let high = at.p
-    let more = extra.to_f64()
-    if s.round {
-        low = at.at(ZERO)
-        high = low
-        more = s.half.x.to_f64() + extra.to_f64()
-    } else {
-        let c = s.corners()
-        low = at.at(c[0])
-        high = low
-        for i in 1..4u64 {
-            let p = at.at(c[i])
-            low = vec2(least(low.x, p.x), least(low.y, p.y))
-            high = vec2(most(high.x, p.x), most(high.y, p.y))
-        }
+    let low = at.at(s.corner[0])
+    let high = low
+    for i in 1..s.count {
+        let p = at.at(s.corner[i])
+        low = vec2(least(low.x, p.x), least(low.y, p.y))
+        high = vec2(most(high.x, p.x), most(high.y, p.y))
     }
+    let more = s.radius.to_f64() + extra.to_f64()
     Bounds {
         low: vec2((low.x.to_f64() - more).to_f32(), (low.y.to_f64() - more).to_f32())
         high: vec2((high.x.to_f64() + more).to_f32(), (high.y.to_f64() + more).to_f32())
@@ -114,42 +245,58 @@ struct Meeting {
     points: [Point; 2] = [Point {}, Point {}]
 }
 
-/// How two shapes touch, with `b` at the place `at` as seen from `a`. Of a rectangle and a circle, the rectangle comes first.
+/// How two shapes touch, with `b` at the place `at` as seen from `a`. A polygon comes before a capsule, and that before a circle.
 fn meeting(a: Shape, b: Shape, at: Place) -> Meeting {
-    if a.round { circles(a.half.x, b.half.x, at) } else if b.round { box_and_circle(a, b.half.x, at) } else { boxes(a, b, at) }
+    if b.count == 1 { if a.count == 1 { circles(a, b, at) } else if a.count == 2 { capsule_and_circle(a, b, at) } else { polygon_and_circle(a, b, at) } }
+    else if a.count == 2 { capsules(a, b, at) } else { polygons(a, b, at) }
 }
+
+/// What comes first in `meeting` has more of this.
+fn Shape.rank(s: Shape) -> u64 { std.num.min(s.count, 3) }
 
 @inline(always)
 fn one_point(normal: Vec2, at: Vec2, gap: f32, id: u32) -> Meeting {
     Meeting { normal, count: 1, points: [Point { a: at, gap, id }, Point {}] }
 }
 
-fn circles(ra: f32, rb: f32, at: Place) -> Meeting {
-    let b = at.at(ZERO)
-    let way = b.minus(ZERO)
+/// Of two circles around these points, if they are close enough.
+fn around_points(a: Vec2, ra: f32, b: Vec2, rb: f32) -> Meeting {
+    let way = b.minus(a)
     let square = way.dot(way)
     let distance: f32 = if square > TINY { std.f32.sqrt(square) } else { 0.0 }
     let normal = if square > TINY { way.times(1.0 / distance) } else { ZERO }
     let gap = distance - ra - rb
     if gap > SOON { return Meeting {} }
-    one_point(normal, ZERO.go(ra, normal).toward(b.go(-rb, normal), 0.5), gap, 0)
+    one_point(normal, a.go(ra, normal).toward(b.go(-rb, normal), 0.5), gap, 0)
 }
 
-fn box_and_circle(a: Shape, radius: f32, at: Place) -> Meeting {
-    let middle = at.at(ZERO)
-    let c = a.corners()
+fn circles(a: Shape, b: Shape, at: Place) -> Meeting { around_points(a.corner[0], a.radius, at.at(b.corner[0]), b.radius) }
+
+fn capsule_and_circle(a: Shape, b: Shape, at: Place) -> Meeting {
+    let middle = at.at(b.corner[0])
+    let (p, q) = (a.corner[0], a.corner[1])
+    let e = q.minus(p)
+    let before = middle.minus(p).dot(e)
+    // The point on the line that is nearest to the circle.
+    let nearest = if before < 0.0 { p } else if q.minus(middle).dot(e) < 0.0 { q } else { p.go(before / e.dot(e), e) }
+    around_points(nearest, a.radius, middle, b.radius)
+}
+
+fn polygon_and_circle(a: Shape, b: Shape, at: Place) -> Meeting {
+    let radius = b.radius
+    let middle = at.at(b.corner[0])
     let side: u64 = 0
     let gap: f32 = std.f32.MIN
-    for i in 0..4u64 {
-        let s = FACING[i].dot(middle.minus(c[i]))
+    for i in 0..a.count {
+        let s = a.facing[i].dot(middle.minus(a.corner[i]))
         if s > gap {
             gap = s
             side = i
         }
     }
     if gap > radius + SOON { return Meeting {} }
-    let v1 = c[side]
-    let v2 = c[(side + 1) & 3]
+    let v1 = a.corner[side]
+    let v2 = a.corner[a.after(side)]
     let u1 = middle.minus(v1).dot(v2.minus(v1))
     let u2 = middle.minus(v2).dot(v1.minus(v2))
     if (u1 < 0.0 || u2 < 0.0) && gap > std.f32.EPSILON {
@@ -161,25 +308,21 @@ fn box_and_circle(a: Shape, radius: f32, at: Place) -> Meeting {
         let on_b = middle.go(-radius, normal)
         return one_point(normal, on_a.toward(on_b, 0.5), on_b.minus(on_a).dot(normal), 0)
     }
-    let normal = FACING[side]
+    let normal = a.facing[side]
     let on_a = middle.go(0.0 - middle.minus(v1).dot(normal), normal)
     one_point(normal, on_a.toward(middle.go(-radius, normal), 0.5), gap - radius, 0)
 }
 
-/// Corners and which way the sides face.
-@derive(Copy)
-struct Sides { corner: [Vec2; 4], facing: [Vec2; 4] }
-
 /// The side of `a` that `b` is farthest in front of, and how far that is.
 @inline(always)
-fn farthest(a: Sides, b: Sides) -> (f32, u64) {
+fn farthest(a: Shape, b: Shape) -> (f32, u64) {
     let best: f32 = std.f32.MIN
     let side: u64 = 0
-    for i in 0..4u64 {
+    for i in 0..a.count {
         let n = a.facing[i]
         let v = a.corner[i]
         let deepest: f32 = std.f32.MAX
-        for j in 0..4u64 {
+        for j in 0..b.count {
             let s = n.dot(b.corner[j].minus(v))
             if s < deepest { deepest = s }
         }
@@ -193,10 +336,10 @@ fn farthest(a: Sides, b: Sides) -> (f32, u64) {
 
 /// The side of `s` that faces against `way` the most.
 @inline(always)
-fn against(s: Sides, way: Vec2) -> u64 {
+fn against(s: Shape, way: Vec2) -> u64 {
     let least_dot: f32 = std.f32.MAX
     let side: u64 = 0
-    for i in 0..4u64 {
+    for i in 0..s.count {
         let d = way.dot(s.facing[i])
         if d < least_dot {
             least_dot = d
@@ -208,12 +351,10 @@ fn against(s: Sides, way: Vec2) -> u64 {
 
 fn point_id(a: u64, b: u64) -> u32 { ((a << 8) | b).to_u32() }
 
-/// The two points where side `ea` of `a` and side `eb` of `b` lie along each other. With `flip`, `b` gives the direction.
-fn along(a: Sides, b: Sides, ea: u64, eb: u64, flip: bool) -> Meeting {
-    let (one, two) = if flip { (b, a) } else { (a, b) }
-    let (i11, i21) = if flip { (eb, ea) } else { (ea, eb) }
-    let i12 = (i11 + 1) & 3
-    let i22 = (i21 + 1) & 3
+/// The two points where side `i11` of `one` and side `i21` of `two` lie along each other. With `flip`, `one` is the second shape.
+fn along(one: Shape, two: Shape, i11: u64, i21: u64, flip: bool) -> Meeting {
+    let i12 = one.after(i11)
+    let i22 = two.after(i21)
     let normal = one.facing[i11]
     let v11 = one.corner[i11]
     let v12 = one.corner[i12]
@@ -232,8 +373,11 @@ fn along(a: Sides, b: Sides, ea: u64, eb: u64, flip: bool) -> Meeting {
     if high2 > high1 && high2 - low2 > std.f32.EPSILON { high = v22.toward(v21, (high1 - low2) / (high2 - low2)) }
     let gap_low = low.minus(v11).dot(normal)
     let gap_high = high.minus(v11).dot(normal)
-    low = low.go(0.5 * (0.0 - gap_low), normal)
-    high = high.go(0.5 * (0.0 - gap_high), normal)
+    low = low.go(0.5 * (one.radius - two.radius - gap_low), normal)
+    high = high.go(0.5 * (one.radius - two.radius - gap_high), normal)
+    let radius = one.radius + two.radius
+    gap_low -= radius
+    gap_high -= radius
     if flip {
         Meeting { normal: normal.negative(), count: 2, points: [Point { a: high, gap: gap_high, id: point_id(i21, i12) }, Point { a: low, gap: gap_low, id: point_id(i22, i11) }] }
     } else {
@@ -272,46 +416,113 @@ fn closest(p1: Vec2, q1: Vec2, p2: Vec2, q2: Vec2) -> (f32, f32, f32) {
     (f1, f2, way.dot(way))
 }
 
-fn boxes(a: Shape, b: Shape, at: Place) -> Meeting {
+fn polygons(a: Shape, b: Shape, at: Place) -> Meeting {
     // Everything is seen from the first corner of `a`, where numbers are small and exact.
-    let ca = a.corners()
-    let origin = ca[0]
+    let origin = a.corner[0]
     let from = Place { p: at.p.minus(origin), q: at.q }
-    let cb = b.corners()
-    let sa = Sides { corner: [ZERO, ca[1].minus(origin), ca[2].minus(origin), ca[3].minus(origin)], facing: FACING }
-    let sb = Sides {
-        corner: [from.at(cb[0]), from.at(cb[1]), from.at(cb[2]), from.at(cb[3])]
-        facing: [from.q.turn(FACING[0]), from.q.turn(FACING[1]), from.q.turn(FACING[2]), from.q.turn(FACING[3])]
+    let sa = a
+    sa.corner[0] = ZERO
+    for i in 1..a.count { sa.corner[i] = a.corner[i].minus(origin) }
+    let sb = b
+    for i in 0..b.count {
+        sb.corner[i] = from.at(b.corner[i])
+        sb.facing[i] = from.q.turn(b.facing[i])
     }
+    let radius = a.radius + b.radius
     let (gap_a, ea) = farthest(sa, sb)
-    if gap_a > SOON { return Meeting {} }
+    if gap_a > SOON + radius { return Meeting {} }
     let (gap_b, eb) = farthest(sb, sa)
-    if gap_b > SOON { return Meeting {} }
+    if gap_b > SOON + radius { return Meeting {} }
     let flip = gap_a < gap_b
     if flip { ea = against(sa, sb.facing[eb]) } else { eb = against(sb, sa.facing[ea]) }
 
     let m = Meeting {}
     if gap_a > 0.1 * SLOP || gap_b > 0.1 * SLOP {
         // They are apart, and may be closest at two corners.
-        let ea2 = (ea + 1) & 3
-        let eb2 = (eb + 1) & 3
+        let ea2 = sa.after(ea)
+        let eb2 = sb.after(eb)
         let (f1, f2, square) = closest(sa.corner[ea], sa.corner[ea2], sb.corner[eb], sb.corner[eb2])
         let distance = std.f32.sqrt(square)
-        if distance > SOON { return m }
-        m = along(sa, sb, ea, eb, flip)
+        if distance - radius > SOON { return m }
+        m = if flip { along(sb, sa, eb, ea, true) } else { along(sa, sb, ea, eb, false) }
         let smallest: f32 = std.f32.MAX
         for i in 0..m.count.to_u64() { smallest = least(smallest, m.points[i].gap) }
-        if distance + 0.1 * SLOP < smallest && (f1 == 0.0 || f1 == 1.0) && (f2 == 0.0 || f2 == 1.0) {
+        if distance - radius + 0.1 * SLOP < smallest && (f1 == 0.0 || f1 == 1.0) && (f2 == 0.0 || f2 == 1.0) {
             let ia = if f1 == 0.0 { ea } else { ea2 }
             let ib = if f2 == 0.0 { eb } else { eb2 }
             let by = 1.0 / distance
             let normal = sb.corner[ib].minus(sa.corner[ia]).times(by)
-            let on_a = sa.corner[ia].go(0.0, normal)
-            let on_b = sb.corner[ib].go(0.0, normal)
-            m = one_point(normal, on_a.toward(on_b, 0.5), distance, point_id(ia, ib))
+            let on_a = sa.corner[ia].go(a.radius, normal)
+            let on_b = sb.corner[ib].go(-b.radius, normal)
+            m = one_point(normal, on_a.toward(on_b, 0.5), distance - radius, point_id(ia, ib))
         }
     } else {
-        m = along(sa, sb, ea, eb, flip)
+        m = if flip { along(sb, sa, eb, ea, true) } else { along(sa, sb, ea, eb, false) }
+    }
+    for i in 0..m.count.to_u64() { m.points[i].a = m.points[i].a.plus(origin) }
+    m
+}
+
+/// How far along `u` from `p` a line's ends are, and whether all of it is before `p` or after `long`.
+fn is_past(p: f32, q: f32, long: f32) -> bool { p <= 0.0 && q <= 0.0 || p >= long && q >= long }
+
+/// The way from a line to another that is farther in front of it, which is on the side that `n` faces or on the other, and how far.
+fn in_front(p: Vec2, a: Vec2, b: Vec2, n: Vec2) -> (Vec2, f32) {
+    let s1 = a.minus(p).dot(n)
+    let s2 = b.minus(p).dot(n)
+    let (there, back) = (least(s1, s2), if -s1 < -s2 { -s1 } else { -s2 })
+    if there > back { (n, there) } else { (n.negative(), back) }
+}
+
+/// The part of the line from `p` to `q` that is beside a line with the length `long`. `fp` and `fq` are how far along that they are.
+fn beside(p: Vec2, q: Vec2, fp: f32, fq: f32, long: f32) -> (Vec2, Vec2) {
+    let (from, to) = (p, q)
+    if fp < 0.0 && fq > 0.0 { from = p.toward(q, (0.0 - fp) / (fq - fp)) } else if fq < 0.0 && fp > 0.0 { to = q.toward(p, (0.0 - fq) / (fp - fq)) }
+    if fp > long && fq < long { from = p.toward(q, (fp - long) / (fp - fq)) } else if fq > long && fp < long { to = q.toward(p, (fq - long) / (fq - fp)) }
+    (from, to)
+}
+
+fn capsules(a: Shape, b: Shape, at: Place) -> Meeting {
+    let origin = a.corner[0]
+    let from = Place { p: at.p.minus(origin), q: at.q }
+    let (p1, q1) = (ZERO, a.corner[1].minus(origin))
+    let (p2, q2) = (from.at(b.corner[0]), from.at(b.corner[1]))
+    let d1 = q1.minus(p1)
+    let d2 = q2.minus(p2)
+    let (f1, f2, square) = closest(p1, q1, p2, q2)
+    let radius = a.radius + b.radius
+    if square > (radius + SOON) * (radius + SOON) { return Meeting {} }
+    let distance = std.f32.sqrt(square)
+    let (long1, long2) = (d1.length(), d2.length())
+    let (u1, u2) = (d1.unit(), d2.unit())
+    let (fp2, fq2) = (p2.minus(p1).dot(u1), q2.minus(p1).dot(u1))
+    let (fp1, fq1) = (p1.minus(p2).dot(u2), q1.minus(p2).dot(u2))
+
+    let m = Meeting {}
+    if !is_past(fp2, fq2, long1) && !is_past(fp1, fq1, long2) {
+        // They may lie along each other, and touch at two points.
+        let (na, gap_a) = in_front(p1, p2, q2, u1.left(1.0))
+        let (nb, gap_b) = in_front(p2, p1, q1, u2.left(1.0))
+        let first = gap_a + 0.1 * SLOP >= gap_b
+        let (cp, cq) = if first { beside(p2, q2, fp2, fq2, long1) } else { beside(p1, q1, fp1, fq1, long2) }
+        let (base, n) = if first { (p1, na) } else { (p2, nb) }
+        let sp = cp.minus(base).dot(n)
+        let sq = cq.minus(base).dot(n)
+        if sp <= distance + SLOP || sq <= distance + SLOP {
+            let more = if first { a.radius - b.radius } else { b.radius - a.radius }
+            m = Meeting {
+                normal: if first { na } else { nb.negative() }
+                count: 2
+                points: [Point { a: cp.go(0.5 * (more - sp), n), gap: sp - radius, id: 0 }, Point { a: cq.go(0.5 * (more - sq), n), gap: sq - radius, id: if first { point_id(0, 1) } else { point_id(1, 0) } }]
+            }
+        }
+    }
+    if m.count == 0 {
+        let c1 = p1.go(f1, d1)
+        let c2 = p2.go(f2, d2)
+        let way = c2.minus(c1)
+        let normal = if way.dot(way) > std.f32.EPSILON * std.f32.EPSILON { way.unit() } else { u1.left(1.0) }
+        m = one_point(normal, c1.go(a.radius, normal).toward(c2.go(-b.radius, normal), 0.5), distance - radius, point_id(if f1 == 0.0 { 0 } else { 1 }, if f2 == 0.0 { 0 } else { 1 }))
     }
     for i in 0..m.count.to_u64() { m.points[i].a = m.points[i].a.plus(origin) }
     m

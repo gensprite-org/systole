@@ -155,7 +155,27 @@ fn has_part(whole: std.json.Value, name: str) -> bool { if field(whole, name) is
 /// Components of one entity that don't work the way they are put together. `whole` has everything from its prefab.
 fn check_together(whole: std.json.Value, at: str, mut out: Vec<Problem>) {
     if has_part(whole, "animation") && !has_part(whole, "model") { out.push(problem("conflict", "$at.animation", "an `animation` needs a `model` whose clip it plays", "add \"model\": { \"file\": \"hero.glb\" }")) }
+    if field(whole, "collider") is .Some(c) { check_collider(c, is_flat_value(whole), "$at.collider", mut out) }
     if has_part(whole, "effects") && !has_part(whole, "camera") { out.push(problem("conflict", "$at.effects", "`effects` need a `camera` whose picture they change", "move them to the entity with the camera")) }
+}
+
+/// Whether a collider has the points that its shape needs.
+fn check_collider(v: std.json.Value, flat: bool, at: str, mut out: Vec<Problem>) {
+    // One that can't be read has other problems, which are known already.
+    let .Ok(c) = try std.json.decode<Collider>(std.json.encode(v)) else { return }
+    let hint = if flat { "add \"points\": [{\"x\": -1}, {\"x\": 1}, {\"y\": 1}]" } else { "add \"points\": [{\"x\": -1}, {\"x\": 1}, {\"y\": 1}, {\"z\": 1}]" }
+    if !(c.shape is .Convex) {
+        if c.points.len() > 0 { out.push(problem("conflict", "$at.points", "only a `convex` collider has `points`, and this is a ${wire_name(c.shape)}", "write \"shape\": \"convex\" or remove the points")) }
+        return
+    }
+    if c.points.len() == 0 { out.push(problem("missing_field", "$at.points", "a `convex` collider needs the `points` that it is wrapped around", hint)); return }
+    if wrong_count(c.points.len(), flat) is .Some(right) {
+        out.push(problem("wrong_value", "$at.points", "a `convex` collider has $right points ${if flat { "in 2D" } else { "in 3D" }}, not ${c.points.len()}", if c.points.len() > 4 { "keep only those that stick out the most" } else { "" }))
+        return
+    }
+    let corners: Vec<[f32; 3]> = []
+    for p in c.points { corners.push([narrow(p.x), narrow(p.y), narrow(p.z)]) }
+    if !systole_box.has_inside(corners, flat) { out.push(problem("wrong_value", "$at.points", "there is nothing between these points, because they all lie on one ${if flat { "line" } else { "plane" }}", "move one of them out of it, by a centimeter or more")) }
 }
 
 /// Checks what an element says beyond the types of its fields: classes, conditions, paths, and what its kind needs.

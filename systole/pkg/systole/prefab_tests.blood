@@ -61,6 +61,11 @@ fn wrong_in(text: str) -> Problem {
     if e.problems.len() == 1 { e.problems[0].clone() } else { problem("${e.problems.len()} problems", std.text.join(wrongs(e), ", "), "", "") }
 }
 
+test "what can only be wrong as a whole is checked in copies, too" {
+    let e = guards(",{\"id\":\"a\",\"prefab\":\"guard\",\"collider\":{\"points\":[{\"x\":1}]},\"parts\":{\"hand\":{\"collider\":{\"shape\":\"convex\"}}}}")
+    assert wrongs(e) == ["conflict a.collider.points", "missing_field a/hand.collider.points"]
+}
+
 test "a scene that can't be a prefab says why" {
     let two = wrong_in("{\"version\":1,\"entities\":[{\"id\":\"a\"},{\"id\":\"b\"},{\"id\":\"c\",\"parent\":\"a\"}]}")
     assert two.code == "bad_prefab" && two.at == "prefabs.p" && two.message.contains("this scene has 2: `a`, `b`") && two.hint.contains("\"parent\"")
