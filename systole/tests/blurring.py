@@ -28,9 +28,9 @@ PANE[0]["transform"]["rot"]["x"] = 90
 
 # Shaders of a game: a solid one, one that leaves holes, and a clear one.
 def shaded(name, x, shape, shader): return there(name, "camera", x, 1, mesh={"shape": shape, "size": at(.45, .45, .45), "material": {"shader": f"materials/{shader}.wgsl"}})
-SHADED = [shaded("toon-shader", -2, "sphere", "toon"), shaded("holes-shader", -1, "cube", "lattice"), shaded("clear-shader", 0, "sphere", "ghost"),
+SHADED = [shaded("toon-shader", -2, "sphere", "toon"), shaded("holes-shader", -1, "cube", "lattice"), shaded("clear-shader", 0, "sphere", "ghost"), there("particles-shader", "camera", .8, 1, particles={**DOT, "material": {"shader": "materials/puff.wgsl"}}),
     {**shaded("shader-not-held", 1.5, "sphere", "toon"), "parent": "player"}]
-SHADERS = [{"file": f"materials/{name}.wgsl", "clear": name == "ghost"} for name in ("toon", "lattice", "ghost")]
+SHADERS = [{"file": f"materials/{name}.wgsl", "clear": name == "ghost"} for name in ("toon", "lattice", "ghost", "puff")]
 
 def scene(strength, more, effects):
     return json.dumps({"version": 1, "entities": [
