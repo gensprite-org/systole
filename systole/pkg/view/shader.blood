@@ -520,10 +520,11 @@ fn fog_at(world: vec3<f32>) -> f32 {
 override GOES_OVER: bool = false;
 
 fn seen_dot(p: Point) -> vec4<f32> {
-    if (GOES_OVER && is_left_out(p.position.xy, p.round_box.xyz)) { discard; }
     var color = p.color;
     if (HAS_TILES) { color *= look_up_tile(p); } else { color *= look_up(p.uv); }
-    if (HAS_HOLES && color.a < select(stuff.glow.w, 0.5, HAS_TILES)) { discard; }
+    // Both in one place, because the compiler that Windows has gives up on some materials if there are two ("argument pulled into unrelated predicate").
+    let is_hole = HAS_HOLES && color.a < select(stuff.glow.w, 0.5, HAS_TILES);
+    if (is_hole || (GOES_OVER && is_left_out(p.position.xy, p.round_box.xyz))) { discard; }
     return vec4<f32>(color.rgb, select(color.a, 1.0, IS_SOLID));
 }
 
