@@ -13,10 +13,10 @@ const MOST_VARYINGS: u64 = 8
 const FIRST_VARYING: u64 = 7
 
 /// Each name that a material can use, its type, and where: `v`, `f` and `l` are for the three functions.
-const BUILT_INS: [(str, str, str); 30] = [
+const BUILT_INS: [(str, str, str); 31] = [
     ("TIME", "f32", "vfl"), ("CAMERA_POSITION_WORLD", "vec3<f32>", "vfl")
     ("VERTEX", "vec3<f32>", "vfl"), ("NORMAL", "vec3<f32>", "vfl"), ("UV", "vec2<f32>", "vfl"), ("COLOR", "vec4<f32>", "vfl")
-    ("MODEL_MATRIX", "mat4x4<f32>", "v"), ("NODE_POSITION_WORLD", "vec3<f32>", "v")
+    ("MODEL_MATRIX", "mat4x4<f32>", "v"), ("NODE_POSITION_WORLD", "vec3<f32>", "v"), ("INSTANCE_CUSTOM", "vec4<f32>", "v")
     ("VIEW", "vec3<f32>", "fl"), ("FRAGCOORD", "vec4<f32>", "fl"), ("SCREEN_UV", "vec2<f32>", "fl"), ("FRONT_FACING", "bool", "fl")
     ("ALBEDO", "vec3<f32>", "fl"), ("ALPHA", "f32", "fl"), ("ALPHA_SCISSOR_THRESHOLD", "f32", "f")
     ("METALLIC", "f32", "fl"), ("ROUGHNESS", "f32", "fl"), ("SPECULAR", "f32", "fl"), ("EMISSION", "vec3<f32>", "f"), ("BACKLIGHT", "vec3<f32>", "fl")
@@ -185,6 +185,22 @@ fn looked_at(c: Corner) -> Point {
 fn holed(c: Corner) -> Point { return looked_at(moved(c)); }
 @vertex
 fn holed_bones(c: Corner, b: Bones) -> Point { return looked_at(moved(bent(c, b))); }
+@vertex
+fn holed_tiles(c: Corner, t: TileOf) -> Point { return tiled(looked_at(moved(c)), t); }
+
+// A particle looks at the camera. So the numbers that say for others which way they face say something else here, see `Spray.rows`.
+@vertex
+fn in_spray(c: Corner) -> Point {
+    let own = vec3<f32>(c.row_x.z, c.row_y.z, c.row_z.z);
+    INSTANCE_CUSTOM = vec4<f32>(own.x, own.y / own.z, own.y, own.z);
+    let across = cross(vec3<f32>(c.row_x.x, c.row_y.x, c.row_z.x), vec3<f32>(c.row_x.y, c.row_y.y, c.row_z.y));
+    let way = across * inverseSqrt(max(dot(across, across), 0.0000000000000001));
+    var out = c;
+    out.row_x.z = way.x;
+    out.row_y.z = way.y;
+    out.row_z.z = way.z;
+    return placed(moved(out));
+}
 @fragment
 fn holes(p: Point) {
     begin_dot(p, seen_dot(p));

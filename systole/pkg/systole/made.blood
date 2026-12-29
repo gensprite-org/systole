@@ -26,8 +26,8 @@ pub struct Shape {
 
 /// How a mesh that a game has made looks. These are the fields of a [[Mesh]], and two do more here. Dots of its `texture` that are
 /// less than half solid are holes. If it is `clear`, or its `color` is not quite solid, the whole mesh is mixed with what is behind
-/// it instead, like water.
-pub struct Finish { texture: str = "", color: str = "white", clear: bool = false, unlit: bool = false, glow: bool = false, fogless: bool = false, shadows: Shadows = .Full, surface: Surface = .Simple }
+/// it instead, like water. [[material]] makes a `material`.
+pub struct Finish { texture: str = "", color: str = "white", clear: bool = false, unlit: bool = false, glow: bool = false, fogless: bool = false, shadows: Shadows = .Full, surface: Surface = .Simple, material: Option<Material> = .None }
 
 /// A side of a box: left and right are along x, bottom and top along y, back and front along z.
 @derive(Copy, Eq) pub enum Side { Left, Right, Bottom, Top, Back, Front }
@@ -166,7 +166,8 @@ pub fn Draw.made(mut d: Draw, name: str, at: Place, look: Finish = Finish {}, ma
         d.models.push(s.sealed(key))
     }
     let own = Look { shape: key, picture: look.texture.clone(), repeats: true, lit: !look.unlit && !look.glow, glows: look.glow, fogless: look.fogless, shadows: if look.glow { .Off } else { look.shadows }, surface: look.surface }
-    d.put(own, at, color_of(look.color), WHOLE, look.glow || look.clear)
+    let see_through = d.dress(mut own, d.checked(look.material, "the mesh `$name`"))
+    d.put(own, at, color_of(look.color), WHOLE, look.glow || look.clear || see_through)
 }
 
 /// A place in the world that isn't turned and has its usual size.
