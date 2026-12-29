@@ -122,7 +122,8 @@ priv fn stopped_by_engine(text: str) -> Option<(str, str)> {
     let .Ok(own) = try text.rsplit_once(systole.STOPPED) else { return .None }
     let (why, before) = (own.after.clone(), own.before.clone())
     if (try why.rsplit_once(r"\x1e")).ok() is .Some(end) {
-        why = end.before.clone()
+        // Every `\` in a text is written as two there.
+        why = end.before.replace("\\\\", "\\")
         before = if (try before.rsplit_once("blood failure: ")).ok() is .Some(b) { b.before.clone() } else { "" }
     }
     if why.contains("\n") { return .None }
@@ -133,6 +134,7 @@ test "the reason why the engine stopped a tick is found" {
     let check = "blood failure: assert failed in systole:systole.stop_tick (types.blood:417)\n\"\\x1eBLOOD_FAIL_MSG_V1\\x1f${systole.STOPPED}two of `größe`; keep one\\x1e\" != \"\""
     assert stopped_by_engine(check) == .Some(("two of `größe`; keep one", ""))
     assert stopped_by_engine("a.blood:1: 7\nb.blood:2: 8\n$check") == .Some(("two of `größe`; keep one", "a.blood:1: 7\nb.blood:2: 8"))
+    assert stopped_by_engine(check.replace("größe", "a\\\\b\\\\")) == .Some(("two of `a\\b\\`; keep one", ""))
     assert stopped_by_engine("a.blood:1: 7\n${systole.STOPPED}two; keep one") == .Some(("two; keep one", "a.blood:1: 7"))
     assert stopped_by_engine("${systole.STOPPED}two; keep one\na.blood:1: 7") is .None && stopped_by_engine("a.blood:1: 7") is .None
 }
