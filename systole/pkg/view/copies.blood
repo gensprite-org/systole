@@ -178,6 +178,13 @@ fn shows(kind: systole.CopyKind, near: f64, far: f64) -> u32 {
     out
 }
 
+/// The same for copies that are all taken to be `away` meters away. Then the last model is also for those that are farther than it goes.
+fn shows_from(kind: systole.CopyKind, away: f64) -> u32 {
+    let n: u64 = 0
+    while n + 1 < kind.models.len() && away >= kind.models[n].until { n += 1 }
+    1u32 << (n * 2).to_u32()
+}
+
 /// Whether some of these copies go over from one model to another, so that what they look like changes with every step of the camera.
 fn is_going_over(shows: u32) -> bool { shows & 0xaaaaaaaa != 0 }
 
@@ -241,7 +248,10 @@ fn Painter.groves(mut p: Painter, d: bgpu.Device, s: systole.Scenery, worn: Ward
         let g = Grove { shown: n, laid: at, seen: [], common: [], step: 0, throws: throws(c.shadows) && c.color[3] >= 1.0, clear: c.color[3] < 1.0, worn: [p.shaped(k, worn.copies[n], worn) for k in p.copy_files[f].kinds] }
         for eye in eyes {
             let which: Vec<u32> = []
-            for x in p.laid[at].patches { let (near, far) = distances(eye, x.near, x.far); which.push(shows(p.copy_files[f].kinds[x.kind], near, far)) }
+            for x in p.laid[at].patches {
+                let kind = p.copy_files[f].kinds[x.kind]
+                which.push(if c.away is .Some(away) { shows_from(kind, away) } else { let (near, far) = distances(eye, x.near, x.far); shows(kind, near, far) })
+            }
             g.seen.push(which)
         }
         for i in 0..eyes.len() { for k in p.copy_files[f].kinds {

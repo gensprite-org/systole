@@ -1,0 +1,219 @@
+/// The world as it looks from its sides, without its camera: pictures in which an agent can check where things are.
+namespace systole
+
+/// Where such a picture is taken from. In `front` x goes to the right and y up, as for a camera that isn't turned. `right` and `left`
+/// are where x is large and small, and `iso` is above the corner between `front`, `right` and `top`.
+@derive(Copy, Eq, std.Json) @std.Json(rename_all: "snake_case") pub enum ViewSide { Front, Back, Left, Right, Top, Bottom, Iso }
+pub const VIEW_SIDES: [ViewSide; 7] = [.Front, .Back, .Left, .Right, .Top, .Bottom, .Iso]
+/// What a `quad` view has: front, right, top and iso, from the top left to the bottom right.
+pub const QUAD: [ViewSide; 4] = [.Front, .Right, .Top, .Iso]
+
+/// Pictures of the same moment, and how many of their pixels are a meter.
+@derive(std.Json) pub struct ViewsData { pixels_per_meter: f64, pictures: Vec<Scenery> }
+
+/// Which way it looks, from the middle of the world.
+fn ViewSide.eye(side: ViewSide) -> Eye {
+    let (right, forward) = match side {
+        .Front => (vec3(1.0, 0.0, 0.0), vec3(0.0, 0.0, -1.0))
+        .Back => (vec3(-1.0, 0.0, 0.0), vec3(0.0, 0.0, 1.0))
+        .Left => (vec3(0.0, 0.0, 1.0), vec3(1.0, 0.0, 0.0))
+        .Right => (vec3(0.0, 0.0, -1.0), vec3(-1.0, 0.0, 0.0))
+        .Top => (vec3(1.0, 0.0, 0.0), vec3(0.0, -1.0, 0.0))
+        .Bottom => (vec3(1.0, 0.0, 0.0), vec3(0.0, 1.0, 0.0))
+        .Iso => (vec3(1.0, 0.0, -1.0).unit(), vec3(-1.0, -1.0, -1.0).unit())
+    }
+    Eye { at: Vec3 {}, right, up: right.cross(forward), forward }
+}
+
+/// What is written on the picture, so that nobody has to remember which way is which.
+fn ViewSide.title(side: ViewSide) -> str {
+    match side {
+        .Front => "front: x right, y up", .Back => "back: x left, y up", .Left => "left: z right, y up", .Right => "right: z left, y up"
+        .Top => "top: x right, z down", .Bottom => "bottom: x right, z up", .Iso => "iso: x right, z left, y up"
+    }
+}
+
+/// A box around things that goes along x, y and z.
+@derive(Copy, Eq) struct Room { low: Vec3, high: Vec3 }
+
+fn lower(a: Vec3, b: Vec3) -> Vec3 { vec3(std.f64.min(a.x, b.x), std.f64.min(a.y, b.y), std.f64.min(a.z, b.z)) }
+fn higher(a: Vec3, b: Vec3) -> Vec3 { vec3(std.f64.max(a.x, b.x), std.f64.max(a.y, b.y), std.f64.max(a.z, b.z)) }
+
+fn Room.middle(r: Room) -> Vec3 { r.low.add(r.high).times(0.5) }
+/// How far it reaches from its middle in a direction.
+fn Room.reach(r: Room, way: Vec3) -> f64 {
+    let half = r.high.sub(r.low).times(0.5)
+    std.f64.abs(way.x) * half.x + std.f64.abs(way.y) * half.y + std.f64.abs(way.z) * half.z
+}
+
+/// The box around what is between `low` and `high` at a place that may be turned.
+fn Place.room(p: Place, low: Vec3, high: Vec3) -> Room {
+    let (middle, half) = (p.point(low.add(high).times(0.5)), high.sub(low).times(0.5))
+    let far = vec3(
+        std.f64.abs(p.x.x) * half.x + std.f64.abs(p.y.x) * half.y + std.f64.abs(p.z.x) * half.z
+        std.f64.abs(p.x.y) * half.x + std.f64.abs(p.y.y) * half.y + std.f64.abs(p.z.y) * half.z
+        std.f64.abs(p.x.z) * half.x + std.f64.abs(p.y.z) * half.y + std.f64.abs(p.z.z) * half.z
+    )
+    Room { low: middle.sub(far), high: middle.add(far) }
+}
+
+fn room_with(a: Option<Room>, b: Room) -> Option<Room> { if a is .Some(r) { .Some(Room { low: lower(r.low, b.low), high: higher(r.high, b.high) }) } else { .Some(b) } }
+
+/// The box around all corners of a shape that a game has made.
+fn Shape.room(s: Shape) -> Option<Room> {
+    let out: Option<Room> = .None
+    for i in 0..s.corners.len() { let at = s.spot(i); out = room_with(out, Room { low: at, high: at }) }
+    out
+}
+
+/// What a shape fills before it is moved, turned and sized.
+fn Draw.room_of(d: Draw, shape: str) -> Option<Room> {
+    let half = vec3(0.5, 0.5, 0.5)
+    match shape {
+        x if x == BOARD => half.z = 0.0
+        "plane" => half.y = 0.0
+        _ => { if shape.starts_with(MADE) { for (name, room) in d.rooms { if name == shape { return .Some(room) } }; return .None } }
+    }
+    .Some(Room { low: half.times(-1.0), high: half })
+}
+
+/// The box around each thing in the world part of the picture.
+fn Draw.boxes<G>(d: Draw, w: World<G>) -> Vec<Room> {
+    let out: Vec<Room> = []
+    for p in d.solid {
+        let .Some(own) = d.room_of(p.look.shape) else { continue }
+        for i in 0..p.count {
+            let v = [std.f32.from_bits(std.bytes.load_u32_le(p.data, i * 80 + k * 4)).to_f64() for k in 0..12u64]
+            out.push(place_of_rows(v).room(own.low, own.high))
+        }
+    }
+    for g in d.clear { if d.room_of(g.look.shape) is .Some(own) { out.push(g.at.room(own.low, own.high)) } }
+    for m in d.shown { if w.model_info(m.file) is .Some(info) { out.push(place_of_rows(m.place).room(info.low, info.high)) } }
+    for c in d.copies {
+        let .Some(f) = w.copy_file(c.file) else { continue }
+        let outer = place_of_rows(c.place)
+        // The models of a kind are the same thing, only simpler, so the first one says how large it is.
+        let own = [w.model_info(k.models[0].file) for k in w.copy_files[f].kinds]
+        for spot in w.copy_files[f].spots { if own[spot.kind] is .Some(info) { out.push(outer.around(spot.place()).room(info.low, info.high)) } }
+    }
+    for (_, g) in d.sprays { if g.spray is .Some(s) { for f in s.flecks() { out.push(Place { at: f.at, x: f.x, y: f.y, z: Vec3 {} }.room(vec3(-0.5, -0.5, 0.0), vec3(0.5, 0.5, 0.0))) } } }
+    out
+}
+
+/// The box around all of them, or nothing if there are none. What is infinitely far away can't be shown.
+fn room_of_all(boxes: Vec<Room>) -> Option<Room> {
+    let out: Option<Room> = .None
+    for b in boxes { if b.low.is_finite() && b.high.is_finite() { out = room_with(out, b) } }
+    out
+}
+
+/// How much of a large ground is shown around what stands on it, at least: so many meters each way, or this part of how wide that is.
+const GROUND_SEEN: f64 = 4.0
+const GROUND_PART: f64 = 0.25
+
+/// The part of the world that is worth looking at. That is all of it, but of a ground that is much larger than everything on it only what is
+/// around that, because the rest would be too small to see.
+fn worth_seeing(boxes: Vec<Room>) -> Option<Room> {
+    let all = room_of_all(boxes)
+    let largest: Option<u64> = .None
+    let most = 0.0
+    for i in 0..boxes.len() {
+        let size = boxes[i].high.sub(boxes[i].low)
+        let short = std.f64.min(size.x, size.z)
+        if size.y * 10.0 <= short && short > most { most = short; largest = .Some(i) }
+    }
+    let .Some(n) = largest else { return all }
+    let .Some(rest) = room_of_all([boxes[i] for i in 0..boxes.len() if i != n]) else { return all }
+    let ground = boxes[n]
+    let size = rest.high.sub(rest.low)
+    let more = std.f64.max(std.f64.max(size.x, size.z) * GROUND_PART, GROUND_SEEN)
+    let edge = vec3(more, 0.0, more)
+    // All of the rest, and what is near it of the ground, however far below it that is.
+    let near = Room { low: higher(rest.low.sub(edge), ground.low), high: lower(rest.high.add(edge), ground.high) }
+    near.low.y = ground.low.y
+    near.high.y = ground.high.y
+    let part = Room { low: lower(near.low, rest.low), high: higher(near.high, rest.high) }
+    let (wide, whole) = (part.high.sub(part.low), ground.high.sub(ground.low))
+    if std.f64.max(wide.x, wide.z) < std.f64.max(whole.x, whole.z) * 0.6 { .Some(part) } else { all }
+}
+
+/// A place from its three rows, as a [[Group]] and a [[ModelShown]] have them.
+fn place_of_rows(v: Vec<f64>) -> Place { Place { x: vec3(v[0], v[4], v[8]), y: vec3(v[1], v[5], v[9]), z: vec3(v[2], v[6], v[10]), at: vec3(v[3], v[7], v[11]) } }
+
+/// What an entity fills together with everything that hangs on it. Of one that nobody can see it is the collider, and of one that has
+/// nothing it is a meter around it each way.
+fn World.room_around<G>(w: World<G>, id: str, move sight: Sight) -> Room fails { Refusal } {
+    let .Some(i) = w.index_of(id) else { fail no_entity(w, id) }
+    let d = Draw.on(sight, 1, 1, [], w.fonts)
+    d.world(w, id)
+    if room_of_all(d.boxes(w)) is .Some(r) { return r }
+    if w.box_of(i) is .Some((at, size)) { return at.room(size.times(-0.5), size.times(0.5)) }
+    let at = w.place(i).at
+    Room { low: at.sub(ONE), high: at.add(ONE) }
+}
+
+/// How far away a camera is that sees as much, for each meter from the middle of the picture to its upper edge. That is one with the usual `fov`.
+const AS_FAR: f64 = 1.7320508
+
+/// How much light comes from above, at least: as much as in a scene that says nothing about it. From below comes half of that.
+const LEAST_LIGHT: f64 = 0.3
+
+/// Describes the world from each of these `sides`, for pictures of `width` by `height`. In the middle is everything, or if `around` is the
+/// ID of an entity, this one with all that hangs on it. Then whatever is in front of it is cut away, such as a wall or a roof. Nothing
+/// gets smaller with the distance, and all pictures are drawn to the same scale. They have neither the interface nor fog, nor what
+/// the camera does to its picture, and where it is dark there is a little more light.
+pub fn World.views<G: std.Json + Part>(w: World<G>, sides: Vec<ViewSide>, around: str, width: u64, height: u64, draw: (World<G>, mut Draw) -> ()) -> ViewsData fails { Refusal } {
+    let (wide, high) = (width.to_f64(), height.to_f64())
+    let background = if (try w.sight(width, height)).ok() is .Some(s) { s.background } else { (Camera {}).background }
+    let sight = Sight { camera: "", eye: ViewSide.Front.eye(), flat: true, width: wide, height: high, half_wide: 1.0, half_high: 1.0, near: 0.0, far: 1.0, background }
+
+    // How large everything is shows only once it is drawn.
+    let first = w.drawn(sight.clone(), width, height, [], draw)?
+    let boxes = first.boxes(w)
+    let middle: Option<Room> = if around == "" { worth_seeing(boxes) } else { .Some(w.room_around(around, sight.clone())?) }
+    let .Some(room) = middle else { fail Refusal { code: "nothing_there", message: "nothing in the world can be seen, so it has no sides to look at", hint: "leave out --view for a picture with the interface" } }
+    let whole = room_with(room_of_all(boxes), room) ?? room
+
+    // The same scale for all, with a little room at the edges.
+    let half_high = 0.0
+    for side in sides { let e = side.eye(); half_high = std.f64.max(half_high, std.f64.max(room.reach(e.up), room.reach(e.right) * high / wide)) }
+    half_high = if half_high < 0.001 { 1.0 } else { half_high * 1.1 }
+    sight.half_high = half_high
+    sight.half_wide = half_high * wide / high
+
+    let known = [m.key.clone() for m in first.models]
+    let pictures: Vec<Scenery> = []
+    for side in sides {
+        let own = sight.clone()
+        let e = side.eye()
+        // Right before what is to be seen, so that nothing is in the way.
+        own.eye = Eye { at: room.middle().sub(e.forward.times(room.reach(e.forward) + half_high * 0.05)), right: e.right, up: e.up, forward: e.forward }
+        own.far = std.f64.max(whole.middle().sub(own.eye.at).dot(e.forward) + whole.reach(e.forward), half_high * 0.05) + half_high * 0.05
+        let d = w.drawn(own, width, height, known, draw)?
+        // From the side nothing is nearer than anything else, so all copies get the model that is good enough for this scale.
+        for i in 0..d.copies.len() { d.copies[i].away = .Some(half_high * AS_FAR) }
+        // The score and the like would only be in the way.
+        d.over = []
+        d.used_fonts = []
+        d.title(side.title())
+        let s = w.described(move d, width, height)
+        // At night one should see something too.
+        let missing = std.f64.max(LEAST_LIGHT - std.f64.max(std.f64.max(s.surroundings[0].to_f64(), s.surroundings[1].to_f64()), s.surroundings[2].to_f64()), 0.0).to_f32()
+        for i in 0..6u64 { s.surroundings[i] += if i < 3 { missing } else { missing * 0.5 } }
+        for i in 6..s.surroundings.len() { s.surroundings[i] = 0.0 }
+        if s.full.len() > 6 { s.full[6] = 0.0 }
+        s.sounds = []
+        s.holds_mouse = false
+        // The first picture brings along the shapes for all of them.
+        if pictures.len() == 0 { s.models = std.mem.take(mut first.models) }
+        pictures.push(move s)
+    }
+    ViewsData { pixels_per_meter: std.f64.round(high * 0.5 / half_high * 1000.0) / 1000.0, pictures }
+}
+
+/// Words in the top left corner that can be read on anything.
+fn Draw.title(mut d: Draw, text: str) {
+    let t = Lettering { size: 18.0 }
+    d.box(0.0, 0.0, d.width_of(text, t) + 16.0, 28.0, "#14171cc0")
+    d.write(text, 8.0, 6.0, t, "white")
+}

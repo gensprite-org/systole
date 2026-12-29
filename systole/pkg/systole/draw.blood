@@ -18,8 +18,9 @@ namespace systole
 @derive(std.Json) pub struct ModelShown { file: str, place: Vec<f64>, color: Vec<f32>, lit: bool, shadows: Shadows, clip: str, time: f64, before: str, before_time: f64, mix: f64, glows: bool = false, fogless: bool = false, surface: Surface = .Simple, held: bool = false, @std.Json(omit_empty) hide: Vec<str> = [], @std.Json(omit_empty) paint: Vec<Paint> = [], @std.Json(omit_empty) turns: Vec<BoneTurn> = [], @std.Json(omit_empty) material: Option<Material> = .None, @std.Json(omit_empty) materials: Vec<ModelMaterial> = [], tags: u64 = 0 }
 
 /// Copies of models, as they are to be shown. `file` has their places, seen from `place`, and which models those are. Whoever draws them reads
-/// that, so there is nothing here that grows with the number of copies. `material` and `materials` are those of the [[Copies]].
-@derive(std.Json) pub struct CopiesShown { file: str, place: Vec<f64>, color: Vec<f32>, shadows: Shadows, fogless: bool = false, surface: Surface = .Simple, held: bool = false, tags: u64 = 0, @std.Json(omit_empty) material: Option<Material> = .None, @std.Json(omit_empty) materials: Vec<ModelMaterial> = [] }
+/// that, so there is nothing here that grows with the number of copies. With `away` all of them are shown as if they were so many meters away,
+/// wherever the camera is, and none is too far away to be seen. `material` and `materials` are those of the [[Copies]].
+@derive(std.Json) pub struct CopiesShown { file: str, place: Vec<f64>, color: Vec<f32>, shadows: Shadows, fogless: bool = false, surface: Surface = .Simple, held: bool = false, tags: u64 = 0, @std.Json(omit_empty) away: Option<f64> = .None, @std.Json(omit_empty) material: Option<Material> = .None, @std.Json(omit_empty) materials: Vec<ModelMaterial> = [] }
 
 /// Solid things are in front of each other as they are in the world. Clear ones let through what is behind them, so they come
 /// from far to near. Those over the picture hide everything before them.
@@ -123,6 +124,8 @@ pub struct Draw {
     shown: Vec<ModelShown>
     copies: Vec<CopiesShown>
     models: Vec<ModelData>
+    /// How much room the shapes in `models` take, by their names.
+    rooms: Vec<(str, Room)>
     /// The shapes made by the game that the viewer already has, or is about to get.
     there: Set<str>
     /// The first thing that can't be drawn.
@@ -147,7 +150,7 @@ pub struct Draw {
 pub fn Draw.on(move sight: Sight, width: u64, height: u64, known: Vec<str>, fonts: Vec<FontInfo> = []) -> Draw {
     let there: Set<str> = Set.new<str>()
     for name in known { there.insert(name.clone()) }
-    Draw { width: width.to_f64(), height: height.to_f64(), sight, solid: [], clear: [], sprays: [], over: [], shown: [], copies: [], models: [], there, trouble: .None, cut: .None, round_box: .None, bend: .None, held: false, letters: Look.board(""), fonts: fonts.clone(), used_fonts: [] }
+    Draw { width: width.to_f64(), height: height.to_f64(), sight, solid: [], clear: [], sprays: [], over: [], shown: [], copies: [], models: [], rooms: [], there, trouble: .None, cut: .None, round_box: .None, bend: .None, held: false, letters: Look.board(""), fonts: fonts.clone(), used_fonts: [] }
 }
 
 /// Adds one thing to the world part of the picture.
@@ -333,10 +336,11 @@ fn Draw.sorted_glass(mut d: Draw) -> Vec<Group> {
     out
 }
 
-/// Every entity that can be seen.
-fn Draw.world<G>(mut d: Draw, w: World<G>) {
+/// Every entity that can be seen, or of them only the one with the ID `only` and what hangs on it.
+fn Draw.world<G>(mut d: Draw, w: World<G>, only: str = "") {
     let asked = w.light_tags()
     for i in 0..w.entities.len() {
+        if only != "" && w.entities[i].id != only && !w.is_held(i, only) { continue }
         let has_any = w.entities[i].mesh is .Some(_) || w.entities[i].model is .Some(_) || w.entities[i].copies is .Some(_) || w.entities[i].sprite is .Some(_) || w.entities[i].text is .Some(_) || w.entities[i].particles is .Some(_)
         if !has_any || !w.is_shown(i) { continue }
         let p = w.place(i)
@@ -534,12 +538,23 @@ fn World.air<G>(w: World<G>) -> Vec<f32> {
 
 /// Describes what the camera sees, with what `draw` adds.
 pub fn World.scenery<G: std.Json + Part>(w: World<G>, width: u64, height: u64, known: Vec<str>, draw: (World<G>, mut Draw) -> ()) -> Scenery fails { Refusal } {
-    let d = Draw.on(w.sight(width, height)?, width, height, known, w.fonts)
+    let d = w.drawn(w.sight(width, height)?, width, height, known, draw)?
+    d.interface(w, w.interface(d.width, d.height))
+    w.described(move d, width, height)
+}
+
+/// The world as it is seen from there, with what `draw` adds, and without the interface.
+fn World.drawn<G>(w: World<G>, move sight: Sight, width: u64, height: u64, known: Vec<str>, draw: (World<G>, mut Draw) -> ()) -> Draw fails { Refusal } {
+    let d = Draw.on(sight, width, height, known, w.fonts)
     d.materials = w.materials.clone()
     d.world(w)
     draw(w, mut d)
     if d.trouble is .Some(why) { fail why.clone() }
-    d.interface(w, w.interface(d.width, d.height))
+    d
+}
+
+/// The description of what is drawn on `d`, with the light of the world and everything else that a picture needs.
+fn World.described<G: std.Json + Part>(w: World<G>, move d: Draw, width: u64, height: u64) -> Scenery {
     let b = color_of(d.sight.background)
     let groups = [p.sealed(.Solid) for p in d.solid]
     for g in d.sorted_glass() { groups.push(g.clone()) }
