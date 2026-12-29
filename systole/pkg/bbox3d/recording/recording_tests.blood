@@ -1,0 +1,325 @@
+/// The tests of Box3D for recordings, from `test_recording.c`, `test_step.c` and `test_name_cache.c`, and some more. What needs height fields or compounds, threads, or
+/// shapes that a program keeps for drawing is not here.
+namespace bbox3d
+
+priv fn run_steps(mut w: World, n: u64) fails { WorldError } { for _i in 0..n { w.step(1.0 / 60.0, 4)? } }
+
+/// A floor of a box, and a body on it for each of `at`, all with the same hull.
+priv fn world_of_boxes(floor: f32, at: [Pos], hull: Hull) -> World fails { WorldError } {
+    let w = World.new(WorldDef {})?
+    let _ = w.create_hull(w.create_body(BodyDef {})?, ShapeDef {}, Hull.from_box(floor, 1.0, floor))?
+    for p in at { let _ = w.create_hull(w.create_body(BodyDef { body_type: .Dynamic, position: p })?, ShapeDef { density: 1.0 }, hull)? }
+    w
+}
+
+priv fn a_stack() -> [Pos; 4] { [Pos.new(0.0, 2.0, 0.0), Pos.new(0.0, 3.5, 0.0), Pos.new(0.0, 5.0, 0.0), Pos.new(0.0, 6.5, 0.0)] }
+
+/// The records of a recording, without the snapshot before them and the shapes after them.
+priv fn records_of(data: [u8]) -> [u8] { data[(RECORDING_HEADER + u64_at(data, 24))..u64_at(data, 32)] }
+
+/// Plays a recording while the world is recorded again, and says whether the new recording has the same records. Queries change nothing, and are not asked again.
+priv fn is_recorded_again(data: [u8]) -> bool fails { RecordingError } {
+    let p = Replay.new(data.to_vec())?
+    p.world.start_recording()
+    while p.step_frame()? {}
+    let again = p.world.stop_recording() ?? []
+    let kept: Vec<u8> = []
+    let old: [u8] = records_of(data)
+    let at: u64 = 0
+    while at < old.len {
+        let size = 4 + std.bytes.load_u24_le(old, at + 1).to_u64()
+        let op = old[at]
+        if op < OP_QUERY_OVERLAP_AABB || op > OP_QUERY_TAG { for b in old[at..at + size] { kept.push(b) } }
+        at += size
+    }
+    !p.has_diverged() && records_of(again) == kept[..]
+}
+
+priv fn is_good(data: [u8]) -> bool fails { RecordingError } { holds_replay(data.to_vec())? && is_recorded_again(data)? }
+
+test "a sphere that falls is played as it was recorded" {
+    let w = World.new(WorldDef {})?
+    w.start_recording()
+    w.set_gravity(Vec3.new(0.0, -10.0, 0.0))?
+    let _ = w.create_hull(w.create_body(BodyDef {})?, ShapeDef {}, Hull.from_box(50.0, 1.0, 50.0))?
+    let _ = w.create_sphere(w.create_body(BodyDef { body_type: .Dynamic, position: Pos.new(0.0, 5.0, 0.0) })?, ShapeDef { density: 1.0 }, Sphere { radius: 0.5 })?
+    assert(w.is_recording() && w.recording_size() > RECORDING_HEADER)
+    run_steps(mut w, 30)?
+    let .Some(data) = w.stop_recording() else { return assert(false) }
+    assert(is_good(data)? && !w.is_recording() && w.stop_recording().is_none())
+}
+
+test "a hull that many shapes have is once in a recording" {
+    let w = World.new(WorldDef {})?
+    w.start_recording()
+    for i in 0..3 { let _ = w.create_hull(w.create_body(BodyDef { body_type: .Dynamic, position: Pos.new(3.0 * i.to_f32(), 5.0, 0.0) })?, ShapeDef {}, Hull.from_box(1.0, 1.0, 1.0))? }
+    run_steps(mut w, 5)?
+    let .Some(data) = w.stop_recording() else { return assert(false) }
+    assert(is_good(data)? && u32_at(data, u64_at(data, 32)) == 1)
+}
+
+test "a recording can begin while bodies fall, and while they rest on each other" {
+    for steps in [10u64, 60] {
+        let w = world_of_boxes(50.0, [Pos.new(-2.0, 5.0, 0.0), Pos.new(0.0, 5.0, 0.0), Pos.new(0.0, 6.5, 0.0)], Hull.from_box(0.5, 0.5, 0.5))?
+        run_steps(mut w, steps)?
+        w.start_recording()
+        run_steps(mut w, 30)?
+        let .Some(data) = w.stop_recording() else { return assert(false) }
+        assert(is_good(data)?)
+    }
+}
+
+test "a replay goes back and on to any frame" {
+    let w = world_of_boxes(20.0, a_stack(), Hull.from_box(0.5, 0.5, 0.5))?
+    w.start_recording()
+    run_steps(mut w, 80)?
+    let .Some(data) = w.stop_recording() else { return assert(false) }
+    let p = Replay.new(move data)?
+    assert(p.info().frame_count == 80)
+    let seen: Vec<u64> = [hash_world(p.world)]
+    while p.step_frame()? { seen.push(hash_world(p.world)) }
+    assert(p.frame() == 80 && p.is_at_end() && !p.has_diverged() && seen.len() == 81)
+    for frame in [80u64, 40, 5, 79, 0, 1, 33, 64, 200] {
+        p.seek(frame)?
+        let there = std.num.min(frame, 80)
+        assert(p.frame() == there && !p.has_diverged() && hash_world(p.world) == seen[there])
+        assert(p.world.find_fault().is_none())
+    }
+    // The hull of the boxes and that of the floor, and no others, however often the world was kept.
+    assert(p.shapes.len() == 2)
+}
+
+test "a replay tells what it is, and keeps its bodies in order" {
+    let w = world_of_boxes(20.0, a_stack(), Hull.from_box(0.5, 0.5, 0.5))?
+    run_steps(mut w, 10)?
+    w.start_recording()
+    run_steps(mut w, 80)?
+    let .Some(data) = w.stop_recording() else { return assert(false) }
+    let p = Replay.new(move data)?
+    let info = p.info()
+    let extent = info.bounds.upper_bound.sub(info.bounds.lower_bound)
+    assert(info.frame_count == 80 && info.sub_steps == 4 && info.time_step > 0.0 && extent.x > 0.0 && extent.y > 0.0 && extent.z > 0.0)
+    assert(p.bodies().len == 5 && p.world.body_type(p.bodies()[0])? == .Static)
+    for i in 1u64..5 { assert(p.world.body_type(p.bodies()[i])? == .Dynamic) }
+    p.seek(80)?
+    assert(!p.has_diverged() && p.diverge_frame().is_none())
+    let before = p.bodies()[2]
+    p.seek(40)?
+    p.seek(80)?
+    assert(p.bodies()[2] == before && p.keyframe_min_interval() == 16 && p.keyframe_bytes() > 0)
+    p.set_keyframe_policy(1 << 28, 8)
+    assert(p.keyframe_min_interval() == 8 && p.keyframe_interval() == 8 && p.keyframe_budget() == 1 << 28 && p.keyframe_bytes() == 0)
+}
+
+test "a replay with little room keeps fewer frames" {
+    let w = world_of_boxes(20.0, a_stack(), Hull.from_box(0.5, 0.5, 0.5))?
+    w.start_recording()
+    run_steps(mut w, 100)?
+    let .Some(data) = w.stop_recording() else { return assert(false) }
+    let p = Replay.new(move data)?
+    p.set_keyframe_policy(50000, 2)
+    while p.step_frame()? {}
+    assert(p.keyframe_interval() > 2 && p.keyframe_bytes() <= 50000 && p.keyframe_bytes() > 0)
+    p.seek(51)?
+    assert(p.frame() == 51 && !p.has_diverged())
+}
+
+/// Asks one query of each kind and steps, some times.
+priv fn ask_all(mut w: World, frames: u64) fails { WorldError } {
+    let origin = Pos.new(0.0, 6.0, 0.0)
+    let way = Vec3.new(0.0, -8.0, 0.0)
+    let center: [Vec3; 1] = [Vec3.ZERO]
+    let mover = Capsule { center1: Vec3.ZERO, center2: Vec3.new(0.0, 1.0, 0.0), radius: 0.3 }
+    let box = AABB { lower_bound: Vec3.new(-5.0, -1.0, -5.0), upper_bound: Vec3.new(5.0, 6.0, 5.0) }
+    for _i in 0..frames {
+        let _ = w.recorded_overlap_aabb(QueryTag {}, box, QueryFilter {}, { _shape => true })?
+        let _ = w.recorded_overlap_shape(QueryTag {}, origin, ShapeProxy.new(center, 0.5), QueryFilter {}, { _shape => true })?
+        let _ = w.recorded_cast_ray(QueryTag { id: 53, name: "bullet" }, origin, way, QueryFilter {}, { _hit => 1.0 })?
+        let _ = w.recorded_cast_ray_closest(QueryTag { id: 54, name: "bullet" }, origin, way, QueryFilter {})?
+        let _ = w.recorded_cast_shape(QueryTag { name: "ball" }, origin, ShapeProxy.new(center, 0.5), way, QueryFilter {}, { hit => hit.fraction })?
+        let _ = w.recorded_cast_mover(QueryTag { id: 7 }, origin, mover, way, QueryFilter {}, { _shape => true })?
+        w.recorded_collide_mover(QueryTag {}, Pos.new(0.0, 1.2, 0.0), mover, QueryFilter {}, { _shape, _planes => true })?
+        w.step(1.0 / 60.0, 4)?
+    }
+}
+
+/// Counts what is drawn.
+priv struct DrawnQueries { shapes: u64, points: u64, texts: Vec<str> }
+impl DebugDraw for DrawnQueries {
+    fn segment(mut self_: Self, p1: Pos, p2: Pos, color: Color) { self_.shapes += 1 }
+    fn point(mut self_: Self, p: Pos, size: f32, color: Color) { self_.points += 1 }
+    fn sphere(mut self_: Self, p: Pos, radius: f32, color: Color, alpha: f32) { self_.shapes += 1 }
+    fn capsule(mut self_: Self, p1: Pos, p2: Pos, radius: f32, color: Color, alpha: f32) { self_.shapes += 1 }
+    fn bounds(mut self_: Self, aabb: AABB, color: Color) { self_.shapes += 1 }
+    fn text(mut self_: Self, p: Pos, s: str, color: Color) { self_.texts.push(s.clone()) }
+}
+
+test "queries are recorded with what they found, and find it again" {
+    let w = world_of_boxes(20.0, a_stack(), Hull.from_box(0.5, 0.5, 0.5))?
+    // Without a recording they are the same queries.
+    ask_all(mut w, 1)?
+    w.start_recording()
+    ask_all(mut w, 30)?
+    let .Some(data) = w.stop_recording() else { return assert(false) }
+    assert(is_good(data)?)
+    let p = Replay.new(move data)?
+    p.seek(15)?
+    assert(!p.has_diverged() && p.queries().len == 7)
+    let kinds: [QueryKind; 7] = [.OverlapAABB, .OverlapShape, .CastRay, .CastRayClosest, .CastShape, .CastMover, .CollideMover]
+    let tags: [(u64, str); 7] = [(0, ""), (0, ""), (53, "bullet"), (54, "bullet"), (0, "ball"), (7, ""), (0, "")]
+    for i in 0u64..7 {
+        let q = p.queries()[i]
+        assert(q.kind == kinds[i])
+        if p.query_tag(q) is .Some(tag) { assert(q.key != 0 && tag.id == tags[i].0 && tag.name == tags[i].1) } else { assert(q.key == 0 && tags[i].0 == 0 && tags[i].1 == "") }
+    }
+    assert(p.query_hits(p.queries()[2]).len > 1 && p.query_hits(p.queries()[3]).len == 1 && p.query_hits(p.queries()[0]).len == 5)
+
+    let all = DrawnQueries { shapes: 0, points: 0, texts: [] }
+    p.draw_queries(mut all, .None, .Some(2))
+    assert(all.shapes > 7 && all.points > 0 && all.texts.len() == 1 && all.texts[0] == "bullet (53)")
+    let one = DrawnQueries { shapes: 0, points: 0, texts: [] }
+    p.draw_queries(mut one, .Some(5), .Some(5))
+    assert(one.shapes == 2 && one.points == 0 && one.texts[0] == "#7")
+}
+
+test "a query that finds something else is seen" {
+    let w = world_of_boxes(20.0, a_stack(), Hull.from_box(0.5, 0.5, 0.5))?
+    w.start_recording()
+    ask_all(mut w, 3)?
+    let .Some(data) = w.stop_recording() else { return assert(false) }
+    // The first query of the second frame asks about a box that is somewhere else.
+    let at = RECORDING_HEADER + u64_at(data, 24)
+    let steps: u64 = 0
+    while data[at] != OP_QUERY_OVERLAP_AABB || steps == 0 {
+        if data[at] == OP_STEP { steps += 1 }
+        at += 4 + std.bytes.load_u24_le(data, at + 1).to_u64()
+    }
+    let bytes = std.bytes.Bytes.from_vec(move data)
+    bytes.put_u32_le(at + 8, (50.0f32).to_bits())
+    bytes.put_u32_le(at + 20, (60.0f32).to_bits())
+    let p = Replay.new(bytes.into_vec())?
+    while p.step_frame()? {}
+    assert(p.has_diverged() && p.diverge_frame() is .Some(2))
+}
+
+test "a recording whose compound is of another version is not played" {
+    let b = CompoundBuilder.new()
+    b.add_sphere(Sphere { radius: 1.0 }, SurfaceMaterial {})
+    let .Some(compound) = b.build() else { return assert(false) }
+    let w = World.new(WorldDef {})?
+    w.start_recording()
+    let _ = w.create_compound(w.create_body(BodyDef {})?, ShapeDef {}, compound)?
+    let ball = w.create_body(BodyDef { body_type: .Dynamic, position: Pos.new(0.0, 3.0, 0.0) })?
+    let _ = w.create_sphere(ball, ShapeDef {}, Sphere { radius: 0.5 })?
+    run_steps(mut w, 10)?
+    let .Some(data) = w.stop_recording() else { return assert(false) }
+    assert(is_good(data)?)
+    // Its number of things, a kind and a size are before it.
+    let at = u64_at(data, 32) + 9
+    assert(data[at - 5] == COMPOUND_BYTES && u32_at(data, at - 4).to_u64() == compound_bytes(compound).len() && u64_at(data, at) == COMPOUND_VERSION)
+    data[at] = data[at] ^ 0x5A
+    let p = Replay.new(move data)?
+    assert((try { while p.step_frame()? {} }).is_err())
+}
+
+test "an empty world is recorded too" {
+    let w = World.new(WorldDef {})?
+    w.start_recording()
+    run_steps(mut w, 10)?
+    let .Some(data) = w.stop_recording() else { return assert(false) }
+    assert(is_good(data)?)
+    let p = Replay.new(move data)?
+    while p.step_frame()? {}
+    p.restart()?
+    assert(p.frame() == 0 && !p.has_diverged() && !p.is_at_end())
+}
+
+test "what a header has no use for does not matter, and all else does" {
+    let w = world_of_boxes(20.0, a_stack(), Hull.from_box(0.5, 0.5, 0.5))?
+    w.start_recording()
+    run_steps(mut w, 10)?
+    let .Some(data) = w.stop_recording() else { return assert(false) }
+    let kept = data.clone()
+    for i in [10u64, 11, 16, 17, 18, 19, 20, 21, 22, 23] { data[i] = 0xAB }
+    assert(holds_replay(data.clone())?)
+    // A later version with more kinds of records.
+    data[6] = 200
+    assert(holds_replay(move data)?)
+    for (i, wrong) in [(0u64, RecordingError.NotARecording), (4, RecordingError.OtherVersion), (8, RecordingError.OtherVersion), (9, RecordingError.OtherVersion), (13, RecordingError.OtherVersion)] {
+        let bad = kept.clone()
+        bad[i] = bad[i] ^ 0x55
+        if (try { Replay.new(move bad)? }) is .Err(e) { assert(e == wrong) } else { assert(false) }
+    }
+    // Records of a kind that nobody knows are passed over.
+    let more = std.bytes.Bytes.new()
+    let start = RECORDING_HEADER + u64_at(kept, 24)
+    more.push_bytes(kept[0..start])
+    more.push_bytes([0xFEu8, 3, 0, 0, 1, 2, 3])
+    more.push_bytes(kept[start..])
+    more.put_u64_le(32, u64_at(kept, 32) + 7)
+    assert(holds_replay(more.into_vec())?)
+}
+
+test "a body can be seen where it is made, before its first step" {
+    let w = World.new(WorldDef {})?
+    w.start_recording()
+    run_steps(mut w, 3)?
+    let spawn = Pos.new(1.0, 20.0, -2.0)
+    let body = w.create_body(BodyDef { body_type: .Dynamic, position: spawn })?
+    let _ = w.create_sphere(body, ShapeDef { density: 1.0 }, Sphere { radius: 0.5 })?
+    w.apply_linear_impulse_to_center(body, Vec3.new(5.0, 0.0, 0.0), true)?
+    run_steps(mut w, 4)?
+    let .Some(data) = w.stop_recording() else { return assert(false) }
+    let whole = Replay.new(data.clone())?
+    whole.seek(4)?
+    assert(whole.world.body_position(whole.bodies()[0])?.x - spawn.x > 0.01)
+    while whole.step_frame()? {}
+
+    let halves = Replay.new(move data)?
+    while !halves.is_at_end() && !halves.is_at_pre_step() { halves.sub_step_frame()? }
+    assert(halves.is_at_pre_step() && halves.frame() == 3 && halves.world.body_position(halves.bodies()[0])? == spawn)
+    halves.sub_step_frame()?
+    assert(!halves.is_at_pre_step() && halves.frame() == 4)
+    while !halves.is_at_end() { halves.sub_step_frame()? }
+    assert(halves.frame() == 7 && !halves.has_diverged() && hash_world(halves.world) == hash_world(whole.world))
+}
+
+test "names are recorded, in the snapshot and after it" {
+    let w = World.new(WorldDef {})?
+    let names = ["def", "set", "abcdefghijklmnopqrstuvwxyz", "ñandú"]
+    let old = w.create_body(BodyDef { name: "old" })?
+    let _ = w.create_sphere(old, ShapeDef { name: "old shape" }, Sphere { radius: 1.0 })?
+    w.start_recording()
+    for i in 0u64..4 {
+        let body = w.create_body(BodyDef { body_type: .Dynamic, position: Pos.new(3.0 * i.to_f32(), 5.0, 0.0), name: if i == 1 { "" } else { names[i].clone() } })?
+        let shape = w.create_sphere(body, ShapeDef { name: if i == 1 { "" } else { names[i].clone() } }, Sphere { radius: 0.5 })?
+        if i == 1 {
+            w.set_body_name(body, names[i])?
+            w.set_shape_name(shape, names[i])?
+        }
+    }
+    run_steps(mut w, 4)?
+    let .Some(data) = w.stop_recording() else { return assert(false) }
+    assert(is_good(data)?)
+    let p = Replay.new(move data)?
+    p.seek(4)?
+    assert(p.world.body_name(p.bodies()[0])? == "old" && p.world.shape_name(p.world.shapes_of(p.bodies()[0])?[0])? == "old shape")
+    for i in 0u64..4 {
+        assert(p.world.body_name(p.bodies()[i + 1])? == names[i] && p.world.shape_name(p.world.shapes_of(p.bodies()[i + 1])?[0])? == names[i])
+    }
+}
+
+test "a body that is put to sleep before the first step of a recording sleeps" {
+    let w = World.new(WorldDef {})?
+    let last = BodyId {}
+    for i in 0..16 {
+        last = w.create_body(BodyDef { body_type: .Dynamic, position: Pos.new(2.0 * i.to_f32(), 10.0, 0.0) })?
+        let _ = w.create_sphere(last, ShapeDef {}, Sphere { radius: 0.5 })?
+    }
+    run_steps(mut w, 1)?
+    w.start_recording()
+    w.set_awake(last, false)?
+    run_steps(mut w, 1)?
+    let .Some(data) = w.stop_recording() else { return assert(false) }
+    assert(is_good(data)?)
+}

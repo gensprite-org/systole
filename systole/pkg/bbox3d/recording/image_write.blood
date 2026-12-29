@@ -1,0 +1,385 @@
+/// Writes a world as the bytes in which Box3D keeps one: its lists one after another, each struct as it lies in memory there.
+namespace bbox3d
+
+/// What an image begins with.
+priv const IMAGE_MAGIC: u32 = 0x33534E42
+priv const IMAGE_VERSION: u32 = 12
+/// Box3D makes this number from the sizes of all its structs and the versions of its shapes, and takes no image with another one. This is that of a build
+/// with 64 bit pointers and single precision.
+priv const IMAGE_LAYOUT: u32 = 0xE5101BC8
+priv const IMAGE_CHECKED: u32 = 0x1
+priv const IMAGE_DOUBLE: u32 = 0x2
+
+/// After the image there is more in one that a user saves. Box3D stops before it.
+priv const EXTRA_MAGIC: u32 = 0x33584242
+
+/// Appends a world. Its hulls and meshes go to `shapes`, and the image has only their numbers. With `own` it also has what Box3D leaves out: the data of
+/// the user, what ended since the last step, which the next one has yet to tell, and the counters that a step does not always begin again.
+priv fn write_image(w: World, mut shapes: GeometryTable, mut out: std.bytes.Bytes, own: bool) {
+    for n in [IMAGE_MAGIC, IMAGE_VERSION, IMAGE_LAYOUT, 0] { out.push_u32_le(n) }
+    write_settings(w, mut out)
+    write_ids(w.body_ids, mut out)
+    write_ids(w.shape_ids, mut out)
+    write_ids(w.contact_ids, mut out)
+    write_ids(w.joints.ids, mut out)
+    write_ids(w.island_ids, mut out)
+    write_ids(w.set_ids, mut out)
+    let names = NameList.new()
+    write_sets(w, mut out)
+    write_bodies(w, mut out, mut names, own)
+    write_shapes(w, mut shapes, mut out, mut names, own)
+    out.push_u32_le(w.fat_aabbs.len().to_u32())
+    for box in w.fat_aabbs {
+        let at = make_place(mut out, 24)
+        put_aabb(mut out.slice_mut(at, at + 24), 0, box)
+    }
+    write_contacts(w, mut out)
+    write_joints(w, mut out, own)
+    write_sensors(w, mut out)
+    write_islands(w, mut out)
+    for i in 0..3u64 { write_tree(w.broad_phase.trees[i], mut out) }
+    write_pairs(w, mut out)
+    write_graph(w, mut out)
+    out.push_u32_le(names.entries.len().to_u32())
+    for e in names.entries {
+        out.push_u32_le(e.hash)
+        out.push_u32_le(e.name.len().to_u32())
+        out.push_str(e.name)
+    }
+    if own { write_extra(w, mut out) }
+}
+
+priv fn write_settings(w: World, mut out: std.bytes.Bytes) {
+    push_vec3(mut out, w.gravity)
+    push_f32(mut out, w.hit_event_threshold)
+    push_f32(mut out, w.restitution_threshold)
+    out.push_u32_le(w.restitution_iterations)
+    for x in [
+        w.max_linear_speed, w.isotropic_inertia_tolerance, w.contact_speed, w.contact_hertz, w.contact_damping_ratio, w.contact_recycle_distance,
+    ] { push_f32(mut out, x) }
+    out.push_u64_le(w.step_index)
+    push_i32(mut out, w.split_island)
+    push_f32(mut out, w.inv_h)
+    push_f32(mut out, w.inv_dt)
+    out.push_u32_le(w.end_event_index.to_u32())
+    push_i32(mut out, compound_shapes(w))
+    let c = w.max_capacity
+    for n in [c.static_shape_count, c.dynamic_shape_count, c.static_body_count, c.dynamic_body_count, c.contact_count] { push_i32(mut out, n) }
+    // The fourth is a setting of Box3D that no step reads.
+    let flags: u8 = 0x08
+    if w.enable_sleep { flags = flags | 0x01 }
+    if w.enable_warm_starting { flags = flags | 0x02 }
+    if w.enable_continuous { flags = flags | 0x04 }
+    if w.enable_restitution_propagation { flags = flags | 0x10 }
+    out.push_byte(flags)
+}
+
+/// How many shapes are compounds.
+priv fn compound_shapes(w: World) -> i32 {
+    let n: i32 = 0
+    for s in w.shapes { if s.id != NONE && s.geometry is .Compound { .. } { n += 1 } }
+    n
+}
+
+@inline
+priv fn push_i32(mut out: std.bytes.Bytes, v: i32) { out.push_u32_le(v.to_u32()) }
+
+priv fn push_list(mut out: std.bytes.Bytes, list: [i32]) {
+    out.push_u32_le(list.len.to_u32())
+    for v in list { push_i32(mut out, v) }
+}
+
+priv fn write_ids(ids: IdPool, mut out: std.bytes.Bytes) {
+    push_i32(mut out, ids.next)
+    push_list(mut out, ids.free)
+}
+
+priv fn write_sets(w: World, mut out: std.bytes.Bytes) {
+    out.push_u32_le(w.sets.len().to_u32())
+    for set in w.sets {
+        push_i32(mut out, set.set_index)
+        out.push_u32_le(set.sims.len().to_u32())
+        let at = make_place(mut out, SIM_SIZE * set.sims.len())
+        for i in 0..set.sims.len() { write_sim(mut out.slice_mut(at + SIM_SIZE * i, at + SIM_SIZE * (i + 1)), set.sims[i]) }
+        out.push_u32_le(set.states.len().to_u32())
+        at = make_place(mut out, STATE_SIZE * set.states.len())
+        for i in 0..set.states.len() { write_state(mut out.slice_mut(at + STATE_SIZE * i, at + STATE_SIZE * (i + 1)), set.states[i]) }
+        write_joint_sims(w, mut out, set.joints)
+        push_list(mut out, set.contacts)
+        push_list(mut out, set.islands)
+    }
+}
+
+priv fn write_joint_sims(w: World, mut out: std.bytes.Bytes, ids: [i32]) {
+    out.push_u32_le(ids.len.to_u32())
+    let at = make_place(mut out, JOINT_SIM_SIZE * ids.len)
+    for i in 0..ids.len { write_joint_sim(mut out.slice_mut(at + JOINT_SIM_SIZE * i, at + JOINT_SIM_SIZE * (i + 1)), w.joints, ids[i]) }
+}
+
+priv struct NameEntry { hash: u32, name: str }
+
+/// The names of bodies and shapes, each once. Whoever has one knows its number, which is a hash.
+priv struct NameList { entries: Vec<NameEntry>, known: Map<u32, i32> }
+
+priv fn NameList.new() -> NameList { NameList { entries: [], known: Map.new() } }
+
+/// The number of a name. That of none is 0.
+priv fn add_name(mut list: NameList, name: str) -> u32 {
+    if name.is_empty() { return 0 }
+    let hash = hash_name(name)
+    if !list.known.contains(hash) {
+        let _ = list.known.insert(hash, count_of(list.entries))
+        list.entries.push(NameEntry { hash: hash, name: name.clone() })
+    }
+    hash
+}
+
+/// FNV-1a, and the end of Murmur3. Never 0.
+@overflow(wrap)
+priv fn hash_name(name: str) -> u32 {
+    let h: u32 = 0x811C9DC5
+    for i in 0..name.len() { h = (h ^ name.byte(i).to_u32()) * 0x01000193 }
+    h = (h ^ (h >> 16)) * 0x85EBCA6B
+    h = (h ^ (h >> 13)) * 0xC2B2AE35
+    h = h ^ (h >> 16)
+    if h == 0 { 1 } else { h }
+}
+
+priv fn write_bodies(w: World, mut out: std.bytes.Bytes, mut names: NameList, own: bool) {
+    out.push_u32_le(w.bodies.len().to_u32())
+    for i in 0..w.bodies.len() {
+        let is_live = w.bodies[i].id != NONE
+        let at = make_place(mut out, BODY_SIZE)
+        // Of a place that is free only how many had it counts, here and in all lists.
+        write_body(mut out.slice_mut(at, at + BODY_SIZE), if is_live { w.bodies[i] } else { Body { generation: w.bodies[i].generation } },
+            if is_live { add_name(mut names, w.body_names[i]) } else { 0 })
+        if !own { out.put_u64_le(at, 0) }
+    }
+}
+
+priv fn write_shapes(w: World, mut shapes: GeometryTable, mut out: std.bytes.Bytes, mut names: NameList, own: bool) {
+    let known = new_solid_map(w.solids)
+    out.push_u32_le(w.shapes.len().to_u32())
+    for i in 0..w.shapes.len() {
+        let s = if w.shapes[i].id == NONE { Shape { generation: w.shapes[i].generation } } else { w.shapes[i] }
+        let at = make_place(mut out, SHAPE_SIZE)
+        write_shape(mut out.slice_mut(at, at + SHAPE_SIZE), s, if s.id == NONE { 0 } else { add_name(mut names, w.shape_names[i]) })
+        if !own { out.put_u64_le(at + 152, 0) }
+        if s.id == NONE {
+            push_i32(mut out, 0)
+            push_i32(mut out, NONE)
+            continue
+        }
+        // One alone is in the shape.
+        let materials: u64 = if s.material_count > 1 { w.shape_materials[i].len() } else { 0 }
+        out.push_u32_le(materials.to_u32())
+        for k in 0..materials {
+            let place = make_place(mut out, MATERIAL_SIZE)
+            write_material(mut out.slice_mut(place, place + MATERIAL_SIZE), w.shape_materials[i][k])
+        }
+        push_i32(mut out, kind_of(s.geometry))
+        match s.geometry {
+            .Sphere { sphere } => {
+                push_vec3(mut out, sphere.center)
+                push_f32(mut out, sphere.radius)
+            }
+            .Capsule { capsule } => {
+                push_vec3(mut out, capsule.center1)
+                push_vec3(mut out, capsule.center2)
+                push_f32(mut out, capsule.radius)
+            }
+            .Hull { hull } => {
+                let k = hull.to_u64()
+                if known.hulls[k] == NONE { known.hulls[k] = intern_hull(mut shapes, w.solids.hulls.items[k]).to_i32() }
+                push_i32(mut out, known.hulls[k])
+            }
+            .Mesh { mesh, scale } => {
+                let k = mesh.to_u64()
+                if known.meshes[k] == NONE { known.meshes[k] = intern_mesh(mut shapes, w.solids.meshes.items[k]).to_i32() }
+                push_i32(mut out, known.meshes[k])
+                push_vec3(mut out, scale)
+            }
+            .HeightField { field } => {
+                let k = field.to_u64()
+                if known.fields[k] == NONE { known.fields[k] = intern_field(mut shapes, w.solids.fields.items[k]).to_i32() }
+                push_i32(mut out, known.fields[k])
+            }
+            .Compound { compound } => {
+                let k = compound.to_u64()
+                if known.compounds[k] == NONE { known.compounds[k] = intern_compound(mut shapes, w.solids.compounds.items[k]).to_i32() }
+                push_i32(mut out, known.compounds[k])
+            }
+        }
+    }
+}
+
+/// Whether what a contact keeps of its last search is of the kind for round things.
+priv fn is_round_contact(w: World, sim: ContactSim, child: i32) -> bool {
+    if !(w.shapes[sim.shape_b.to_u64()].geometry is .Hull { .. }) { return true }
+    match w.shapes[sim.shape_a.to_u64()].geometry {
+        .Hull { .. } | .Mesh { .. } | .HeightField { .. } => false,
+        .Compound { compound } => !(w.solids.compounds.items[compound.to_u64()].child(child.to_u64()).kind is .Hull { .. } | .Mesh { .. }),
+        .Sphere { .. } | .Capsule { .. } => true,
+    }
+}
+
+priv fn write_contacts(w: World, mut out: std.bytes.Bytes) {
+    out.push_u32_le(w.contacts.len().to_u32())
+    for i in 0..w.contacts.len() {
+        let c = w.contacts[i]
+        let sim = w.contact_sims[i]
+        let surface = w.contact_surfaces[i]
+        let at = make_place(mut out, CONTACT_SIZE)
+        if c.id == NONE {
+            write_contact(mut out.slice_mut(at, at + CONTACT_SIZE), Contact { generation: c.generation }, ContactSim {}, ContactSurface {}, AABB {}, false)
+            push_i32(mut out, 0)
+            continue
+        }
+        let is_mesh = sim.flags & SIM_MESH != 0
+        let patch = if is_mesh { w.patches.patches[i] } else { Patch {} }
+        let is_round = is_round_contact(w, sim, c.child_index)
+        write_contact(mut out.slice_mut(at, at + CONTACT_SIZE), c, sim, surface, patch.bounds, is_round)
+        push_i32(mut out, surface.manifold_count)
+        for m in w.manifolds.run(surface.manifold_start, surface.manifold_count) {
+            let place = make_place(mut out, MANIFOLD_SIZE)
+            write_manifold(mut out.slice_mut(place, place + MANIFOLD_SIZE), m)
+        }
+        if !is_mesh { continue }
+        push_i32(mut out, patch.count)
+        for k in patch.start.to_u64()..(patch.start + patch.count).to_u64() {
+            let place = make_place(mut out, TRIANGLE_CACHE_SIZE)
+            out.put_u32_le(place, w.patches.caches.triangles[k].to_u32())
+            write_cache_bytes(mut out.slice_mut(place + 4, place + TRIANGLE_CACHE_SIZE), w.patches.caches.sat[k], w.patches.caches.simplex[k], is_round)
+        }
+    }
+}
+
+priv fn write_joints(w: World, mut out: std.bytes.Bytes, own: bool) {
+    out.push_u32_le(w.joints.list.len().to_u32())
+    for i in 0..w.joints.list.len() {
+        let joint = w.joints.list[i]
+        let at = make_place(mut out, JOINT_SIZE)
+        if joint.id == NONE { write_joint(mut out.slice_mut(at, at + JOINT_SIZE), Joint { generation: joint.generation }, .Parallel) } else {
+            write_joint(mut out.slice_mut(at, at + JOINT_SIZE), joint, w.joints.sims[i].joint_type)
+        }
+        if !own { out.put_u64_le(at, 0) }
+    }
+}
+
+priv fn push_visitors(mut out: std.bytes.Bytes, visitors: [ShapeId]) {
+    out.push_u32_le(visitors.len.to_u32())
+    for v in visitors {
+        push_i32(mut out, v.index1 - 1)
+        out.push_u32_le(v.generation.to_u32())
+    }
+}
+
+priv fn write_sensors(w: World, mut out: std.bytes.Bytes) {
+    out.push_u32_le(w.sensors.len().to_u32())
+    for s in w.sensors {
+        push_i32(mut out, s.shape)
+        push_visitors(mut out, s.hits)
+        push_visitors(mut out, s.before)
+        push_visitors(mut out, s.now)
+    }
+}
+
+priv fn write_islands(w: World, mut out: std.bytes.Bytes) {
+    out.push_u32_le(w.islands.len().to_u32())
+    for island in w.islands {
+        for n in [island.set_index, island.local_index, island.id, island.removed] { push_i32(mut out, n) }
+        push_list(mut out, island.bodies)
+        out.push_u32_le(island.contacts.len().to_u32())
+        for link in island.contacts { for n in [link.contact, link.body_a, link.body_b] { push_i32(mut out, n) } }
+        out.push_u32_le(island.joints.len().to_u32())
+        for link in island.joints { for n in [link.joint, link.body_a, link.body_b] { push_i32(mut out, n) } }
+    }
+}
+
+priv fn push_proxy(mut out: std.bytes.Bytes, p: TreeProxy) {
+    out.push_u64_le(p.user_data)
+    out.push_u64_le(p.category_bits)
+    push_i32(mut out, p.node)
+    push_i32(mut out, p.next)
+}
+
+priv fn write_tree(t: DynamicTree, mut out: std.bytes.Bytes) {
+    out.push_u64_le(DYNAMIC_TREE_VERSION)
+    // Box3D has always room for one, so where there is none it gets a free one.
+    let empty = t.proxies.is_empty()
+    for n in [
+        t.node_end, t.free_pair, t.count, if empty { 1 } else { count_of(t.proxies) }, if empty { 0 } else { t.free_proxy }, if t.ordered { 1 } else { 0 },
+    ] { push_i32(mut out, n) }
+    let end = t.node_end.to_u64()
+    for i in 0..end {
+        let n = t.nodes[i]
+        push_vec3(mut out, n.aabb.lower_bound)
+        push_vec3(mut out, n.aabb.upper_bound)
+        out.push_u32_le(n.flag_index)
+        push_i32(mut out, n.height)
+    }
+    for i in 0..end { push_i32(mut out, t.parents[i]) }
+    for p in t.proxies { push_proxy(mut out, p) }
+    if empty { push_proxy(mut out, TreeProxy {}) }
+}
+
+/// The pairs in a table with steps of one. Ours are kept in another way, and nobody can tell from what a world does where in the table a pair is.
+priv fn write_pairs(w: World, mut out: std.bytes.Bytes) {
+    let count = w.contact_ids.count().to_u32()
+    let capacity = std.num.max(32u32, round_up_power_of_2(2 * count + 2)).to_u64()
+    let items: Vec<PairItem> = Vec.filled(capacity, PairItem {})
+    for i in 0..w.contacts.len() {
+        if w.contacts[i].id == NONE { continue }
+        let key = pair_key(w.contact_sims[i].shape_a, w.contact_sims[i].shape_b, w.contacts[i].child_index)
+        let hash = hash_key(key)
+        let slot = find_slot(items, key, hash)
+        items[slot] = PairItem { key: key, hash: hash }
+    }
+    out.push_u32_le(capacity.to_u32())
+    out.push_u32_le(count)
+    for item in items {
+        out.push_u64_le(item.key)
+        out.push_u32_le(item.hash)
+        out.push_u32_le(0)
+    }
+}
+
+priv fn write_graph(w: World, mut out: std.bytes.Bytes) {
+    for k in 0..w.graph.colors.len() {
+        if k.to_i32() != OVERFLOW_COLOR {
+            let words = w.graph.colors[k].bodies.word_len()
+            out.push_u32_le(words.to_u32())
+            for i in 0..words { out.push_u64_le(w.graph.colors[k].bodies.word(i)) }
+        }
+        write_joint_sims(w, mut out, w.graph.colors[k].joints)
+        push_list(mut out, w.graph.colors[k].convex)
+        out.push_u32_le(w.graph.colors[k].others.len().to_u32())
+        for id in w.graph.colors[k].others {
+            push_i32(mut out, id)
+            // Where its manifolds go in the solver, which each step says anew.
+            push_i32(mut out, 0)
+            push_i32(mut out, w.contact_surfaces[id.to_u64()].manifold_count)
+        }
+    }
+}
+
+priv fn write_extra(w: World, mut out: std.bytes.Bytes) {
+    out.push_u32_le(EXTRA_MAGIC)
+    let toi = w.step.toi
+    for n in [toi.distance, toi.push_back, toi.root] { out.push_u32_le(n) }
+    for n in [w.step.recycled_contacts, w.step.sat_calls, w.step.sat_cache_hits] { push_i32(mut out, n) }
+    let ended: [ContactEndEvent] = w.end_events[w.end_event_index]
+    out.push_u32_le(ended.len.to_u32())
+    for e in ended {
+        out.push_u64_le(e.shape_a.to_u64())
+        out.push_u64_le(e.shape_b.to_u64())
+        push_i32(mut out, e.contact.index1)
+        out.push_u32_le(e.contact.generation)
+    }
+    let left: [SensorEndEvent] = w.sensor_end_events[w.end_event_index]
+    out.push_u32_le(left.len.to_u32())
+    for e in left {
+        out.push_u64_le(e.sensor.to_u64())
+        out.push_u64_le(e.visitor.to_u64())
+    }
+}

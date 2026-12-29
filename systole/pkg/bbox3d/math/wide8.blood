@@ -64,6 +64,59 @@ pub fn Vec3x8.cross(a: Vec3x8, b: Vec3x8) -> Vec3x8 {
     Vec3x8 { x: a.y * b.z - a.z * b.y, y: a.z * b.x - a.x * b.z, z: a.x * b.y - a.y * b.x }
 }
 
+/// The cross product with sums where it has differences.
+@inline(always)
+pub fn Vec3x8.modified_cross(a: Vec3x8, b: Vec3x8) -> Vec3x8 {
+    Vec3x8 { x: a.y * b.z + a.z * b.y, y: a.z * b.x + a.x * b.z, z: a.x * b.y + a.y * b.x }
+}
+
+@inline(always)
+pub fn Vec3x8.abs(a: Vec3x8) -> Vec3x8 { Vec3x8 { x: abs_x8(a.x), y: abs_x8(a.y), z: abs_x8(a.z) } }
+
+/// As `Vec3.normalize`: zero where there is almost no length.
+@inline(always)
+pub fn Vec3x8.normalize(a: Vec3x8) -> Vec3x8 {
+    let length_squared = a.dot(a)
+    keep3_x8(a.scale(std.simd.f32x8.splat(1.0) / sqrt_x8(length_squared)), length_squared > std.simd.f32x8.splat(TINY))
+}
+
+/// As `Vec3.length`.
+@inline(always)
+pub fn Vec3x8.length(a: Vec3x8) -> simd<f32, 8> { sqrt_x8(a.dot(a)) }
+
+/// As `atan2`, to the bit.
+@inline
+pub fn atan2_x8(y: simd<f32, 8>, x: simd<f32, 8>) -> simd<f32, 8> {
+    let zero = std.simd.f32x8.splat(0.0)
+    let ax = blend_x8(x, -x, x < zero)
+    let ay = blend_x8(y, -y, y < zero)
+    let mx = max_x8(ay, ax)
+    let mn = min_x8(ay, ax)
+    let a = mn / mx
+
+    let s = a * a
+    let c = s * a
+    let q = s * s
+    let r = std.simd.f32x8.splat(0.024840285) * q + std.simd.f32x8.splat(0.18681418)
+    let t = std.simd.f32x8.splat(-0.094097948) * q - std.simd.f32x8.splat(0.33213072)
+    r = r * s + t
+    r = r * c + a
+
+    r = blend_x8(r, std.simd.f32x8.splat(1.57079637) - r, ay > ax)
+    r = blend_x8(r, std.simd.f32x8.splat(3.14159274) - r, x < zero)
+    r = blend_x8(r, -r, y < zero)
+    blend_x8(r, zero, (x == zero) & (y == zero))
+}
+
+/// As `unwind_angle`.
+@inline(always)
+pub fn unwind_angle_x8(radians: simd<f32, 8>) -> simd<f32, 8> {
+    if all_x8(abs_x8(radians) <= std.simd.f32x8.splat(PI)) { return radians }
+    let each: [f32; 8] = std.simd.f32x8.to_array(radians)
+    for i in 0..8u64 { each[i] = unwind_angle(each[i]) }
+    std.simd.f32x8.from_array(each)
+}
+
 /// `a` where the mask is set, and zero elsewhere.
 @inline(always)
 pub fn keep_x8(a: simd<f32, 8>, mask: simd<bool, 8>) -> simd<f32, 8> { std.simd.f32x8.select(mask, a, std.simd.f32x8.splat(0.0)) }
@@ -71,6 +124,64 @@ pub fn keep_x8(a: simd<f32, 8>, mask: simd<bool, 8>) -> simd<f32, 8> { std.simd.
 /// `b` where the mask is set, and `a` elsewhere.
 @inline(always)
 pub fn blend_x8(a: simd<f32, 8>, b: simd<f32, 8>, mask: simd<bool, 8>) -> simd<f32, 8> { std.simd.f32x8.select(mask, b, a) }
+
+/// The greater of each lane, and `b` if they are equal. Never a call, for the loops of the solver.
+@inline(always)
+pub fn max_x8(a: simd<f32, 8>, b: simd<f32, 8>) -> simd<f32, 8> { std.simd.f32x8.select(a > b, a, b) }
+
+/// The smaller of each lane, and `b` if they are equal.
+@inline(always)
+pub fn min_x8(a: simd<f32, 8>, b: simd<f32, 8>) -> simd<f32, 8> { std.simd.f32x8.select(a < b, a, b) }
+
+// What follows is in the library too, but there the compiler may leave it as a call, which in these loops costs more than the work.
+
+@inline(always)
+pub fn abs_x8(a: simd<f32, 8>) -> simd<f32, 8> {
+    // The bits without that of the sign, in one operation.
+    let b: [u8; 32] = [0; 32]
+    std.simd.f32x8.store(a, mut b, 0)
+    std.simd.u32x8.store(std.simd.u32x8.load(b, 0) & std.simd.u32x8.splat(0x7fffffff), mut b, 0)
+    std.simd.f32x8.load(b, 0)
+}
+
+@inline(always)
+pub fn sqrt_x8(a: simd<f32, 8>) -> simd<f32, 8> {
+    let v: [f32; 8] = std.simd.f32x8.to_array(a)
+    std.simd.f32x8.from_array([v[0].sqrt(), v[1].sqrt(), v[2].sqrt(), v[3].sqrt(), v[4].sqrt(), v[5].sqrt(), v[6].sqrt(), v[7].sqrt()])
+}
+
+/// Set in any lane.
+@inline(always)
+pub fn any_x8(mask: simd<bool, 8>) -> bool { mask.bitmask() != 0 }
+
+/// Set in every lane.
+@inline(always)
+pub fn all_x8(mask: simd<bool, 8>) -> bool { mask.bitmask() == 255 }
+
+/// As `clamp_f32`.
+@inline(always)
+pub fn clamp_x8(a: simd<f32, 8>, lower: simd<f32, 8>, upper: simd<f32, 8>) -> simd<f32, 8> {
+    blend_x8(blend_x8(a, upper, upper < a), lower, a < lower)
+}
+
+/// The greatest lane, in every lane.
+@inline(always)
+pub fn max_lane_x8(a: simd<f32, 8>) -> simd<f32, 8> {
+    let v: [f32; 8] = std.simd.f32x8.to_array(a)
+    let half = max_x4(std.simd.f32x4.from_array([v[0], v[1], v[2], v[3]]), std.simd.f32x4.from_array([v[4], v[5], v[6], v[7]]))
+    let h: [f32; 4] = std.simd.f32x4.to_array(half)
+    let pair = max_x4(half, std.simd.f32x4.from_array([h[2], h[3], h[2], h[3]]))
+    let p: [f32; 4] = std.simd.f32x4.to_array(pair)
+    std.simd.f32x8.splat(max_f32(p[0], p[1]))
+}
+
+/// Of the lanes where `a` is greatest, the least index. When each lane has the first index of the most that it saw, this is the
+/// first of all.
+@inline(always)
+pub fn first_of_most_x8(a: simd<f32, 8>, index: simd<f32, 8>) -> u64 {
+    let far = std.simd.f32x8.splat(std.f32.MAX)
+    (-max_lane_x8(-blend_x8(far, index, a == max_lane_x8(a)))).lane(0).to_u64()
+}
 
 /// Set where either index is zero: the lanes whose contact has a side that does not move.
 @inline(always)

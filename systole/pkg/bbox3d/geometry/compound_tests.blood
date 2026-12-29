@@ -1,0 +1,301 @@
+/// The tests of Box3D for compounds: `test_compound.c`. That of what a program is asked about a material is in `terrain_tests.blood`, since it needs a world.
+namespace bbox3d
+
+priv fn kind_of_material(friction: f32, id: u64) -> SurfaceMaterial { SurfaceMaterial { friction: friction, user_material_id: id } }
+
+/// The compound that has to be there.
+priv fn built(move b: CompoundBuilder) -> Compound {
+    if (move b).build() is .Some(c) { return c.clone() }
+    assert false
+    Compound {}
+}
+
+priv fn at(x: f32, y: f32, z: f32) -> Transform { Transform { p: Vec3.new(x, y, z) } }
+priv fn ball(x: f32, radius: f32) -> Sphere { Sphere { center: Vec3.new(x, 0.0, 0.0), radius: radius } }
+
+/// Spheres along x, all of one material.
+priv fn row_of_balls(balls: [Sphere]) -> Compound {
+    let b = CompoundBuilder.new()
+    for s in balls { b.add_sphere(s, SurfaceMaterial {}) }
+    built(move b)
+}
+
+/// A capsule, a box, a mesh that is a box, and a sphere, far from each other.
+priv fn one_of_each() -> Compound {
+    let b = CompoundBuilder.new()
+    let m = SurfaceMaterial {}
+    b.add_capsule(Capsule { center1: Vec3.new(-2.0, 0.0, 0.0), center2: Vec3.new(-1.0, 0.0, 0.0), radius: 0.2 }, m)
+    b.add_hull(Hull.from_cube(0.5), at(5.0, 0.0, 0.0), m)
+    b.add_mesh(made(Mesh.from_box(Vec3.ZERO, Vec3.splat(0.5), false)), at(0.0, 0.0, 5.0), Vec3.ONE, [m])
+    b.add_sphere(ball(-5.0, 0.5), m)
+    built(move b)
+}
+
+test "a compound knows what it was made of" {
+    let b = CompoundBuilder.new()
+    let m = SurfaceMaterial {}
+    b.add_capsule(Capsule { center1: Vec3.new(-1.0, 0.0, 0.0), center2: Vec3.AXIS_X, radius: 0.25 }, m)
+    b.add_hull(Hull.from_cube(0.5), Transform.IDENTITY, m)
+    b.add_mesh(made(Mesh.from_box(Vec3.ZERO, Vec3.splat(0.5), false)), Transform.IDENTITY, Vec3.ONE, [m])
+    for x in [5.0f32, -5.0] { b.add_sphere(ball(x, 0.5), m) }
+    let c = built(move b)
+    assert c.capsules.len() == 1 && c.hulls.len() == 1 && c.meshes.len() == 1 && c.spheres.len() == 2 && c.child_count() == 5
+    // One material, and it is all of them.
+    assert c.materials.len() == 1 && c.shared_hulls.len() == 1 && c.shared_meshes.len() == 1
+    assert c.nodes.len() >= 2 && c.aabb.lower_bound.x < c.aabb.upper_bound.x && c.is_valid()
+}
+
+test "a compound can have only one child, of any kind" {
+    let m = SurfaceMaterial {}
+    for kind in 0..4 {
+        let b = CompoundBuilder.new()
+        match kind {
+            0 => b.add_capsule(Capsule { center2: Vec3.AXIS_X, radius: 0.5 }, m)
+            1 => b.add_hull(Hull.from_cube(1.0), Transform.IDENTITY, m)
+            2 => b.add_mesh(made(Mesh.from_box(Vec3.ZERO, Vec3.ONE, false)), Transform.IDENTITY, Vec3.ONE, [m])
+            _ => b.add_sphere(ball(0.0, 1.0), m)
+        }
+        let c = built(move b)
+        assert c.child_count() == 1 && c.is_valid() && c.is_mesh(0) == (kind == 2)
+        assert c.shared_hulls.len() == (if kind == 1 { 1 } else { 0 }) && c.shared_meshes.len() == (if kind == 2 { 1 } else { 0 })
+    }
+}
+
+test "materials that are alike are one, whatever child has them" {
+    let b = CompoundBuilder.new()
+    for i in 0..3 { b.add_capsule(Capsule { center1: Vec3.new(i.to_f32(), 0.0, 0.0), center2: Vec3.new(i.to_f32() + 1.0, 0.0, 0.0), radius: 0.25 }, kind_of_material(0.4, 7)) }
+    b.add_hull(Hull.from_cube(0.5), Transform.IDENTITY, kind_of_material(0.4, 7))
+    b.add_mesh(made(Mesh.from_box(Vec3.ZERO, Vec3.ONE, false)), Transform.IDENTITY, Vec3.ONE, [kind_of_material(0.4, 7)])
+    b.add_sphere(ball(5.0, 0.5), kind_of_material(0.4, 7))
+    let c = built(move b)
+    assert c.materials.len() == 1
+    for i in 0..c.child_count() { assert c.material_at(i, 0) == 0 }
+
+    let other = CompoundBuilder.new()
+    for i in 0..3 {
+        let x = i.to_f32()
+        other.add_capsule(Capsule { center1: Vec3.new(x, 0.0, 0.0), center2: Vec3.new(x + 1.0, 0.0, 0.0), radius: 0.25 }, kind_of_material(0.1 * (x + 1.0), i + 1))
+    }
+    let d = built(move other)
+    assert d.materials.len() == 3
+    for i in 0..3u64 { assert d.materials[d.capsules[i].material_index.to_u64()].user_material_id == i + 1 }
+}
+
+test "hulls and meshes that are alike are one" {
+    let b = CompoundBuilder.new()
+    let m = SurfaceMaterial {}
+    // Made anew each time.
+    for i in 0..3 { b.add_hull(Hull.from_cube(1.0), at(4.0 * i.to_f32(), 0.0, 0.0), m) }
+    b.add_hull(Hull.from_box(2.0, 1.0, 1.0), at(0.0, 5.0, 0.0), m)
+    for i in 0..3 { b.add_mesh(made(Mesh.from_box(Vec3.ZERO, Vec3.ONE, false)), at(4.0 * i.to_f32(), 0.0, 9.0), Vec3.ONE, [m]) }
+    b.add_mesh(made(Mesh.from_box(Vec3.ZERO, Vec3.new(2.0, 1.0, 1.0), false)), at(0.0, 5.0, 9.0), Vec3.ONE, [m])
+    let c = built(move b)
+    assert c.hulls.len() == 4 && c.shared_hulls.len() == 2 && c.meshes.len() == 4 && c.shared_meshes.len() == 2
+    assert c.hulls[2].hull == 0 && c.hulls[3].hull == 1 && c.meshes[2].mesh == 0 && c.meshes[3].mesh == 1
+}
+
+test "the children of a compound come in a fixed order, each where it is" {
+    let c = one_of_each()
+    assert c.child(0).kind is .Capsule { .. } && c.child(1).kind is .Hull { .. } && c.child(2).kind is .Mesh { .. } && c.child(3).kind is .Sphere { .. }
+    assert c.child(0).transform.p == Vec3.ZERO && c.child(3).transform.p == Vec3.ZERO
+    if c.child(0).kind is .Capsule { capsule } { assert capsule.center2.x == -1.0 }
+    if c.child(3).kind is .Sphere { sphere } { assert sphere.center.x == -5.0 }
+    assert c.child(1).transform.p == Vec3.new(5.0, 0.0, 0.0) && c.child(2).transform.p == Vec3.new(0.0, 0.0, 5.0)
+}
+
+test "the box of a compound is around its children, and moves with it" {
+    let c = row_of_balls([ball(-3.0, 1.0), ball(4.0, 0.5)])
+    let local = c.world_aabb(Transform.IDENTITY)
+    assert local.contains(AABB { lower_bound: Vec3.new(-3.99, -0.99, -0.99), upper_bound: Vec3.new(4.49, 0.99, 0.99) })
+    let moved = c.world_aabb(at(10.0, 20.0, 30.0))
+    assert near_vec(moved.lower_bound, local.lower_bound.add(Vec3.new(10.0, 20.0, 30.0)), 1.0e-4) && near_vec(moved.upper_bound, local.upper_bound.add(Vec3.new(10.0, 20.0, 30.0)), 1.0e-4)
+}
+
+test "a ray and a moving ball meet the nearest child" {
+    let b = CompoundBuilder.new()
+    b.add_sphere(ball(5.0, 1.0), kind_of_material(0.4, 100))
+    b.add_sphere(ball(10.0, 1.0), kind_of_material(0.4, 200))
+    let c = built(move b)
+    let ray = c.ray_cast(RayCastInput { translation: Vec3.new(20.0, 0.0, 0.0) })
+    assert ray.hit && small(ray.fraction - 0.2, 1.0e-4) && small(ray.normal.x + 1.0, 1.0e-4) && ray.child_index == 0
+    assert c.materials[ray.material_index.to_u64()].user_material_id == 100
+    assert !c.ray_cast(RayCastInput { origin: Vec3.new(-5.0, 5.0, 0.0), translation: Vec3.new(10.0, 0.0, 0.0) }).hit
+
+    let center: [Vec3; 1] = [Vec3.ZERO]
+    let cast = c.shape_cast(ShapeCastInput { proxy: ShapeProxy.new(center, 0.25), translation: Vec3.new(20.0, 0.0, 0.0) })
+    assert cast.hit && small(cast.fraction - 3.75 / 20.0, 1.0e-3) && cast.child_index == 0
+    let high: [Vec3; 1] = [Vec3.new(0.0, 5.0, 0.0)]
+    assert !c.shape_cast(ShapeCastInput { proxy: ShapeProxy.new(high, 0.25), translation: Vec3.new(20.0, 0.0, 0.0) }).hit
+    // One without points is nowhere.
+    assert !c.shape_cast(ShapeCastInput { proxy: ShapeProxy.new(center[0..0], 0.25), translation: Vec3.new(20.0, 0.0, 0.0) }).hit
+}
+
+test "what a cast finds of a child that is turned comes back in the frame of the compound" {
+    let b = CompoundBuilder.new()
+    b.add_hull(Hull.from_cube(1.0), Transform { p: Vec3.new(5.0, 0.0, 0.0), q: Quat.from_axis_angle(Vec3.AXIS_Z, 0.5 * PI) }, SurfaceMaterial {})
+    let c = built(move b)
+    let center: [Vec3; 1] = [Vec3.ZERO]
+    let ray = c.ray_cast(RayCastInput { translation: Vec3.new(20.0, 0.0, 0.0) })
+    let cast = c.shape_cast(ShapeCastInput { proxy: ShapeProxy.new(center, 0.25), translation: Vec3.new(20.0, 0.0, 0.0) })
+    assert ray.hit && small(ray.fraction - 0.2, 1.0e-4) && near_vec(ray.normal, Vec3.new(-1.0, 0.0, 0.0), 1.0e-3)
+    assert cast.hit && small(cast.fraction - 3.75 / 20.0, 1.0e-3) && near_vec(cast.normal, Vec3.new(-1.0, 0.0, 0.0), 1.0e-3)
+    assert near_vec(cast.point, Vec3.new(4.0, 0.0, 0.0), 1.0e-3) && cast.child_index == 0
+}
+
+test "a mesh in a compound finds its materials among those of the compound" {
+    // The capsule comes first, so that the places are not the same.
+    let b = CompoundBuilder.new()
+    b.add_capsule(Capsule { center1: Vec3.new(-10.0, 0.0, 0.0), center2: Vec3.new(-9.0, 0.0, 0.0), radius: 0.25 }, kind_of_material(0.4, 1000))
+    let vertices: Vec<Vec3> = []
+    let indices: Vec<u32> = []
+    let kinds: Vec<u8> = []
+    let materials: Vec<SurfaceMaterial> = []
+    for i in 0..6u32 {
+        let x = 3.0 * i.to_f32()
+        for v in [Vec3.new(x - 1.0, 0.0, -1.0), Vec3.new(x, 0.0, 1.0), Vec3.new(x + 1.0, 0.0, -1.0)] {
+            indices.push(vertices.len().to_u32())
+            vertices.push(v)
+        }
+        kinds.push(i.to_u8())
+        materials.push(kind_of_material(0.2 + 0.1 * i.to_f32(), i.to_u64() + 1))
+    }
+    let mesh = made(Mesh.from_triangles(vertices, indices, MeshOptions { material_indices: move kinds }))
+    b.add_mesh(mesh, Transform.IDENTITY, Vec3.ONE, materials)
+    let c = built(move b)
+    assert c.materials.len() == 7 && c.materials[c.child(0).material.to_u64()].user_material_id == 1000 && c.meshes[0].material_count == 6
+    let center: [Vec3; 1] = [Vec3.ZERO]
+    for i in 0..6u64 {
+        assert c.materials[c.mesh_materials[i].to_u64()].user_material_id == i + 1
+        let from = Vec3.new(3.0 * i.to_f32(), 5.0, 0.0)
+        center[0] = from
+        let ray = c.ray_cast(RayCastInput { origin: from, translation: Vec3.new(0.0, -10.0, 0.0) })
+        let cast = c.shape_cast(ShapeCastInput { proxy: ShapeProxy.new(center, 0.1), translation: Vec3.new(0.0, -10.0, 0.0) })
+        for out in [ray, cast] {
+            assert out.hit && out.child_index == 1 && c.materials[out.material_index.to_u64()].user_material_id == i + 1
+            assert mesh.material_indices[out.triangle_index.to_u64()].to_u64() == i && c.material_at(1, out.triangle_index) == out.material_index
+        }
+    }
+}
+
+test "a compound that is moved and turned overlaps what is at its children" {
+    let c = row_of_balls([ball(-3.0, 0.5), ball(3.0, 0.5)])
+    let place = Transform { p: Vec3.new(10.0, 20.0, 30.0), q: Quat.from_axis_angle(Vec3.AXIS_Z, 0.5 * PI) }
+    let overlaps = [Transform.IDENTITY, place]
+    for t in overlaps {
+        let gap: [Vec3; 1] = [t.point(Vec3.ZERO)]
+        let hit: [Vec3; 1] = [t.point(Vec3.new(3.0, 0.0, 0.0))]
+        assert !c.overlap(t, ShapeProxy.new(gap, 0.25)) && c.overlap(t, ShapeProxy.new(hit, 0.1))
+    }
+    // Not where it would be if it had stayed.
+    let stale: [Vec3; 1] = [Vec3.new(3.0, 0.0, 0.0)]
+    assert !c.overlap(place, ShapeProxy.new(stale, 0.1))
+    // Something longer, in the gap and then as far as the second child.
+    let short: [Vec3; 2] = [place.point(Vec3.new(-1.0, 0.0, 0.0)), place.point(Vec3.new(1.0, 0.0, 0.0))]
+    let long: [Vec3; 2] = [place.point(Vec3.new(-1.0, 0.0, 0.0)), place.point(Vec3.new(2.9, 0.0, 0.0))]
+    assert !c.overlap(place, ShapeProxy.new(short, 0.25)) && c.overlap(place, ShapeProxy.new(long, 0.25))
+}
+
+test "a compound overlaps a child of each kind" {
+    let b = CompoundBuilder.new()
+    let m = SurfaceMaterial {}
+    b.add_capsule(Capsule { center1: Vec3.new(-10.0, 0.0, 0.0), center2: Vec3.new(-9.0, 0.0, 0.0), radius: 0.25 }, m)
+    b.add_hull(Hull.from_cube(0.5), Transform { q: Quat.from_axis_angle(Vec3.AXIS_Z, 0.25 * PI) }, m)
+    let turned = Transform { p: Vec3.new(10.0, 0.0, 0.0), q: Quat.from_axis_angle(Vec3.AXIS_Y, 0.5 * PI) }
+    b.add_mesh(made(Mesh.from_box(Vec3.ZERO, Vec3.splat(0.5), false)), turned, Vec3.ONE, [m])
+    b.add_sphere(ball(20.0, 0.5), m)
+    let c = built(move b)
+    let place = Transform { p: Vec3.new(100.0, 200.0, 300.0), q: Quat.from_axis_angle(Vec3.AXIS_Z, 0.5 * PI) }
+    for (local, hit) in [(Vec3.new(-9.5, 0.0, 0.0), true), (Vec3.ZERO, true), (Vec3.new(10.0, 0.45, 0.0), true), (Vec3.new(20.0, 0.0, 0.0), true), (Vec3.new(5.0, 0.0, 0.0), false)] {
+        let point: [Vec3; 1] = [place.point(local)]
+        assert c.overlap(place, ShapeProxy.new(point, 0.1)) == hit
+    }
+}
+
+test "a compound tells which children are in a box, until nobody wants to know" {
+    let c = row_of_balls([ball(-10.0, 0.5), ball(0.0, 0.5), ball(10.0, 0.5)])
+    let found: Vec<i32> = []
+    c.query(AABB { lower_bound: Vec3.splat(-1.0), upper_bound: Vec3.ONE }, { child =>
+        found.push(child)
+        true
+    })
+    assert found == [1]
+    let wide = AABB { lower_bound: Vec3.new(-20.0, -1.0, -1.0), upper_bound: Vec3.new(20.0, 1.0, 1.0) }
+    for (go_on, count) in [(true, 3u64), (false, 1)] {
+        found.clear()
+        c.query(wide, { child =>
+            found.push(child)
+            go_on
+        })
+        assert found.len() == count
+    }
+}
+
+test "a character stands on the children of a compound" {
+    let b = CompoundBuilder.new()
+    for x in [-1.0f32, 1.0] { b.add_hull(Hull.from_cube(0.5), at(x, 0.0, 0.0), SurfaceMaterial {}) }
+    let c = built(move b)
+    let mover = Capsule { center1: Vec3.new(-1.0, 0.6, 0.0), center2: Vec3.new(1.0, 0.6, 0.0), radius: 0.2 }
+    let planes: Vec<PlaneResult> = []
+    c.collide_mover(mover, mut planes, 8)
+    assert planes.len() == 2
+    for p in planes { assert p.plane.normal.y > 0.9 }
+    c.collide_mover(mover, mut planes, 1)
+    assert planes.len() == 1
+    c.collide_mover(mover, mut planes, 0)
+    assert planes.is_empty()
+
+    // On a box that is turned, so that its side is on top.
+    let turned = CompoundBuilder.new()
+    turned.add_hull(Hull.from_cube(0.5), Transform { q: Quat.from_axis_angle(Vec3.AXIS_Z, 0.5 * PI) }, kind_of_material(0.25, 77))
+    let d = built(move turned)
+    d.collide_mover(Capsule { center1: Vec3.new(-0.1, 0.6, 0.0), center2: Vec3.new(0.1, 0.6, 0.0), radius: 0.2 }, mut planes, 8)
+    assert planes.len() == 1 && near_vec(planes[0].plane.normal, Vec3.AXIS_Y, 1.0e-3) && small(planes[0].point.y - 0.5, 1.0e-3)
+    assert planes[0].child_index == 0 && d.materials[planes[0].material_index.to_u64()].user_material_id == 77
+}
+
+test "a compound comes back from its bytes, and bytes that were changed do not" {
+    let a = one_of_each()
+    let bytes = std.bytes.Bytes.new()
+    a.write_bytes(mut bytes)
+    let .Some(b) = Compound.from_bytes(bytes.view_of()) else { assert false; return }
+    assert b.same(a) && b.hash == a.hash && b.child_count() == 4 && b.aabb == a.aabb
+    let ray = RayCastInput { translation: Vec3.new(20.0, 0.0, 0.0) }
+    assert a.ray_cast(ray).hit && b.ray_cast(ray) == a.ray_cast(ray)
+
+    // Another version, another count of bytes, and nodes beyond the end, also so many that 32 bits are too few.
+    let n = bytes.len()
+    assert Compound.from_bytes(bytes.view_of()[0..n - 8]) is .None && Compound.from_bytes([]) is .None
+    let longer = bytes.view_of().to_vec()
+    longer.push(0)
+    assert Compound.from_bytes(longer) is .None
+    for (place, value) in [(0u64, 1u32), (44, n.to_u32()), (44, 0x7FFFFFFF)] {
+        let broken = bytes.view_of().to_vec()
+        for k in 0..4u64 { broken[place + k] = ((value >> (8 * k).to_u32()) & 0xFF).to_u8() }
+        assert Compound.from_bytes(broken) is .None
+    }
+    // Whatever byte is another, what is read is sound.
+    let copy = bytes.view_of().to_vec()
+    for i in 0..n {
+        copy[i] = copy[i] ^ 64
+        if Compound.from_bytes(copy) is .Some(c) { assert c.is_valid() }
+        copy[i] = copy[i] ^ 64
+    }
+}
+
+test "what is no compound is refused" {
+    let m = SurfaceMaterial {}
+    assert CompoundBuilder.new().build() is .None && !(Compound {}).is_valid()
+    for kind in 0..5 {
+        let b = CompoundBuilder.new()
+        b.add_sphere(ball(0.0, 1.0), m)
+        match kind {
+            0 => b.add_sphere(ball(std.f32.NAN, 1.0), m)
+            1 => b.add_capsule(Capsule { center2: Vec3.AXIS_X, radius: -1.0 }, m)
+            2 => b.add_hull(Hull {}, Transform.IDENTITY, m)
+            // It has one material.
+            3 => b.add_mesh(made(Mesh.from_box(Vec3.ZERO, Vec3.ONE, false)), Transform.IDENTITY, Vec3.ONE, [m, m])
+            _ => b.add_sphere(ball(0.0, 1.0), SurfaceMaterial { friction: -1.0 })
+        }
+        assert (move b).build() is .None
+    }
+}

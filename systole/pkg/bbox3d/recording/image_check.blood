@@ -1,0 +1,232 @@
+/// Whether all that was read of an image is a world: every index has something at it, every list ends, and all that says where something is agrees with it.
+/// A world that passes can be stepped, changed and asked without looking at any of this again.
+namespace bbox3d
+
+@inline
+priv fn is_live_body(w: World, id: i32) -> bool { id >= 0 && id < count_of(w.bodies) && w.bodies[id.to_u64()].id == id }
+@inline
+priv fn is_live_shape(w: World, id: i32) -> bool { id >= 0 && id < count_of(w.shapes) && w.shapes[id.to_u64()].id == id }
+@inline
+priv fn is_live_contact(w: World, id: i32) -> bool { id >= 0 && id < count_of(w.contacts) && w.contacts[id.to_u64()].id == id }
+@inline
+priv fn is_live_joint(w: World, id: i32) -> bool { id >= 0 && id < count_of(w.joints.list) && w.joints.list[id.to_u64()].id == id }
+@inline
+priv fn is_live_island(w: World, id: i32) -> bool { id >= 0 && id < count_of(w.islands) && w.islands[id.to_u64()].id == id }
+@inline
+priv fn is_live_set(w: World, id: i32) -> bool { id >= 0 && id < count_of(w.sets) && w.sets[id.to_u64()].set_index == id }
+
+/// The ids that things have, `NONE` for a place that is free: whether those that are free are what the pool says.
+priv fn goes_with(ids: IdPool, places: [i32]) -> bool {
+    if ids.next.to_i64() != places.len.to_i64() { return false }
+    let is_free: Vec<bool> = Vec.filled(places.len, false)
+    for id in ids.free {
+        if id < 0 || id >= ids.next || is_free[id.to_u64()] { return false }
+        is_free[id.to_u64()] = true
+    }
+    for i in 0..places.len { if places[i] != (if is_free[i] { NONE } else { i.to_i32() }) { return false } }
+    true
+}
+
+priv fn is_sound_world(w: World) -> bool {
+    has_sound_ids(w) && has_sound_places(w) && has_sound_contacts(w) && has_sound_joints(w) && has_sound_lists(w) && has_sound_islands(w) && has_sound_trees(w) &&
+        w.find_fault().is_none()
+}
+
+priv fn has_sound_ids(w: World) -> bool {
+    let places: Vec<i32> = []
+    for b in w.bodies {
+        // Whether an id of the user is good is asked of the set.
+        if (b.id == NONE) != (b.set_index == NONE) { return false }
+        places.push(b.id)
+    }
+    if !goes_with(w.body_ids, places) { return false }
+    places.clear()
+    for s in w.shapes { places.push(s.id) }
+    if !goes_with(w.shape_ids, places) { return false }
+    places.clear()
+    for c in w.contacts { places.push(c.id) }
+    if !goes_with(w.contact_ids, places) { return false }
+    places.clear()
+    for j in w.joints.list { places.push(j.id) }
+    if !goes_with(w.joints.ids, places) { return false }
+    places.clear()
+    for island in w.islands { places.push(island.id) }
+    if !goes_with(w.island_ids, places) { return false }
+    places.clear()
+    for set in w.sets { places.push(set.set_index) }
+    goes_with(w.set_ids, places) && is_live_set(w, STATIC_SET) && is_live_set(w, DISABLED_SET) && is_live_set(w, AWAKE_SET)
+}
+
+/// Bodies in their sets, shapes on their bodies, sensors on their shapes.
+priv fn has_sound_places(w: World) -> bool {
+    for b in w.bodies {
+        if b.id == NONE { continue }
+        if !is_live_set(w, b.set_index) { return false }
+        let set = b.set_index.to_u64()
+        if b.local_index < 0 || b.local_index >= count_of(w.sets[set].sims) || w.sets[set].sims[b.local_index.to_u64()].body != b.id { return false }
+        if b.head_shape != NONE && !is_live_shape(w, b.head_shape) { return false }
+        if b.head_contact_key != NONE && !is_live_contact(w, b.head_contact_key >> 1) { return false }
+        if b.head_joint_key != NONE && !is_live_joint(w, b.head_joint_key >> 1) { return false }
+        // What moves and is enabled is in an island, and nothing else.
+        if (b.island != NONE) != (b.set_index >= AWAKE_SET) || (b.island != NONE && !is_live_island(w, b.island)) || (b.island == NONE && b.island_index != NONE) { return false }
+    }
+    for k in 0..w.sets.len() {
+        for sim in w.sets[k].sims { if !is_live_body(w, sim.body) { return false } }
+        for id in w.sets[k].contacts { if !is_live_contact(w, id) { return false } }
+        for id in w.sets[k].joints { if !is_live_joint(w, id) { return false } }
+        for id in w.sets[k].islands { if !is_live_island(w, id) { return false } }
+    }
+    for i in 0..w.shapes.len() {
+        let s = w.shapes[i]
+        if s.id == NONE { continue }
+        if !is_live_body(w, s.body) || (s.prev_shape != NONE && !is_live_shape(w, s.prev_shape)) || (s.next_shape != NONE && !is_live_shape(w, s.next_shape)) { return false }
+        if s.geometry.is_only_static() && w.bodies[s.body.to_u64()].body_type != .Static { return false }
+        if s.geometry is .Compound { .. } && s.sensor_index != NONE { return false }
+        if s.sensor_index < NONE || s.sensor_index >= count_of(w.sensors) { return false }
+    }
+    for s in w.sensors { if !is_live_shape(w, s.shape) { return false } }
+    // The next step splits it.
+    if w.split_island != NONE && (!is_live_island(w, w.split_island) || w.islands[w.split_island.to_u64()].set_index != AWAKE_SET) { return false }
+    true
+}
+
+/// Those that a contact is given for one step.
+priv const PASSING_FLAGS: u32 = SIM_DISJOINT | SIM_STARTED_TOUCHING | SIM_STOPPED_TOUCHING
+
+priv fn has_sound_contacts(w: World) -> bool {
+    for i in 0..w.contacts.len() {
+        let c = w.contacts[i]
+        if c.id == NONE { continue }
+        let sim = w.contact_sims[i]
+        if !is_live_set(w, c.set_index) || c.color_index < NONE || c.color_index > OVERFLOW_COLOR || sim.flags & PASSING_FLAGS != 0 { return false }
+        for side in 0..2u64 {
+            let edge = c.edges[side]
+            if !is_live_body(w, edge.body) || (edge.prev_key != NONE && !is_live_contact(w, edge.prev_key >> 1)) ||
+                (edge.next_key != NONE && !is_live_contact(w, edge.next_key >> 1)) { return false }
+        }
+        if w.shapes[sim.shape_a.to_u64()].body != c.edges[0].body || w.shapes[sim.shape_b.to_u64()].body != c.edges[1].body || c.edges[0].body == c.edges[1].body { return false }
+        if (c.island != NONE && !is_live_island(w, c.island)) || (c.island == NONE && c.island_index != NONE) { return false }
+        // One in an island is where it says there. Those in none are looked at by `find_fault`.
+        if c.island != NONE && (c.island_index < 0 || c.island_index >= count_of(w.islands[c.island.to_u64()].contacts) ||
+            w.islands[c.island.to_u64()].contacts[c.island_index.to_u64()].contact != c.id) { return false }
+    }
+    for k in 0..w.graph.colors.len() {
+        for id in w.graph.colors[k].convex { if !is_live_contact(w, id) { return false } }
+        for id in w.graph.colors[k].others { if !is_live_contact(w, id) { return false } }
+        for id in w.graph.colors[k].joints { if !is_live_joint(w, id) { return false } }
+    }
+    true
+}
+
+priv fn has_sound_joints(w: World) -> bool {
+    for i in 0..w.joints.list.len() {
+        let j = w.joints.list[i]
+        if j.id == NONE { continue }
+        let sim = w.joints.sims[i]
+        // A joint that no set has was never given its bodies.
+        if !is_live_body(w, sim.body_a) || !is_live_body(w, sim.body_b) || sim.body_a == sim.body_b || !is_live_set(w, j.set_index) { return false }
+        for side in 0..2u64 {
+            let edge = j.edges[side]
+            if !is_live_body(w, edge.body) || (edge.prev_key != NONE && !is_live_joint(w, edge.prev_key >> 1)) ||
+                (edge.next_key != NONE && !is_live_joint(w, edge.next_key >> 1)) { return false }
+        }
+        if j.island == NONE && j.island_index != NONE { return false }
+        if j.island != NONE && (!is_live_island(w, j.island) || j.island_index < 0 || j.island_index >= count_of(w.islands[j.island.to_u64()].joints)) { return false }
+    }
+    true
+}
+
+/// The lists of shapes, contacts and joints of each body: they end where their counts say, and everything is in the lists of its bodies.
+priv fn has_sound_lists(w: World) -> bool {
+    let (shapes, contacts, joints) = (0i64, 0i64, 0i64)
+    for b in w.bodies {
+        if b.id == NONE { continue }
+        if b.shape_count < 0 || b.contact_count < 0 || b.joint_count < 0 { return false }
+        shapes += b.shape_count.to_i64()
+        contacts += b.contact_count.to_i64()
+        joints += b.joint_count.to_i64()
+
+        let (at, before) = (b.head_shape, NONE)
+        for _i in 0..b.shape_count {
+            if at == NONE || w.shapes[at.to_u64()].body != b.id || w.shapes[at.to_u64()].prev_shape != before { return false }
+            before = at
+            at = w.shapes[at.to_u64()].next_shape
+        }
+        if at != NONE { return false }
+
+        at = b.head_contact_key
+        before = NONE
+        for _i in 0..b.contact_count {
+            if at == NONE { return false }
+            let edge = w.contacts[(at >> 1).to_u64()].edges[(at & 1).to_u64()]
+            if edge.body != b.id || edge.prev_key != before { return false }
+            before = at
+            at = edge.next_key
+        }
+        if at != NONE { return false }
+
+        at = b.head_joint_key
+        before = NONE
+        for _i in 0..b.joint_count {
+            if at == NONE { return false }
+            let edge = w.joints.list[(at >> 1).to_u64()].edges[(at & 1).to_u64()]
+            if edge.body != b.id || edge.prev_key != before { return false }
+            before = at
+            at = edge.next_key
+        }
+        if at != NONE { return false }
+    }
+    shapes == w.shape_ids.count().to_i64() && contacts == 2 * w.contact_ids.count().to_i64() && joints == 2 * w.joints.ids.count().to_i64()
+}
+
+priv fn has_sound_islands(w: World) -> bool {
+    let bodies: i64 = 0
+    let (touching, linked) = (0i64, 0i64)
+    for k in 0..w.islands.len() {
+        if w.islands[k].id == NONE {
+            if !w.islands[k].bodies.is_empty() || !w.islands[k].contacts.is_empty() || !w.islands[k].joints.is_empty() { return false }
+            continue
+        }
+        // It grows by one for each that leaves, and may not go over its end.
+        if w.islands[k].set_index < AWAKE_SET || !is_live_set(w, w.islands[k].set_index) || w.islands[k].removed < 0 || w.islands[k].removed >> 30 != 0 { return false }
+        for id in w.islands[k].bodies { if !is_live_body(w, id) { return false } }
+        for link in w.islands[k].contacts {
+            if !is_live_contact(w, link.contact) { return false }
+            let edges = w.contacts[link.contact.to_u64()].edges
+            if link.body_a != edges[0].body || link.body_b != edges[1].body { return false }
+        }
+        for i in 0..w.islands[k].joints.len() {
+            let link = w.islands[k].joints[i]
+            if !is_live_joint(w, link.joint) { return false }
+            let joint = w.joints.list[link.joint.to_u64()]
+            if link.body_a != joint.edges[0].body || link.body_b != joint.edges[1].body || joint.island != k.to_i32() || joint.island_index != i.to_i32() { return false }
+        }
+        bodies += count_of(w.islands[k].bodies).to_i64()
+        touching += count_of(w.islands[k].contacts).to_i64()
+        linked += count_of(w.islands[k].joints).to_i64()
+    }
+    for b in w.bodies {
+        if b.island != NONE { bodies -= 1 }
+        // Not in one that sleeps, for those of a set are the bodies of its islands.
+        if b.id != NONE && b.island != NONE && w.islands[b.island.to_u64()].set_index != b.set_index { return false }
+    }
+    for c in w.contacts { if c.id != NONE && c.island != NONE { touching -= 1 } }
+    for j in w.joints.list { if j.id != NONE && j.island != NONE { linked -= 1 } }
+    bodies == 0 && touching == 0 && linked == 0
+}
+
+/// Each shape that has a place in a tree is there, and there is nothing else in them. The trees themselves were looked at when they were read.
+priv fn has_sound_trees(w: World) -> bool {
+    let count: i32 = 0
+    for s in w.shapes {
+        if s.id == NONE || s.proxy_key == NONE { continue }
+        if s.proxy_key < 0 || s.proxy_key & 3 == 3 { return false }
+        let tree = (s.proxy_key & 3).to_u64()
+        let proxy = proxy_index(s.proxy_key).to_u64()
+        if proxy >= w.broad_phase.trees[tree].proxies.len() { return false }
+        let p = w.broad_phase.trees[tree].proxies[proxy]
+        if p.node == -1 || p.user_data != s.id.to_u64() { return false }
+        count += 1
+    }
+    count == w.broad_phase.trees[0].proxy_count() + w.broad_phase.trees[1].proxy_count() + w.broad_phase.trees[2].proxy_count()
+}

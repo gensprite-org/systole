@@ -5,6 +5,20 @@ namespace bbox3d
 @derive(Copy)
 pub struct Vec3x4 { pub x: simd<f32, 4>, pub y: simd<f32, 4>, pub z: simd<f32, 4> }
 
+/// The smaller of each lane, and `b` if they are equal. These are here for the reason that `sqrt_x8` has.
+@inline(always)
+pub fn min_x4(a: simd<f32, 4>, b: simd<f32, 4>) -> simd<f32, 4> { std.simd.f32x4.select(a < b, a, b) }
+
+/// The greater of each lane, and `b` if they are equal.
+@inline(always)
+pub fn max_x4(a: simd<f32, 4>, b: simd<f32, 4>) -> simd<f32, 4> { std.simd.f32x4.select(a > b, a, b) }
+
+@inline(always)
+pub fn abs_x4(a: simd<f32, 4>) -> simd<f32, 4> {
+    let v: [f32; 4] = std.simd.f32x4.to_array(a)
+    std.simd.f32x4.from_array([std.f32.abs(v[0]), std.f32.abs(v[1]), std.f32.abs(v[2]), std.f32.abs(v[3])])
+}
+
 /// Reads the vectors from `i` on out of three lists.
 @inline(always)
 pub fn Vec3x4.load(xs: [f32], ys: [f32], zs: [f32], i: u64) -> Vec3x4 {
@@ -64,6 +78,15 @@ pub fn Vec3x4.cross(a: Vec3x4, b: Vec3x4) -> Vec3x4 {
     Vec3x4 { x: a.y * b.z - a.z * b.y, y: a.z * b.x - a.x * b.z, z: a.x * b.y - a.y * b.x }
 }
 
+/// The cross product with sums where it has differences.
+@inline(always)
+pub fn Vec3x4.modified_cross(a: Vec3x4, b: Vec3x4) -> Vec3x4 {
+    Vec3x4 { x: a.y * b.z + a.z * b.y, y: a.z * b.x + a.x * b.z, z: a.x * b.y + a.y * b.x }
+}
+
+@inline(always)
+pub fn Vec3x4.abs(a: Vec3x4) -> Vec3x4 { Vec3x4 { x: abs_x4(a.x), y: abs_x4(a.y), z: abs_x4(a.z) } }
+
 /// `a` where the mask is set, and zero elsewhere.
 @inline(always)
 pub fn keep_x4(a: simd<f32, 4>, mask: simd<bool, 4>) -> simd<f32, 4> { std.simd.f32x4.select(mask, a, std.simd.f32x4.splat(0.0)) }
@@ -120,10 +143,10 @@ pub fn transpose_x4(rows: [simd<f32, 4>; 4]) -> [simd<f32, 4>; 4] {
 @inline
 pub fn atan2_x4(y: simd<f32, 4>, x: simd<f32, 4>) -> simd<f32, 4> {
     let zero = std.simd.f32x4.splat(0.0)
-    let ax = std.simd.f32x4.abs(x)
-    let ay = std.simd.f32x4.abs(y)
-    let mx = std.simd.f32x4.max(ay, ax)
-    let mn = std.simd.f32x4.min(ay, ax)
+    let ax = abs_x4(x)
+    let ay = abs_x4(y)
+    let mx = max_x4(ay, ax)
+    let mn = min_x4(ay, ax)
     let a = mn / mx
 
     let s = a * a

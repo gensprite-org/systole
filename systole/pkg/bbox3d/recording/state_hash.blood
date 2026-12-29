@@ -1,0 +1,24 @@
+/// A number of where all bodies are and how they move, by which a recording knows whether it is played as it was made.
+namespace bbox3d
+
+priv const FNV_INIT: u64 = 14695981039346656037
+priv const FNV_PRIME: u64 = 1099511628211
+
+@inline(always) @overflow(wrap)
+priv fn mix_f32(hash: u64, x: f32) -> u64 { (hash ^ x.to_bits().to_u64()) * FNV_PRIME }
+
+/// As Box3D counts it: a body that is awake with its velocities, and any other without.
+priv fn hash_world(w: World) -> u64 {
+    let hash = FNV_INIT
+    for i in 0..w.bodies.len() {
+        let b = w.bodies[i]
+        if b.id == NONE { continue }
+        let t = w.sets[b.set_index.to_u64()].sims[b.local_index.to_u64()].transform
+        for x in [t.p.x, t.p.y, t.p.z, t.q.v.x, t.q.v.y, t.q.v.z, t.q.s] { hash = mix_f32(hash, x) }
+        if b.set_index != AWAKE_SET { continue }
+        let s = w.sets[AWAKE_SET.to_u64()].states[b.local_index.to_u64()]
+        let (v, r) = (s.linear_velocity(), s.angular_velocity())
+        for x in [v.x, v.y, v.z, r.x, r.y, r.z] { hash = mix_f32(hash, x) }
+    }
+    hash
+}

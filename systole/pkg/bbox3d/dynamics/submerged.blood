@@ -4,11 +4,12 @@ namespace bbox3d
 @derive(Copy)
 pub struct SubmergedVolume { pub volume: f32 = 0.0, pub center: Vec3 = Vec3 {} }
 
-pub fn Geometry.submerged(g: Geometry, hulls: [Hull], surface: Plane) -> SubmergedVolume {
+pub fn Geometry.submerged(g: Geometry, solids: Solids, surface: Plane) -> SubmergedVolume {
     match g {
         .Sphere { sphere } => sphere.submerged(surface),
         .Capsule { capsule } => capsule.submerged(surface),
-        .Hull { hull } => hulls[hull.to_u64()].submerged(surface),
+        .Hull { hull } => solids.hulls.items[hull.to_u64()].submerged(surface),
+        .Mesh { .. } | .HeightField { .. } | .Compound { .. } => SubmergedVolume {},
     }
 }
 

@@ -1,0 +1,308 @@
+/// Questions to a height field: which of its triangles are in a box, what a ray or a moving shape meets, and whether a shape overlaps it.
+namespace bbox3d
+
+/// The rows and columns of the cells that a box is over, from the first to the last. Those that are not there are left out.
+@derive(Copy)
+priv struct CellRange { row1: i32, row2: i32, column1: i32, column2: i32 }
+
+@inline
+priv fn HeightField.cells_under(f: HeightField, box: AABB) -> CellRange {
+    CellRange {
+        row1: std.num.max((box.lower_bound.z / f.scale.z).floor().to_i32(), 0),
+        row2: std.num.min((box.upper_bound.z / f.scale.z).floor().to_i32(), f.row_count - 2),
+        column1: std.num.max((box.lower_bound.x / f.scale.x).floor().to_i32(), 0),
+        column2: std.num.min((box.upper_bound.x / f.scale.x).floor().to_i32(), f.column_count - 2),
+    }
+}
+
+/// Tells `f` of each cell in a range that is no hole, with its corners, until it says no.
+@inline(always)
+priv fn visit_cells(field: HeightField, range: CellRange, f: |u64, CellCorners| -> bool) {
+    let columns = field.column_count - 1
+    for row in range.row1..=range.row2 {
+        for column in range.column1..=range.column2 {
+            let cell = (row * columns + column).to_u64()
+            if field.material_indices[cell] == HEIGHT_FIELD_HOLE { continue }
+            if !f(cell, field.cell_corners(row, column)) { return }
+        }
+    }
+}
+
+@inline(always)
+priv fn cell_bounds(c: CellCorners) -> AABB {
+    AABB { lower_bound: c.p11.min(c.p12).min(c.p21.min(c.p22)), upper_bound: c.p11.max(c.p12).max(c.p21.max(c.p22)) }
+}
+
+/// Tells `f` of the two triangles of each cell that overlaps a box, with their corners, until it says no. In the order that they have in the field.
+pub fn HeightField.query(field: HeightField, bounds: AABB, f: |Vec3, Vec3, Vec3, i32| -> bool) {
+    visit_cells(field, field.cells_under(bounds), { cell, c =>
+        if !bounds.overlaps(cell_bounds(c)) { true } else {
+            let first = 2 * cell.to_i32()
+            let (a, b) = if field.is_clockwise { (c.p12, c.p21) } else { (c.p21, c.p12) }
+            f(c.p11, a, b, first) && f(c.p22, b, a, first + 1)
+        }
+    })
+}
+
+/// Lists the triangles that `HeightField.query` finds.
+pub fn HeightField.triangles_in(field: HeightField, bounds: AABB, mut found: Vec<i32>) {
+    found.clear()
+    visit_cells(field, field.cells_under(bounds), { cell, c =>
+        if bounds.overlaps(cell_bounds(c)) {
+            found.push(2 * cell.to_i32())
+            found.push(2 * cell.to_i32() + 1)
+        }
+        true
+    })
+}
+
+/// Whether the field, at a transform, and a proxy overlap, or almost.
+pub fn HeightField.overlap(field: HeightField, transform: Transform, proxy: ShapeProxy) -> bool {
+    let points: [Vec3; 128] = [Vec3.ZERO; 128]
+    let n = std.num.min(proxy.points[..].len(), 128)
+    let local = to_local_points(mut points, transform, proxy.points[0..n])
+    let box = AABB.from_points(local, proxy.radius)
+    let (center, extent) = middle_and_half(Vec3V.from_vec3(box.lower_bound), Vec3V.from_vec3(box.upper_bound))
+    let found = false
+    visit_cells(field, field.cells_under(box), { _cell, c =>
+        let (v11, v12, v21, v22) = (Vec3V.from_vec3(c.p11), Vec3V.from_vec3(c.p12), Vec3V.from_vec3(c.p21), Vec3V.from_vec3(c.p22))
+        if test_bounds_triangle_overlap(center, extent, v11, v21, v12) { found = is_at_triangle([c.p11, c.p21, c.p12], local, proxy.radius) }
+        if !found && test_bounds_triangle_overlap(center, extent, v21, v22, v12) { found = is_at_triangle([c.p22, c.p12, c.p21], local, proxy.radius) }
+        !found
+    })
+    found
+}
+
+/// Points of the world in the frame of a transform. They have to be somewhere, which is `points`.
+@inline
+priv fn to_local_points(mut points: [Vec3], transform: Transform, cloud: [Vec3]) -> [Vec3] from { points } {
+    let inverse = transform.invert()
+    let r = Matrix3.from_quat(inverse.q)
+    for i in 0..cloud.len { points[i] = r.mul_vec(cloud[i]).add(inverse.p) }
+    points[0..cloud.len]
+}
+
+@inline(always)
+priv fn middle_and_half(lower: Vec3V, upper: Vec3V) -> (Vec3V, Vec3V) {
+    let center = Vec3V.splat(0.5).mul(lower.add(upper))
+    (center, upper.sub(center))
+}
+
+/// Whether a cloud of points overlaps a triangle, or almost.
+priv fn is_at_triangle(triangle: [Vec3; 3], points: [Vec3], radius: f32) -> bool {
+    let cache = SimplexCache {}
+    shape_distance(ShapeProxy.new(triangle, 0.0), ShapeProxy.new(points, radius), Transform.IDENTITY, true, mut cache).distance < 0.1 * LINEAR_SLOP
+}
+
+/// Where a ray first meets the front of a triangle.
+pub fn HeightField.ray_cast(field: HeightField, input: RayCastInput) -> CastOutput {
+    let origin: [Vec3; 1] = [input.origin]
+    field.shape_cast(ShapeCastInput { proxy: ShapeProxy.new(origin, 0.0), translation: input.translation, max_fraction: input.max_fraction })
+}
+
+/// How a cast goes along one axis of the grid, from column to column or from row to row.
+@derive(Copy)
+priv struct GridAxis {
+    /// Which way it goes.
+    sign: f32
+    /// Of a cell.
+    size: f32
+    /// Where the corner of the box that goes first is, and how far it goes.
+    start: f32
+    delta: f32
+    /// How wide the box is.
+    width: f32
+    /// The last line of cells.
+    end: i32
+    step: i32
+    /// The fraction at which the corner comes to the next line, and how much each line takes. `MAX` if it stays in one.
+    next: f32
+    each: f32
+}
+
+priv fn GridAxis.new(center: f32, delta: f32, extent: f32, translation: f32, size: f32) -> GridAxis {
+    let sign: f32 = if translation >= 0.0 { 1.0 } else { -1.0 }
+    let start = if translation >= 0.0 { center + extent } else { center - extent }
+    let first = (start / size).floor().to_i32()
+    let last = ((start + delta) / size).floor().to_i32()
+    let length = abs_f32(delta)
+    let axis = GridAxis { sign: sign, size: size, start: start, delta: delta, width: 2.0 * sign * extent, end: last, step: 0, next: std.f32.MAX, each: 0.0 }
+    if first < last {
+        axis.step = 1
+        axis.next = (size * (first + 1).to_f32() - start) / length
+        axis.each = size / length
+    } else if last < first {
+        axis.step = -1
+        axis.next = (start - size * first.to_f32()) / length
+        axis.each = size / length
+    }
+    axis
+}
+
+/// The line of cells where the corner that goes last is, when the first one is at `at`.
+@inline(always)
+priv fn GridAxis.tail(a: GridAxis, at: f32) -> i32 { ((at - a.width) / a.size).floor().to_i32() }
+
+/// Where a moving shape first meets the front of a triangle. One that it overlaps from the start is met there.
+///
+/// It goes from cell to cell along the way of the corner of its box that goes first, and at each new row or column looks at all the cells under that side of
+/// the box.
+pub fn HeightField.shape_cast(field: HeightField, input: ShapeCastInput) -> CastOutput {
+    let best = CastOutput {}
+    let box = AABB.from_points(input.proxy.points, input.proxy.radius)
+    let start = box.center()
+    let extents = box.extents()
+    let whole = input.translation.scale(input.max_fraction)
+    let margin = Vec3.splat(MAX_AABB_MARGIN)
+    let reach = AABB { lower_bound: field.aabb.lower_bound.sub(extents).sub(margin), upper_bound: field.aabb.upper_bound.add(extents).add(margin) }
+    let .Some(part) = reach.ray_cast(start, start.add(whole)) else { return best }
+
+    // Only the part of the way that is over the field is gone through. The triangles are tried with the whole way.
+    let from = start.mul_add(part.0, whole)
+    let delta = whole.scale(part.1 - part.0)
+    let to = from.add(delta)
+    let cast = FieldCast {
+        start: start, translation: input.translation, proxy: input.proxy, can_encroach: input.can_encroach, fraction: input.max_fraction,
+        is_ray: input.proxy.points.len == 1 && input.proxy.radius == 0.0,
+        swept: AABB { lower_bound: from.min(to).sub(extents), upper_bound: from.max(to).add(extents) },
+    }
+    let x = GridAxis.new(from.x, delta.x, extents.x, input.translation.x, field.scale.x)
+    let z = GridAxis.new(from.z, delta.z, extents.z, input.translation.z, field.scale.z)
+    // From fractions of the part to those of the translation.
+    let to_whole = input.max_fraction * (part.1 - part.0)
+    let offset = input.max_fraction * part.0
+
+    let column = (x.start / x.size).floor().to_i32()
+    let row = (z.start / z.size).floor().to_i32()
+    let last_column = x.tail(x.start)
+    let last_row = z.tail(z.start)
+    loop {
+        let range = CellRange {
+            row1: std.num.max(std.num.min(row, last_row), 0), row2: std.num.min(std.num.max(row, last_row), field.row_count - 2),
+            column1: std.num.max(std.num.min(column, last_column), 0), column2: std.num.min(std.num.max(column, last_column), field.column_count - 2),
+        }
+        visit_cells(field, range, { cell, c =>
+            cast_at_cell(field, mut cast, mut best, cell, c)
+            true
+        })
+
+        let next_x = if x.next == std.f32.MAX { std.f32.MAX } else { offset + x.next * to_whole }
+        let next_z = if z.next == std.f32.MAX { std.f32.MAX } else { offset + z.next * to_whole }
+        if next_x > cast.fraction && next_z > cast.fraction { break }
+        if x.next <= z.next {
+            if column == x.end { break }
+            column += x.step
+            last_column = column
+            last_row = if extents.z == 0.0 { row } else { z.tail(z.start + x.next * z.delta) }
+            x.next = x.next + x.each
+        } else {
+            if row == z.end { break }
+            row += z.step
+            last_row = row
+            last_column = if extents.x == 0.0 { column } else { x.tail(x.start + z.next * x.delta) }
+            z.next = z.next + z.each
+        }
+    }
+    best
+}
+
+/// A cast, as each cell needs it.
+@derive(Copy)
+priv struct FieldCast {
+    /// The middle of the shape.
+    start: Vec3
+    translation: Vec3
+    proxy: ShapeProxy
+    can_encroach: bool
+    /// How much of the translation is still looked at.
+    fraction: f32
+    is_ray: bool
+    /// The box around the whole way.
+    swept: AABB
+}
+
+/// Tries both triangles of a cell.
+@inline
+priv fn cast_at_cell(field: HeightField, mut cast: FieldCast, mut best: CastOutput, cell: u64, c: CellCorners) {
+    let (p11, p22) = (c.p11, c.p22)
+    let (p12, p21) = if field.is_clockwise { (c.p21, c.p12) } else { (c.p12, c.p21) }
+    let turned = CellCorners { p11: p11, p12: p12, p21: p21, p22: p22 }
+    if !cast.swept.overlaps(cell_bounds(turned)) { return }
+    let first = 2 * cell.to_i32()
+    let material = field.material_indices[cell].to_i32()
+    if cast.is_ray {
+        // The normals come from the corners in this order, which can round otherwise than in another.
+        ray_at_triangle(mut cast, mut best, [p11, p21, p12], [p11, p21, p12], first, material)
+        ray_at_triangle(mut cast, mut best, [p22, p12, p21], [p21, p22, p12], first + 1, material)
+        return
+    }
+    shape_at_triangle(mut cast, mut best, [p11, p21, p12], first, material)
+    shape_at_triangle(mut cast, mut best, [p21, p22, p12], first + 1, material)
+}
+
+@inline
+priv fn ray_at_triangle(mut cast: FieldCast, mut best: CastOutput, triangle: [Vec3; 3], turned: [Vec3; 3], index: i32, material: i32) {
+    let alpha = intersect_ray_triangle(Vec3V.from_vec3(cast.start), Vec3V.from_vec3(cast.translation), Vec3V.from_vec3(triangle[0]), Vec3V.from_vec3(triangle[1]),
+        Vec3V.from_vec3(triangle[2]))
+    if !(alpha < cast.fraction) { return }
+    best = CastOutput {
+        normal: turned[1].sub(turned[0]).cross(turned[2].sub(turned[0])).normalize(), point: cast.start.mul_add(alpha, cast.translation), fraction: alpha,
+        triangle_index: index, material_index: material, hit: true,
+    }
+    cast.fraction = alpha
+}
+
+@inline
+priv fn shape_at_triangle(mut cast: FieldCast, mut best: CastOutput, t: [Vec3; 3], index: i32, material: i32) {
+    if !(signed_volume(t[0], t[1], t[2], cast.start) >= 0.0) { return }
+    // From its first corner, so that far from the origin there is precision left.
+    let triangle: [Vec3; 3] = [Vec3.ZERO, t[1].sub(t[0]), t[2].sub(t[0])]
+    let out = shape_cast(ShapeCastPairInput {
+        proxy_a: ShapeProxy.new(triangle, 0.0), proxy_b: cast.proxy, transform: Transform { p: t[0].neg(), q: Quat.IDENTITY }, translation_b: cast.translation,
+        max_fraction: cast.fraction, can_encroach: cast.can_encroach,
+    })
+    if !out.hit { return }
+    best = CastOutput { point: out.point.add(t[0]), triangle_index: index, material_index: material, ..out }
+    cast.fraction = out.fraction
+}
+
+/// Lists the planes between a character and the triangles whose front it touches, up to `capacity` of them.
+pub fn HeightField.collide_mover(field: HeightField, mover: Capsule, mut planes: Vec<PlaneResult>, capacity: u64) {
+    planes.clear()
+    if capacity == 0 { return }
+    visit_height_field_planes(field, mover, { p =>
+        planes.push(p)
+        planes.len() < capacity
+    })
+}
+
+priv fn visit_height_field_planes(field: HeightField, mover: Capsule, f: |PlaneResult| -> bool) {
+    let middle = mover.center1.lerp(mover.center2, 0.5)
+    let (c1, c2, r) = (Vec3V.from_vec3(mover.center1), Vec3V.from_vec3(mover.center2), Vec3V.splat(mover.radius))
+    let lower = c1.min(c2).sub(r)
+    let upper = c1.max(c2).add(r)
+    let (center, extent) = middle_and_half(lower, upper)
+    visit_cells(field, field.cells_under(AABB { lower_bound: lower.to_vec3(), upper_bound: upper.to_vec3() }), { cell, c =>
+        let (p12, p21) = if field.is_clockwise { (c.p21, c.p12) } else { (c.p12, c.p21) }
+        let (v11, v12, v21, v22) = (Vec3V.from_vec3(c.p11), Vec3V.from_vec3(p12), Vec3V.from_vec3(p21), Vec3V.from_vec3(c.p22))
+        let first = 2 * cell.to_i32()
+        let material = field.material_indices[cell].to_i32()
+        if test_bounds_triangle_overlap(center, extent, v11, v21, v12) {
+            if mover_at_triangle([c.p11, p21, p12], mover, middle, first, material) is .Some(p) && !f(p) { return false }
+        }
+        if test_bounds_triangle_overlap(center, extent, v21, v22, v12) {
+            if mover_at_triangle([c.p22, p12, p21], mover, middle, first + 1, material) is .Some(p) { return f(p) }
+        }
+        true
+    })
+}
+
+priv fn mover_at_triangle(triangle: [Vec3; 3], mover: Capsule, middle: Vec3, index: i32, material: i32) -> Option<PlaneResult> {
+    if !(signed_volume(triangle[0], triangle[1], triangle[2], middle) >= 0.0) { return .None }
+    let segment: [Vec3; 2] = [mover.center1, mover.center2]
+    let cache = SimplexCache {}
+    let d = shape_distance(ShapeProxy.new(triangle, 0.0), ShapeProxy.new(segment, 0.0), Transform.IDENTITY, false, mut cache)
+    // With none the character is deep inside, and there is no telling which way is out.
+    if d.distance == 0.0 || !(d.distance <= mover.radius) { return .None }
+    .Some(PlaneResult { plane: Plane { normal: d.normal, offset: mover.radius - d.distance }, point: d.point_a, triangle_index: index, material_index: material })
+}

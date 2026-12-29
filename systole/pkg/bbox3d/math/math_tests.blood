@@ -230,3 +230,37 @@ test "a box is met by a ray" {
     assert !grown.enlarge(AABB.new(Vec3.ZERO, Vec3.ONE)) && grown.enlarge(AABB.new(Vec3.ZERO, Vec3.splat(2.0)))
     assert grown.upper_bound == Vec3.splat(2.0) && grown.contains(box) && !box.contains(grown)
 }
+
+test "four triangles at once overlap a box as each alone" {
+    let r = TestRandom { state: 77 }
+    let seen: [u32; 2] = [0; 2]
+    for _ in 0..4000 {
+        let center = Vec3V.from_vec3(random_vec3(mut r, -0.5, 0.5))
+        let extent = Vec3V.from_vec3(random_vec3(mut r, 0.0, 0.8))
+        let corners: [[Vec3; 3]; 4] = [[Vec3.ZERO; 3]; 4]
+        let rows: [[[f32; 4]; 3]; 3] = [[[0.0; 4]; 3]; 3]
+        for lane in 0..4u64 {
+            for k in 0..3u64 {
+                let v = random_vec3(mut r, -2.0, 2.0)
+                // Some lie in a plane of the axes, where many sums are zero.
+                if lane == 3 { v.y = 0.25 }
+                corners[lane][k] = v
+                rows[k][0][lane] = v.x
+                rows[k][1][lane] = v.y
+                rows[k][2][lane] = v.z
+            }
+        }
+        let wide: [Vec3x4; 3] = [Vec3x4.splat(Vec3.ZERO); 3]
+        for k in 0..3u64 {
+            wide[k] = Vec3x4 { x: std.simd.f32x4.from_array(rows[k][0]), y: std.simd.f32x4.from_array(rows[k][1]), z: std.simd.f32x4.from_array(rows[k][2]) }
+        }
+        let found = test_bounds_triangles_overlap(center, extent, wide)
+        for lane in 0..4u64 {
+            let c = corners[lane]
+            let alone = test_bounds_triangle_overlap(center, extent, Vec3V.from_vec3(c[0]), Vec3V.from_vec3(c[1]), Vec3V.from_vec3(c[2]))
+            assert alone == ((found >> lane.to_u32()) & 1 == 1)
+            seen[if alone { 1u64 } else { 0u64 }] += 1
+        }
+    }
+    assert seen[0] > 3000 && seen[1] > 3000
+}

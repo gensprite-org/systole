@@ -1,0 +1,151 @@
+/// Does again what a recording says was done to a world, its bodies and its shapes.
+namespace bbox3d
+
+/// No step has more sub-steps than this. A lie here would take forever, and is the only number of a recording that can say how long something takes.
+pub const MOST_REPLAY_SUB_STEPS: i32 = 1024
+
+/// Whether a record of an operation begins with the number of the world. It says nothing: what is played is always in the world of the `Replay`.
+priv fn names_world(op: u8) -> bool {
+    match op {
+        OP_STEP | OP_CREATE_BODY | OP_WORLD_SET_ISOTROPIC_INERTIA_TOLERANCE | OP_CREATE_MOVER_JOINT | OP_CREATE_POGO_JOINT | OP_CREATE_MOTION_LOCK_JOINT |
+            OP_CREATE_TIRE_JOINT | OP_STATE_HASH => true,
+        _ => op < 0x10 || (OP_CREATE_PARALLEL_JOINT <= op && op <= OP_CREATE_WHEEL_JOINT) || (OP_QUERY_OVERLAP_AABB <= op && op <= OP_QUERY_COLLIDE_MOVER),
+    }
+}
+
+/// What a record of a step says.
+@derive(Copy)
+priv struct StepRecord { dt: f32, sub_steps: i32 }
+
+priv fn next_step_record(mut r: ByteReader) -> StepRecord fails { RecordingError } {
+    let s = StepRecord { dt: next_f32(mut r)?, sub_steps: r.i32()? }
+    if s.sub_steps > MOST_REPLAY_SUB_STEPS { fail .Broken }
+    s
+}
+
+/// Does one operation, but no step. Says whether it is one that changes a world.
+priv fn replay_call(mut w: World, mut shapes: GeometryTable, op: u8, mut r: ByteReader) -> bool fails { RecordingError, WorldError } {
+    let world = w.world_id
+    match op {
+        OP_WORLD_EXPLODE => w.explode(next_explosion(mut r)?)?,
+        OP_WORLD_SET_RESTITUTION_ITERATIONS => w.set_restitution_iterations(r.u32()?),
+        // A setting that no step reads.
+        OP_WORLD_ENABLE_SPECULATIVE => { let _ = next_bool(mut r)? }
+        OP_BODY_SET_TYPE => w.set_body_type(next_body_id(mut r, world)?, body_type_of(r.i32()?)?)?,
+        OP_CREATE_SPHERE_SHAPE => {
+            let body = next_body_id(mut r, world)?
+            let def = next_shape_def(mut r)?
+            same_id(w.create_sphere(body, def, next_sphere(mut r)?)?.to_u64(), mut r)?
+        }
+        OP_CREATE_CAPSULE_SHAPE => {
+            let body = next_body_id(mut r, world)?
+            let def = next_shape_def(mut r)?
+            same_id(w.create_capsule(body, def, next_capsule(mut r)?)?.to_u64(), mut r)?
+        }
+        OP_CREATE_HULL_SHAPE => {
+            let body = next_body_id(mut r, world)?
+            let def = next_shape_def(mut r)?
+            let i = read_solid(mut shapes, r.u32()?, HULL_BYTES)?
+            if shapes.entries[i].solid is .Hull { hull } { same_id(w.create_hull(body, def, hull)?.to_u64(), mut r)? }
+        }
+        OP_CREATE_MESH_SHAPE => {
+            let body = next_body_id(mut r, world)?
+            let def = next_shape_def(mut r)?
+            let i = read_solid(mut shapes, r.u32()?, MESH_BYTES)?
+            let scale = next_vec3(mut r)?
+            if shapes.entries[i].solid is .Mesh { mesh } { same_id(w.create_mesh(body, def, mesh, scale)?.to_u64(), mut r)? }
+        }
+        OP_CREATE_HEIGHT_FIELD_SHAPE => {
+            let body = next_body_id(mut r, world)?
+            let def = next_shape_def(mut r)?
+            let i = read_solid(mut shapes, r.u32()?, HEIGHT_BYTES)?
+            if shapes.entries[i].solid is .Field { field } { same_id(w.create_height_field(body, def, field)?.to_u64(), mut r)? }
+        }
+        OP_CREATE_COMPOUND_SHAPE => {
+            let body = next_body_id(mut r, world)?
+            let def = next_shape_def(mut r)?
+            let i = read_solid(mut shapes, r.u32()?, COMPOUND_BYTES)?
+            if shapes.entries[i].solid is .Compound { compound } { same_id(w.create_compound(body, def, compound)?.to_u64(), mut r)? }
+        }
+        OP_SHAPE_SET_HULL => {
+            let shape = next_shape_id(mut r, world)?
+            let i = read_solid(mut shapes, r.u32()?, HULL_BYTES)?
+            if shapes.entries[i].solid is .Hull { hull } { w.set_hull(shape, hull)? }
+        }
+        OP_SHAPE_SET_MESH => {
+            let shape = next_shape_id(mut r, world)?
+            let i = read_solid(mut shapes, r.u32()?, MESH_BYTES)?
+            let scale = next_vec3(mut r)?
+            if shapes.entries[i].solid is .Mesh { mesh } { w.set_mesh(shape, mesh, scale)? }
+        }
+        OP_SHAPE_SET_SURFACE_MATERIAL => w.set_material(next_shape_id(mut r, world)?, next_material(mut r)?)?,
+        OP_SHAPE_SET_MESH_MATERIAL => {
+            let shape = next_shape_id(mut r, world)?
+            let material = next_material(mut r)?
+            w.set_mesh_material(shape, r.i32()?, material)?
+        }
+        OP_SHAPE_SET_FILTER => w.set_filter(next_shape_id(mut r, world)?, next_filter(mut r)?, next_bool(mut r)?)?,
+        OP_SHAPE_APPLY_WIND => w.apply_wind(next_shape_id(mut r, world)?, next_vec3(mut r)?, next_f32(mut r)?, next_f32(mut r)?, next_bool(mut r)?)?,
+        OP_SHAPE_APPLY_BUOYANCY => {
+            let shape = next_shape_id(mut r, world)?
+            let water = Water {
+                normal: next_vec3(mut r)?, position: next_pos(mut r)?, density: next_f32(mut r)?, velocity: next_vec3(mut r)?, linear_drag: next_f32(mut r)?,
+                angular_drag: next_f32(mut r)?,
+            }
+            w.apply_buoyancy(shape, water, next_bool(mut r)?)?
+        }
+        OP_WORLD_ENABLE_SLEEPING => w.enable_sleeping(next_bool(mut r)?),
+        OP_WORLD_ENABLE_CONTINUOUS => w.set_continuous(next_bool(mut r)?),
+        OP_WORLD_SET_RESTITUTION_THRESHOLD => w.set_restitution_threshold(next_f32(mut r)?)?,
+        OP_WORLD_SET_HIT_EVENT_THRESHOLD => w.set_hit_event_threshold(next_f32(mut r)?)?,
+        OP_WORLD_SET_GRAVITY => w.set_gravity(next_vec3(mut r)?)?,
+        OP_WORLD_SET_CONTACT_TUNING => w.set_contact_tuning(next_f32(mut r)?, next_f32(mut r)?, next_f32(mut r)?)?,
+        OP_WORLD_SET_CONTACT_RECYCLE_DISTANCE => w.set_contact_recycle_distance(next_f32(mut r)?)?,
+        OP_WORLD_SET_MAXIMUM_LINEAR_SPEED => w.set_maximum_linear_speed(next_f32(mut r)?)?,
+        OP_WORLD_ENABLE_WARM_STARTING => w.set_warm_starting(next_bool(mut r)?),
+        OP_WORLD_REBUILD_STATIC_TREE => w.rebuild_static_tree(),
+        OP_WORLD_ENABLE_RESTITUTION_PROPAGATION => w.set_restitution_propagation(next_bool(mut r)?),
+        OP_WORLD_SET_ISOTROPIC_INERTIA_TOLERANCE => w.set_isotropic_inertia_tolerance(next_f32(mut r)?)?,
+        OP_DESTROY_BODY => w.destroy_body(next_body_id(mut r, world)?)?,
+        OP_BODY_SET_TRANSFORM => w.set_transform(next_body_id(mut r, world)?, next_pos(mut r)?, next_rotation(mut r)?)?,
+        OP_BODY_SET_LINEAR_VELOCITY => w.set_linear_velocity(next_body_id(mut r, world)?, next_vec3(mut r)?)?,
+        OP_BODY_SET_NAME => w.set_body_name(next_body_id(mut r, world)?, next_name(mut r)?)?,
+        OP_BODY_SET_ANGULAR_VELOCITY => w.set_angular_velocity(next_body_id(mut r, world)?, next_vec3(mut r)?)?,
+        OP_BODY_SET_TARGET_TRANSFORM => w.set_target_transform(next_body_id(mut r, world)?, WorldTransform.from_transform(next_transform(mut r)?), next_f32(mut r)?, next_bool(mut r)?)?,
+        OP_BODY_APPLY_FORCE => w.apply_force(next_body_id(mut r, world)?, next_vec3(mut r)?, next_pos(mut r)?, next_bool(mut r)?)?,
+        OP_BODY_APPLY_FORCE_TO_CENTER => w.apply_force_to_center(next_body_id(mut r, world)?, next_vec3(mut r)?, next_bool(mut r)?)?,
+        OP_BODY_APPLY_TORQUE => w.apply_torque(next_body_id(mut r, world)?, next_vec3(mut r)?, next_bool(mut r)?)?,
+        OP_BODY_APPLY_LINEAR_IMPULSE => w.apply_linear_impulse(next_body_id(mut r, world)?, next_vec3(mut r)?, next_pos(mut r)?, next_bool(mut r)?)?,
+        OP_BODY_APPLY_LINEAR_IMPULSE_TO_CENTER => w.apply_linear_impulse_to_center(next_body_id(mut r, world)?, next_vec3(mut r)?, next_bool(mut r)?)?,
+        OP_BODY_APPLY_ANGULAR_IMPULSE => w.apply_angular_impulse(next_body_id(mut r, world)?, next_vec3(mut r)?, next_bool(mut r)?)?,
+        OP_BODY_SET_MASS_DATA => w.set_mass_data(next_body_id(mut r, world)?, next_mass(mut r)?)?,
+        OP_BODY_APPLY_MASS_FROM_SHAPES => w.apply_mass_from_shapes(next_body_id(mut r, world)?)?,
+        OP_BODY_SET_LINEAR_DAMPING => w.set_linear_damping(next_body_id(mut r, world)?, next_f32(mut r)?)?,
+        OP_BODY_SET_ANGULAR_DAMPING => w.set_angular_damping(next_body_id(mut r, world)?, next_f32(mut r)?)?,
+        OP_BODY_SET_GRAVITY_SCALE => w.set_gravity_scale(next_body_id(mut r, world)?, next_f32(mut r)?)?,
+        OP_BODY_SET_AWAKE => w.set_awake(next_body_id(mut r, world)?, next_bool(mut r)?)?,
+        OP_BODY_ENABLE_SLEEP => w.enable_body_sleep(next_body_id(mut r, world)?, next_bool(mut r)?)?,
+        OP_BODY_SET_SLEEP_THRESHOLD => w.set_sleep_threshold(next_body_id(mut r, world)?, next_f32(mut r)?)?,
+        OP_BODY_DISABLE => w.disable_body(next_body_id(mut r, world)?)?,
+        OP_BODY_ENABLE => w.enable_body(next_body_id(mut r, world)?)?,
+        OP_BODY_SET_FIXED_ROTATION => w.set_fixed_rotation(next_body_id(mut r, world)?, next_bool(mut r)?)?,
+        OP_BODY_SET_BULLET => w.set_bullet(next_body_id(mut r, world)?, next_bool(mut r)?)?,
+        OP_BODY_ENABLE_CONTACT_RECYCLING => w.enable_contact_recycling(next_body_id(mut r, world)?, next_bool(mut r)?)?,
+        OP_BODY_ENABLE_HIT_EVENTS => w.enable_body_hit_events(next_body_id(mut r, world)?, next_bool(mut r)?)?,
+        OP_BODY_ALLOW_FAST_ROTATION => w.allow_fast_rotation(next_body_id(mut r, world)?, next_bool(mut r)?)?,
+        OP_BODY_SET_SAFETY_FACTOR => w.set_safety_factor(next_body_id(mut r, world)?, next_f32(mut r)?)?,
+        OP_DESTROY_SHAPE => w.destroy_shape(next_shape_id(mut r, world)?, next_bool(mut r)?)?,
+        OP_SHAPE_SET_DENSITY => w.set_density(next_shape_id(mut r, world)?, next_f32(mut r)?, next_bool(mut r)?)?,
+        OP_SHAPE_SET_FRICTION => w.set_friction(next_shape_id(mut r, world)?, next_f32(mut r)?)?,
+        OP_SHAPE_SET_RESTITUTION => w.set_restitution(next_shape_id(mut r, world)?, next_f32(mut r)?)?,
+        OP_SHAPE_ENABLE_SENSOR_EVENTS => w.enable_sensor_events(next_shape_id(mut r, world)?, next_bool(mut r)?)?,
+        OP_SHAPE_ENABLE_CONTACT_EVENTS => w.enable_contact_events(next_shape_id(mut r, world)?, next_bool(mut r)?)?,
+        OP_SHAPE_ENABLE_PRE_SOLVE_EVENTS => w.enable_pre_solve_events(next_shape_id(mut r, world)?, next_bool(mut r)?)?,
+        OP_SHAPE_ENABLE_HIT_EVENTS => w.enable_hit_events(next_shape_id(mut r, world)?, next_bool(mut r)?)?,
+        OP_SHAPE_SET_SPHERE => w.set_sphere(next_shape_id(mut r, world)?, next_sphere(mut r)?)?,
+        OP_SHAPE_SET_CAPSULE => w.set_capsule(next_shape_id(mut r, world)?, next_capsule(mut r)?)?,
+        OP_SHAPE_SET_NAME => w.set_shape_name(next_shape_id(mut r, world)?, next_name(mut r)?)?,
+        _ => return false,
+    }
+    true
+}

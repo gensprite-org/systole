@@ -1,0 +1,242 @@
+/// Eight ball joints at once. Those that only hold a point have nothing but a `JointGroup`.
+namespace bbox3d
+
+/// One in the solver.
+@derive(Copy)
+pub struct SphericalGroup {
+    pub points: JointGroup,
+    /// Its place in the list of `SphericalTurn`, or `NONE` if nothing holds how the bodies turn.
+    turn: i32,
+}
+
+/// The spring, the motor and the limits of eight joints. The masks say which joints have which.
+@derive(Copy)
+pub struct SphericalTurn {
+    springs: simd<bool, 8>, motors: simd<bool, 8>, twists: simd<bool, 8>, cones: simd<bool, 8>,
+    /// Any of them.
+    lanes: simd<bool, 8>,
+    /// As in `SphericalJoint`.
+    spring_impulse: Vec3x8, motor_impulse: Vec3x8,
+    lower_twist_impulse: simd<f32, 8>, upper_twist_impulse: simd<f32, 8>, swing_impulse: simd<f32, 8>,
+    swing_axis: Vec3x8, twist_axis: Vec3x8,
+    max_motor_torque: simd<f32, 8>, motor_velocity: Vec3x8,
+    lower_twist_angle: simd<f32, 8>, upper_twist_angle: simd<f32, 8>, cone_angle: simd<f32, 8>,
+    target_rotation: Quatx8,
+    /// As in `SphericalSolver`.
+    rotation_mass: Matrix3x8, swing_mass: simd<f32, 8>, twist_mass: simd<f32, 8>, spring: Softnessx8,
+    /// How the frames were turned when the step began.
+    q_a: Quatx8, q_b: Quatx8,
+    /// Where the bodies are now: how far the spring is from its target, how the motor should turn, in the world, and both angles.
+    error: Vec3x8, wanted: Vec3x8, twist: simd<f32, 8>, swing: simd<f32, 8>,
+}
+
+/// Neither holds how the bodies turn, nor did.
+@inline
+priv fn SphericalJoint.is_only_a_point(j: SphericalJoint) -> bool {
+    !(j.enable_spring || j.enable_motor || j.enable_twist_limit || j.enable_cone_limit) && j.spring_impulse == Vec3.ZERO && j.motor_impulse == Vec3.ZERO &&
+        j.lower_twist_impulse == 0.0 && j.upper_twist_impulse == 0.0 && j.swing_impulse == 0.0
+}
+
+/// Lays out the ball joints of `ids`, eight in a group.
+pub fn add_sphericals(mut groups: Vec<SphericalGroup>, mut turns: Vec<SphericalTurn>, mut warm: Vec<WarmStart>, w: World, ids: [i32], step: JointStep) {
+    let start: u64 = 0
+    while start < ids.len {
+        let (points, frames) = JointGroup.new(w, eight_of(ids, start), step)
+        let rows: [simd<f32, 8>; 8] = [splat_x8(0.0); 8]
+        let turn = NONE
+        for lane in 0..8u64 {
+            if points.joints[lane] == NONE { continue }
+            let joint = w.joints.sphericals.items[points.slots[lane].to_u64()]
+            let push = joint.linear_impulse
+            rows[lane] = std.simd.f32x8.from_array([push.x, push.y, push.z, 0.0, 0.0, 0.0, 0.0, 0.0])
+            if !joint.is_only_a_point() { turn = count_of(turns) }
+        }
+        if step.warm_starting {
+            let c = transpose_x8(rows)
+            points.linear_impulse = Vec3x8 { x: c[0], y: c[1], z: c[2] }
+        }
+        let given = Vec3x8.zero()
+        if turn != NONE {
+            turns.push(SphericalTurn.new(w.joints.sphericals.items[..], points, frames, step))
+            given = turns[turn.to_u64()].angular_impulse()
+        }
+        warm.push(points.warm_start(given))
+        groups.push(SphericalGroup { points: points, turn: turn })
+        start += 8
+    }
+}
+
+/// As `SphericalSolver.new`.
+priv fn SphericalTurn.new(joints: [SphericalJoint], g: JointGroup, frames: JointFrames, step: JointStep) -> SphericalTurn {
+    let none = [splat_x8(0.0); 8]
+    let (first, second, third, fourth) = (none, none, none, none)
+    let (springs, motors, twists, cones): (u32, u32, u32, u32) = (0, 0, 0, 0)
+    for lane in 0..8u64 {
+        if g.joints[lane] == NONE { continue }
+        let j = joints[g.slots[lane].to_u64()]
+        let bit = 1u32 << lane.to_u32()
+        if j.enable_spring { springs = springs | bit }
+        if j.enable_motor { motors = motors | bit }
+        if j.enable_twist_limit { twists = twists | bit }
+        if j.enable_cone_limit { cones = cones | bit }
+        let (spring, motor, swing, twist, wanted, q) = (j.spring_impulse, j.motor_impulse, j.swing_axis, j.twist_axis, j.motor_velocity, j.target_rotation)
+        first[lane] = std.simd.f32x8.from_array([spring.x, spring.y, spring.z, motor.x, motor.y, motor.z, j.lower_twist_impulse, j.upper_twist_impulse])
+        second[lane] = std.simd.f32x8.from_array([j.swing_impulse, swing.x, swing.y, swing.z, twist.x, twist.y, twist.z, j.hertz])
+        third[lane] = std.simd.f32x8.from_array([j.damping_ratio, j.max_motor_torque, wanted.x, wanted.y, wanted.z, j.lower_twist_angle, j.upper_twist_angle, j.cone_angle])
+        fourth[lane] = std.simd.f32x8.from_array([q.v.x, q.v.y, q.v.z, q.s, 0.0, 0.0, 0.0, 0.0])
+    }
+    let a = transpose_x8(first)
+    let b = transpose_x8(second)
+    let c = transpose_x8(third)
+    let d = transpose_x8(fourth)
+    let zero = splat_x8(0.0)
+    let inv_inertia = g.inv_i_a.add(g.inv_i_b)
+
+    let axis_z = Vec3x8.splat(Vec3.AXIS_Z)
+    let cone_axis = frames.q_a.rotate(axis_z)
+    // Zero while the two axes are one.
+    let lean = cone_axis.cross(frames.q_b.rotate(axis_z)).normalize()
+    let swing_axis = blend3_x8(Vec3x8 { x: b[1], y: b[2], z: b[3] }, lean, lanes_of(cones))
+    let q = frames.q_a.inv_mul(frames.q_b)
+    let half_tangent = sqrt_x8((q.v.x * q.v.x + q.v.y * q.v.y) / (q.v.z * q.v.z + q.s * q.s))
+    let twist_axis = blend3_x8(Vec3x8 { x: b[4], y: b[5], z: b[6] }, cone_axis.mul_add(half_tangent, lean.cross(cone_axis)), lanes_of(twists))
+
+    let kept = if step.warm_starting { frames.can_turn } else { lanes_of(0) }
+    let t = SphericalTurn {
+        springs: lanes_of(springs) & frames.can_turn, motors: lanes_of(motors) & frames.can_turn, twists: lanes_of(twists) & frames.can_turn,
+        cones: lanes_of(cones) & frames.can_turn, lanes: lanes_of(springs | motors | twists | cones) & frames.can_turn,
+        spring_impulse: keep3_x8(Vec3x8 { x: a[0], y: a[1], z: a[2] }, kept), motor_impulse: keep3_x8(Vec3x8 { x: a[3], y: a[4], z: a[5] }, kept),
+        lower_twist_impulse: keep_x8(a[6], kept), upper_twist_impulse: keep_x8(a[7], kept), swing_impulse: keep_x8(b[0], kept),
+        swing_axis: swing_axis, twist_axis: twist_axis, max_motor_torque: c[1], motor_velocity: Vec3x8 { x: c[2], y: c[3], z: c[4] },
+        lower_twist_angle: c[5], upper_twist_angle: c[6], cone_angle: c[7],
+        target_rotation: Quatx8 { v: Vec3x8 { x: d[0], y: d[1], z: d[2] }, s: d[3] },
+        rotation_mass: inv_inertia.invert(),
+        swing_mass: inverse_or_zero_x8(swing_axis.dot(inv_inertia.mul_vec(swing_axis))),
+        twist_mass: inverse_or_zero_x8(twist_axis.dot(inv_inertia.mul_vec(twist_axis))),
+        spring: Softnessx8.new(b[7], c[0], step.h), q_a: frames.q_a, q_b: frames.q_b,
+        error: Vec3x8.zero(), wanted: Vec3x8.zero(), twist: zero, swing: zero,
+    }
+    t.look(still_x8(), still_x8())
+    t
+}
+
+/// As `SphericalJoint.angular_impulse`.
+@inline(always)
+priv fn SphericalTurn.angular_impulse(t: SphericalTurn) -> Vec3x8 {
+    t.spring_impulse.add(t.motor_impulse).mul_sub(t.swing_impulse, t.swing_axis).mul_add(t.lower_twist_impulse - t.upper_twist_impulse, t.twist_axis)
+}
+
+/// Computes how far the bodies are turned, once they moved.
+@inline
+priv fn SphericalTurn.look(mut t: SphericalTurn, a: Deltax8, b: Deltax8) {
+    let q_a = a.dq.mul(t.q_a)
+    let rel_q = q_a.inv_mul(b.dq.mul(t.q_b))
+    if any_x8(t.springs) { t.error = q_a.rotate(rel_q.delta_rotation(t.target_rotation)).neg() }
+    if any_x8(t.motors) { t.wanted = q_a.rotate(t.motor_velocity) }
+    if any_x8(t.twists) { t.twist = rel_q.twist_angle() }
+    if any_x8(t.cones) { t.swing = rel_q.swing_angle() }
+}
+
+/// As `solve_spherical_rotation`.
+@inline
+priv fn SphericalTurn.solve(mut t: SphericalTurn, mut p: JointPairx8, g: JointGroup, step: JointStep, use_bias: bool) {
+    let inv_inertia = g.inv_i_a.add(g.inv_i_b)
+    let speed = p.w_b.sub(p.w_a)
+    let total = Vec3x8.zero()
+
+    if any_x8(t.springs) {
+        let rhs = speed.add(t.error.scale(t.spring.bias_rate))
+        let impulse = t.rotation_mass.mul_vec(rhs).scale(-t.spring.mass_scale).mul_sub(t.spring.impulse_scale, t.spring_impulse)
+        t.spring_impulse = blend3_x8(t.spring_impulse, t.spring_impulse.add(impulse), t.springs)
+        speed = blend3_x8(speed, speed.add(inv_inertia.mul_vec(impulse)), t.springs)
+        total = total.add(keep3_x8(impulse, t.springs))
+    }
+
+    if any_x8(t.motors) {
+        let new = t.motor_impulse.add(t.rotation_mass.mul_vec(speed.sub(t.wanted)).neg())
+        let length = new.length()
+        let most = t.max_motor_torque * splat_x8(step.h)
+        new = new.scale(blend_x8(splat_x8(1.0), most / length, length > most))
+        let impulse = new.sub(t.motor_impulse)
+        t.motor_impulse = blend3_x8(t.motor_impulse, new, t.motors)
+        speed = blend3_x8(speed, speed.add(inv_inertia.mul_vec(impulse)), t.motors)
+        total = total.add(keep3_x8(impulse, t.motors))
+    }
+
+    if any_x8(t.twists) {
+        let axis = t.twist_axis
+        let response = inv_inertia.mul_vec(axis)
+
+        let old_lower = t.lower_twist_impulse
+        let row = Rowx8.limit(t.twist - t.lower_twist_angle, g.softness, step, use_bias)
+        let lower = max_x8(row.impulse(t.twist_mass, speed.dot(axis), old_lower), -old_lower)
+        t.lower_twist_impulse = blend_x8(old_lower, old_lower + lower, t.twists)
+        speed = blend3_x8(speed, speed.mul_add(lower, response), t.twists)
+        total = blend3_x8(total, total.mul_add(lower, axis), t.twists)
+
+        // The other way round, so that this impulse is positive too.
+        let old_upper = t.upper_twist_impulse
+        let row = Rowx8.limit(t.upper_twist_angle - t.twist, g.softness, step, use_bias)
+        let upper = max_x8(row.impulse(t.twist_mass, -speed.dot(axis), old_upper), -old_upper)
+        t.upper_twist_impulse = blend_x8(old_upper, old_upper + upper, t.twists)
+        speed = blend3_x8(speed, speed.mul_sub(upper, response), t.twists)
+        total = blend3_x8(total, total.mul_sub(upper, axis), t.twists)
+    }
+
+    if any_x8(t.cones) {
+        let axis = t.swing_axis
+        let old = t.swing_impulse
+        let row = Rowx8.limit(t.cone_angle - t.swing, g.softness, step, use_bias)
+        let impulse = max_x8(row.impulse(t.swing_mass, -speed.dot(axis), old), -old)
+        t.swing_impulse = blend_x8(old, old + impulse, t.cones)
+        total = blend3_x8(total, total.mul_sub(impulse, axis), t.cones)
+    }
+
+    p.turn(g, total, t.lanes)
+}
+
+/// The first solve of a sub-step, with the bodies where `relax_sphericals` left them.
+pub fn push_sphericals<B: MovingBodies>(mut states: B, shared: [SharedState], mut groups: [SphericalGroup], mut turns: Vec<SphericalTurn>, step: JointStep) {
+    for g in mut groups {
+        let p = JointPairx8.load(states, shared, g.points)
+        if g.turn != NONE { turns[g.turn.to_u64()].solve(mut p, g.points, step, true) }
+        p.hold_points(mut g.points, true)
+        p.store(mut states, shared, g.points)
+    }
+}
+
+/// The second one, after the bodies moved. It makes `warm` ready for the next sub-step, unless this is the last one.
+pub fn relax_sphericals<B: MovingBodies>(mut states: B, shared: [SharedState], mut groups: [SphericalGroup], mut turns: Vec<SphericalTurn>,
+    mut warm: [WarmStart], step: JointStep, is_last: bool) {
+    for i in 0..groups.len {
+        let a = states.gather_deltas(shared, groups[i].points.index_a)
+        let b = states.gather_deltas(shared, groups[i].points.index_b)
+        groups[i].points.look(a, b)
+        let p = JointPairx8.load(states, shared, groups[i].points)
+        let given = Vec3x8.zero()
+        if groups[i].turn != NONE {
+            let turn = groups[i].turn.to_u64()
+            turns[turn].look(a, b)
+            turns[turn].solve(mut p, groups[i].points, step, false)
+            given = turns[turn].angular_impulse()
+        }
+        p.hold_points(mut groups[i].points, false)
+        p.store(mut states, shared, groups[i].points)
+        if !is_last { warm[i] = groups[i].points.warm_start(given) }
+    }
+}
+
+/// Writes what one of the joints did to `j`.
+@inline
+pub fn SphericalGroup.write(g: SphericalGroup, turns: [SphericalTurn], lane: u64, mut j: SphericalJoint) {
+    j.linear_impulse = g.points.linear_impulse.lane(lane)
+    if g.turn == NONE { return }
+    let t: view SphericalTurn = turns[g.turn.to_u64()]
+    j.spring_impulse = t.spring_impulse.lane(lane)
+    j.motor_impulse = t.motor_impulse.lane(lane)
+    j.lower_twist_impulse = t.lower_twist_impulse.lane(lane)
+    j.upper_twist_impulse = t.upper_twist_impulse.lane(lane)
+    j.swing_impulse = t.swing_impulse.lane(lane)
+    j.swing_axis = t.swing_axis.lane(lane)
+    j.twist_axis = t.twist_axis.lane(lane)
+}

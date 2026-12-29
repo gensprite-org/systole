@@ -1,0 +1,80 @@
+/// The part of `World.find_fault` for joints.
+namespace bbox3d
+
+priv fn check_joints(mut fault: str, w: World) {
+    expect(mut fault, w.joints.ids.capacity() == count_of(w.joints.list) && w.joints.list.len() == w.joints.sims.len(), "a joint has no id")
+    let count: i32 = 0
+    for k in 0..w.sets.len() {
+        count += count_of(w.sets[k].joints)
+        for i in 0..w.sets[k].joints.len() {
+            let joint = w.joints.list[w.sets[k].joints[i].to_u64()]
+            expect(mut fault, joint.set_index == k.to_i32() && joint.color_index == NONE && joint.local_index == i.to_i32(), "a joint is not where it says in its set")
+        }
+    }
+    expect(mut fault, w.sets[AWAKE_SET.to_u64()].joints.is_empty(), "an awake joint is not in the graph")
+    for k in 0..w.graph.colors.len() {
+        count += count_of(w.graph.colors[k].joints)
+        for i in 0..w.graph.colors[k].joints.len() {
+            let joint = w.joints.list[w.graph.colors[k].joints[i].to_u64()]
+            expect(mut fault, joint.set_index == AWAKE_SET && joint.color_index == k.to_i32() && joint.local_index == i.to_i32(), "a joint is not where it says in its color")
+        }
+    }
+    expect(mut fault, count == w.joints.ids.count(), "the count of joints is wrong")
+    for i in 0..w.joints.list.len() { if w.joints.list[i].id != NONE { check_joint(mut fault, w, i) } }
+}
+
+priv fn check_joint(mut fault: str, w: World, i: u64) {
+    let joint = w.joints.list[i]
+    let sim = w.joints.sims[i]
+    expect(mut fault, joint.id == i.to_i32(), "a joint has a wrong id")
+    expect(mut fault, joint.edges[0].body == sim.body_a && joint.edges[1].body == sim.body_b, "a joint has lost a body")
+    let body_a = w.bodies[sim.body_a.to_u64()]
+    let body_b = w.bodies[sim.body_b.to_u64()]
+    let wanted = if body_a.set_index == DISABLED_SET || body_b.set_index == DISABLED_SET {
+        DISABLED_SET
+    } else if !holds_dynamic_body(w, joint) {
+        STATIC_SET
+    } else if body_a.set_index == STATIC_SET {
+        body_b.set_index
+    } else {
+        body_a.set_index
+    }
+    expect(mut fault, joint.set_index == wanted, "a joint is in the wrong set")
+    if wanted <= DISABLED_SET {
+        expect(mut fault, joint.island == NONE, "a joint that does nothing is in an island")
+        return
+    }
+    for body in [body_a, body_b] {
+        if body.set_index != STATIC_SET { expect(mut fault, body.set_index == wanted && body.island == joint.island, "a joint is not in the island of its body") }
+    }
+    expect(mut fault, joint.island != NONE && w.islands[joint.island.to_u64()].joints[joint.island_index.to_u64()].joint == joint.id, "a joint is not where it says in its island")
+}
+
+/// The list of joints of a body.
+priv fn check_joints_of(mut fault: str, w: World, body: Body) {
+    let before = NONE
+    let count: i32 = 0
+    let key = body.head_joint_key
+    while key != NONE {
+        let joint = w.joints.list[(key >> 1).to_u64()]
+        let edge = joint.edges[(key & 1).to_u64()]
+        expect(mut fault, joint.id == key >> 1 && edge.body == body.id && edge.prev_key == before, "the list of joints of a body is broken")
+        before = key
+        count += 1
+        key = edge.next_key
+    }
+    expect(mut fault, count == body.joint_count, "the count of joints of a body is wrong")
+}
+
+/// Gives how many bits of a color its joints account for.
+priv fn count_joint_bits(mut fault: str, w: World, color: u64) -> u64 {
+    let bits: u64 = 0
+    for id in w.graph.colors[color].joints {
+        for edge in w.joints.list[id.to_u64()].edges {
+            let dynamic = w.bodies[edge.body.to_u64()].body_type == .Dynamic
+            if color.to_i32() != OVERFLOW_COLOR { expect(mut fault, w.graph.colors[color].bodies.get(edge.body) == dynamic, "a color does not know the body of a joint") }
+            if dynamic { bits += 1 }
+        }
+    }
+    bits
+}

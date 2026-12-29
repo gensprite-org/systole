@@ -1,0 +1,226 @@
+/// What joints do to a world: islands, sleep, colors, contacts, types of bodies. The tests with a number are of Box3D's `test_joint.c`.
+namespace bbox3d
+
+/// Two boxes a meter apart, and a floor under them.
+priv fn two_boxes() -> (World, BodyId, BodyId) fails { WorldError } {
+    let w = World.new(WorldDef {})?
+    let ground = w.create_body(BodyDef { position: Pos.new(0.0, -1.0, 0.0) })?
+    let _ = w.create_hull(ground, ShapeDef {}, Hull.from_box(20.0, 1.0, 20.0))?
+    let a = box_body(mut w, .Dynamic, 0.0, 0.5, 0.0, Vec3.splat(0.5))?
+    let b = box_body(mut w, .Dynamic, 2.0, 0.5, 0.0, Vec3.splat(0.5))?
+    (w, a, b)
+}
+
+/// A joint with frames that meet between two bodies.
+priv fn between(w: World, a: BodyId, b: BodyId) -> JointDef fails { WorldError } {
+    let middle = w.body_position(a)?.lerp(w.body_position(b)?, 0.5)
+    JointDef { body_a: a, body_b: b, local_frame_a: Transform { p: w.local_point(a, middle)? }, local_frame_b: Transform { p: w.local_point(b, middle)? } }
+}
+
+test "bodies that are joined are one island, sleep together and wake together" {
+    let (w, a, b) = two_boxes()?
+    assert w.counters().island_count == 2
+    let joint = w.create_revolute_joint(RevoluteJointDef { base: between(w, a, b)? })?
+    assert w.counters().island_count == 1 && w.counters().joint_count == 1 && w.is_joint_awake(joint)?
+    assert sleeps_within(mut w, a, 300)?
+    assert !w.is_body_awake(b)? && !w.is_joint_awake(joint)? && w.find_fault() is .None
+    w.set_awake(b, true)?
+    assert w.is_body_awake(a)? && w.is_joint_awake(joint)? && w.find_fault() is .None
+    // Without the joint they are two again, once the island was split.
+    w.destroy_joint(joint, true)?
+    assert !w.is_joint_valid(joint) && w.counters().joint_count == 0
+    assert sleeps_within(mut w, a, 300)?
+    step_checked(mut w, 60)?
+    assert w.counters().island_count == 2
+}
+
+test "a joint between two that sleep lets them sleep, and one with an awake body wakes the other" {
+    let (w, a, b) = two_boxes()?
+    assert sleeps_within(mut w, a, 300)?
+    step_checked(mut w, 60)?
+    assert w.awake_body_count() == 0
+    let c = box_body(mut w, .Dynamic, 5.0, 0.5, 0.0, Vec3.splat(0.5))?
+    let first = w.create_spherical_joint(SphericalJointDef { base: between(w, a, b)? })?
+    assert w.find_fault() is .None && !w.is_joint_awake(first)? && !w.is_body_awake(a)? && !w.is_body_awake(b)?
+    let second = w.create_spherical_joint(SphericalJointDef { base: between(w, b, c)? })?
+    assert w.find_fault() is .None && w.is_joint_awake(first)? && w.is_joint_awake(second)? && w.awake_body_count() == 3
+}
+
+test "a joint between two bodies that touch destroys their contacts (117)" {
+    let w = World.new(WorldDef { gravity: Vec3.ZERO })?
+    let a = box_body(mut w, .Dynamic, 0.0, 0.0, 0.0, Vec3.splat(0.5))?
+    let b = box_body(mut w, .Dynamic, 0.5, 0.0, 0.0, Vec3.splat(0.5))?
+    step_checked(mut w, 1)?
+    assert w.counters().contact_count == 1
+    let joint = w.create_revolute_joint(RevoluteJointDef { base: JointDef { body_a: a, body_b: b } })?
+    assert w.counters().contact_count == 0 && w.find_fault() is .None
+    step_checked(mut w, 1)?
+    assert w.counters().contact_count == 0
+    // They collide again when it is told so.
+    w.set_joint_collide_connected(joint, true)?
+    step_checked(mut w, 1)?
+    assert w.counters().contact_count == 1 && w.is_joint_collide_connected(joint)?
+    w.set_joint_collide_connected(joint, false)?
+    assert w.counters().contact_count == 0 && w.find_fault() is .None
+}
+
+test "a joint without a dynamic body rests in the static set (164)" {
+    let w = World.new(WorldDef { gravity: Vec3.ZERO })?
+    let a = box_body(mut w, .Dynamic, 0.0, 0.0, 0.0, Vec3.splat(0.5))?
+    let b = box_body(mut w, .Dynamic, 2.0, 0.0, 0.0, Vec3.splat(0.5))?
+    let first = w.create_revolute_joint(RevoluteJointDef { base: JointDef { body_a: a, body_b: b } })?
+    w.set_body_type(a, .Static)?
+    w.set_body_type(b, .Kinematic)?
+    step_checked(mut w, 1)?
+    assert !w.is_joint_awake(first)?
+    w.disable_body(b)?
+    step_checked(mut w, 1)?
+    w.enable_body(b)?
+    step_checked(mut w, 1)?
+    assert w.is_joint_valid(first)
+    w.set_body_type(b, .Dynamic)?
+    step_checked(mut w, 1)?
+    assert w.is_joint_awake(first)?
+
+    let c = box_body(mut w, .Kinematic, 4.0, 0.0, 0.0, Vec3.splat(0.5))?
+    let second = w.create_revolute_joint(RevoluteJointDef { base: JointDef { body_a: a, body_b: c } })?
+    w.disable_body(c)?
+    w.enable_body(c)?
+    step_checked(mut w, 1)?
+    assert !w.is_joint_awake(second)?
+}
+
+test "the joints of a body go with it, and its lists stay right" {
+    let w = World.new(WorldDef {})?
+    let hub = box_body(mut w, .Dynamic, 0.0, 5.0, 0.0, Vec3.splat(0.5))?
+    let ids: Vec<BodyId> = []
+    let joints: Vec<JointId> = []
+    // More than there are colors.
+    for i in 0..30 {
+        let id = box_body(mut w, .Dynamic, 1.0 + i.to_f32(), 5.0, 0.0, Vec3.splat(0.4))?
+        joints.push(w.create_spherical_joint(SphericalJointDef { base: between(w, hub, id)? })?)
+        ids.push(id)
+    }
+    assert w.joint_count(hub)? == 30 && w.joints_of(hub)?[0] == joints[29] && w.find_fault() is .None
+    assert w.counters().color_counts[23] > 0
+    w.destroy_joint(joints[7], false)?
+    w.destroy_body(ids[12])?
+    assert w.joint_count(hub)? == 28 && !w.is_joint_valid(joints[12]) && w.find_fault() is .None
+    step_checked(mut w, 20)?
+    w.destroy_body(hub)?
+    assert w.counters().joint_count == 0 && w.joint_count(ids[0])? == 0 && w.find_fault() is .None
+    step_checked(mut w, 1)?
+}
+
+test "what is asked of a joint that is gone, or of another kind, is an error" {
+    let (w, a, b) = two_boxes()?
+    let joint = w.create_revolute_joint(RevoluteJointDef { base: between(w, a, b)? })?
+    assert (try { w.spherical_cone_limit(joint)? }) is .Err(.WrongJointType)
+    assert (try { w.set_revolute_spring_hertz(joint, -1.0)? }) is .Err(.InvalidInput)
+    assert (try { w.create_revolute_joint(RevoluteJointDef { base: JointDef { body_a: a, body_b: a } })? }) is .Err(.InvalidInput)
+    w.destroy_joint(joint, false)?
+    assert (try { w.revolute_angle(joint)? }) is .Err(.StaleId)
+    let again = w.create_revolute_joint(RevoluteJointDef { base: between(w, a, b)? })?
+    assert again.index1 == joint.index1 && again != joint
+}
+
+/// A box in the air that a joint can hold, whose point is `offset` along its z axis.
+struct Hanging { w: World, body: BodyId, base: JointDef, anchor: Vec3 }
+
+/// The frames are turned about the vertical, so that neither the x nor the z axis takes gravity.
+priv fn hanging(offset: f32) -> Hanging fails { WorldError } {
+    let w = World.new(WorldDef {})?
+    let ground = w.create_body(BodyDef {})?
+    let origin = Vec3.new(0.0, 4.0, 0.0)
+    let body = w.create_body(BodyDef { body_type: .Dynamic, position: Pos.from_vec3(origin), enable_sleep: false })?
+    let _ = w.create_hull(body, ShapeDef {}, Hull.from_box(0.5, 0.25, 1.0))?
+    let q = Quat.from_axis_angle(Vec3.AXIS_Y, 0.5)
+    let anchor = q.rotate(Vec3.new(0.0, 0.0, offset))
+    let base = JointDef {
+        body_a: ground, body_b: body, local_frame_a: Transform { p: origin.add(anchor), q: q }, local_frame_b: Transform { p: anchor, q: q },
+    }
+    Hanging { w: move w, body: body, base: base, anchor: anchor }
+}
+
+/// The force of the joint carries the weight, and its torque takes back what that force turns.
+priv fn check_held(mut h: Hanging, joint: JointId) fails { WorldError } {
+    step_checked(mut h.w, 120)?
+    let weight = 10.0 * h.w.body_mass(h.body)?
+    let force = Vec3.new(0.0, weight, 0.0)
+    let torque = h.anchor.cross(force).neg()
+    assert h.w.joint_constraint_force(joint)?.distance(force) <= 0.02 * weight
+    assert h.w.joint_constraint_torque(joint)?.distance(torque) <= 0.02 * weight
+
+    h.w.set_joint_torque_threshold(joint, 1.1 * torque.length() + 0.05 * weight)?
+    step_checked(mut h.w, 1)?
+    assert h.w.joint_events().len == 0
+    if torque.length() > 0.1 * weight {
+        h.w.set_joint_torque_threshold(joint, 0.9 * torque.length())?
+        step_checked(mut h.w, 1)?
+        assert h.w.joint_events().len == 1 && h.w.joint_events()[0].joint == joint
+    }
+    h.w.set_joint_torque_threshold(joint, std.f32.MAX)?
+
+    // A body that cannot turn needs no torque, and none is left over.
+    h.w.set_fixed_rotation(h.body, true)?
+    step_checked(mut h.w, 1)?
+    assert h.w.joint_constraint_force(joint)?.distance(force) <= 0.02 * weight
+    assert h.w.joint_constraint_torque(joint)?.length() == 0.0
+}
+
+test "the force and the torque of a joint hold a weight, and tell of it" {
+    for offset in [0.0f32, 0.5] {
+        let h = hanging(offset)?
+        let joint = h.w.create_revolute_joint(RevoluteJointDef { base: h.base })?
+        check_held(mut h, joint)?
+        let h = hanging(offset)?
+        let joint = h.w.create_prismatic_joint(PrismaticJointDef { base: h.base })?
+        check_held(mut h, joint)?
+        let h = hanging(offset)?
+        let joint = h.w.create_weld_joint(WeldJointDef { base: h.base })?
+        check_held(mut h, joint)?
+        let h = hanging(offset)?
+        let joint = h.w.create_wheel_joint(WheelJointDef { base: h.base })?
+        check_held(mut h, joint)?
+        let h = hanging(offset)?
+        let all = MotionLockJointDef { base: h.base, lock_linear_x: true, lock_linear_y: true, lock_linear_z: true, lock_angular_xy: true }
+        let joint = h.w.create_motion_lock_joint(all)?
+        check_held(mut h, joint)?
+    }
+    // A ball cannot hold what turns, so this one is held at its center.
+    let h = hanging(0.0)?
+    let joint = h.w.create_spherical_joint(SphericalJointDef { base: h.base })?
+    check_held(mut h, joint)?
+}
+
+test "bodies in chains that are pushed, disabled and changed keep every link right" {
+    let w = World.new(WorldDef {})?
+    let ground = w.create_body(BodyDef { position: Pos.new(0.0, -1.0, 0.0) })?
+    let _ = w.create_hull(ground, ShapeDef {}, Hull.from_box(40.0, 1.0, 40.0))?
+    let ids: Vec<BodyId> = [ground]
+    for i in 0..24 {
+        ids.push(box_body(mut w, .Dynamic, 1.1 * (i % 8).to_f32(), 0.6 + 1.1 * (i / 8).to_f32(), 0.0, Vec3.splat(0.5))?)
+        let base = between(w, ids[ids.len() - 2], ids[ids.len() - 1])?
+        if i % 3 == 0 { continue }
+        let _ = if i % 2 == 0 { w.create_revolute_joint(RevoluteJointDef { base: base })? } else { w.create_spherical_joint(SphericalJointDef { base: base })? }
+    }
+    let x: u32 = 12345
+    for i in 0..400 {
+        x = x.wrapping_mul(1664525).wrapping_add(1013904223)
+        let id = ids[1 + ((x >> 8) % 24).to_u64()]
+        if i % 100 < 40 {
+            match (x >> 20) % 8 {
+                0 => w.disable_body(id)?
+                1 | 2 => w.enable_body(id)?
+                3 => w.set_body_type(id, .Static)?
+                4 => w.set_body_type(id, .Dynamic)?
+                5 => w.set_body_type(id, .Kinematic)?
+                6 => w.set_awake(id, false)?
+                _ => w.set_awake(id, true)?
+            }
+            assert w.find_fault() is .None
+        }
+        step_checked(mut w, 1)?
+    }
+    assert w.counters().joint_count == 16
+}

@@ -1,0 +1,139 @@
+/// The boxes of the leaves of a mesh, eight side by side, and the triangles in them, four side by side. Nearly every question to a mesh begins with
+/// which of them a box overlaps, and all of these are looked at in the time of one.
+namespace bbox3d
+
+/// Eight boxes. Those that are not there overlap nothing.
+@derive(Copy)
+priv struct BoxBlock { lower: Vec3x8, upper: Vec3x8 }
+
+/// Up to four triangles of a leaf. Few leaves have more, and those are in several of these.
+@derive(Copy)
+pub struct Leaf {
+    /// The first corner of each triangle, the second and the third.
+    pub corners: [Vec3x4; 3]
+    pub first: u32
+    pub count: u32
+}
+
+/// Made from the nodes of a mesh. The boxes of the leaves are the first level. Each of the next has a box around each block of the one before, up to
+/// a level of a single block.
+pub struct LeafBoxes {
+    priv blocks: Vec<BoxBlock> = []
+    /// Where the blocks of each level begin.
+    priv starts: Vec<u32> = []
+    /// In the order of the tree, which is also that of their triangles.
+    priv leaves: Vec<Leaf> = []
+}
+
+/// Enough for as many leaves as a number of 32 bits can count.
+priv const MOST_LEVELS: u64 = 11
+
+pub fn LeafBoxes.of(nodes: [MeshNode], triangles: [MeshTriangle], vertices: [Vec3]) -> LeafBoxes {
+    let b = LeafBoxes {}
+    let boxes: Vec<AABB> = []
+    for n in nodes {
+        if !n.is_leaf() { continue }
+        let first = n.link.to_u64()
+        let end = first + n.count().to_u64()
+        while first < end {
+            boxes.push(AABB { lower_bound: n.lower_bound, upper_bound: n.upper_bound })
+            b.leaves.push(Leaf.of(triangles[first..std.num.min(first + 4, end)], vertices, first.to_u32()))
+            first += 4
+        }
+    }
+    while boxes.len() > 0 {
+        b.starts.push(b.blocks.len().to_u32())
+        let around: Vec<AABB> = []
+        let i: u64 = 0
+        while i < boxes.len() {
+            let eight = boxes[i..std.num.min(i + 8, boxes.len())]
+            b.blocks.push(BoxBlock.of(eight))
+            let all = AABB.EMPTY
+            for box in eight { all = all.union(box) }
+            around.push(all)
+            i += 8
+        }
+        if around.len() == 1 { break }
+        boxes = move around
+    }
+    b
+}
+
+priv fn Leaf.of(triangles: [MeshTriangle], vertices: [Vec3], first: u32) -> Leaf {
+    let columns: [[[f32; 4]; 3]; 3] = [[[0.0; 4]; 3]; 3]
+    for i in 0..triangles.len {
+        for k in 0..3u64 {
+            let v = vertices[triangles[i].corners[k].to_u64()]
+            columns[k][0][i] = v.x
+            columns[k][1][i] = v.y
+            columns[k][2][i] = v.z
+        }
+    }
+    let leaf = Leaf { corners: [Vec3x4.zero(); 3], first: first, count: triangles.len.to_u32() }
+    for k in 0..3u64 { leaf.corners[k] = Vec3x4.load(columns[k][0], columns[k][1], columns[k][2], 0) }
+    leaf
+}
+
+priv fn BoxBlock.of(boxes: [AABB]) -> BoxBlock {
+    let far = std.f32.MAX
+    let columns: [[f32; 8]; 6] = [[far; 8], [far; 8], [far; 8], [-far; 8], [-far; 8], [-far; 8]]
+    for i in 0..boxes.len {
+        let (l, u) = (boxes[i].lower_bound, boxes[i].upper_bound)
+        let row: [f32; 6] = [l.x, l.y, l.z, u.x, u.y, u.z]
+        for k in 0..6u64 { columns[k][i] = row[k] }
+    }
+    BoxBlock { lower: Vec3x8.load(columns[0], columns[1], columns[2], 0), upper: Vec3x8.load(columns[3], columns[4], columns[5], 0) }
+}
+
+/// A bit for each box that overlaps this one.
+@inline(always)
+priv fn BoxBlock.overlaps(b: BoxBlock, lower: Vec3x8, upper: Vec3x8) -> u32 {
+    let x = (b.lower.x <= upper.x) & (lower.x <= b.upper.x)
+    let y = (b.lower.y <= upper.y) & (lower.y <= b.upper.y)
+    let z = (b.lower.z <= upper.z) & (lower.z <= b.upper.z)
+    (x & y & z).bitmask()
+}
+
+/// Tells `f` of each leaf whose box overlaps this one, in their order, until it says no.
+@inline(always)
+pub fn LeafBoxes.visit(b: LeafBoxes, lower_bound: Vec3, upper_bound: Vec3, f: |Leaf| -> bool) {
+    if b.starts.is_empty() || b.starts.len() > MOST_LEVELS { return }
+    let lower = Vec3x8.splat(lower_bound)
+    let upper = Vec3x8.splat(upper_bound)
+    let top = b.starts.len() - 1
+    let level = top
+    // Of each level the first box of the block where the walk is, and which are still to be looked into.
+    let base: [u64; 11] = [0; 11]
+    let left: [u32; 11] = [0; 11]
+    left[top] = b.blocks[b.starts[top].to_u64()].overlaps(lower, upper)
+    loop {
+        // The next block of leaves, which is the only one if there is one level.
+        let block: u64 = 0
+        let bits: u32 = left[0]
+        if top > 0 {
+            if left[level] == 0 {
+                if level == top { return }
+                level += 1
+                continue
+            }
+            let child = base[level] + left[level].trailing_zeros().to_u64()
+            left[level] = left[level] & (left[level] - 1)
+            if level > 1 {
+                level -= 1
+                base[level] = 8 * child
+                left[level] = b.blocks[b.starts[level].to_u64() + child].overlaps(lower, upper)
+                continue
+            }
+            block = child
+            bits = b.blocks[child].overlaps(lower, upper)
+        }
+        while bits != 0 {
+            if !f(b.leaves[8 * block + bits.trailing_zeros().to_u64()]) { return }
+            bits = bits & (bits - 1)
+        }
+        if top == 0 { return }
+    }
+}
+
+/// How much memory they hold, besides their own size.
+pub fn LeafBoxes.byte_count(b: LeafBoxes) -> u64 { bytes_of(b.blocks) + bytes_of(b.starts) + bytes_of(b.leaves) }

@@ -1,0 +1,221 @@
+/// Queries that are written down in a recording, with what they found, so that whoever plays it can see them. A query only reads its world, and so the ones of `World` that
+/// go without a tag are in no recording. These do the same, and write themselves down if the world is recorded.
+namespace bbox3d
+
+/// A number for a tag, the same in every recording. Never 0.
+@overflow(wrap)
+priv fn key_of_tag(tag: QueryTag) -> u64 {
+    let h = FNV_INIT
+    for i in 0u32..8 { h = (h ^ ((tag.id >> (8 * i)) & 0xFF)) * FNV_PRIME }
+    for i in 0..tag.name.len() { h = (h ^ tag.name.byte(i).to_u64()) * FNV_PRIME }
+    if h == 0 { 1 } else { h }
+}
+
+/// The most bytes of the name of a tag that are kept.
+priv const MOST_TAG_BYTES: u64 = 64
+
+/// Writes one query down: its tag, if it has one, and then what `out` has of it.
+priv fn keep_query(mut w: World, op: u8, tag: QueryTag, query: std.bytes.Bytes) {
+    if tag.id != 0 || !tag.name.is_empty() {
+        let key = key_of_tag(tag)
+        let is_known = false
+        for t in w.recorder[0].tags { if t.key == key { is_known = true } }
+        if !is_known {
+            w.recorder[0].tags.push(KnownTag { key: key, tag: QueryTag { id: tag.id, name: cut_text(tag.name, MOST_TAG_BYTES) } })
+        }
+        begin_record(mut w.recorder[0].out, OP_QUERY_TAG)
+        w.recorder[0].out.push_u64_le(key)
+        end_record(mut w.recorder[0].out, 8)
+    }
+    w.note_world(op, { mut out => out.push_bytes(query.view_of()) })
+}
+
+@inline
+priv fn push_asked(mut out: std.bytes.Bytes, shape: ShapeId, answer: bool) {
+    out.push_u64_le(shape.to_u64())
+    push_bool(mut out, answer)
+}
+
+priv fn push_hit(mut out: std.bytes.Bytes, hit: RayHit, answer: f32) {
+    out.push_u64_le(hit.shape.to_u64())
+    push_pos(mut out, hit.point)
+    push_vec3(mut out, hit.normal)
+    push_f32(mut out, hit.fraction)
+    out.push_u64_le(hit.user_material_id)
+    push_i32(mut out, hit.triangle_index)
+    push_i32(mut out, hit.child_index)
+    push_f32(mut out, answer)
+}
+
+priv fn push_stats(mut out: std.bytes.Bytes, s: TreeStats) {
+    push_i32(mut out, s.node_visits)
+    push_i32(mut out, s.leaf_visits)
+}
+
+priv fn push_points(mut out: std.bytes.Bytes, proxy: ShapeProxy) {
+    let n = std.num.min(proxy.points.len, MAX_SHAPE_CAST_POINTS.to_u64())
+    out.push_u32_le(n.to_u32())
+    for i in 0..n { push_vec3(mut out, proxy.points[i]) }
+    push_f32(mut out, proxy.radius)
+}
+
+/// `World.overlap_aabb`, written down.
+pub fn World.recorded_overlap_aabb(mut w: World, tag: QueryTag, aabb: AABB, filter: QueryFilter, f: |ShapeId| -> bool) -> TreeStats fails { WorldError } {
+    if !w.is_recording() { return w.overlap_aabb(aabb, filter, { shape => f(shape) })? }
+    let out = std.bytes.Bytes.new()
+    push_vec3(mut out, aabb.lower_bound)
+    push_vec3(mut out, aabb.upper_bound)
+    push_query_filter(mut out, filter)
+    let at = make_place(mut out, 4)
+    let count: u32 = 0
+    let stats = w.overlap_aabb(aabb, filter, { shape =>
+        let answer = f(shape)
+        push_asked(mut out, shape, answer)
+        count += 1
+        answer
+    })?
+    out.put_u32_le(at, count)
+    push_stats(mut out, stats)
+    keep_query(mut w, OP_QUERY_OVERLAP_AABB, tag, out)
+    stats
+}
+
+/// `World.overlap_shape`, written down.
+pub fn World.recorded_overlap_shape(mut w: World, tag: QueryTag, origin: Pos, proxy: ShapeProxy, filter: QueryFilter, f: |ShapeId| -> bool) -> TreeStats fails { WorldError } {
+    if !w.is_recording() { return w.overlap_shape(origin, proxy, filter, { shape => f(shape) })? }
+    let out = std.bytes.Bytes.new()
+    push_pos(mut out, origin)
+    push_points(mut out, proxy)
+    push_query_filter(mut out, filter)
+    let at = make_place(mut out, 4)
+    let count: u32 = 0
+    let stats = w.overlap_shape(origin, proxy, filter, { shape =>
+        let answer = f(shape)
+        push_asked(mut out, shape, answer)
+        count += 1
+        answer
+    })?
+    out.put_u32_le(at, count)
+    push_stats(mut out, stats)
+    keep_query(mut w, OP_QUERY_OVERLAP_SHAPE, tag, out)
+    stats
+}
+
+/// `World.cast_ray`, written down.
+pub fn World.recorded_cast_ray(mut w: World, tag: QueryTag, origin: Pos, translation: Vec3, filter: QueryFilter, f: |RayHit| -> f32) -> TreeStats fails { WorldError } {
+    if !w.is_recording() { return w.cast_ray(origin, translation, filter, { hit => f(hit) })? }
+    let out = std.bytes.Bytes.new()
+    push_pos(mut out, origin)
+    push_vec3(mut out, translation)
+    push_query_filter(mut out, filter)
+    let at = make_place(mut out, 4)
+    let count: u32 = 0
+    let stats = w.cast_ray(origin, translation, filter, { hit =>
+        let answer = f(hit)
+        push_hit(mut out, hit, answer)
+        count += 1
+        answer
+    })?
+    out.put_u32_le(at, count)
+    push_stats(mut out, stats)
+    keep_query(mut w, OP_QUERY_CAST_RAY, tag, out)
+    stats
+}
+
+/// `World.cast_shape`, written down.
+pub fn World.recorded_cast_shape(
+    mut w: World, tag: QueryTag, origin: Pos, proxy: ShapeProxy, translation: Vec3, filter: QueryFilter, f: |RayHit| -> f32,
+) -> TreeStats fails { WorldError } {
+    if !w.is_recording() { return w.cast_shape(origin, proxy, translation, filter, { hit => f(hit) })? }
+    let out = std.bytes.Bytes.new()
+    push_pos(mut out, origin)
+    push_points(mut out, proxy)
+    push_vec3(mut out, translation)
+    push_query_filter(mut out, filter)
+    let at = make_place(mut out, 4)
+    let count: u32 = 0
+    let stats = w.cast_shape(origin, proxy, translation, filter, { hit =>
+        let answer = f(hit)
+        push_hit(mut out, hit, answer)
+        count += 1
+        answer
+    })?
+    out.put_u32_le(at, count)
+    push_stats(mut out, stats)
+    keep_query(mut w, OP_QUERY_CAST_SHAPE, tag, out)
+    stats
+}
+
+/// `World.cast_ray_closest`, written down.
+pub fn World.recorded_cast_ray_closest(mut w: World, tag: QueryTag, origin: Pos, translation: Vec3, filter: QueryFilter) -> Option<RayHit> fails { WorldError } {
+    let found = w.cast_ray_closest(origin, translation, filter)?
+    if !w.is_recording() { return found }
+    let out = std.bytes.Bytes.new()
+    push_pos(mut out, origin)
+    push_vec3(mut out, translation)
+    push_query_filter(mut out, filter)
+    let hit = found ?? RayHit {}
+    out.push_u64_le(hit.shape.to_u64())
+    push_pos(mut out, hit.point)
+    push_vec3(mut out, hit.normal)
+    out.push_u64_le(hit.user_material_id)
+    push_f32(mut out, hit.fraction)
+    push_i32(mut out, hit.triangle_index)
+    push_i32(mut out, hit.child_index)
+    push_bool(mut out, found.is_some())
+    keep_query(mut w, OP_QUERY_CAST_RAY_CLOSEST, tag, out)
+    found
+}
+
+/// `World.cast_mover`, written down.
+pub fn World.recorded_cast_mover(
+    mut w: World, tag: QueryTag, origin: Pos, mover: Capsule, translation: Vec3, filter: QueryFilter, f: |ShapeId| -> bool,
+) -> f32 fails { WorldError } {
+    if !w.is_recording() { return w.cast_mover(origin, mover, translation, filter, { shape => f(shape) })? }
+    let out = std.bytes.Bytes.new()
+    push_pos(mut out, origin)
+    push_capsule(mut out, mover)
+    push_vec3(mut out, translation)
+    push_query_filter(mut out, filter)
+    let at = make_place(mut out, 4)
+    let count: u32 = 0
+    let fraction = w.cast_mover(origin, mover, translation, filter, { shape =>
+        let answer = f(shape)
+        push_asked(mut out, shape, answer)
+        count += 1
+        answer
+    })?
+    out.put_u32_le(at, count)
+    push_f32(mut out, fraction)
+    keep_query(mut w, OP_QUERY_CAST_MOVER, tag, out)
+    fraction
+}
+
+/// `World.collide_mover`, written down.
+pub fn World.recorded_collide_mover(
+    mut w: World, tag: QueryTag, origin: Pos, mover: Capsule, filter: QueryFilter, f: |ShapeId, [PlaneResult]| -> bool,
+) fails { WorldError } {
+    if !w.is_recording() { return w.collide_mover(origin, mover, filter, { shape, planes => f(shape, planes) })? }
+    let out = std.bytes.Bytes.new()
+    push_pos(mut out, origin)
+    push_capsule(mut out, mover)
+    push_query_filter(mut out, filter)
+    let at = make_place(mut out, 4)
+    let count: u32 = 0
+    w.collide_mover(origin, mover, filter, { shape, planes =>
+        let answer = f(shape, planes)
+        out.push_u64_le(shape.to_u64())
+        out.push_u32_le(planes.len.to_u32())
+        for p in planes {
+            push_vec3(mut out, p.plane.normal)
+            push_f32(mut out, p.plane.offset)
+            push_vec3(mut out, p.point)
+            for n in [p.triangle_index, p.child_index, p.material_index] { push_i32(mut out, n) }
+        }
+        push_bool(mut out, answer)
+        count += 1
+        answer
+    })?
+    out.put_u32_le(at, count)
+    keep_query(mut w, OP_QUERY_COLLIDE_MOVER, tag, out)
+}

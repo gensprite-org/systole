@@ -1,0 +1,159 @@
+/// What the world keeps of a joint: what it ties, where it is, and, apart for each kind, what that kind needs.
+namespace bbox3d
+
+@derive(Copy, Eq)
+pub enum JointType {
+    /// Keeps the z axes of two bodies parallel with a spring.
+    Parallel,
+    /// Keeps two points at a distance, like a rod, a rope or a spring.
+    Distance,
+    /// Only keeps two bodies from colliding, and lets them sleep and wake together.
+    Filter,
+    /// Drives one body to a place or to a velocity, seen from another.
+    Motor,
+    /// Lets a body slide along an axis of another, and not turn.
+    Prismatic,
+    /// A hinge.
+    Revolute,
+    /// A ball in a socket.
+    Spherical,
+    /// Holds two bodies as one.
+    Weld,
+    /// The suspension, the steering and the spin of a wheel.
+    Wheel,
+    /// Moves a character in its own plane.
+    Mover,
+    /// Holds a character above the ground.
+    Pogo,
+    /// Locks axes of the motion of a body.
+    MotionLock,
+    /// A tire without a body, on ground that the user looks for.
+    Tire,
+}
+
+/// Ties a joint into the list of joints of a body. A key is twice the id of a joint, plus which side of it.
+@derive(Copy)
+pub struct JointEdge { pub body: i32 = NONE, pub prev_key: i32 = NONE, pub next_key: i32 = NONE }
+
+/// Its place in `JointStore.list` never changes.
+@derive(Copy)
+pub struct Joint {
+    pub user_data: u64 = 0,
+    /// The set it is in, or `NONE` if the place is free.
+    pub set_index: i32 = NONE,
+    /// Its color in the constraint graph, if it is awake.
+    pub color_index: i32 = NONE,
+    /// Its place in the set, or in the color.
+    pub local_index: i32 = NONE,
+    pub edges: [JointEdge; 2] = [JointEdge {}; 2],
+    pub island: i32 = NONE,
+    pub island_index: i32 = NONE,
+    pub id: i32 = NONE,
+    /// Counts how many joints have had this place.
+    pub generation: u16 = 0,
+    /// Whether the two bodies collide with each other.
+    pub collide_connected: bool = false,
+    pub draw_scale: f32 = 1.0,
+}
+
+/// What a step reads of a joint of any kind, in a list that goes with `JointStore.list`.
+@derive(Copy)
+pub struct JointSim {
+    pub joint_type: JointType = .Filter,
+    /// Its place in the list of its kind.
+    pub slot: i32 = NONE,
+    pub body_a: i32 = NONE,
+    pub body_b: i32 = NONE,
+    /// From the origins of the bodies, and not from their centers of mass.
+    pub local_frame_a: Transform = Transform {},
+    pub local_frame_b: Transform = Transform {},
+    pub constraint_hertz: f32 = 0.0,
+    pub constraint_damping_ratio: f32 = 0.0,
+    pub force_threshold: f32 = 0.0,
+    pub torque_threshold: f32 = 0.0,
+}
+
+/// The joints of one kind. One keeps its place as long as it is there.
+pub struct JointPool<T> { pub items: Vec<T>, priv ids: IdPool }
+
+pub fn JointPool.new<T>() -> JointPool<T> { JointPool { items: [], ids: IdPool.new() } }
+
+pub fn JointPool.add<T: std.Copy>(mut pool: JointPool<T>, item: T) -> i32 {
+    let slot = pool.ids.alloc()
+    if slot == count_of(pool.items) { pool.items.push(item.clone()) } else { pool.items[slot.to_u64()] = item.clone() }
+    slot
+}
+
+pub fn JointPool.release<T: std.Copy>(mut pool: JointPool<T>, slot: i32) { pool.ids.release(slot) }
+
+/// All joints of a world.
+pub struct JointStore {
+    pub list: Vec<Joint>
+    pub sims: Vec<JointSim>
+    pub ids: IdPool
+    pub events: Vec<JointEvent>
+    pub parallels: JointPool<ParallelJoint>
+    pub distances: JointPool<DistanceJoint>
+    pub motors: JointPool<MotorJoint>
+    pub prismatics: JointPool<PrismaticJoint>
+    pub revolutes: JointPool<RevoluteJoint>
+    pub sphericals: JointPool<SphericalJoint>
+    pub welds: JointPool<WeldJoint>
+    pub wheels: JointPool<WheelJoint>
+    pub movers: JointPool<MoverJoint>
+    pub pogos: JointPool<PogoJoint>
+    pub motion_locks: JointPool<MotionLockJoint>
+    pub tires: JointPool<TireJoint>
+}
+
+pub fn JointStore.new() -> JointStore {
+    JointStore {
+        list: [], sims: [], ids: IdPool.new(), events: [],
+        parallels: JointPool.new<ParallelJoint>(),
+        distances: JointPool.new<DistanceJoint>(),
+        motors: JointPool.new<MotorJoint>(),
+        prismatics: JointPool.new<PrismaticJoint>(),
+        revolutes: JointPool.new<RevoluteJoint>(),
+        sphericals: JointPool.new<SphericalJoint>(),
+        welds: JointPool.new<WeldJoint>(),
+        wheels: JointPool.new<WheelJoint>(),
+        movers: JointPool.new<MoverJoint>(),
+        pogos: JointPool.new<PogoJoint>(),
+        motion_locks: JointPool.new<MotionLockJoint>(),
+        tires: JointPool.new<TireJoint>(),
+    }
+}
+
+/// A joint pulled or turned harder than its thresholds in the last step.
+@derive(Copy, Eq)
+pub struct JointEvent { pub joint: JointId = JointId {}, pub user_data: u64 = 0 }
+
+/// What every kind of joint is made with.
+@derive(Copy)
+pub struct JointDef {
+    pub body_a: BodyId = BodyId {},
+    pub body_b: BodyId = BodyId {},
+    /// Where the joint is on each body, and how it is turned. From the origin of the body, so that it does not depend on its mass.
+    pub local_frame_a: Transform = Transform {},
+    pub local_frame_b: Transform = Transform {},
+    /// A step in which the joint pulls at least as hard as this has an event for it.
+    pub force_threshold: f32 = std.f32.MAX,
+    /// The same for turning.
+    pub torque_threshold: f32 = std.f32.MAX,
+    /// How stiff the joint is where it has no spring, in cycles per second. The default is good.
+    pub constraint_hertz: f32 = 60.0,
+    pub constraint_damping_ratio: f32 = 2.0,
+    /// Whether the two bodies collide with each other.
+    pub collide_connected: bool = false,
+    /// How large `World.draw` shows it.
+    pub draw_scale: f32 = LENGTH_UNITS_PER_METER,
+    pub user_data: u64 = 0,
+}
+
+pub fn JointDef.is_valid(def: JointDef) -> bool {
+    def.local_frame_a.is_valid() && def.local_frame_b.is_valid() && is_not_negative(def.force_threshold) && is_not_negative(def.torque_threshold) &&
+        is_not_negative(def.constraint_hertz) && is_not_negative(def.constraint_damping_ratio) && def.draw_scale.is_finite()
+}
+
+@inline
+priv fn is_not_negative(x: f32) -> bool { x.is_finite() && x >= 0.0 }

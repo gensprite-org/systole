@@ -1,4 +1,4 @@
-/// The tests of Box3D for finding pairs: `test_broad_phase.c` with hulls for its terrain and no joints, and one of `test_world.c`.
+/// The tests of Box3D for finding pairs: `test_broad_phase.c` without joints and with compounds too, and one of `test_world.c`.
 namespace bbox3d
 
 /// Whether each two shapes that are near each other have a contact, and no others. Right after a step of no time, which finds contacts and
@@ -11,6 +11,12 @@ priv fn check_pairs(w: World) -> i32 {
         for j in i + 1..w.shapes.len() {
             let b = w.shapes[j]
             if b.id == NONE || b.proxy_key == NONE || a.body == b.body { continue }
+            // It is the ground of the swarm, and touches nothing.
+            if !a.geometry.is_convex() && !b.geometry.is_convex() { continue }
+            if a.geometry is .Compound { compound } {
+                n += check_children(w, i, j, compound)
+                continue
+            }
             let wanted = a.filter.should_collide(b.filter) && should_bodies_collide(w, a.body, b.body) && w.fat_aabbs[i].overlaps(w.fat_aabbs[j])
             let has = w.broad_phase.pairs.contains(pair_key(i.to_i32(), j.to_i32(), 0))
             // Contacts that sleep are not looked at, so with sleep there can be old ones, but none can be missing.
@@ -19,6 +25,33 @@ priv fn check_pairs(w: World) -> i32 {
         }
     }
     n
+}
+
+/// The same for a compound and another shape. Contacts with its children stay until the other one is out of the box around all of them.
+priv fn check_children(w: World, i: u64, j: u64, compound: i32) -> i32 {
+    let (a, b) = (w.shapes[i], w.shapes[j])
+    let near = a.filter.should_collide(b.filter) && should_bodies_collide(w, a.body, b.body) && w.fat_aabbs[i].overlaps(w.fat_aabbs[j])
+    let c: Compound = w.solids.compounds.items[compound.to_u64()]
+    let box = w.fat_aabbs[j].transform(w.sim_at(a.body).transform.relative_to(Pos.ZERO).invert())
+    let n: i32 = 0
+    for node in c.nodes {
+        if !node.is_leaf() || node.is_empty() { continue }
+        let has = w.broad_phase.pairs.contains(pair_key(i.to_i32(), j.to_i32(), node.height))
+        assert has || !near || !node.aabb.overlaps(box)
+        assert !has || near || w.enable_sleep
+        if has { n += 1 }
+    }
+    n
+}
+
+/// A few things in one shape.
+priv fn clutter() -> Compound {
+    let b = CompoundBuilder.new()
+    for x in [-2.5f32, 0.0, 2.5] {
+        b.add_hull(Hull.from_box(0.8, 0.4, 2.0), at(x, 0.0, 0.0), SurfaceMaterial {})
+        b.add_sphere(ball(x, 1.0), SurfaceMaterial {})
+    }
+    built(move b)
 }
 
 priv struct Swarm {
@@ -99,15 +132,20 @@ priv fn Swarm.disturb(mut s: Swarm) fails { WorldError } {
 /// Steps a swarm of bodies that come, go and change, and looks at all pairs after each step.
 priv fn stress(seed: u32, sleep: bool) fails { WorldError } {
     let s = Swarm { w: World.new(WorldDef { gravity: Vec3.ZERO, enable_sleep: sleep })?, seed: seed, bodies: [.None; 64], statics: [] }
+    let (terrain, grid, mixed) = (made_field(HeightField.from_grid(65, 65, Vec3.new(16.0, 1.0, 16.0), false)), made_field(HeightField.from_grid(5, 5, Vec3.new(2.0, 1.0, 2.0), false)), clutter())
     for i in 0..9 {
-        let at = Pos.new(-3072.0 + 1024.0 * (i % 3).to_f32(), -30.0, 1024.0 * (i / 3).to_f32())
-        let tile = s.w.create_body(BodyDef { position: at })?
-        let _ = s.w.create_hull(tile, ShapeDef { enable_speculative_contact: false }, Hull.from_box(512.0, 1.0, 512.0))?
+        let corner = Pos.new(-3072.0 + 1024.0 * (i % 3).to_f32(), -30.0, 1024.0 * (i / 3).to_f32())
+        let tile = s.w.create_body(BodyDef { position: corner })?
+        let _ = s.w.create_height_field(tile, ShapeDef { enable_speculative_contact: false }, terrain)?
     }
     for i in 0..60 {
         let id = s.w.create_body(BodyDef { position: s.place() })?
         let def = ShapeDef { invoke_contact_creation: i % 4 == 0, enable_speculative_contact: i % 2 == 0 }
-        let _ = s.w.create_hull(id, def, if i % 3 == 0 { Hull.from_box(4.0, 0.25, 4.0) } else { Hull.from_box(3.0, 0.5, 3.0) })?
+        let _ = match i % 6 {
+            0 | 3 => s.w.create_height_field(id, def, grid)?,
+            5 => s.w.create_compound(id, def, mixed)?,
+            _ => s.w.create_hull(id, def, Hull.from_box(3.0, 0.5, 3.0))?,
+        }
         s.statics.push(id)
     }
     for i in 0..64 { if s.below(4) != 0 { s.add(i)? } }
@@ -175,4 +213,67 @@ test "a body that was moving leaves the tree in order when it is destroyed" {
     assert moved_nodes(w) == 0
     w.step(DT, 4)?
     assert moved_nodes(w) == 0 && !w.broad_phase.trees[2].needs_rebuild()
+}
+
+/// Writes down what it is asked, and lets two of three pairs collide.
+priv struct Recorder { asked: Vec<u64> }
+impl StepHooks for Recorder {
+    fn should_collide(mut self_: Recorder, shape_a: ShapeId, shape_b: ShapeId) -> bool {
+        self_.asked.push(pair_key(shape_a.index1 - 1, shape_b.index1 - 1, 0))
+        (shape_a.index1 + shape_b.index1) % 3 != 0
+    }
+}
+
+/// Whether the box of a shape is marked as moved in its tree.
+priv fn is_shape_moved(w: World, shape: u64) -> bool {
+    let key = w.shapes[shape].proxy_key
+    let tree = tree_index(key)
+    let node = w.broad_phase.trees[tree].proxies[proxy_index(key).to_u64()].node
+    w.broad_phase.trees[tree].nodes[node.to_u64()].is_moved()
+}
+
+test "the user is asked once about each new pair, in the order of the shapes" {
+    let w = World.new(WorldDef {})?
+    let ground = w.create_body(BodyDef { position: Pos.new(0.0, -1.0, 0.0) })?
+    let _ = w.create_hull(ground, ShapeDef {}, Hull.from_box(20.0, 1.0, 20.0))?
+    for i in 0..60i32 {
+        let kind: BodyType = if i % 20 == 7 { .Kinematic } else { .Dynamic }
+        let at = Pos.new((i % 4).to_f32() * 0.9, 1.0 + (i / 16).to_f32() * 0.95, ((i / 4) % 4).to_f32() * 0.9)
+        let id = w.create_body(BodyDef { body_type: kind, position: at, linear_velocity: Vec3.new((i % 5).to_f32(), 0.0, (i % 3).to_f32()) })?
+        // Two shapes on each body, which never meet, and some that nobody is asked about.
+        let filter = Filter { category_bits: 1u64 << (i % 3).to_u32(), mask_bits: if i % 7 == 0 { 5 } else { DEFAULT_MASK_BITS } }
+        let _ = w.create_hull(id, ShapeDef { filter: filter, enable_custom_filtering: i % 4 != 0 }, Hull.from_cube(0.5))?
+        let _ = w.create_sphere(id, ShapeDef { filter: filter, enable_custom_filtering: i % 4 == 0 }, Sphere { radius: 0.55 })?
+    }
+    let hooks = Recorder { asked: [] }
+    let count: u64 = 0
+    for _step in 0..40 {
+        let wanted: Vec<u64> = []
+        for i in 0..w.shapes.len() {
+            for j in i + 1..w.shapes.len() {
+                let a = w.shapes[i]
+                let b = w.shapes[j]
+                let key = pair_key(i.to_i32(), j.to_i32(), 0)
+                if (a.flags | b.flags) & SHAPE_CUSTOM_FILTERING == 0 || w.broad_phase.pairs.contains(key) { continue }
+                if a.body == b.body || !a.filter.should_collide(b.filter) || !should_bodies_collide(w, a.body, b.body) { continue }
+                if w.fat_aabbs[i].overlaps(w.fat_aabbs[j]) && (is_shape_moved(w, i) || is_shape_moved(w, j)) { wanted.push(key) }
+            }
+        }
+        hooks.asked.clear()
+        w.step_with(mut hooks, 1.0 / 60.0, 4)?
+        assert hooks.asked == wanted
+        count += wanted.len()
+    }
+    assert count > 1000
+}
+
+test "shapes that are filtered from each other can all be in one place" {
+    let w = World.new(WorldDef { gravity: Vec3.ZERO })?
+    for _ in 0..500 {
+        let id = w.create_body(BodyDef { body_type: .Dynamic })?
+        let _ = w.create_sphere(id, ShapeDef { filter: Filter { category_bits: 1, mask_bits: 2 } }, Sphere { radius: 0.5 })?
+    }
+    w.step(1.0 / 60.0, 4)?
+    // Each two of them meet in the tree, but what is still to be looked at never becomes a list of all pairs.
+    assert w.contacts.is_empty() && w.step.pairs.meetings.len() < 10000
 }

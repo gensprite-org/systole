@@ -1,0 +1,297 @@
+/// Contacts with a mesh against what its surface really is there: `ghost_oracle.c` of Box3D, for boxes that are near a mesh and do not touch it yet.
+///
+/// A normal is good at a point of the surface if it is that of a face there, or if that point is the nearest one to who goes a little way out along it.
+/// That gives exactly what an edge or a vertex allows, and nothing in a fold but its two faces. A manifold with a normal that is good at none of its
+/// deepest points is a ghost. And whatever is nearest to the box has to have a point.
+namespace bbox3d
+
+/// 24 bits in each draw.
+@derive(Copy)
+priv struct OracleRandom { state: u32 }
+
+priv fn OracleRandom.unit(mut r: OracleRandom) -> f32 {
+    let x = r.state
+    x = x ^ (x << 13)
+    x = x ^ (x >> 17)
+    x = x ^ (x << 5)
+    r.state = x
+    (x >> 8).to_f32() / 16777216.0
+}
+
+priv fn OracleRandom.range(mut r: OracleRandom, lower: f32, upper: f32) -> f32 { lower + (upper - lower) * r.unit() }
+
+priv fn OracleRandom.direction(mut r: OracleRandom) -> Vec3 {
+    for _ in 0..16 {
+        let x = r.range(-1.0, 1.0)
+        let y = r.range(-1.0, 1.0)
+        let v = Vec3.new(x, y, r.range(-1.0, 1.0))
+        let n = v.length_squared()
+        if 0.01 < n && n <= 1.0 { return v.scale(1.0 / n.sqrt()) }
+    }
+    Vec3.AXIS_Y
+}
+
+/// A direction that is not farther than an angle from another.
+priv fn OracleRandom.tilt(mut r: OracleRandom, axis: Vec3, most: f32) -> Vec3 {
+    let across = axis.cross(r.direction())
+    let length = across.length()
+    if length < 1.0e-4 { return axis }
+    let turn = cos_sin(r.range(0.0, most))
+    axis.scale(turn.cosine).add(across.scale(1.0 / length).scale(turn.sine))
+}
+
+priv struct OracleMesh { vertices: Vec<Vec3> = [], indices: Vec<u32> = [] }
+
+/// Adds a triangle that faces a way.
+priv fn OracleMesh.face(mut m: OracleMesh, a: u32, b: u32, c: u32, facing: Vec3) {
+    let p = m.vertices[a.to_u64()]
+    let turned = m.vertices[b.to_u64()].sub(p).cross(m.vertices[c.to_u64()].sub(p)).dot(facing) < 0.0
+    for i in if turned { [a, c, b] } else { [a, b, c] } { m.indices.push(i) }
+}
+
+@derive(Copy, Eq)
+priv enum OracleScene { Flat, Fan, Crest, Valley, Ridge, SaddleRidge, Rail, Wave }
+
+priv fn oracle_height(scene: OracleScene, x: f32, z: f32) -> f32 {
+    match scene {
+        .Crest => -0.26795 * abs_f32(x),
+        .Valley => 0.26795 * abs_f32(x),
+        .Ridge => -abs_f32(x),
+        .Wave => 0.12 * cos_sin(2.3 * x + 0.4).sine * cos_sin(1.7 * z).cosine + 0.05 * cos_sin(4.1 * z - 1.3 * x).sine,
+        _ => 0.0,
+    }
+}
+
+/// A ground whose squares are cut one way and the other in turn.
+priv fn oracle_grid(scene: OracleScene, count_x: u32, count_z: u32, cell: f32) -> OracleMesh {
+    let m = OracleMesh {}
+    let x0 = -0.5 * cell * count_x.to_f32()
+    let z0 = -0.5 * cell * count_z.to_f32()
+    for k in 0..=count_z {
+        for i in 0..=count_x {
+            let x = x0 + cell * i.to_f32()
+            let z = z0 + cell * k.to_f32()
+            m.vertices.push(Vec3.new(x, oracle_height(scene, x, z), z))
+        }
+    }
+    for k in 0..count_z {
+        for i in 0..count_x {
+            let a = k * (count_x + 1) + i
+            let (b, c, d) = (a + 1, a + count_x + 2, a + count_x + 1)
+            if (i + k) & 1 == 1 {
+                m.face(a, d, b, Vec3.AXIS_Y)
+                m.face(b, d, c, Vec3.AXIS_Y)
+            } else {
+                m.face(a, d, c, Vec3.AXIS_Y)
+                m.face(a, c, b, Vec3.AXIS_Y)
+            }
+        }
+    }
+    m
+}
+
+priv fn oracle_fan() -> OracleMesh {
+    let m = OracleMesh { vertices: [Vec3.ZERO] }
+    for i in 0..6 {
+        let turn = cos_sin((i.to_f32() + 0.5) * PI / 3.0)
+        m.vertices.push(Vec3.new(2.0 * turn.cosine, 0.0, 2.0 * turn.sine))
+    }
+    for i in 0..6u32 { m.face(0, 1 + i, 1 + (i + 1) % 6, Vec3.AXIS_Y) }
+    m
+}
+
+/// A ridge that runs into a wall.
+priv fn oracle_saddle_ridge() -> OracleMesh {
+    let m = OracleMesh {}
+    let (xs, crests, sides): ([f32; 3], [f32; 3], [f32; 3]) = ([-2.0, 0.0, 1.0], [-0.004, 0.0, 0.3], [-0.7, -0.7, -0.4])
+    for i in 0..3u64 {
+        m.vertices.push(Vec3.new(xs[i], sides[i], -1.0))
+        m.vertices.push(Vec3.new(xs[i], crests[i], 0.0))
+        m.vertices.push(Vec3.new(xs[i], sides[i], 1.0))
+    }
+    for i in 0..2u32 {
+        for k in 0..2u32 {
+            let a = 3 * i + k
+            m.face(a, a + 1, a + 3, Vec3.AXIS_Y)
+            m.face(a + 3, a + 1, a + 4, Vec3.AXIS_Y)
+        }
+    }
+    m
+}
+
+/// A wall with a narrow top.
+priv fn oracle_rail() -> OracleMesh {
+    let m = OracleMesh {}
+    let (zs, ys): ([f32; 4], [f32; 4]) = ([0.0, 0.0, 0.08, 0.08], [0.0, 0.35, 0.35, 0.0])
+    for row in 0..4u64 { for column in 0..5 { m.vertices.push(Vec3.new(-0.5 + 0.25 * column.to_f32(), ys[row], zs[row])) } }
+    let facings = [Vec3.new(0.0, 0.0, -1.0), Vec3.AXIS_Y, Vec3.AXIS_Z]
+    for row in 0..3u32 {
+        let facing = facings[row.to_u64()]
+        for column in 0..4u32 {
+            let a = 5 * row + column
+            let (b, c, d) = (a + 1, a + 6, a + 5)
+            if (row + column) & 1 == 1 {
+                m.face(a, d, b, facing)
+                m.face(d, c, b, facing)
+            } else {
+                m.face(a, d, c, facing)
+                m.face(c, b, a, facing)
+            }
+        }
+    }
+    m
+}
+
+priv fn oracle_mesh(scene: OracleScene) -> Mesh {
+    let m = match scene {
+        .Flat => oracle_grid(scene, 6, 6, 0.5),
+        .Fan => oracle_fan(),
+        .Crest | .Valley => oracle_grid(scene, 8, 4, 0.5),
+        .Ridge => oracle_grid(scene, 6, 4, 0.5),
+        .SaddleRidge => oracle_saddle_ridge(),
+        .Rail => oracle_rail(),
+        .Wave => oracle_grid(scene, 12, 12, 0.25),
+    }
+    made(Mesh.from_triangles(m.vertices, m.indices, MeshOptions { weld_tolerance: 0.001, identify_edges: true }))
+}
+
+/// A triangle near the box, and its normal.
+@derive(Copy)
+priv struct NearTriangle { index: i32, corners: [Vec3; 3], normal: Vec3 }
+
+/// The surface near a box: how far it is, and where they are nearest.
+priv struct NearSurface { triangles: Vec<NearTriangle> = [], distance: f32 = std.f32.MAX, on_mesh: Vec3 = Vec3 {}, on_box: Vec3 = Vec3 {} }
+
+priv fn near_surface(mesh: Mesh, box: Hull, at: Transform) -> NearSurface {
+    let s = NearSurface {}
+    let bounds = box.aabb.transform(at).inflate(0.25)
+    let found: Vec<NearTriangle> = []
+    mesh.query(Vec3.ONE, bounds, { a, b, c, index =>
+        found.push(NearTriangle { index: index, corners: [a, b, c], normal: b.sub(a).cross(c.sub(a)).normalize() })
+        true
+    })
+    for t in found {
+        let cache = SimplexCache {}
+        let d = shape_distance(ShapeProxy.new(t.corners, 0.0), ShapeProxy.new(box.points, 0.0), at, false, mut cache)
+        if d.distance < s.distance {
+            s.distance = d.distance
+            s.on_mesh = d.point_a
+            s.on_box = d.point_b
+        }
+    }
+    s.triangles = move found
+    s
+}
+
+priv fn nearest_on(t: NearTriangle, p: Vec3) -> Vec3 { closest_point_on_triangle(t.corners[0], t.corners[1], t.corners[2], p).point }
+
+/// A box near a triangle of the mesh, from a side at random, and at a distance that is not zero. Half of them lie nearly flat on it.
+priv fn oracle_pose(mesh: Mesh, scene: u32, index: i32) -> Option<(Hull, Transform, NearSurface)> {
+    let r = OracleRandom { state: 0x9E3779B9 ^ 2654435761u32.wrapping_mul((index + 1).to_u32()) ^ (40503u32 * scene) }
+    for _ in 0..4 { let _ = r.unit() }
+    let triangle = std.num.min((r.unit() * mesh.triangle_count().to_f32()).to_u64(), mesh.triangle_count() - 1)
+    let c = mesh.corners(Vec3.ONE, triangle)
+    let normal = c[1].sub(c[0]).cross(c[2].sub(c[0])).normalize()
+    let u = r.unit()
+    let v = r.unit()
+    if u + v > 1.0 {
+        u = 1.0 - u
+        v = 1.0 - v
+    }
+    let target = c[0].add(c[1].sub(c[0]).scale(u).add(c[2].sub(c[0]).scale(v)))
+    let hx = r.range(0.05, 0.4)
+    let hy = r.range(0.05, 0.4)
+    let box = Hull.from_box(hx, hy, r.range(0.05, 0.4))
+    let q = if r.unit() < 0.5 {
+        let align = Quat.between_unit_vectors(Vec3.AXIS_Y, r.tilt(normal, 0.2))
+        align.mul(Quat.from_axis_angle(Vec3.AXIS_Y, r.range(-PI, PI)))
+    } else {
+        let axis = r.direction()
+        Quat.from_axis_angle(axis, r.range(-PI, PI))
+    }
+    let approach = r.tilt(normal, 1.0)
+    let lowest = point_support(box.points, q.inv_rotate(approach.neg()))
+    let squeeze = r.unit()
+    let gap = LINEAR_SLOP * (0.2 + 3.4 * squeeze * r.unit())
+    let at = Transform { p: target.sub(q.rotate(box.points[lowest])).mul_add(gap, approach), q: q }
+    for _ in 0..20 {
+        let s = near_surface(mesh, box, at)
+        if s.triangles.is_empty() { return .None }
+        if s.distance <= 0.0 {
+            at.p = at.p.mul_add(2.0 * LINEAR_SLOP, approach)
+            continue
+        }
+        if abs_f32(s.distance - gap) < 0.05 * LINEAR_SLOP { return .Some((box, at, s)) }
+        at.p = at.p.mul_add(gap - s.distance, s.on_box.sub(s.on_mesh).normalize())
+    }
+    let s = near_surface(mesh, box, at)
+    if s.triangles.is_empty() || s.distance < 0.1 * LINEAR_SLOP || s.distance > SPECULATIVE_DISTANCE { return .None }
+    .Some((box, at, s))
+}
+
+/// Of the sine of the angle between a normal and that of a contact that count as the same.
+priv const ORACLE_SINE: f32 = 0.1
+
+/// Whether the surface has a normal at a point of it.
+priv fn is_good_normal(s: NearSurface, p: Vec3, normal: Vec3) -> bool {
+    let least = std.f32.MAX
+    for t in s.triangles {
+        if t.normal.dot(normal) <= 0.0 || nearest_on(t, p).distance_squared(p) >= 1.0e-4 * 1.0e-4 { continue }
+        least = min_f32(least, t.normal.cross(normal).length_squared())
+    }
+    if least < ORACLE_SINE * ORACLE_SINE { return true }
+    // Of no face there. It has to be in front of one.
+    if least == std.f32.MAX { return false }
+    let probe = p.mul_add(0.01, normal)
+    let best = p
+    let nearest = std.f32.MAX
+    for t in s.triangles {
+        let q = nearest_on(t, probe)
+        if q.distance_squared(probe) < nearest {
+            nearest = q.distance_squared(probe)
+            best = q
+        }
+    }
+    best.distance_squared(p) < (0.01 * ORACLE_SINE) * (0.01 * ORACLE_SINE)
+}
+
+/// How many manifolds are ghosts, and whether nothing is where the box is nearest.
+priv fn judge(mesh: Mesh, box: Hull, at: Transform, s: NearSurface, handle_ghosts: bool) -> (i32, bool) {
+    let ghosts: i32 = 0
+    let least = std.f32.MAX
+    for m in collide_mesh_and_hull(mesh, Vec3.ONE, box, at, SurfaceOptions { handle_ghosts: handle_ghosts, capacity: 128 }) {
+        let deepest = std.f32.MAX
+        for j in 0..m.point_count.to_u64() { deepest = min_f32(deepest, m.points[j].separation + MESH_REST_OFFSET) }
+        least = min_f32(least, deepest)
+        let good = false
+        for j in 0..m.point_count.to_u64() {
+            let mp = m.points[j]
+            if mp.separation + MESH_REST_OFFSET > deepest + LINEAR_SLOP { continue }
+            for t in s.triangles { if t.index == mp.triangle_index && is_good_normal(s, nearest_on(t, mp.anchor_a), m.normal) { good = true } }
+        }
+        if !good { ghosts += 1 }
+    }
+    (ghosts, s.distance < SPECULATIVE_DISTANCE - LINEAR_SLOP && least > s.distance + LINEAR_SLOP)
+}
+
+test "contacts with a mesh have normals that its surface has" {
+    let scenes = [OracleScene.Flat, .Fan, .Crest, .Valley, .Ridge, .SaddleRidge, .Rail, .Wave]
+    for i in 0..8u64 {
+        let mesh = oracle_mesh(scenes[i])
+        let (poses, raw, ghosts, missed) = (0i32, 0i32, 0i32, 0i32)
+        for index in 0..500i32 {
+            let .Some((box, at, s)) = oracle_pose(mesh, i.to_u32(), index) else { continue }
+            poses += 1
+            let (raw_ghosts, raw_missed) = judge(mesh, box, at, s, false)
+            let (left, is_missed) = judge(mesh, box, at, s, true)
+            if raw_ghosts > 0 { raw += 1 }
+            if left > 0 { ghosts += 1 }
+            if is_missed && !raw_missed { missed += 1 }
+        }
+        // Without care there are ghosts in every scene, which shows that this finds them.
+        assert poses > 250 && raw > 0
+        // In the wave the normal of a face of the box passes at a vertex, and the deepest point is half a `LINEAR_SLOP` beside it.
+        assert ghosts == (if scenes[i] == .Wave { 1 } else { 0 })
+        assert missed == 0
+    }
+}

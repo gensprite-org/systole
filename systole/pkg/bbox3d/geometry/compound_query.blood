@@ -1,0 +1,126 @@
+/// Questions to a compound: which children are in a box, what a ray or a moving shape meets first, and whether a shape overlaps one.
+///
+/// What is asked is brought to the frame of the compound for its tree, and to that of each child that the tree finds.
+namespace bbox3d
+
+/// The leaves of the tree say which child they are, and have no proxies.
+priv const NO_PROXIES: [TreeProxy; 0] = []
+
+/// Tells `f` the number of each child whose box overlaps a box, until it says no.
+@inline
+pub fn Compound.query(c: Compound, box: AABB, f: |i32| -> bool) {
+    let _ = query_nodes(c.nodes, NO_PROXIES, box, DEFAULT_MASK_BITS, false) { _proxy, child => f(child.to_i32()) }
+}
+
+/// Whether the compound, at a transform, and a proxy overlap, or almost.
+pub fn Compound.overlap(c: Compound, transform: Transform, proxy: ShapeProxy) -> bool {
+    let points: [Vec3; 128] = [Vec3.ZERO; 128]
+    let n = std.num.min(proxy.points[..].len(), 128)
+    let cloud = to_local_points(mut points, transform, proxy.points[0..n])
+    let local = ShapeProxy.new(cloud, proxy.radius)
+    let found = false
+    c.query(AABB.from_points(cloud, proxy.radius), { index =>
+        let child = c.child(index.to_u64())
+        found = match child.kind {
+            .Capsule { capsule } => capsule.overlap(child.transform, local),
+            .Hull { hull } => c.shared_hulls[hull.to_u64()].overlap(child.transform, local),
+            .Mesh { mesh, scale } => c.shared_meshes[mesh.to_u64()].overlap(scale, child.transform, local),
+            .Sphere { sphere } => sphere.overlap(child.transform, local),
+        }
+        !found
+    })
+    found
+}
+
+/// What a cast at a child gives, in the frame of the compound.
+@inline
+priv fn from_child(c: Compound, child: CompoundChild, index: i32, out: CastOutput) -> CastOutput {
+    let material = if child.kind is .Mesh { .. } { c.mesh_materials[child.material.to_u64() + out.material_index.to_u64()].to_i32() } else { child.material.to_i32() }
+    CastOutput { point: child.transform.point(out.point), normal: child.transform.q.rotate(out.normal), child_index: index, material_index: material, ..out }
+}
+
+/// Where a ray first meets a child.
+pub fn Compound.ray_cast(c: Compound, input: RayCastInput) -> CastOutput {
+    let best = CastOutput {}
+    let _ = ray_cast_nodes(c.nodes, NO_PROXIES, input, DEFAULT_MASK_BITS, false) { at, _proxy, user =>
+        let child = c.child(user)
+        let local = RayCastInput { origin: child.transform.inv_point(at.origin), translation: child.transform.q.inv_rotate(at.translation), max_fraction: at.max_fraction }
+        let out = match child.kind {
+            .Capsule { capsule } => capsule.ray_cast(local),
+            .Hull { hull } => c.shared_hulls[hull.to_u64()].ray_cast(local),
+            .Mesh { mesh, scale } => c.shared_meshes[mesh.to_u64()].ray_cast(scale, local),
+            .Sphere { sphere } => sphere.ray_cast(local),
+        }
+        if !out.hit { at.max_fraction } else {
+            best = from_child(c, child, user.to_i32(), out)
+            out.fraction
+        }
+    }
+    best
+}
+
+/// Where a moving shape first meets a child.
+pub fn Compound.shape_cast(c: Compound, input: ShapeCastInput) -> CastOutput {
+    let best = CastOutput {}
+    let n = std.num.min(input.proxy.points[..].len(), 128)
+    if n == 0 { return best }
+    let box = BoxCastInput { box: AABB.from_points(input.proxy.points[..], input.proxy.radius), translation: input.translation, max_fraction: input.max_fraction }
+    let points: [Vec3; 128] = [Vec3.ZERO; 128]
+    let _ = box_cast_nodes(c.nodes, NO_PROXIES, box, DEFAULT_MASK_BITS, false) { at, _proxy, user =>
+        let child = c.child(user)
+        let cloud = to_local_points(mut points, child.transform, input.proxy.points[0..n])
+        let local = ShapeCastInput {
+            proxy: ShapeProxy.new(cloud, input.proxy.radius), translation: child.transform.q.inv_rotate(input.translation), max_fraction: at.max_fraction,
+            can_encroach: input.can_encroach,
+        }
+        let out = match child.kind {
+            .Capsule { capsule } => capsule.shape_cast(local),
+            .Hull { hull } => c.shared_hulls[hull.to_u64()].shape_cast(local),
+            .Mesh { mesh, scale } => c.shared_meshes[mesh.to_u64()].shape_cast(scale, local),
+            .Sphere { sphere } => sphere.shape_cast(local),
+        }
+        if !out.hit { at.max_fraction } else {
+            best = from_child(c, child, user.to_i32(), out)
+            out.fraction
+        }
+    }
+    best
+}
+
+/// Lists the planes between a character and the children that it touches, up to `capacity` of them.
+pub fn Compound.collide_mover(c: Compound, mover: Capsule, mut planes: Vec<PlaneResult>, capacity: u64) {
+    planes.clear()
+    if capacity == 0 { return }
+    visit_compound_planes(c, mover, { p =>
+        planes.push(p)
+        planes.len() < capacity
+    })
+}
+
+priv fn visit_compound_planes(c: Compound, mover: Capsule, f: |PlaneResult| -> bool) {
+    let r = Vec3.splat(mover.radius)
+    let box = AABB { lower_bound: mover.center1.min(mover.center2).sub(r), upper_bound: mover.center1.max(mover.center2).add(r) }
+    c.query(box, { index =>
+        let child = c.child(index.to_u64())
+        let local = Capsule { center1: child.transform.inv_point(mover.center1), center2: child.transform.inv_point(mover.center2), radius: mover.radius }
+        let more = true
+        visit_child_planes(c, child.kind, local, { p =>
+            let material = if child.kind is .Mesh { .. } { c.mesh_materials[child.material.to_u64() + p.material_index.to_u64()].to_i32() } else { child.material.to_i32() }
+            more = f(PlaneResult {
+                plane: Plane { normal: child.transform.q.rotate(p.plane.normal), offset: p.plane.offset }, point: child.transform.point(p.point),
+                triangle_index: p.triangle_index, child_index: index, material_index: material,
+            })
+            more
+        })
+        more
+    })
+}
+
+priv fn visit_child_planes(c: Compound, kind: ChildKind, local: Capsule, f: |PlaneResult| -> bool) {
+    match kind {
+        .Capsule { capsule } => if capsule.collide_mover(local) is .Some(p) { let _ = f(p) }
+        .Hull { hull } => if c.shared_hulls[hull.to_u64()].collide_mover(local) is .Some(p) { let _ = f(p) }
+        .Mesh { mesh, scale } => visit_mesh_planes(c.shared_meshes[mesh.to_u64()], scale, local, f)
+        .Sphere { sphere } => if sphere.collide_mover(local) is .Some(p) { let _ = f(p) }
+    }
+}

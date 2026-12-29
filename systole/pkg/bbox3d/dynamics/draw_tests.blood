@@ -1,0 +1,44 @@
+/// A drawing that is not compared here call by call: the parity case `draw` does that.
+namespace bbox3d
+
+/// Counts what it is asked to draw, and keeps the texts.
+priv struct Tally { shapes: Vec<Color>, points: i32, segments: i32, bounds: i32, texts: Vec<str> }
+
+impl DebugDraw for Tally {
+    fn shape(mut self_: Tally, w: World, shape: ShapeId, transform: WorldTransform, color: Color) { self_.shapes.push(color) }
+    fn segment(mut self_: Tally, p1: Pos, p2: Pos, color: Color) { self_.segments += 1 }
+    fn point(mut self_: Tally, p: Pos, size: f32, color: Color) { self_.points += 1 }
+    fn bounds(mut self_: Tally, aabb: AABB, color: Color) { self_.bounds += 1 }
+    fn text(mut self_: Tally, p: Pos, s: str, color: Color) { self_.texts.push(s.clone()) }
+}
+
+priv fn draw_all(w: World, options: DrawOptions) -> Tally fails { WorldError } {
+    let tally = Tally { shapes: [], points: 0, segments: 0, bounds: 0, texts: [] }
+    w.draw(mut tally, options, DEFAULT_MASK_BITS)?
+    tally
+}
+
+test "a box on a floor is drawn with what is asked for" {
+    let w = World.new(WorldDef {})?
+    let floor = w.create_body(BodyDef { position: Pos.new(0.0, -1.0, 0.0) })?
+    let red = SurfaceMaterial { custom_color: Color.RED }
+    let _ = w.create_hull(floor, ShapeDef { material: red }, Hull.from_box(5.0, 1.0, 5.0))?
+    let box = w.create_body(BodyDef { body_type: .Dynamic, position: Pos.new(0.0, 0.5, 0.0), name: "box" })?
+    let _ = w.create_hull(box, ShapeDef {}, Hull.from_cube(0.5))?
+    for _ in 0..5 { w.step(DT, 4)? }
+
+    let plain = draw_all(w, DrawOptions {})?
+    assert plain.shapes == [Color.RED, Color.TAN.with_material(.Soft)] && plain.points == 0 && plain.bounds == 0 && plain.texts.len() == 0
+    let named = draw_all(w, DrawOptions { shapes: false, body_names: true, mass: true })?
+    assert named.shapes.len() == 0 && named.texts == ["box", "1000.00"]
+    let touching = draw_all(w, DrawOptions { shapes: false, contacts: true, contact_forces: true, islands: true })?
+    // Four points and the center of friction.
+    assert touching.points == 5 && touching.segments == 5 && touching.bounds == 1
+    let far = AABB { lower_bound: Vec3.splat(50.0), upper_bound: Vec3.splat(60.0) }
+    assert draw_all(w, DrawOptions { bounds: far })?.shapes.len() == 0
+}
+
+test "a color keeps its hue with a material, and features are in hexadecimal" {
+    assert Color.TAN.with_material(.Metallic).bits == 0x05D2B48C && Color.TAN.with_material(.Metallic).with_material(.Default) == Color.TAN
+    assert feature_text(0) == "   0" && feature_text(0x1F) == "   0X1F" && feature_text(0xFFFFFFFF) == "   0XFFFFFFFF"
+}

@@ -89,6 +89,26 @@ test "a set of pairs (test_table.c)" {
     assert set.len() == 0
 }
 
+test "a set of pairs finds each wherever it is kept" {
+    // The last shape is with all others, which are with their neighbors: pairs in the line of either shape, and among the items.
+    let n: i32 = 90
+    let set = PairSet.new(16)
+    let keys: Vec<u64> = []
+    for i in 0..n {
+        keys.push(pair_key(n, i, 0))
+        for j in i + 1..std.num.min(i + 40, n) { keys.push(pair_key(i, j, 0)) }
+    }
+    for child in 1..4i32 { keys.push(pair_key(2, 9, child)) }
+    for round in 0..3u64 {
+        for i in 0..keys.len() { assert set.add(keys[i]) == (round > 0 && i % 3 != 0) }
+        assert set.len() == keys.len()
+        for i in 0..keys.len() { if i % 3 == 0 { assert set.remove(keys[i]) && !set.remove(keys[i]) } }
+        for i in 0..keys.len() { assert set.contains(keys[i]) == (i % 3 != 0) }
+    }
+    for i in 0..keys.len() { assert set.remove(keys[i]) == (i % 3 != 0) }
+    assert set.len() == 0 && !set.contains(pair_key(500, 1, 0)) && !set.remove(pair_key(1, 500, 0))
+}
+
 test "a key says its pair" {
     let (a, b, c) = pair_of_key(pair_key(4194303, 17, 1048575))
     assert a == 17 && b == 4194303 && c == 1048575

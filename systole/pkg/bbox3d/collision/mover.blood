@@ -1,0 +1,53 @@
+/// Moving a character: the planes around its capsule say how far it can go, and what is left of its velocity.
+///
+/// A character is not a body. The game asks `World.cast_mover` how far it can go, `World.collide_mover` what it touches there,
+/// `solve_planes` how to come out of it, and `clip_vector` for the velocity that goes on.
+namespace bbox3d
+
+/// Something that a character touches, as `solve_planes` sees it. Its `plane` is that of a `PlaneResult`.
+@derive(Copy, Eq)
+pub struct CollisionPlane {
+    pub plane: Plane = Plane {}
+    /// The farthest that it can push, in meters. Less than the default makes it soft.
+    pub push_limit: f32 = std.f32.MAX
+    /// How far it pushed: set by `solve_planes`.
+    pub push: f32 = 0.0
+    /// Whether it takes velocity in `clip_vector`. Say no for what is soft.
+    pub clip_velocity: bool = true
+}
+
+/// How a character moves in the end.
+@derive(Copy, Eq)
+pub struct PlaneSolverResult { pub delta: Vec3 = Vec3 {}, pub iteration_count: u32 = 0 }
+
+/// The way that is nearest to `target_delta` and goes into no plane, as far as they can push. Writes how far each did.
+pub fn solve_planes(mut planes: [CollisionPlane], target_delta: Vec3) -> PlaneSolverResult {
+    for plane in mut planes { plane.push = 0.0 }
+    let delta = target_delta
+    let iteration: u32 = 0
+    while iteration < 20 {
+        let total_push: f32 = 0.0
+        for plane in mut planes {
+            // It stays a little inside, or it would jitter.
+            let separation = plane.plane.separation(delta) + LINEAR_SLOP
+            let before = plane.push
+            plane.push = clamp_f32(before + -separation, 0.0, plane.push_limit)
+            let push = plane.push - before
+            delta = delta.mul_add(push, plane.plane.normal)
+            total_push += abs_f32(push)
+        }
+        if total_push < LINEAR_SLOP { break }
+        iteration += 1
+    }
+    PlaneSolverResult { delta: delta, iteration_count: iteration }
+}
+
+/// Takes from a velocity what goes into the planes that pushed in `solve_planes`.
+pub fn clip_vector(planes: [CollisionPlane], vector: Vec3) -> Vec3 {
+    let v = vector
+    for plane in planes {
+        if plane.push == 0.0 || !plane.clip_velocity { continue }
+        v = v.mul_sub(min_f32(0.0, v.dot(plane.plane.normal)), plane.plane.normal)
+    }
+    v
+}

@@ -1,0 +1,285 @@
+/// The contacts with surfaces for the solver, eight at a time. Each can have several manifolds, so eight of them are a run of `WideContact`: the first
+/// has the first manifold of each contact, the second the second, and so on until none has more. What a stage does with one manifold is in
+/// `contact_solve`. Here the velocities go from one to the next.
+namespace bbox3d
+
+/// Eight contacts with a surface.
+@derive(Copy)
+pub struct ContactRun {
+    /// Where their ids start in `RunBuffers.ids`. The last run of a color can have less than eight.
+    pub ids: u32 = 0
+    pub id_count: u32 = 0
+    /// Which `WideContact`s they have.
+    pub start: u32 = 0
+    pub count: u32 = 0
+}
+
+/// Which of `RunBuffers.wide` a color can have, and how many of them it had in the last step.
+@derive(Copy)
+pub struct RunPlace { start: u64 = 0, end: u64 = 0, used: u64 = 0 }
+
+/// Which of `RunBuffers.runs` a color has.
+@derive(Copy)
+pub struct RunRange { pub start: u64 = 0, pub end: u64 = 0 }
+
+/// What the solver keeps of the contacts with surfaces.
+pub struct RunBuffers {
+    pub wide: Vec<WideContact> = []
+    pub rest: Vec<WideRest> = []
+    /// One for each run.
+    pub warm: Vec<WarmStart> = []
+    pub runs: Vec<ContactRun> = []
+    /// Of each color, those with most manifolds first, which leaves few lanes empty.
+    pub ids: Vec<i32> = []
+    /// Of each color, which keeps them from step to step, so that its lanes can be used again.
+    pub places: Vec<RunPlace> = []
+}
+
+/// Makes the runs of all colors, in order, and gives each color its range of them.
+pub fn lay_out_runs(mut r: RunBuffers, mut ranges: Vec<RunRange>, colors: [GraphColor], surfaces: [ContactSurface]) {
+    r.runs.clear()
+    r.ids.clear()
+    ranges.clear()
+    let fits = r.places.len() == colors.len
+    for i in 0..OVERFLOW_COLOR.to_u64() {
+        let start = r.runs.len()
+        let needed = if colors[i].others.is_empty() { 0 } else { add_runs(mut r, colors[i].others, surfaces) }
+        ranges.push(RunRange { start: start, end: r.runs.len() })
+        fits = fits && needed <= r.places[i].end - r.places[i].start
+        if fits {
+            // Nobody looks at the ones that are left over until they are used again, and until then their contacts can change.
+            let from = r.places[i].start
+            for k in needed..r.places[i].used { r.rest[from + k].contacts = [NONE; 8] }
+            r.places[i].used = needed
+        }
+    }
+    if r.runs.is_empty() { return }
+    if !fits { make_room(mut r, ranges) }
+    for i in 0..ranges.len() {
+        let first = r.places[i].start.to_u32()
+        for g in ranges[i].start..ranges[i].end { r.runs[g].start = first + r.runs[g].start }
+    }
+    grow_to(mut r.warm, r.runs.len(), WarmStart.empty())
+}
+
+/// Adds the runs of one color, and says how many `WideContact`s they take. They count them from zero.
+priv fn add_runs(mut r: RunBuffers, others: [i32], surfaces: [ContactSurface]) -> u64 {
+    let first = r.ids.len()
+    sort_by_manifolds(mut r.ids, others, surfaces)
+    cut_runs(mut r, first, surfaces)
+}
+
+/// Adds the ids in `others` to a list, those with most manifolds first.
+pub fn sort_by_manifolds(mut ids: Vec<i32>, others: [i32], surfaces: [ContactSurface]) {
+    let first = ids.len()
+    // Where the next contact with so many manifolds goes. Those with as many stay in order.
+    let places: [u64; 9] = [0; 9]
+    for id in others { places[surfaces[id.to_u64()].manifold_count.to_u64()] += 1 }
+    let at = first
+    for k in 0..9u64 {
+        let n = places[8 - k]
+        places[8 - k] = at
+        at += n
+    }
+    // For the room. Each gets its place below.
+    for id in others { ids.push(id) }
+    for id in others {
+        let k = surfaces[id.to_u64()].manifold_count.to_u64()
+        ids[places[k]] = id
+        places[k] += 1
+    }
+}
+
+/// Makes runs of the ids from `first` on, and says how many `WideContact`s they take.
+pub fn cut_runs(mut r: RunBuffers, first: u64, surfaces: [ContactSurface]) -> u64 {
+    let at = r.ids.len()
+    let slots: u64 = 0
+    let from = first
+    while from < at {
+        let most = surfaces[r.ids[from].to_u64()].manifold_count.to_u64()
+        r.runs.push(ContactRun { ids: from.to_u32(), id_count: std.num.min(8u64, at - from).to_u32(), start: slots.to_u32(), count: most.to_u32() })
+        slots += most
+        from += 8
+    }
+    slots
+}
+
+/// Gives every color the places that it needs, and half as many more if it got none until now.
+@cold
+priv fn make_room(mut r: RunBuffers, ranges: [RunRange]) {
+    let start: u64 = 0
+    for i in 0..ranges.len {
+        let range = ranges[i]
+        let needed: u64 = 0
+        for run in r.runs[range.start..range.end] { needed += run.count.to_u64() }
+        let had = if i < r.places.len() { r.places[i].end - r.places[i].start } else { 0 }
+        let room = if needed <= had { had } else { needed + needed / 2 + 1 }
+        let place = RunPlace { start: start, end: start + room, used: needed }
+        if i < r.places.len() { r.places[i] = place } else { r.places.push(place) }
+        start += room
+    }
+    // The overflow has none.
+    grow_to(mut r.places, ranges.len + 1, RunPlace {})
+    grow_to(mut r.wide, start, WideContact.empty())
+    grow_to(mut r.rest, start, WideRest.empty())
+    for rest in mut r.rest { rest = WideRest.empty() }
+}
+
+/// What the runs are filled from.
+@derive(Copy)
+pub struct RunSources {
+    pub surfaces: view [ContactSurface]
+    pub contact_sims: view [ContactSim]
+    pub manifolds: view [Manifold]
+    pub bodies: view [SolverBody]
+    pub static_sims: view [BodySim]
+    pub states: view [BodyState]
+}
+
+/// Fills all runs. Says whether any contact can bounce.
+pub fn prepare_runs(mut r: RunBuffers, from: RunSources, outdated: BitSet, warm: f32) -> bool {
+    let any = false
+    for g in 0..r.runs.len() {
+        let run = r.runs[g]
+        let ids: [i32; 8] = [NONE; 8]
+        let starts: [i32; 8] = [NONE; 8]
+        let counts: [i32; 8] = [0; 8]
+        for lane in 0..run.id_count.to_u64() {
+            let id = r.ids[run.ids.to_u64() + lane]
+            ids[lane] = id
+            starts[lane] = from.surfaces[id.to_u64()].manifold_start
+            counts[lane] = from.surfaces[id.to_u64()].manifold_count
+        }
+        for k in 0..run.count.to_u64() {
+            let i = run.start.to_u64() + k
+            let wanted = outdated_lanes(r.rest[i], ids, outdated)
+            for lane in 0..8u64 {
+                let place = if k.to_i32() < counts[lane] { starts[lane] + k.to_i32() } else { NONE }
+                // The runs before this one can have grown since the last step.
+                if place != r.rest[i].manifolds[lane] { wanted = wanted | (1u32 << lane.to_u32()) }
+            }
+            if wanted != 0 { load_lanes(mut r.wide[i], mut r.rest[i], ids, k.to_i32(), wanted, from.surfaces, from.contact_sims, from.manifolds) }
+        }
+        let (start, end) = (run.start.to_u64(), (run.start + run.count).to_u64())
+        if prepare_run(mut r.wide[start..end], mut r.rest[start..end], mut r.warm[g], from, splat_x8(warm)) { any = true }
+    }
+    any
+}
+
+priv fn prepare_run(mut cs: [WideContact], mut rest: [WideRest], mut warm_start: WarmStart, from: RunSources, warm: simd<f32, 8>) -> bool {
+    let sides = read_bodies(mut cs[0], rest[0], from.bodies, from.static_sims)
+    warm_start.index_a = cs[0].index_a
+    warm_start.index_b = cs[0].index_b
+    for i in 0..cs.len {
+        cs[i].index_a = warm_start.index_a
+        cs[i].index_b = warm_start.index_b
+        // Where a contact has no manifold here, the last step may have left a zero below zero.
+        let present = std.simd.i32x8.from_array(rest[i].manifolds) != std.simd.i32x8.splat(NONE)
+        cs[i].twist_impulse = keep_x8(cs[i].twist_impulse, present)
+        rest[i].friction_impulse = keep3_x8(rest[i].friction_impulse, present)
+        prepare_manifold_x8(mut cs[i], mut rest[i], sides, warm)
+    }
+    warm_start_of_run(mut warm_start, cs, rest)
+
+    let have_restitution = any_x8(rest[0].restitution > splat_x8(0.0))
+    if rest[0].hit_lanes != 0 || have_restitution {
+        let a = from.states.gather_velocities([], warm_start.index_a)
+        let b = from.states.gather_velocities([], warm_start.index_b)
+        for i in 0..cs.len { note_approach(cs[i], mut rest[i], a, b) }
+    }
+    have_restitution
+}
+
+priv fn warm_start_of_run(mut warm: WarmStart, cs: [WideContact], rest: [WideRest]) {
+    let none = Vec3x8.zero()
+    let sum = WideImpulse { linear: none, angular_a: none, angular_b: none }
+    for i in 0..cs.len { sum = add_impulses(sum, cs[i], rest[i]) }
+    set_warm_start(mut warm, cs[0], sum)
+}
+
+// The stages for one manifold of a run are functions by themselves, for the reason that `sort_out` has.
+
+@inline(never)
+priv fn push_manifold_of_run(mut c: WideContact, mut a: Velocityx8, mut b: Velocityx8, k: PushStep, still: simd<bool, 8>) {
+    push_manifold_x8(mut c, mut a, mut b, k, still)
+}
+
+@inline(never)
+priv fn solve_manifold_of_run(
+    mut c: WideContact, mut rest: WideRest, mut a: Velocityx8, mut b: Velocityx8, delta_a: Deltax8, delta_b: Deltax8, inv_h: simd<f32, 8>,
+) {
+    let drift = Driftx8.new(c.normal, delta_a, delta_b)
+    solve_manifold_x8(mut c, mut rest, mut a, mut b, drift, inv_h)
+}
+
+@inline(never)
+priv fn bounce_manifold_of_run(
+    mut c: WideContact, mut rest: WideRest, mut a: Velocityx8, mut b: Velocityx8, inv_h: simd<f32, 8>, threshold: simd<f32, 8>, propagate: bool,
+) {
+    bounce_manifold_x8(mut c, mut rest, mut a, mut b, inv_h, threshold, propagate)
+}
+
+/// As `push_wide`.
+pub fn push_runs<B: MovingBodies>(mut states: B, shared: [SharedState], mut r: RunBuffers, range: RunRange, step: ContactStep) {
+    let k = new_push_step(step)
+    for g in range.start..range.end {
+        let run = r.runs[g]
+        let index_a = r.warm[g].index_a
+        let index_b = r.warm[g].index_b
+        let still = is_still_x8(index_a, index_b)
+        let a = states.gather_velocities(shared, index_a)
+        let b = states.gather_velocities(shared, index_b)
+        for i in run.start.to_u64()..(run.start + run.count).to_u64() { push_manifold_of_run(mut r.wide[i], mut a, mut b, k, still) }
+        states.scatter_velocities(shared, index_a, a.v, a.w)
+        states.scatter_velocities(shared, index_b, b.v, b.w)
+    }
+}
+
+/// As `solve_wide`.
+pub fn solve_runs<B: MovingBodies>(mut states: B, shared: [SharedState], mut r: RunBuffers, range: RunRange, step: ContactStep, last: bool) {
+    let inv_h = splat_x8(step.inv_h)
+    for g in range.start..range.end {
+        let run = r.runs[g]
+        let (start, end) = (run.start.to_u64(), (run.start + run.count).to_u64())
+        let index_a = r.warm[g].index_a
+        let index_b = r.warm[g].index_b
+        let delta_a = states.gather_deltas(shared, index_a)
+        let delta_b = states.gather_deltas(shared, index_b)
+        let a = states.gather_velocities(shared, index_a)
+        let b = states.gather_velocities(shared, index_b)
+        for i in start..end { solve_manifold_of_run(mut r.wide[i], mut r.rest[i], mut a, mut b, delta_a, delta_b, inv_h) }
+        states.scatter_velocities(shared, index_a, a.v, a.w)
+        states.scatter_velocities(shared, index_b, b.v, b.w)
+        if !last { warm_start_of_run(mut r.warm[g], r.wide[start..end], r.rest[start..end]) }
+    }
+}
+
+/// As `restitution_wide`.
+pub fn restitution_runs<B: MovingBodies>(mut states: B, shared: [SharedState], mut r: RunBuffers, range: RunRange, step: ContactStep) {
+    let inv_h = splat_x8(step.inv_h)
+    let threshold = splat_x8(-step.restitution_threshold)
+    for g in range.start..range.end {
+        let run = r.runs[g]
+        let start = run.start.to_u64()
+        if !step.propagate_restitution && all_zero_x8(r.rest[start].restitution) { continue }
+        let index_a = r.warm[g].index_a
+        let index_b = r.warm[g].index_b
+        let a = states.gather_velocities(shared, index_a)
+        let b = states.gather_velocities(shared, index_b)
+        for i in start..start + run.count.to_u64() {
+            bounce_manifold_of_run(mut r.wide[i], mut r.rest[i], mut a, mut b, inv_h, threshold, step.propagate_restitution)
+        }
+        states.scatter_velocities(shared, index_a, a.v, a.w)
+        states.scatter_velocities(shared, index_b, b.v, b.w)
+    }
+}
+
+/// As `store_wide`, for all runs.
+pub fn store_runs(mut r: RunBuffers, mut manifolds: [Manifold], hit_threshold: f32, mut hits: BitSet) -> bool {
+    let any = false
+    for run in r.runs {
+        let (start, end) = (run.start.to_u64(), (run.start + run.count).to_u64())
+        if store_wide(r.wide[start..end], mut r.rest[start..end], mut manifolds, hit_threshold, mut hits) { any = true }
+    }
+    any
+}

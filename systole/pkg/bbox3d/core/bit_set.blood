@@ -53,6 +53,14 @@ pub fn BitSet.clear(mut set: BitSet, bit: i32) {
     set.words[b / 64] = set.words[b / 64] & ~(1u64 << (b % 64))
 }
 
+/// 1 or 0.
+@inline(always)
+pub fn BitSet.bit(set: BitSet, bit: i32) -> u64 {
+    let b = bit.to_u64()
+    if b / 64 >= set.word_count { return 0 }
+    (set.words[b / 64] >> (b % 64)) & 1
+}
+
 @inline
 pub fn BitSet.get(set: BitSet, bit: i32) -> bool {
     let b = bit.to_u64()
@@ -73,4 +81,66 @@ pub fn BitSet.count(set: BitSet) -> u64 {
     let n: u64 = 0
     for i in 0..set.word_count { n += set.words[i].popcount() }
     n
+}
+
+/// Bits that many threads set and nobody clears meanwhile.
+@derive(Copy)
+pub struct SharedBits { priv words: view [std.sync.Atomic<u64>] }
+
+/// `n` words for many threads, all zero. They are made anew for each step: atomics cannot be cloned, and a world can only be cloned if it holds none.
+pub fn shared_words(n: u64) -> Vec<std.sync.Atomic<u64>> {
+    let words: Vec<std.sync.Atomic<u64>> = []
+    grow_with(mut words, n) { std.sync.Atomic.new<u64>(0) }
+    words
+}
+
+/// How many words `bit_count` bits need.
+@inline
+pub fn words_for(bit_count: u64) -> u64 { (bit_count + 63) / 64 }
+
+/// Sets a bit that is in use.
+@inline
+pub fn SharedBits.set(set: SharedBits, bit: i32) {
+    let b = bit.to_u64()
+    let words = set.words[..]
+    let mask = 1u64 << (b % 64)
+    // Skip the atomic write when already set, so threads sharing an island do not bounce one cache line.
+    if words[b / 64].load(.Relaxed) & mask == 0 {
+        let _ = words[b / 64].fetch_or(mask, .Relaxed)
+    }
+}
+
+@inline
+pub fn SharedBits.word_len(set: SharedBits) -> u64 { set.words.len }
+
+@inline
+pub fn SharedBits.get(set: SharedBits, bit: i32) -> bool {
+    let b = bit.to_u64()
+    (set.word(b / 64) >> (b % 64)) & 1 != 0
+}
+
+/// Bits `64 * i` to `64 * i + 63`.
+@inline
+pub fn SharedBits.word(set: SharedBits, i: u64) -> u64 {
+    let words = set.words[..]
+    words[i].load(.Relaxed)
+}
+
+/// The same bits as `from`.
+pub fn BitSet.copy_from(mut set: BitSet, from: SharedBits) {
+    set.reset(64 * from.word_len())
+    for i in 0..from.word_len() { set.words[i] = from.word(i) }
+}
+
+/// Where ids are noted: in a set, or in a list, where one can come twice.
+pub trait Marks { fn mark(mut m: Self, id: i32) }
+
+impl Marks for BitSet {
+    @inline(always)
+    fn mark(mut m: BitSet, id: i32) { m.set(id) }
+}
+
+impl Marks for Vec<i32> {
+    @inline(always)
+    fn mark(mut m: Vec<i32>, id: i32) { m.push(id) }
 }

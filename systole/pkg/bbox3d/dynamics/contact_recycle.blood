@@ -1,0 +1,297 @@
+/// Which contacts need no look at their shapes: those whose bodies barely moved against each other, and those of shapes that are
+/// still apart. Eight at a time: most contacts are one or the other, and then it is the memory of the bodies that takes the time,
+/// which is waited for only once for all eight.
+namespace bbox3d
+
+/// Lists where the awake bodies are.
+pub fn gather_poses(mut w: World) {
+    let awake = AWAKE_SET.to_u64()
+    let n = w.sets[awake].sims.len()
+    grow_to(mut w.step.poses, n, BodyPose.of(BodySim {}))
+    for i in 0..n { w.step.poses[i] = BodyPose.of(w.sets[awake].sims[i]) }
+}
+
+/// Where a body is, whatever set it is in. `side` says which body of the contact it is.
+@inline(always)
+pub fn pose_of(w: World, code: i32, contact: u64, side: u64) -> BodyPose {
+    if code >= 0 { return w.step.poses[code.to_u64()] }
+    // How far a static body reaches does not count.
+    if is_static_code(code) { return BodyPose { max_extent: std.simd.f32x4.splat(0.0), ..BodyPose.of(w.sets[STATIC_SET.to_u64()].sims[static_index_of_code(code)]) } }
+    sleeping_pose(w, w.contacts[contact].edges[side].body)
+}
+
+@cold
+priv fn sleeping_pose(w: World, body: i32) -> BodyPose { BodyPose.of(w.sim_at(body)) }
+
+/// Whether the boxes of the two shapes no longer overlap. Those that did still do if none is new, which saves reading them.
+@inline(always)
+pub fn boxes_parted(w: World, c: ContactSim) -> bool {
+    // One question and not two, since nobody can foresee which of the shapes it is.
+    if c.flags & SIM_BOXES_OVERLAP != 0 && w.step.grown.bit(c.shape_a) | w.step.grown.bit(c.shape_b) == 0 { return false }
+    !BoxV.from_aabb(w.fat_aabbs[c.shape_a.to_u64()]).overlaps(BoxV.from_aabb(w.fat_aabbs[c.shape_b.to_u64()]))
+}
+
+/// What rounding can do to a distance is less than this part of the lengths it comes from.
+pub const GAP_ROUNDING: f32 = 1.0e-5
+
+/// Updates awake contacts, the first `count` of `ids`, and marks those whose state changed.
+pub fn update_awake_contacts<H: StepHooks>(mut w: World, mut hooks: H, ids: [i32; 8], count: u64, will_solve: bool) {
+    if count == 8 {
+        let flags = w.contact_sims[ids[0].to_u64()].flags
+        if flags & CONTACT_ROUND != 0 && update_fast_spheres(mut w, mut hooks, ids) { return }
+        if flags & SIM_MESH != 0 && fast_surface_contacts(w, ids) {
+            for id in ids { renew_contact(mut w, mut hooks, id, .None) }
+            return
+        }
+    }
+    let found = sort_out(w, ids, count)
+    // One kind after another, since which one a contact is cannot be foreseen. Only the last ones have an order that matters.
+    let bits = found.again
+    while bits != 0 {
+        reuse_contact(mut w, ids[bits.trailing_zeros().to_u64()], will_solve)
+        bits = bits & (bits - 1)
+    }
+    bits = found.apart
+    while bits != 0 {
+        let lane = bits.trailing_zeros().to_u64()
+        keep_apart(mut w, ids[lane], found, lane)
+        bits = bits & (bits - 1)
+    }
+    bits = ~(found.again | found.apart) & ((1u32 << count.to_u32()) - 1)
+    let round = round_lanes(w, ids, bits & found.known)
+    let rounds = if round.popcount() > 1 { RoundLanes.of(w, ids, round, found) } else { RoundLanes.none() }
+    while bits != 0 {
+        let lane = bits.trailing_zeros().to_u64()
+        if (rounds.done >> lane.to_u32()) & 1 != 0 { renew_round_contact(mut w, mut hooks, ids[lane], rounds, found, lane) } else {
+            renew_contact(mut w, mut hooks, ids[lane], found.between(lane))
+        }
+        bits = bits & (bits - 1)
+    }
+}
+
+/// Those of the lanes whose contacts `RoundLanes` can look at.
+@inline(always)
+pub fn round_lanes(w: World, ids: [i32; 8], lanes: u32) -> u32 {
+    let round: u32 = 0
+    let bits: u32 = lanes
+    while bits != 0 {
+        let lane = bits.trailing_zeros()
+        bits = bits & (bits - 1)
+        let flags = w.contact_sims[ids[lane.to_u64()].to_u64()].flags
+        round = round | (if flags & (CONTACT_ROUND | SIM_ENABLE_PRE_SOLVE) == CONTACT_ROUND { 1u32 << lane } else { 0 })
+    }
+    round
+}
+
+/// Does what `renew_contact` does for a contact that `RoundLanes` looked at.
+@inline
+priv fn renew_round_contact<H: StepHooks>(mut w: World, mut hooks: H, id: i32, rounds: RoundLanes, found: SortedOut, lane: u64) {
+    let at = id.to_u64()
+    w.step.outdated.set_grow(id)
+    let views = ShapeViews { shapes: w.shapes[..], solids: w.solids, materials: w.shape_materials[..], world_id: w.world_id }
+    let changed = finish_round_contact(views, mut hooks, mut w.contact_sims[at], mut w.contact_surfaces[at], mut w.contact_gaps[at], mut w.manifolds,
+        rounds, found, lane)
+    if changed { w.step.changed.set(id) }
+}
+
+/// Does what `renew_contact` does for two shapes that did not touch and that what `ContactGap` has still parts.
+@inline(always)
+priv fn keep_apart(mut w: World, id: i32, found: SortedOut, lane: u64) {
+    let calls = sat_calls_saved(w.contact_sims[id.to_u64()])
+    w.contact_sims[id.to_u64()] = still_apart(w.contact_sims[id.to_u64()], found, lane)
+    w.step.sat_calls += calls
+    w.step.sat_cache_hits += calls
+}
+
+/// Two hulls that are known to be apart count as if the axis of the last step had parted them.
+@inline(always)
+pub fn sat_calls_saved(sim: ContactSim) -> i32 { ((sim.flags / SIM_GAP_A | sim.flags / SIM_GAP_B) & 1).to_i32() }
+
+/// The contact in a lane, whose shapes are still apart.
+@inline(always)
+pub fn still_apart(sim: ContactSim, found: SortedOut, lane: u64) -> ContactSim {
+    let q: [f32; 8] = std.simd.f32x8.to_array(found.turns[lane])
+    ContactSim {
+        flags: (sim.flags & ~SIM_RECYCLE_HINT) | SIM_RELATIVE_TRANSFORM_VALID | SIM_BOXES_OVERLAP,
+        cached_rotation_a: Quat.new(q[0], q[1], q[2], q[3]), cached_rotation_b: Quat.new(q[4], q[5], q[6], q[7]), cached_position: found.position.lane(lane), ..sim
+    }
+}
+
+/// Keeps a contact as it was.
+@inline
+priv fn reuse_contact(mut w: World, id: i32, will_solve: bool) {
+    let at = id.to_u64()
+    let flags = w.contact_sims[at].flags | SIM_BOXES_OVERLAP | SIM_RECYCLE_HINT
+    w.step.recycled_contacts += 1
+    if flags & SIM_TOUCHING != 0 {
+        // The solver updates the separations when it reads the points, which saves reading them twice.
+        if will_solve { flags = flags | SIM_RECYCLED } else {
+            let a = w.bodies[w.contacts[at].edges[0].body.to_u64()]
+            let b = w.bodies[w.contacts[at].edges[1].body.to_u64()]
+            update_recycled_manifolds(w.contact_surfaces[at], w.contact_sims[at], mut w.manifolds,
+                w.sets[a.set_index.to_u64()].sims[a.local_index.to_u64()], w.sets[b.set_index.to_u64()].sims[b.local_index.to_u64()])
+        }
+    }
+    w.contact_sims[at].flags = flags
+}
+
+/// Two halves of a register.
+@inline(always)
+priv fn join_x4(a: simd<f32, 4>, b: simd<f32, 4>) -> simd<f32, 8> {
+    std.simd.f32x8.from_array([a.lane(0), a.lane(1), a.lane(2), a.lane(3), b.lane(0), b.lane(1), b.lane(2), b.lane(3)])
+}
+
+/// What `sort_out` found: a bit for each contact that can be used again, and for each that is still apart.
+@derive(Copy)
+pub struct SortedOut {
+    again: u32
+    apart: u32
+    /// The lanes of which the rest is known. That is not so for contacts that had to be looked at anyway.
+    known: u32
+    /// The rotations of both bodies of each contact, and in lanes where the second is in the frame of the first and how it is turned there.
+    turns: [simd<f32, 8>; 8]
+    position: Vec3x8
+    rotation: Quatx8
+    /// In lanes, how both are turned in the world, and the way from the first to the second.
+    now_a: Quatx8
+    now_b: Quatx8
+    between: Vec3x8
+}
+
+/// The second body of a contact in the frame of the first, if it is known.
+@inline(always)
+pub fn SortedOut.between(s: SortedOut, lane: u64) -> Option<Transform> {
+    if (s.known >> lane.to_u32()) & 1 == 0 { return .None }
+    .Some(Transform { p: s.position.lane(lane), q: Quat { v: s.rotation.v.lane(lane), s: s.rotation.s.lane(lane) } })
+}
+
+/// Says of the first `count` of `ids` which contacts are still good, because their bodies moved so little against each other since
+/// the points were computed, and which of the others are of shapes that the same plane still parts.
+///
+/// By itself, and not a part of who calls it: there the small functions that it uses would be too deep to become a part of the loop.
+@inline(never)
+priv fn sort_out(w: World, ids: [i32; 8], count: u64) -> SortedOut {
+    let zero = std.simd.f32x8.splat(0.0)
+    // A lane that stays zero has no tolerance and no gap, so it is neither.
+    let turns_before: [simd<f32, 8>; 8] = [zero; 8]
+    let turns: [simd<f32, 8>; 8] = [zero; 8]
+    let origins: [simd<f32, 8>; 8] = [zero; 8]
+    let reaches: [simd<f32, 8>; 8] = [zero; 8]
+    let faces: [simd<f32, 8>; 8] = [zero; 8]
+    let sizes: [simd<f32, 8>; 8] = [zero; 8]
+    let wanted = SIM_RELATIVE_TRANSFORM_VALID | CONTACT_RECYCLE
+    // For shapes that do not touch, and for those that do. Looked up, since which it is cannot be foreseen.
+    let tolerances: [f32; 2] = [min_f32(w.contact_recycle_distance, SPECULATIVE_DISTANCE), w.contact_recycle_distance]
+    let known: u32 = 0
+    let recycling: u32 = 0
+    let on_a: u32 = 0
+    let on_b: u32 = 0
+    let round: u32 = 0
+    for lane in 0..count {
+        let at = ids[lane].to_u64()
+        let c = w.contact_sims[at]
+        let bit = 1u32 << lane.to_u32()
+        let recycle = c.flags & wanted == wanted && w.contact_recycle_distance > 0.0
+        if (!recycle && c.flags & SIM_ANY_GAP == 0) || boxes_parted(w, c) { continue }
+        known = known | bit
+        recycling = recycling | (if recycle { bit } else { 0 })
+        on_a = on_a | ((c.flags / SIM_GAP_A) & 1) << lane.to_u32()
+        on_b = on_b | ((c.flags / SIM_GAP_B) & 1) << lane.to_u32()
+        round = round | (c.flags / SIM_GAP_ROUND) << lane.to_u32()
+        if c.flags & SIM_ANY_GAP != 0 {
+            let g = w.contact_gaps[at]
+            faces[lane] = std.simd.f32x8.from_array([g.normal.x, g.normal.y, g.normal.z, g.offset, g.center.x, g.center.y, g.center.z, g.radius])
+            sizes[lane] = std.simd.f32x8.from_array([g.extents.x, g.extents.y, g.extents.z, g.end_radius, 0.0, 0.0, 0.0, 0.0])
+        }
+        let a = pose_of(w, c.sim_code_a, at, 0)
+        let b = pose_of(w, c.sim_code_b, at, 1)
+        let (ra, rb, p) = (c.cached_rotation_a, c.cached_rotation_b, c.cached_position)
+        let extent = max_x4(a.max_extent, b.max_extent)
+        let tolerance = tolerances[((c.flags / SIM_TOUCHING) & 1).to_u64()]
+        turns_before[lane] = std.simd.f32x8.from_array([ra.v.x, ra.v.y, ra.v.z, ra.s, rb.v.x, rb.v.y, rb.v.z, rb.s])
+        turns[lane] = join_x4(a.rotation, b.rotation)
+        origins[lane] = join_x4(a.origin, b.origin)
+        reaches[lane] = std.simd.f32x8.from_array([p.x, p.y, p.z, tolerance, extent.lane(0), extent.lane(1), extent.lane(2), 0.0])
+    }
+    if recycling | on_a | on_b | round == 0 {
+        let none = Quatx8 { v: Vec3x8.zero(), s: zero }
+        return SortedOut { again: 0, apart: 0, known: 0, turns: turns, position: none.v, rotation: none, now_a: none, now_b: none, between: none.v }
+    }
+
+    let q = transpose_x8(turns)
+    let o = transpose_x8(origins)
+    let now_a = Quatx8 { v: Vec3x8 { x: q[0], y: q[1], z: q[2] }, s: q[3] }
+    let now_b = Quatx8 { v: Vec3x8 { x: q[4], y: q[5], z: q[6] }, s: q[7] }
+    let between = Vec3x8 { x: o[4] - o[0], y: o[5] - o[1], z: o[6] - o[2] }
+    let position = now_a.inv_rotate(between)
+    let rotation = now_a.inv_mul(now_b)
+    let slow = ((to_bits_x8(o[3]) | to_bits_x8(o[7])) & std.simd.u32x8.splat(BODY_IS_FAST)) == std.simd.u32x8.splat(0)
+    let again = recycling & slow.bitmask() & if_barely_moved(turns_before, reaches, now_a, now_b, position, rotation)
+    let others = (on_a | on_b | round) & ~again
+    let apart = if others == 0 { 0 } else { others & if_in_front(faces, sizes, now_a, now_b, between, lanes_of(on_b), lanes_of(round)) }
+    SortedOut {
+        again: again, apart: apart, known: known, turns: turns, position: position, rotation: rotation, now_a: now_a, now_b: now_b, between: between,
+    }
+}
+
+@inline(always)
+priv fn blend_quat(a: Quatx8, b: Quatx8, mask: simd<bool, 8>) -> Quatx8 {
+    Quatx8 { v: Vec3x8 { x: blend_x8(a.v.x, b.v.x, mask), y: blend_x8(a.v.y, b.v.y, mask), z: blend_x8(a.v.z, b.v.z, mask) }, s: blend_x8(a.s, b.s, mask) }
+}
+
+/// Where a shape is in front of a plane that touches the other: the box or the ball around a hull, or in the lanes of `round` a sphere or a capsule.
+/// `faces` and `sizes` have what `ContactGap` has. The plane is of the first body, or of the second in the lanes of `on_b`. `between` goes from the
+/// first body to the second.
+@inline(always)
+priv fn if_in_front(faces: [simd<f32, 8>; 8], sizes: [simd<f32, 8>; 8], now_a: Quatx8, now_b: Quatx8, between: Vec3x8, on_b: simd<bool, 8>,
+    round: simd<bool, 8>) -> u32 {
+    let f = transpose_x8(faces)
+    let s = transpose_x8(sizes)
+    let normal = blend_quat(now_a, now_b, on_b).rotate(Vec3x8 { x: f[0], y: f[1], z: f[2] })
+    let way = blend3_x8(between, between.neg(), on_b)
+    // The normal in the frame of the other shape, where its box is straight.
+    let local = blend_quat(now_b, now_a, on_b).inv_rotate(normal)
+    let center = normal.dot(way) + local.dot(Vec3x8 { x: f[4], y: f[5], z: f[6] })
+    // Both hold all of a hull, so the lesser of them does too.
+    let extents = Vec3x8 { x: s[0], y: s[1], z: s[2] }
+    let reach = blend_x8(min_x8(local.abs().dot(extents), f[7]), abs_x8(local.dot(extents)) + s[3], round)
+    let far = between.abs()
+    (center - reach > f[3] + std.simd.f32x8.splat(GAP_ROUNDING) * (far.x + far.y + far.z)).bitmask()
+}
+
+/// Where two bodies moved less than the tolerance in `reaches` against each other. `position` and `rotation` are of the second one in the frame of the first.
+@inline(always)
+priv fn if_barely_moved(turns_before: [simd<f32, 8>; 8], reaches: [simd<f32, 8>; 8], now_a: Quatx8, now_b: Quatx8, position: Vec3x8,
+    rotation: Quatx8) -> u32 {
+    let r = transpose_x8(turns_before)
+    let e = transpose_x8(reaches)
+    let before_a = Quatx8 { v: Vec3x8 { x: r[0], y: r[1], z: r[2] }, s: r[3] }
+    let before_b = Quatx8 { v: Vec3x8 { x: r[4], y: r[5], z: r[6] }, s: r[7] }
+    let position_before = Vec3x8 { x: e[0], y: e[1], z: e[2] }
+    let tolerance = e[3]
+    let extent = Vec3x8 { x: e[4], y: e[5], z: e[6] }
+
+    // The square of the cosine of half the angle that each turned.
+    let angle_a = now_a.dot(before_a)
+    let angle_b = now_b.dot(before_b)
+    let angular = min_x8(angle_a * angle_a, angle_b * angle_b)
+    let moved = position_before.sub(position)
+    let distance_squared = moved.dot(moved)
+    let near = (angular > std.simd.f32x8.splat(CONTACT_RECYCLE_ANGULAR_DISTANCE)) & (distance_squared < tolerance * tolerance)
+
+    // How far the turn between the two bodies can have moved a point of them.
+    let slack = tolerance - sqrt_x8(distance_squared)
+    let turned = before_a.inv_mul(before_b).inv_mul(rotation).v.abs()
+    let arc = turned.modified_cross(extent)
+    (near & (std.simd.f32x8.splat(4.0) * arc.dot(arc) < slack * slack)).bitmask()
+}
+
+/// A fast body cannot reuse a contact, and surfaces never keep a separating plane.
+priv fn fast_surface_contacts(w: World, ids: [i32; 8]) -> bool {
+    for id in ids {
+        let c = w.contact_sims[id.to_u64()]
+        if c.flags & (SIM_MESH | SIM_ANY_GAP) != SIM_MESH || c.sim_code_b < 0 { return false }
+        if w.step.poses[c.sim_code_b.to_u64()].origin.lane(3).to_bits() & BODY_IS_FAST == 0 { return false }
+    }
+    true
+}

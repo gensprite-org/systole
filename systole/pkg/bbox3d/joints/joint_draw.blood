@@ -1,0 +1,414 @@
+/// Shows joints, for `World.draw`: their frames, their limits, and with `DrawOptions.joint_extras` what they do.
+namespace bbox3d
+
+/// The joints of a body from `key` on, but for those that were drawn with another body.
+priv fn draw_joints<D: DebugDraw>(w: World, mut draw: D, mut drawn: BitSet, options: DrawOptions, key: i32) {
+    let next = key
+    while next != NONE {
+        let id = next >> 1
+        let joint = w.joints.list[id.to_u64()]
+        next = joint.edges[(next & 1).to_u64()].next_key
+        if drawn.get(id) { continue }
+        drawn.set(id)
+        // One with a disabled body does nothing.
+        if joint.set_index != DISABLED_SET { draw_joint(w, mut draw, options, joint) }
+    }
+}
+
+/// The two frames of a joint in the world, and how large it is drawn.
+@derive(Copy)
+priv struct JointView { a: WorldTransform, b: WorldTransform, scale: f32 }
+
+priv fn draw_joint<D: DebugDraw>(w: World, mut draw: D, options: DrawOptions, joint: Joint) {
+    let sim = w.joints.sims[joint.id.to_u64()]
+    let at = sim.slot.to_u64()
+    let v = JointView {
+        a: w.sim_at(sim.body_a).transform.mul(sim.local_frame_a), b: w.sim_at(sim.body_b).transform.mul(sim.local_frame_b),
+        scale: max_f32(0.0001, options.joint_scale * joint.draw_scale),
+    }
+    let extras = options.joint_extras
+    match sim.joint_type {
+        .Parallel => {
+            draw_axis(mut draw, v.a, Vec3.AXIS_Z, 0.1 * v.scale, Color.GREEN)
+            draw_axis(mut draw, v.b, Vec3.AXIS_Z, 0.1 * v.scale, Color.BLUE)
+        }
+        .Distance => draw_distance_joint(mut draw, w.joints.distances.items[at], v)
+        .Filter => draw.segment(v.a.p, v.b.p, Color.GOLD)
+        .Motor => {
+            draw.segment(v.a.p, v.b.p, Color.PLUM)
+            draw.point(v.a.p, 8.0, Color.YELLOW_GREEN)
+            draw.point(v.b.p, 8.0, Color.PLUM)
+        }
+        .Prismatic => draw_prismatic_joint(mut draw, w.joints.prismatics.items[at], v)
+        .Revolute => draw_revolute_joint(mut draw, w.joints.revolutes.items[at], v)
+        .Spherical => draw_spherical_joint(mut draw, w.joints.sphericals.items[at], v)
+        .Weld => {
+            let extents = Vec3.new(0.1 * v.scale, 0.05 * v.scale, 0.025 * v.scale)
+            draw.box(extents, v.a, Color.DARK_ORANGE)
+            draw.box(extents, v.b, Color.DARK_CYAN)
+        }
+        .Wheel => draw_wheel_joint(mut draw, w.joints.wheels.items[at], v)
+        .Mover => draw_mover_joint(w, mut draw, options, sim, w.joints.movers.items[at], v)
+        .Pogo => draw_pogo_joint(w, mut draw, extras, w.joints.pogos.items[at], v)
+        .MotionLock => draw_motion_lock_joint(mut draw, w.joints.motion_locks.items[at], v)
+        .Tire => draw_tire_joint(w, mut draw, extras, sim, w.joints.tires.items[at], v)
+    }
+
+    let middle = v.a.p.lerp(v.b.p, 0.5)
+    if options.graph_colors && joint.color_index != NONE { draw.point(middle, 5.0, CONTACT_COLORS[joint.color_index.to_u64()]) }
+    // Those three have texts of their own.
+    if !extras || sim.joint_type == .Mover || sim.joint_type == .Pogo || sim.joint_type == .Tire { return }
+    let force = force_of(w, joint.id)
+    draw.segment(middle, middle.offset(force.scale(options.force_scale)), Color.AZURE)
+    let s = "f = "
+    push_short(mut s, force.length())
+    s.push(", t = ")
+    push_short(mut s, torque_of(w, joint.id).length())
+    draw.text(middle, s, Color.AZURE)
+}
+
+/// A line along an axis of a frame.
+priv fn draw_axis<D: DebugDraw>(mut draw: D, frame: WorldTransform, axis: Vec3, length: f32, color: Color) {
+    draw.segment(frame.p, frame.p.offset(frame.q.rotate(axis).scale(length)), color)
+}
+
+priv fn draw_axes<D: DebugDraw>(mut draw: D, frame: WorldTransform, length: f32) {
+    draw_axis(mut draw, frame, Vec3.AXIS_X, length, Color.RED)
+    draw_axis(mut draw, frame, Vec3.AXIS_Y, length, Color.GREEN)
+    draw_axis(mut draw, frame, Vec3.AXIS_Z, length, Color.BLUE)
+}
+
+priv fn draw_distance_joint<D: DebugDraw>(mut draw: D, j: DistanceJoint, v: JointView) {
+    let axis = v.b.p.sub(v.a.p).normalize()
+    if j.min_length < j.max_length && j.enable_limit {
+        let least = v.a.p.offset(axis.scale(j.min_length))
+        let most = v.a.p.offset(axis.scale(j.max_length))
+        if j.min_length > LINEAR_SLOP { draw.point(least, 6.0, Color.LIGHT_GREEN) }
+        if j.max_length < HUGE { draw.point(most, 6.0, Color.RED) }
+        if j.min_length > LINEAR_SLOP && j.max_length < HUGE { draw.segment(least, most, Color.GRAY) }
+    }
+    draw.segment(v.a.p, v.b.p, Color.WHITE)
+    draw.point(v.a.p, 4.0, Color.WHITE)
+    draw.point(v.b.p, 4.0, Color.WHITE)
+    if j.hertz > 0.0 && j.enable_spring { draw.point(v.a.p.offset(axis.scale(j.length)), 4.0, Color.BLUE) }
+}
+
+priv fn draw_prismatic_joint<D: DebugDraw>(mut draw: D, j: PrismaticJoint, v: JointView) {
+    let axes = Matrix3.from_quat(v.a.q)
+    draw.segment(v.a.p, v.a.p.offset(axes.cy.scale(0.2 * v.scale)), Color.GREEN)
+    draw.segment(v.a.p, v.a.p.offset(axes.cz.scale(0.2 * v.scale)), Color.BLUE)
+    if j.enable_limit {
+        let lower = v.a.p.offset(axes.cx.scale(j.lower_translation))
+        let upper = v.a.p.offset(axes.cx.scale(j.upper_translation))
+        draw.segment(lower, upper, Color.ORANGE)
+        draw.point(lower, 10.0, Color.GREEN)
+        draw.point(upper, 10.0, Color.RED)
+    } else {
+        draw.segment(v.a.p.offset(axes.cx.scale(-0.5 * v.scale)), v.a.p.offset(axes.cx.scale(0.5 * v.scale)), Color.ORANGE)
+    }
+    draw.point(v.b.p, 8.0, Color.VIOLET)
+}
+
+priv const SLICES: i32 = 16
+
+/// The angles that a joint can have about its z axis, as a slice of a cake, and the one that it has.
+priv fn draw_twist<D: DebugDraw>(mut draw: D, v: JointView, lower: f32, upper: f32, radius: f32) {
+    for i in 0..SLICES {
+        let t1 = i.to_f32() / SLICES.to_f32()
+        let t2 = (i + 1).to_f32() / SLICES.to_f32()
+        let angle1 = (1.0 - t1) * lower + t1 * upper
+        let angle2 = (1.0 - t2) * lower + t2 * upper
+        let p1 = v.a.point(Vec3.new(radius * cos(angle1), radius * sin(angle1), 0.0))
+        let p2 = v.a.point(Vec3.new(radius * cos(angle2), radius * sin(angle2), 0.0))
+        if i == 0 { draw.segment(v.a.p, p1, Color.CYAN) }
+        if i == SLICES - 1 { draw.segment(p2, v.a.p, Color.CYAN) }
+        draw.segment(p1, p2, Color.CYAN)
+    }
+    let angle = v.a.q.inv_mul(nearer(v.a.q, v.b.q)).twist_angle()
+    draw.segment(v.a.p, v.a.point(Vec3.new(radius * cos(angle), radius * sin(angle), 0.0)), Color.YELLOW)
+}
+
+priv fn draw_revolute_joint<D: DebugDraw>(mut draw: D, j: RevoluteJoint, v: JointView) {
+    draw_axes(mut draw, v.a, 0.1 * v.scale)
+    if j.enable_limit { draw_twist(mut draw, v, j.lower_angle, j.upper_angle, 0.2 * v.scale) }
+}
+
+priv fn draw_spherical_joint<D: DebugDraw>(mut draw: D, j: SphericalJoint, v: JointView) {
+    draw_axes(mut draw, v.a, 0.1 * v.scale)
+    draw_axis(mut draw, v.b, Vec3.AXIS_Z, 0.2 * v.scale, Color.ORANGE)
+    if j.enable_twist_limit { draw_twist(mut draw, v, j.lower_twist_angle, j.upper_twist_angle, 0.1 * v.scale) }
+    if j.enable_cone_limit {
+        let radius = 0.1 * v.scale * sin(j.cone_angle)
+        let height = 0.1 * v.scale * cos(j.cone_angle)
+        for i in 0..SLICES {
+            let angle1 = 2.0 * i.to_f32() / SLICES.to_f32() * PI
+            let angle2 = 2.0 * (i + 1).to_f32() / SLICES.to_f32() * PI
+            let p1 = v.a.point(Vec3.new(radius * cos(angle1), radius * sin(angle1), height))
+            let p2 = v.a.point(Vec3.new(radius * cos(angle2), radius * sin(angle2), height))
+            draw.segment(v.a.p, p1, Color.CYAN)
+            draw.segment(p1, p2, Color.CYAN)
+        }
+    }
+}
+
+priv fn draw_wheel_joint<D: DebugDraw>(mut draw: D, j: WheelJoint, v: JointView) {
+    let a = Matrix3.from_quat(v.a.q)
+    let b = Matrix3.from_quat(v.b.q)
+    draw.segment(v.a.p, v.b.p, Color.BLUE)
+    if j.enable_suspension_limit {
+        let lower = v.a.p.offset(a.cx.scale(j.lower_suspension_limit))
+        let upper = v.a.p.offset(a.cx.scale(j.upper_suspension_limit))
+        draw.segment(lower, upper, Color.GRAY)
+        draw.segment(lower.offset(a.cy.scale(-0.1 * v.scale)), lower.offset(a.cy.scale(0.1 * v.scale)), Color.GREEN)
+        draw.segment(upper.offset(a.cy.scale(-0.1 * v.scale)), upper.offset(a.cy.scale(0.1 * v.scale)), Color.RED)
+    } else {
+        draw.segment(v.a.p.offset(a.cx.scale(-1.0 * v.scale)), v.a.p.offset(a.cx.scale(1.0 * v.scale)), Color.GRAY)
+    }
+    if j.enable_steering && j.enable_steering_limit {
+        let frame = WorldTransform { p: v.b.p, q: v.a.q }
+        let radius = 0.5 * v.scale
+        let delta = cos_sin((j.upper_steering_limit - j.lower_steering_limit) / SLICES.to_f32())
+        let at = cos_sin(j.lower_steering_limit)
+        let p1 = frame.point(Vec3.new(0.0, -radius * at.sine, radius * at.cosine))
+        for i in 0..SLICES {
+            at = CosSin { cosine: delta.cosine * at.cosine - delta.sine * at.sine, sine: delta.sine * at.cosine + delta.cosine * at.sine }
+            let p2 = frame.point(Vec3.new(0.0, -radius * at.sine, radius * at.cosine))
+            if i == 0 { draw.segment(frame.p, p1, Color.CYAN) }
+            if i == SLICES - 1 { draw.segment(p2, frame.p, Color.CYAN) }
+            draw.segment(p1, p2, Color.CYAN)
+            p1 = p2
+        }
+    }
+    draw.segment(v.b.p.offset(b.cz.scale(-0.5 * v.scale)), v.b.p.offset(b.cz.scale(0.5 * v.scale)), Color.MAGENTA)
+    draw.point(v.a.p, 5.0, Color.GRAY)
+    draw.point(v.b.p, 5.0, Color.DIM_GRAY)
+}
+
+/// Between two colors, by how much there is of each of their three parts.
+priv fn mix_colors(a: Color, b: Color, t: f32) -> Color {
+    let bits: u32 = 0
+    for part in 0..3u32 {
+        let from = ((a.bits >> (8 * part)) & 0xFF).to_f32()
+        let to = ((b.bits >> (8 * part)) & 0xFF).to_f32()
+        bits = bits | ((lerp_f32(from, to, t) + 0.5).to_u32() << (8 * part))
+    }
+    Color { bits: bits }
+}
+
+/// A ring that is the bluer the farther the character is from the velocity that it should have, and an arrow for the force.
+priv fn draw_mover_joint<D: DebugDraw>(w: World, mut draw: D, options: DrawOptions, sim: JointSim, j: MoverJoint, v: JointView) {
+    let axes = Matrix3.from_quat(v.b.q)
+    let (v_a, _) = velocities_or_none(w, sim.body_a)
+    let (v_b, _) = velocities_or_none(w, sim.body_b)
+    let error = v_b.sub(v_a).sub(j.linear_velocity)
+    let off = Vec2.new(error.dot(axes.cx), error.dot(axes.cz))
+    let target = Vec2.new(j.linear_velocity.dot(axes.cx), j.linear_velocity.dot(axes.cz)).length()
+    let color = if target > 0.0 { mix_colors(Color.WHITE, Color.BLUE, clamp_f32(off.length() / target, 0.0, 1.0)) } else { Color.WHITE }
+
+    let radius = options.joint_scale
+    let rx = axes.cx.scale(radius)
+    let rz = axes.cz.scale(radius)
+    let turn = cos_sin(2.0 * PI / 32.0)
+    let at = Vec2.new(1.0, 0.0)
+    let p1 = v.b.p.offset(rx)
+    for _ in 0..32 {
+        at = Vec2.new(turn.cosine * at.x - turn.sine * at.y, turn.sine * at.x + turn.cosine * at.y)
+        let p2 = v.b.p.offset(blend2(at.x, rx, at.y, rz))
+        draw.segment(p1, p2, color)
+        p1 = p2
+    }
+    if j.max_force > 0.0 {
+        let force = blend2(j.impulse.x, rx, j.impulse.y, rz)
+        let start = v.b.p.offset(force.normalize().scale(-radius))
+        draw_arrow(mut draw, start, start.offset(force.scale(w.inv_h / j.max_force)), axes.cy, 0.1 * options.joint_scale)
+    }
+}
+
+/// Its head lies in the plane with this normal.
+priv fn draw_arrow<D: DebugDraw>(mut draw: D, from: Pos, to: Pos, normal: Vec3, size: f32) {
+    draw.segment(from, to, Color.WHITE)
+    let shaft = to.sub(from)
+    let length = shaft.length()
+    if length < 1.0e-6 { return }
+    let along = Vec3.new(shaft.x / length, shaft.y / length, shaft.z / length)
+    let side = normal.cross(along).normalize().scale(size * 0.5)
+    let back = along.scale(-size)
+    draw.segment(to, to.offset(back.add(side)), Color.WHITE)
+    draw.segment(to, to.offset(back.sub(side)), Color.WHITE)
+}
+
+priv fn draw_pogo_joint<D: DebugDraw>(w: World, mut draw: D, extras: bool, j: PogoJoint, v: JointView) {
+    let axis = v.b.q.rotate(Vec3.AXIS_Y)
+    let perp1 = axis.perp()
+    let perp2 = axis.cross(perp1)
+    let length = v.b.p.sub(v.a.p).dot(axis)
+    let foot = v.b.p.offset(axis.scale(-length))
+    let force = w.inv_h * j.impulse
+    let color = if j.hertz == 0.0 {
+        Color.GRAY
+    } else if (force > 0.0 && force >= 0.99 * j.max_compression_force) || (force < 0.0 && -force >= 0.99 * j.max_tension_force) {
+        Color.RED
+    } else if force > 0.0 { Color.LIME_GREEN } else if force < 0.0 { Color.DEEP_SKY_BLUE } else { Color.LIGHT_GRAY }
+
+    let width = 0.1 * v.scale
+    let p1 = v.b.p
+    for i in 1..=12 {
+        let side = if i == 12 { 0.0 } else if i % 2 == 1 { width } else { -width }
+        let t = i.to_f32() / 12.0
+        let p2 = v.b.p.offset(axis.scale(-t * length).mul_add(side, perp2))
+        draw.segment(p1, p2, color)
+        p1 = p2
+    }
+    let rest = v.b.p.offset(axis.scale(-j.rest_length))
+    let tick = 1.5 * width
+    draw.segment(rest.offset(perp1.scale(-tick)), rest.offset(perp1.scale(tick)), Color.WHITE)
+    draw.segment(rest.offset(perp2.scale(-tick)), rest.offset(perp2.scale(tick)), Color.WHITE)
+    if v.a.p.sub(foot).length() > LINEAR_SLOP { draw.segment(foot, v.a.p, Color.DIM_GRAY) }
+    draw.point(v.a.p, 6.0, color)
+    draw.segment(v.a.p, v.a.p.offset(j.normal.scale(0.5 * v.scale)), Color.ORANGE)
+    if extras {
+        let s = "length = "
+        s.push_f32_ties_even(length, 3)
+        s.push(", rest = ")
+        s.push_f32_ties_even(j.rest_length, 3)
+        s.push(", f = ")
+        s.push_f32_ties_even(force, 1)
+        s.push(", v = ")
+        s.push_f32_ties_even(j.velocity, 3)
+        draw.text(v.b.p, s, color)
+    }
+}
+
+/// The line or the plane that is free, and how far the body is off it.
+priv fn draw_motion_lock_joint<D: DebugDraw>(mut draw: D, j: MotionLockJoint, v: JointView) {
+    let axes = Matrix3.from_quat(v.a.q)
+    let all: [Vec3; 3] = [axes.cx, axes.cy, axes.cz]
+    let delta = v.b.p.sub(v.a.p)
+    let margin = 0.25 * v.scale
+    let free: [Vec3; 3] = [Vec3.ZERO; 3]
+    let lower: [f32; 3] = [0.0; 3]
+    let upper: [f32; 3] = [0.0; 3]
+    let count: u64 = 0
+    let moved = Vec3.ZERO
+    for i in 0..3u64 {
+        if j.lock_linear[i] { continue }
+        let d = delta.dot(all[i])
+        free[count] = all[i]
+        lower[count] = min_f32(d, 0.0) - margin
+        upper[count] = max_f32(d, 0.0) + margin
+        moved = moved.mul_add(d, all[i])
+        count += 1
+    }
+    if count == 1 { draw.segment(v.a.p.offset(free[0].scale(lower[0])), v.a.p.offset(free[0].scale(upper[0])), Color.ORANGE) }
+    if count == 2 {
+        let corners: [Pos; 4] = [
+            v.a.p.offset(blend2(lower[0], free[0], lower[1], free[1])), v.a.p.offset(blend2(upper[0], free[0], lower[1], free[1])),
+            v.a.p.offset(blend2(upper[0], free[0], upper[1], free[1])), v.a.p.offset(blend2(lower[0], free[0], upper[1], free[1])),
+        ]
+        for i in 0..4u64 { draw.segment(corners[i], corners[(i + 1) % 4], Color.ORANGE) }
+    }
+    if count < 3 {
+        draw.point(v.a.p, 6.0, Color.ORANGE)
+        draw.segment(v.a.p.offset(moved), v.b.p, Color.RED)
+    }
+    if j.lock_angular_xy {
+        let length = 0.2 * v.scale
+        let radius = 0.5 * length
+        draw.segment(v.a.p, v.a.p.offset(axes.cz.scale(length)), Color.YELLOW)
+        let v1 = Vec3.new(radius, 0.0, 0.0)
+        for i in 1..=SLICES {
+            let angle = 2.0 * PI * i.to_f32() / SLICES.to_f32()
+            let v2 = Vec3.new(radius * cos(angle), radius * sin(angle), 0.0)
+            draw.segment(v.a.point(v1), v.a.point(v2), Color.YELLOW)
+            v1 = v2
+        }
+        draw_axis(mut draw, v.b, Vec3.AXIS_Z, length, Color.VIOLET)
+    }
+    draw.point(v.b.p, 8.0, Color.VIOLET)
+}
+
+priv fn draw_tire_joint<D: DebugDraw>(w: World, mut draw: D, extras: bool, sim: JointSim, j: TireJoint, v: JointView) {
+    let axis = v.b.q.rotate(Vec3.AXIS_X)
+    let axle = v.b.q.rotate(Vec3.AXIS_Z)
+    let length = suspension_length(w, sim, j)
+    let hub = v.b.p.offset(axis.scale(-clamp_f32(length, 0.0, j.max_length)))
+    let force = w.inv_h * (j.suspension_impulse + j.stop_impulse)
+    let color = if force == 0.0 { Color.GRAY } else if j.saturated { Color.RED } else if j.stop_impulse > 0.0 { Color.ORANGE } else { Color.LIME_GREEN }
+    draw.segment(v.b.p, hub, Color.WHITE)
+    draw.point(v.b.p, 5.0, Color.WHITE)
+
+    let (_, side) = axle.cross(axis).length_and_normal()
+    let up = axle.cross(side)
+    let p1 = hub.offset(side.scale(j.radius))
+    for i in 1..=SLICES {
+        let at = cos_sin(2.0 * PI * i.to_f32() / SLICES.to_f32())
+        let p2 = hub.offset(side.scale(j.radius * at.cosine).mul_add(j.radius * at.sine, up))
+        draw.segment(p1, p2, color)
+        p1 = p2
+    }
+    draw.point(v.a.p, 6.0, color)
+    draw.segment(v.a.p, v.a.p.offset(w.sim_at(sim.body_a).transform.q.rotate(j.local_normal).scale(0.25 * j.radius)), Color.ORANGE)
+    if extras {
+        let s = "L = "
+        s.push_f32_ties_even(length, 3)
+        s.push(", N = ")
+        s.push_f32_ties_even(force, 0)
+        s.push(", lat = ")
+        s.push_f32_ties_even(w.inv_h * j.lateral_impulse, 0)
+        s.push(", roll = ")
+        s.push_f32_ties_even(w.inv_h * j.rolling_impulse, 0)
+        draw.text(hub, s, color)
+    }
+}
+
+/// A number that is not negative with six digits and no zeros at its end, as C prints it with `%g`.
+priv fn push_short(mut s: str, x: f32) {
+    let wide = ""
+    std.text.push_f32_sci(mut wide, x, 18)
+    // One digit, a point, 18 digits, an `e`, a sign and the exponent.
+    if wide.len() < 24 || !x.is_finite() || x == 0.0 {
+        s.push(if x == 0.0 { "0" } else { wide })
+        return
+    }
+    let digits = ""
+    std.text.push_f32_sci(mut digits, x, 5)
+    // The library rounds a half up, and C to the even one.
+    let is_half = wide[7..20] == "5000000000000"
+    if is_half && (wide.byte(6) - '0') % 2 == 0 { digits = "${wide[0..7]}${wide[20..]}" }
+    let exponent: i32 = 0
+    for i in 9..digits.len() { exponent = 10 * exponent + (digits.byte(i) - '0').to_i32() }
+    if digits.byte(8) == '-' { exponent = -exponent }
+
+    if exponent >= 6 || exponent < -4 {
+        push_without_zeros(mut s, digits[0..7])
+        s.push(digits[7..])
+        return
+    }
+    let plain = ""
+    plain.push_f32_ties_even(x, (5 - exponent).to_u8())
+    push_without_zeros(mut s, plain)
+}
+
+/// Leaves out the zeros after the point, and the point if nothing is left there.
+priv fn push_without_zeros(mut s: str, digits: str) {
+    let end = digits.len()
+    let has_point = false
+    for i in 0..end { if digits.byte(i) == '.' { has_point = true } }
+    if has_point {
+        while digits.byte(end - 1) == '0' { end -= 1 }
+        if digits.byte(end - 1) == '.' { end -= 1 }
+    }
+    s.push(digits[0..end])
+}
+
+test "a number has six digits, as C prints it with %g" {
+    let cases: [(f32, str); 12] = [
+        (0.0, "0"), (1.0, "1"), (100000.0, "100000"), (1000000.0, "1e+06"), (0.5, "0.5"), (0.1, "0.1"), (0.0001, "0.0001"), (0.00001, "1e-05"),
+        (123456.5, "123456"), (123457.5, "123458"), (1234565.0, "1.23456e+06"), (999999.5, "1e+06"),
+    ]
+    for case in cases {
+        let s = ""
+        push_short(mut s, case.0)
+        assert s == case.1
+    }
+}

@@ -1,0 +1,427 @@
+/// The contact of a shape with a surface made of triangles: which triangles it touches, which of those contacts are real, and what is left when those
+/// that go the same way are put together.
+namespace bbox3d
+
+/// Bits of `ManifoldPoint.mesh_flags`: how a point was made. The normal is that of a face of the hull.
+pub const MESH_CONTACT_HULL_FACE: u8 = 0x01
+/// The normal was changed to that of the triangle.
+pub const MESH_CONTACT_SNAPPED: u8 = 0x02
+/// They overlap by more than two `LINEAR_SLOP`.
+pub const MESH_CONTACT_DEEP: u8 = 0x04
+
+/// A triangle that may touch the shape, in the frame of the latter.
+@derive(Copy)
+priv struct Survivor {
+    corners: [Vec3; 3] = [Vec3 {}; 3]
+    /// Its place among the triangles of the contact.
+    at: u32 = 0
+    /// Its contact, or `NULL_INDEX`.
+    manifold: u32 = NULL_INDEX
+}
+
+/// Where a sphere touches a triangle, for each survivor. See `SphereTouches`.
+@derive(Copy)
+priv struct SphereTouch { touch: simd<f32, 8>, face: simd<f32, 8> }
+
+/// The contact of one triangle. Its points are in `SurfaceScratch.points`.
+@derive(Copy)
+priv struct SurfaceManifold {
+    normal: Vec3 = Vec3 {}
+    triangle_normal: Vec3 = Vec3 {}
+    triangle: i32 = 0
+    start: u32 = 0
+    count: u32 = 0
+    feature: TriangleFeature = .None
+    /// Which cluster it is in, or `NULL_INDEX`.
+    cluster: u32 = NULL_INDEX
+}
+
+/// Contacts of triangles that face the same way and are touched the same way. Its points are in `SurfaceScratch.cluster_points`.
+@derive(Copy)
+pub struct Cluster {
+    /// From the surface to the shape, in the frame of the shape.
+    pub normal: Vec3 = Vec3 {}
+    priv triangle_normal: Vec3 = Vec3 {}
+    pub start: u32 = 0
+    /// Up to four, once they are reduced.
+    pub count: u32 = 0
+    /// Of the deepest point.
+    priv separation: f32 = 0.0
+    /// Where it goes if there are too many, or `NULL_INDEX`.
+    priv place: u32 = 0
+}
+
+/// Lists that a collision with a surface works in. One serves for any number of them, one after another.
+pub struct SurfaceScratch {
+    pub hulls: CollideScratch
+    /// The triangles in a box, for who looks for them.
+    pub found: Vec<i32> = []
+    priv survivors: Vec<Survivor> = []
+    priv sphere_touches: Vec<SphereTouch> = []
+    priv points: Vec<LocalManifoldPoint> = []
+    priv manifolds: Vec<SurfaceManifold> = []
+    /// What `collide_surface` leaves.
+    pub clusters: Vec<Cluster> = []
+    pub cluster_points: Vec<LocalManifoldPoint> = []
+    priv flat: Vec<FlatPoint> = []
+    /// How many hulls and triangles were looked at, and in how many the axis of the last step served.
+    pub sat_calls: i32 = 0
+    pub sat_cache_hits: i32 = 0
+}
+
+pub fn SurfaceScratch.new() -> SurfaceScratch { SurfaceScratch { hulls: CollideScratch.new() } }
+
+/// The triangles of a contact, and how each of them was in the last step. A hull uses the first cache, a capsule the second, and a sphere none.
+pub struct TriangleCaches { pub triangles: Vec<i32> = [], pub sat: Vec<SatCache> = [], pub simplex: Vec<SimplexCache> = [] }
+
+/// How `collide_surface` looks for contacts.
+@derive(Copy)
+pub struct SurfaceOptions {
+    /// Makes points before they touch.
+    pub speculative: bool = true
+    /// Leaves out contacts with edges inside of the surface.
+    pub handle_ghosts: bool = true
+    /// The bodies move fast. Then no edge of the last step is used again, since a hull could turn around it and through.
+    pub is_fast: bool = false
+    /// The most clusters.
+    pub capacity: u32 = MAX_MANIFOLDS
+}
+
+/// Of the triangles in `caches`, from the place `start` on, those that a shape may touch. Those that a hull is not near forget the last step.
+/// For a sphere they are just those that it touches, and `touches` says where. By itself for the reason that `sort_out` has.
+@inline(never)
+priv fn find_survivors<S: TriangleSurface>(
+    mut survivors: Vec<Survivor>, mut touches: Vec<SphereTouch>, surface: S, triangles: [i32], mut sat: [SatCache], toucher: Toucher, xf: Transform, margin: f32,
+) -> u64 {
+    let count = triangles.len
+    grow_to(mut survivors, count, Survivor {})
+    let turn = Matrix3.from_quat(xf.q)
+    let (cx, cy, cz) = (Vec3x8.splat(turn.cx), Vec3x8.splat(turn.cy), Vec3x8.splat(turn.cz))
+    let p = Vec3x8.splat(xf.p)
+    let has_hull = toucher.kind is .Hull
+    let is_ball = toucher.kind is .Sphere { .. }
+    let ball = if toucher.kind is .Sphere { sphere } { sphere } else { Sphere {} }
+    let box = if has_hull { toucher.hull.aabb } else { AABB {} }
+    let lower = Vec3x8.splat(box.lower_bound)
+    let upper = Vec3x8.splat(box.upper_bound)
+    if is_ball { grow_to(mut touches, count, SphereTouch { touch: splat_x8(0.0), face: splat_x8(0.0) }) }
+    let wide_margin = std.simd.f32x8.splat(margin)
+    let made: u64 = 0
+    let base: u64 = 0
+    while base < count {
+        let lanes = std.num.min(count - base, 8)
+        // The corners of a triangle in a row, but for the last number.
+        let rows: [simd<f32, 8>; 8] = [splat_x8(0.0); 8]
+        let last: [simd<f32, 8>; 8] = [splat_x8(0.0); 8]
+        for lane in 0..lanes {
+            let c = surface.corners(triangles[base + lane].to_u64())
+            rows[lane] = std.simd.f32x8.from_array([c[0].x, c[0].y, c[0].z, c[1].x, c[1].y, c[1].z, c[2].x, c[2].y])
+            last[lane] = splat_x8(c[2].z)
+        }
+        let r = transpose_x8(rows)
+        let corners: [Vec3x8; 3] = [
+            Vec3x8 { x: r[0], y: r[1], z: r[2] }, Vec3x8 { x: r[3], y: r[4], z: r[5] }, Vec3x8 { x: r[6], y: r[7], z: transpose_x8(last)[0] },
+        ]
+        let v: [Vec3x8; 3] = corners
+        for k in 0..3u64 {
+            let a = corners[k]
+            v[k] = cx.scale(a.x).add(cy.scale(a.y)).add(cz.scale(a.z)).add(p)
+        }
+
+        let keep: u32 = (1u32 << lanes.to_u32()) - 1
+        if has_hull {
+            let low = Vec3x8 {
+                x: min_x8(v[0].x, min_x8(v[1].x, v[2].x)) - wide_margin,
+                y: min_x8(v[0].y, min_x8(v[1].y, v[2].y)) - wide_margin,
+                z: min_x8(v[0].z, min_x8(v[1].z, v[2].z)) - wide_margin,
+            }
+            let high = Vec3x8 {
+                x: max_x8(v[0].x, max_x8(v[1].x, v[2].x)) + wide_margin,
+                y: max_x8(v[0].y, max_x8(v[1].y, v[2].y)) + wide_margin,
+                z: max_x8(v[0].z, max_x8(v[1].z, v[2].z)) + wide_margin,
+            }
+            let apart = (high.x < lower.x) | (low.x > upper.x) | (high.y < lower.y) | (low.y > upper.y) | (high.z < lower.z) | (low.z > upper.z)
+            let gone = keep & apart.bitmask()
+            keep = keep & ~gone
+            while gone != 0 {
+                sat[base + gone.trailing_zeros().to_u64()] = SatCache {}
+                gone = gone & (gone - 1)
+            }
+        }
+        if is_ball {
+            let found = collide_triangles_and_sphere(v, ball)
+            keep = keep & found.near
+            let bits: u32 = keep
+            let to = made
+            while bits != 0 {
+                let lane = bits.trailing_zeros().to_u64()
+                bits = bits & (bits - 1)
+                touches[to] = SphereTouch { touch: found.touches[lane], face: found.faces[lane] }
+                to += 1
+            }
+        }
+        while keep != 0 {
+            let lane = keep.trailing_zeros().to_u64()
+            keep = keep & (keep - 1)
+            survivors[made] = Survivor { corners: [v[0].lane(lane), v[1].lane(lane), v[2].lane(lane)], at: (base + lane).to_u32() }
+            made += 1
+        }
+        base += 8
+    }
+    made
+}
+
+/// Room for the points of each triangle, of which one can have more if others have less. A contact never has more points in all.
+priv const POINTS_PER_TRIANGLE: u64 = 32
+
+/// More points than any triangle can have with one shape.
+priv const MOST_TRIANGLE_POINTS: u64 = 264
+
+/// Three numbers of a row, from the lane `first` on.
+@inline(always)
+priv fn row_vec3(row: simd<f32, 8>, first: u64) -> Vec3 { Vec3.new(row.lane(first), row.lane(first + 1), row.lane(first + 2)) }
+
+/// The least separation of some points.
+@inline
+priv fn least_of(points: [LocalManifoldPoint]) -> f32 {
+    let least = std.f32.MAX
+    for p in points { least = min_f32(least, p.separation) }
+    least
+}
+
+/// Collides a shape with the triangles of `s.triangles` between `start` and `end`, and leaves the contacts in `s.clusters`. `xf` takes points of the
+/// surface to the frame of the shape. Gives how many clusters there are.
+pub fn collide_surface<S: TriangleSurface>(
+    mut s: SurfaceScratch, mut caches: TriangleCaches, start: u64, count: u64, surface: S, toucher: Toucher, xf: Transform, options: SurfaceOptions,
+) -> u64 {
+    let end = start + count
+    let reach = triangle_reach(options.speculative)
+    let survivor_count = find_survivors(mut s.survivors, mut s.sphere_touches, surface, caches.triangles[start..end], mut caches.sat[start..end], toucher, xf, reach)
+    if survivor_count == 0 { return 0 }
+
+    let is_ball = toucher.kind is .Sphere { .. }
+    let turn = Matrix3.from_quat(xf.q)
+    let capacity = POINTS_PER_TRIANGLE * survivor_count + 2 * MAX_CLIP_POINTS
+    let total: u64 = 0
+    let made: u64 = 0
+    grow_to(mut s.manifolds, survivor_count, SurfaceManifold {})
+    for i in 0..survivor_count {
+        if total + 3 >= capacity { break }
+        let at = start + s.survivors[i].at.to_u64()
+        let triangle = caches.triangles[at].to_u64()
+        let room = std.num.min(capacity - total, MOST_TRIANGLE_POINTS)
+        grow_to(mut s.points, total + room, LocalManifoldPoint {})
+        let corners = s.survivors[i].corners
+        let face = if is_ball { row_vec3(s.sphere_touches[i].face, 0) } else { normal_from_points(corners[0], corners[1], corners[2]) }
+        let m = match toucher.kind {
+            .Hull => {
+                if options.is_fast && caches.sat[at].kind == .EdgePair { caches.sat[at] = SatCache {} }
+                let found = collide_triangle_and_hull(mut s.points[total..total + room], mut caches.sat[at], mut s.hulls, corners, toucher.hull, options.speculative)
+                s.sat_calls += 1
+                if caches.sat[at].hit { s.sat_cache_hits += 1 }
+                found
+            }
+            .Capsule { capsule } => collide_triangle_and_capsule(mut s.points[total..total + room], mut caches.simplex[at], corners, capsule)
+            .Sphere { .. } => {
+                let touch = s.sphere_touches[i].touch
+                s.points[total] = LocalManifoldPoint { point: row_vec3(touch, 4), separation: touch.lane(3) }
+                TriangleManifold { normal: row_vec3(touch, 0), point_count: 1, feature: FEATURES_IN_LANES[touch.lane(7).to_u64()] }
+            }
+        }
+        if m.point_count == 0 { continue }
+
+        let t = TouchedTriangle { index: triangle, corners: corners, normal: face, turn: turn }
+        let point_feature = m.feature
+        let mesh_flags: u8 = if m.feature == .HullFace { MESH_CONTACT_HULL_FACE } else { 0 }
+        if options.handle_ghosts && m.feature != .TriangleFace {
+            point_feature = handle_ghost(mut s, mut caches.sat[at], mut m, mut mesh_flags, surface, t, toucher, total, room, options.speculative)
+            if m.point_count == 0 { continue }
+        }
+        for j in total..total + m.point_count {
+            s.points[j].triangle_index = triangle.to_i32()
+            s.points[j].triangle_feature = point_feature
+            s.points[j].mesh_flags = mesh_flags
+        }
+        s.manifolds[made] = SurfaceManifold {
+            normal: m.normal, triangle_normal: t.normal, triangle: triangle.to_i32(), start: total.to_u32(), count: m.point_count.to_u32(), feature: m.feature,
+        }
+        s.survivors[i].manifold = made.to_u32()
+        made += 1
+        total += m.point_count
+    }
+    if options.handle_ghosts && toucher.kind is .Hull { drop_what_is_below(mut s, survivor_count, made, toucher.hull) }
+    make_clusters(mut s, made, xf, options.capacity)
+}
+
+/// Judges the contact of a triangle, and changes or empties it if it is a ghost. Gives the part of the triangle that the points belong to.
+@inline
+priv fn handle_ghost<S: TriangleSurface>(
+    mut s: SurfaceScratch, mut sat: SatCache, mut m: TriangleManifold, mut mesh_flags: u8, surface: S, t: TouchedTriangle, toucher: Toucher,
+    start: u64, room: u64, speculative: bool,
+) -> TriangleFeature {
+    let near = m.feature
+    let owner: Option<u64> = .None
+    let verdict = if m.feature == .HullFace { judge_hull_face(surface, t, m, s.points[start..start + m.point_count], mut near) } else {
+        judge_normal(surface, t, m.feature, m.normal, mut owner)
+    }
+    let least = least_of(s.points[start..start + m.point_count])
+    if verdict == .Skip && least < -2.0 * LINEAR_SLOP {
+        // Deep inside, the neighbor may be seen from behind, and then nobody would have it.
+        mesh_flags = mesh_flags | MESH_CONTACT_DEEP
+        if toucher.kind is .Sphere { sphere } {
+            let normal = Vec3.ZERO
+            if owner is .Some(edge) && surface.neighbor_normal(t.index, edge, mut normal) &&
+                t.turn.mul_vec(normal).dot(sphere.center.sub(t.corners[edge])) < 0.0 { verdict = .Admit }
+        } else { verdict = .Snap }
+    }
+    if verdict == .Snap { mesh_flags = mesh_flags | MESH_CONTACT_SNAPPED }
+
+    if verdict != .Admit {
+        m.point_count = 0
+        if verdict == .Snap {
+            match toucher.kind {
+                .Capsule { capsule } => {
+                    let plane = Plane.from_points(t.corners[0], t.corners[1], t.corners[2])
+                    m = capsule_on_triangle_face(mut s.points[start..start + room], t.corners, plane, capsule)
+                }
+                .Hull => {
+                    m = snap_hull_to_triangle(mut s.points[start..start + room], mut sat, mut s.hulls, t.corners, toucher.hull, speculative)
+                    if least > 0.0 { touch_boundary(surface, mut m, mut s.points[start..start + room], t, toucher.hull, triangle_reach(speculative)) }
+                }
+                // Off the face there is nothing to snap it to.
+                .Sphere { sphere: _ } => ()
+            }
+        }
+    }
+    if m.feature != .HullFace { return m.feature }
+    if near != .HullFace && near != .None { near } else if near == .None && verdict == .Admit { .TriangleFace } else { .HullFace }
+}
+
+/// When a hull rests on a triangle with its face, empties the contacts of triangles that are all below that face and that it would touch askew. That
+/// helps a box that slides over a channel.
+priv fn drop_what_is_below(mut s: SurfaceScratch, survivors: u64, made: u64, hull: Hull) {
+    let same_way: f32 = 1.0 - NEIGHBOR_TOLERANCE * NEIGHBOR_TOLERANCE
+    let resting: Option<u64> = .None
+    for i in 0..made {
+        let m = s.manifolds[i]
+        let cos_angle = m.normal.dot(m.triangle_normal)
+        if m.feature == .HullFace && cos_angle > 0.0 && cos_angle * cos_angle >= same_way {
+            resting = .Some(i)
+            break
+        }
+    }
+    let .Some(at) = resting else { return }
+    let rest = s.manifolds[at]
+    let normal = rest.triangle_normal
+    let bottom = std.f32.MAX
+    for p in hull.points { bottom = min_f32(bottom, normal.dot(p)) }
+    let least = least_of(s.points[rest.start.to_u64()..(rest.start + rest.count).to_u64()])
+    bottom = min_f32(bottom, bottom - least + 0.25 * LINEAR_SLOP)
+    for i in 0..survivors {
+        let survivor = s.survivors[i]
+        if survivor.manifold == NULL_INDEX { continue }
+        let cos_angle = s.manifolds[survivor.manifold.to_u64()].normal.dot(normal)
+        let height = max_f32(normal.dot(survivor.corners[0]), max_f32(normal.dot(survivor.corners[1]), normal.dot(survivor.corners[2])))
+        if (cos_angle <= 0.0 || cos_angle * cos_angle < same_way) && height < bottom { s.manifolds[survivor.manifold.to_u64()].count = 0 }
+    }
+}
+
+/// The cosine of the angle below which two normals go the same way: 5 degrees. Tighter than what tells which manifold of the last step one is.
+priv const CLUSTER_THRESHOLD: f32 = 0.996
+
+/// Puts the contacts together that go the same way, and leaves up to four points of each.
+priv fn make_clusters(mut s: SurfaceScratch, made: u64, xf: Transform, capacity: u32) -> u64 {
+    s.clusters.clear()
+    for i in 0..made {
+        let count = s.manifolds[i].count
+        if count == 0 { continue }
+        let found = s.clusters.len()
+        for j in 0..s.clusters.len() {
+            if s.clusters[j].normal.dot(s.manifolds[i].normal) > CLUSTER_THRESHOLD &&
+                s.clusters[j].triangle_normal.dot(s.manifolds[i].triangle_normal) > CLUSTER_THRESHOLD {
+                found = j
+                break
+            }
+        }
+        if found == s.clusters.len() {
+            s.clusters.push(Cluster {})
+            s.clusters[found].normal = s.manifolds[i].normal
+            s.clusters[found].triangle_normal = s.manifolds[i].triangle_normal
+        }
+        s.clusters[found].count += count
+        s.manifolds[i].cluster = found.to_u32()
+    }
+    if s.clusters.is_empty() { return 0 }
+    if s.clusters.len() > capacity.to_u64() { keep_best_clusters(mut s, made, xf, capacity.to_u64()) }
+
+    let total: u32 = 0
+    for c in mut s.clusters {
+        c.start = total
+        total += c.count
+        c.count = 0
+    }
+    grow_to(mut s.cluster_points, total.to_u64(), LocalManifoldPoint {})
+    for i in 0..made {
+        let count = s.manifolds[i].count
+        if count == 0 || s.manifolds[i].cluster == NULL_INDEX { continue }
+        let c = s.manifolds[i].cluster.to_u64()
+        let from = s.manifolds[i].start.to_u64()
+        let to = (s.clusters[c].start + s.clusters[c].count).to_u64()
+        for j in 0..count.to_u64() { s.cluster_points[to + j] = s.points[from + j] }
+        s.clusters[c].count += count
+    }
+    for c in mut s.clusters {
+        let from = c.start.to_u64()
+        c.count = reduce_cluster(mut s.cluster_points[from..from + c.count.to_u64()], mut s.flat, c.triangle_normal).to_u32()
+    }
+    s.clusters.len()
+}
+
+/// Leaves as many clusters as there is room for: the deepest of each eighth of all directions, if there is room for that many, and then the
+/// deepest of the others. They keep their order.
+priv fn keep_best_clusters(mut s: SurfaceScratch, made: u64, xf: Transform, capacity: u64) {
+    for c in mut s.clusters {
+        c.separation = std.f32.MAX
+        c.place = NULL_INDEX
+    }
+    for i in 0..made {
+        let m = s.manifolds[i]
+        if m.count == 0 { continue }
+        let c = m.cluster.to_u64()
+        let least = least_of(s.points[m.start.to_u64()..(m.start + m.count).to_u64()])
+        s.clusters[c].separation = min_f32(s.clusters[c].separation, least)
+    }
+
+    let kept: u64 = 0
+    if capacity >= 8 {
+        let deepest: [u64; 8] = [s.clusters.len(); 8]
+        for i in 0..s.clusters.len() {
+            let n = xf.q.inv_rotate(s.clusters[i].normal)
+            let octant = (if n.x > 0.0 { 1u64 } else { 0 }) | (if n.y > 0.0 { 2u64 } else { 0 }) | (if n.z > 0.0 { 4u64 } else { 0 })
+            if deepest[octant] == s.clusters.len() || s.clusters[i].separation < s.clusters[deepest[octant]].separation { deepest[octant] = i }
+        }
+        for i in deepest {
+            if i == s.clusters.len() { continue }
+            s.clusters[i].place = 0
+            kept += 1
+        }
+    }
+    while kept < capacity {
+        let best = s.clusters.len()
+        for i in 0..s.clusters.len() {
+            if s.clusters[i].place != NULL_INDEX { continue }
+            if best == s.clusters.len() || s.clusters[i].separation < s.clusters[best].separation { best = i }
+        }
+        s.clusters[best].place = 0
+        kept += 1
+    }
+
+    kept = 0
+    for i in 0..s.clusters.len() {
+        if s.clusters[i].place == NULL_INDEX { continue }
+        s.clusters[i].place = kept.to_u32()
+        kept += 1
+    }
+    for i in 0..made { if s.manifolds[i].count > 0 { s.manifolds[i].cluster = s.clusters[s.manifolds[i].cluster.to_u64()].place } }
+    s.clusters.retain({ c => c.place != NULL_INDEX })
+}

@@ -4,7 +4,7 @@ bbox3d includes work from these projects.
 
 ## Box3D
 
-bbox3d is a port of [Box3D](https://github.com/erincatto/box3d), and its tests and benchmarks are adapted from it. It is available
+bbox3d is derived from [Box3D](https://github.com/erincatto/box3d), and its tests and benchmarks are adapted from it. It is available
 under the MIT License:
 
 ```text

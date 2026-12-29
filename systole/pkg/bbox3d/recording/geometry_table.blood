@@ -1,0 +1,213 @@
+/// The hulls, meshes, height fields and compounds that a recording or a snapshot talks about. Each is there once, as bytes, and has a number.
+namespace bbox3d
+
+/// What a number stands for, in the numbers of Box3D.
+priv const HULL_BYTES: u8 = 0
+priv const MESH_BYTES: u8 = 1
+priv const HEIGHT_BYTES: u8 = 2
+priv const COMPOUND_BYTES: u8 = 3
+
+/// What was made of the bytes, so that it is done once.
+priv enum Solid {
+    Unread,
+    Hull { hull: Hull },
+    Mesh { mesh: Mesh },
+    Field { field: HeightField },
+    Compound { compound: Compound },
+}
+
+priv struct TableEntry { kind: u8, bytes: std.bytes.Bytes, solid: Solid, next: i32 }
+
+/// What shapes are made of, by number. Whoever takes many snapshots of a world keeps one of these for all, and so their images do not have the shapes in them.
+pub struct GeometryTable {
+    priv entries: Vec<TableEntry>
+    /// From the hash of what is in the bytes to the last entry that has it. Those with the same follow by `next`.
+    priv by_hash: Map<u64, i32>
+}
+
+pub fn GeometryTable.new() -> GeometryTable { GeometryTable { entries: [], by_hash: Map.new() } }
+
+/// How many hulls, meshes, height fields and compounds it has.
+pub fn GeometryTable.len(t: GeometryTable) -> u64 { t.entries.len() }
+
+/// The number of some bytes, which are new or have one already.
+priv fn intern(mut t: GeometryTable, kind: u8, hash: u64, move bytes: std.bytes.Bytes) -> u32 {
+    let at = t.by_hash.get_cloned(hash) ?? NONE
+    while at != NONE {
+        let i = at.to_u64()
+        if t.entries[i].kind == kind && t.entries[i].bytes.view_of() == bytes.view_of() { return i.to_u32() }
+        at = t.entries[i].next
+    }
+    push_entry(mut t, kind, hash, move bytes)
+}
+
+/// Gives some bytes the next number, also if there are the same already.
+priv fn push_entry(mut t: GeometryTable, kind: u8, hash: u64, move bytes: std.bytes.Bytes) -> u32 {
+    let id = t.entries.len()
+    let next = t.by_hash.get_cloned(hash) ?? NONE
+    let _ = t.by_hash.insert(hash, id.to_i32())
+    t.entries.push(TableEntry { kind: kind, bytes: move bytes, solid: .Unread, next: next })
+    id.to_u32()
+}
+
+priv fn intern_hull(mut t: GeometryTable, hull: Hull) -> u32 {
+    let bytes = std.bytes.Bytes.with_capacity(2048)
+    hull.write_bytes(mut bytes)
+    intern(mut t, HULL_BYTES, hull.hash, move bytes)
+}
+
+priv fn intern_mesh(mut t: GeometryTable, mesh: Mesh) -> u32 {
+    let bytes = std.bytes.Bytes.new()
+    mesh.write_bytes(mut bytes)
+    intern(mut t, MESH_BYTES, mesh.hash, move bytes)
+}
+
+priv fn intern_field(mut t: GeometryTable, field: HeightField) -> u32 {
+    let bytes = std.bytes.Bytes.new()
+    field.write_bytes(mut bytes)
+    intern(mut t, HEIGHT_BYTES, field.hash, move bytes)
+}
+
+priv fn intern_compound(mut t: GeometryTable, compound: Compound) -> u32 {
+    let bytes = std.bytes.Bytes.new()
+    compound.write_bytes(mut bytes)
+    intern(mut t, COMPOUND_BYTES, compound.hash, move bytes)
+}
+
+/// Makes what a number stands for, if that was not done yet. It has to be of the kind that is asked for.
+priv fn read_solid(mut t: GeometryTable, id: u32, kind: u8) -> u64 fails { RecordingError } {
+    let i = id.to_u64()
+    if i >= t.entries.len() || t.entries[i].kind != kind { fail .Broken }
+    if !(t.entries[i].solid is .Unread) { return i }
+    match kind {
+        HULL_BYTES => {
+            let .Some(hull) = Hull.from_bytes(t.entries[i].bytes.view_of()) else { fail .Broken }
+            if !is_hull_of(hull, t.entries[i].bytes.view_of()) { fail .Broken }
+            t.entries[i].solid = .Hull { hull: move hull }
+        }
+        MESH_BYTES => {
+            let .Some(mesh) = Mesh.from_bytes(t.entries[i].bytes.view_of()) else { fail .Broken }
+            if !is_mesh_of(mesh, t.entries[i].bytes.view_of()) { fail .Broken }
+            t.entries[i].solid = .Mesh { mesh: move mesh }
+        }
+        HEIGHT_BYTES => {
+            let .Some(field) = HeightField.from_bytes(t.entries[i].bytes.view_of()) else { fail .Broken }
+            if !is_field_of(field, t.entries[i].bytes.view_of()) { fail .Broken }
+            t.entries[i].solid = .Field { field: move field }
+        }
+        COMPOUND_BYTES => {
+            let .Some(compound) = Compound.from_bytes(t.entries[i].bytes.view_of()) else { fail .Broken }
+            if !has_sound_parts(compound) { fail .Broken }
+            t.entries[i].solid = .Compound { compound: move compound }
+        }
+        _ => fail .Broken,
+    }
+    i
+}
+
+/// Whether bytes are those that a hull writes, with the right hash, and it is one that could be made here.
+priv fn is_hull_of(hull: Hull, bytes: [u8]) -> bool {
+    let again = std.bytes.Bytes.with_capacity(bytes.len)
+    hull.write_bytes(mut again)
+    again.view_of() == bytes && is_sound_hull(hull)
+}
+
+priv fn is_sound_hull(hull: Hull) -> bool {
+    if hull.points.len() > MAX_HULL_VERTICES.to_u64() || hull.planes.len() > MAX_HULL_FACES.to_u64() || hull.edges.len() > 2 * MAX_HULL_EDGES.to_u64() { return false }
+    if !hull.aabb.lower_bound.is_valid() || !hull.aabb.upper_bound.is_valid() || !hull.center.is_valid() || !hull.central_inertia.is_valid() { return false }
+    if !hull.surface_area.is_finite() || !hull.volume.is_finite() || !hull.inner_radius.is_finite() || !hull.outer_radius.is_finite() { return false }
+    for cosine in hull.edge_cosines { if !cosine.is_finite() { return false } }
+    let copy = hull.clone()
+    set_hash(mut copy)
+    copy.hash == hull.hash
+}
+
+/// The same for a mesh.
+priv fn is_mesh_of(mesh: Mesh, bytes: [u8]) -> bool {
+    let again = std.bytes.Bytes.with_capacity(bytes.len)
+    mesh.write_bytes(mut again)
+    again.view_of() == bytes && is_sound_mesh(mesh)
+}
+
+/// Whether the leaves have all triangles, one after another, and every triangle has a material that is counted.
+priv fn is_sound_mesh(mesh: Mesh) -> bool {
+    if !mesh.aabb.lower_bound.is_valid() || !mesh.aabb.upper_bound.is_valid() || !mesh.surface_area.is_finite() { return false }
+    let known: u64 = 0
+    for node in mesh.nodes {
+        if !node.lower_bound.is_valid() || !node.upper_bound.is_valid() { return false }
+        if !node.is_leaf() { continue }
+        if node.link.to_u64() != known || node.count() == 0 { return false }
+        known += node.count().to_u64()
+    }
+    if known != mesh.triangles.len() || mesh.material_count < 1 || mesh.material_count > 256 { return false }
+    for i in mesh.material_indices { if i.to_i32() >= mesh.material_count { return false } }
+    let copy = mesh.clone()
+    set_mesh_hash(mut copy)
+    copy.hash == mesh.hash
+}
+
+/// The same for a height field.
+priv fn is_field_of(field: HeightField, bytes: [u8]) -> bool {
+    let again = std.bytes.Bytes.with_capacity(bytes.len)
+    field.write_bytes(mut again)
+    if again.view_of() != bytes { return false }
+    if !field.max_height.is_finite() { return false }
+    let copy = field.clone()
+    set_height_field_hash(mut copy)
+    copy.hash == field.hash
+}
+
+/// Whether all hulls and meshes in a compound are ones that could be by themselves. The rest of it was looked at when it was read.
+priv fn has_sound_parts(c: Compound) -> bool {
+    for hull in c.shared_hulls { if !is_sound_hull(hull) { return false } }
+    for mesh in c.shared_meshes { if !is_sound_mesh(mesh) { return false } }
+    true
+}
+
+/// Appends all entries: how many there are, and of each its kind, its length and its bytes. Whoever keeps snapshots for another day keeps this with them.
+pub fn GeometryTable.write_bytes(t: GeometryTable, mut out: std.bytes.Bytes) {
+    out.push_u32_le(t.entries.len().to_u32())
+    for e in t.entries {
+        out.push_byte(e.kind)
+        out.push_u32_le(e.bytes.len().to_u32())
+        out.push_bytes(e.bytes.view_of())
+    }
+}
+
+/// The table that `write_bytes` wrote, and nothing after it. What it has gets the same numbers.
+pub fn GeometryTable.from_bytes(data: [u8]) -> GeometryTable fails { RecordingError } {
+    let r = ByteReader { data: data }
+    let t = read_table(mut r)?
+    if r.left() != 0 { fail .Broken }
+    t
+}
+
+/// What is in the bytes is looked at when somebody asks for it.
+priv fn read_table(mut r: ByteReader) -> GeometryTable fails { RecordingError } {
+    let t = GeometryTable.new()
+    for _i in 0..r.count(5)? {
+        let kind = r.u8()?
+        let size = r.u32()?.to_u64()
+        // Every kind has more bytes than this before its lists.
+        if size < 96 { fail .Broken }
+        let bytes = std.bytes.Bytes.new()
+        bytes.push_bytes(r.take(size)?)
+        let hash = bytes_hash(kind, bytes.view_of())
+        let _ = push_entry(mut t, kind, hash, move bytes)
+    }
+    t
+}
+
+/// The hash of what is in some bytes. All but compounds have it with them.
+@inline
+priv fn bytes_hash(kind: u8, bytes: [u8]) -> u64 { if kind == COMPOUND_BYTES { rapidhash(bytes) } else { std.bytes.load_u64_le(bytes, 8) } }
+
+/// Which number everything that shapes are made of in a world has, for as long as one image is written.
+priv struct SolidMap { hulls: Vec<i32>, meshes: Vec<i32>, fields: Vec<i32>, compounds: Vec<i32> }
+
+priv fn new_solid_map(s: Solids) -> SolidMap {
+    SolidMap {
+        hulls: Vec.filled(s.hulls.items.len(), NONE), meshes: Vec.filled(s.meshes.items.len(), NONE), fields: Vec.filled(s.fields.items.len(), NONE),
+        compounds: Vec.filled(s.compounds.items.len(), NONE),
+    }
+}

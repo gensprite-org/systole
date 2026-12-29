@@ -1,0 +1,218 @@
+/// Where joints are in the world: in a set or in a color of the graph, and in an island.
+namespace bbox3d
+
+/// What an island keeps of a joint, as `ContactLink` is for contacts.
+@derive(Copy)
+pub struct JointLink { pub joint: i32 = NONE, pub body_a: i32 = NONE, pub body_b: i32 = NONE }
+
+/// Puts a joint that is nowhere at the end of a set, or in the graph if that is the awake one.
+priv fn put_joint(mut w: World, id: i32, set_index: i32) {
+    let at = id.to_u64()
+    w.joints.list[at].set_index = set_index
+    if set_index == AWAKE_SET {
+        let a = w.joints.list[at].edges[0].body
+        let b = w.joints.list[at].edges[1].body
+        let color = assign_color(mut w.graph, a, b, w.bodies[a.to_u64()].body_type == .Dynamic, w.bodies[b.to_u64()].body_type == .Dynamic)
+        w.joints.list[at].color_index = color
+        w.joints.list[at].local_index = count_of(w.graph.colors[color.to_u64()].joints)
+        w.graph.colors[color.to_u64()].joints.push(id)
+    } else {
+        w.joints.list[at].color_index = NONE
+        w.joints.list[at].local_index = count_of(w.sets[set_index.to_u64()].joints)
+        w.sets[set_index.to_u64()].joints.push(id)
+    }
+}
+
+/// Takes a joint out of its set, or out of the graph.
+priv fn take_joint(mut w: World, id: i32) {
+    let at = id.to_u64()
+    let joint = w.joints.list[at]
+    let k = joint.local_index.to_u64()
+    let moved = NONE
+    if joint.set_index == AWAKE_SET {
+        let color = joint.color_index.to_u64()
+        if joint.color_index != OVERFLOW_COLOR {
+            // A body that is not dynamic has no bit, and clearing it does nothing.
+            w.graph.colors[color].bodies.clear(joint.edges[0].body)
+            w.graph.colors[color].bodies.clear(joint.edges[1].body)
+        }
+        if remove_swap(mut w.graph.colors[color].joints, joint.local_index) != NONE { moved = w.graph.colors[color].joints[k] }
+    } else {
+        let set = joint.set_index.to_u64()
+        if remove_swap(mut w.sets[set].joints, joint.local_index) != NONE { moved = w.sets[set].joints[k] }
+    }
+    if moved != NONE { w.joints.list[moved.to_u64()].local_index = joint.local_index }
+    w.joints.list[at].set_index = NONE
+    w.joints.list[at].color_index = NONE
+    w.joints.list[at].local_index = NONE
+}
+
+/// Moves a joint to another set.
+priv fn transfer_joint(mut w: World, id: i32, target: i32) {
+    if w.joints.list[id.to_u64()].set_index == target { return }
+    take_joint(mut w, id)
+    put_joint(mut w, id, target)
+}
+
+/// Puts the joints of a sleeping set in the graph. They keep their order.
+priv fn wake_joints(mut w: World, set_index: i32) {
+    let set = set_index.to_u64()
+    for i in 0..w.sets[set].joints.len() { put_joint(mut w, w.sets[set].joints[i], AWAKE_SET) }
+}
+
+/// Moves the joints of an awake island to the set that it sleeps in.
+priv fn sleep_joints(mut w: World, island: i32, set_index: i32) {
+    let k = island.to_u64()
+    for i in 0..w.islands[k].joints.len() {
+        let id = w.islands[k].joints[i].joint
+        take_joint(mut w, id)
+        put_joint(mut w, id, set_index)
+    }
+}
+
+/// Makes one sleeping set of two, since a joint ties them. Their islands stay two until they wake.
+priv fn merge_solver_sets(mut w: World, a: i32, b: i32) {
+    // The one with fewer bodies goes to the other.
+    let (big, small) = if w.sets[a.to_u64()].sims.len() < w.sets[b.to_u64()].sims.len() { (b, a) } else { (a, b) }
+    let to = big.to_u64()
+    let from = small.to_u64()
+    for i in 0..w.sets[from].sims.len() {
+        let sim = w.sets[from].sims[i]
+        w.bodies[sim.body.to_u64()].set_index = big
+        w.bodies[sim.body.to_u64()].local_index = count_of(w.sets[to].sims)
+        w.sets[to].sims.push(sim)
+    }
+    for i in 0..w.sets[from].contacts.len() {
+        let contact = w.sets[from].contacts[i]
+        w.contacts[contact.to_u64()].set_index = big
+        w.contacts[contact.to_u64()].local_index = count_of(w.sets[to].contacts)
+        w.sets[to].contacts.push(contact)
+    }
+    for i in 0..w.sets[from].joints.len() { put_joint(mut w, w.sets[from].joints[i], big) }
+    for i in 0..w.sets[from].islands.len() {
+        let island = w.sets[from].islands[i]
+        w.islands[island.to_u64()].set_index = big
+        w.islands[island.to_u64()].local_index = count_of(w.sets[to].islands)
+        w.sets[to].islands.push(island)
+    }
+    destroy_solver_set(mut w, small)
+}
+
+/// Joins the islands of the bodies of a joint, and wakes the one that sleeps if the other is awake.
+priv fn link_joint(mut w: World, id: i32) {
+    let at = id.to_u64()
+    let a = w.joints.list[at].edges[0].body.to_u64()
+    let b = w.joints.list[at].edges[1].body.to_u64()
+    if w.bodies[a].set_index == AWAKE_SET && w.bodies[b].set_index >= FIRST_SLEEPING_SET {
+        wake_solver_set(mut w, w.bodies[b].set_index)
+    } else if w.bodies[b].set_index == AWAKE_SET && w.bodies[a].set_index >= FIRST_SLEEPING_SET {
+        wake_solver_set(mut w, w.bodies[a].set_index)
+    }
+    let island = merge_islands(mut w, w.bodies[a].island, w.bodies[b].island)
+    let k = island.to_u64()
+    w.joints.list[at].island = island
+    w.joints.list[at].island_index = count_of(w.islands[k].joints)
+    w.islands[k].joints.push(JointLink { joint: id, body_a: a.to_i32(), body_b: b.to_i32() })
+}
+
+/// Takes a joint out of its island, if it is in one. The island stays whole until it is split.
+priv fn unlink_joint(mut w: World, id: i32) {
+    let at = id.to_u64()
+    if w.joints.list[at].island == NONE { return }
+    let island = w.joints.list[at].island.to_u64()
+    let index = w.joints.list[at].island_index
+    if remove_swap(mut w.islands[island].joints, index) != NONE {
+        let moved = w.islands[island].joints[index.to_u64()].joint
+        w.joints.list[moved.to_u64()].island_index = index
+    }
+    w.joints.list[at].island = NONE
+    w.joints.list[at].island_index = NONE
+    w.islands[island].removed += 1
+}
+
+/// Tells the joints of an island that it has another number now, and moves them there.
+priv fn move_joint_links(mut w: World, from: u64, to: u64) {
+    let joints = std.mem.take(mut w.islands[from].joints)
+    w.islands[to].joints.reserve(joints.len())
+    for link in joints { add_joint_link(mut w, to, link) }
+    w.islands[from].joints = move joints
+}
+
+@inline
+priv fn add_joint_link(mut w: World, island: u64, link: JointLink) {
+    w.joints.list[link.joint.to_u64()].island = island.to_i32()
+    w.joints.list[link.joint.to_u64()].island_index = count_of(w.islands[island].joints)
+    w.islands[island].joints.push(link)
+}
+
+/// Takes the joints of a body out of their islands, before the body changes its type. Those that a disabled body holds stay where they are, and
+/// what the others hold wakes up. They wait in the static set, so that all get new colors.
+priv fn set_joints_aside(mut w: World, body: i32) {
+    let key = w.bodies[body.to_u64()].head_joint_key
+    while key != NONE {
+        let id = key >> 1
+        let joint = w.joints.list[id.to_u64()]
+        key = joint.edges[(key & 1).to_u64()].next_key
+        if joint.set_index == DISABLED_SET { continue }
+        let _ = wake_body(mut w, joint.edges[0].body)
+        let _ = wake_body(mut w, joint.edges[1].body)
+        unlink_joint(mut w, id)
+        transfer_joint(mut w, id, STATIC_SET)
+    }
+}
+
+/// Puts those with a dynamic body back in the graph.
+priv fn bring_joints_back(mut w: World, body: i32) {
+    let key = w.bodies[body.to_u64()].head_joint_key
+    while key != NONE {
+        let id = key >> 1
+        let joint = w.joints.list[id.to_u64()]
+        key = joint.edges[(key & 1).to_u64()].next_key
+        if joint.set_index != DISABLED_SET && holds_dynamic_body(w, joint) { transfer_joint(mut w, id, AWAKE_SET) }
+    }
+}
+
+/// And in their islands.
+priv fn relink_joints(mut w: World, body: i32) {
+    let key = w.bodies[body.to_u64()].head_joint_key
+    while key != NONE {
+        let id = key >> 1
+        let joint = w.joints.list[id.to_u64()]
+        let side = (key & 1).to_u64()
+        key = joint.edges[side].next_key
+        if w.bodies[joint.edges[side ^ 1].body.to_u64()].set_index != DISABLED_SET && holds_dynamic_body(w, joint) { link_joint(mut w, id) }
+    }
+}
+
+@inline
+priv fn holds_dynamic_body(w: World, joint: Joint) -> bool {
+    w.bodies[joint.edges[0].body.to_u64()].body_type == .Dynamic || w.bodies[joint.edges[1].body.to_u64()].body_type == .Dynamic
+}
+
+/// Moves the joints of a body that is being disabled to the disabled set.
+priv fn disable_joints(mut w: World, body: i32) {
+    let key = w.bodies[body.to_u64()].head_joint_key
+    while key != NONE {
+        let id = key >> 1
+        key = w.joints.list[id.to_u64()].edges[(key & 1).to_u64()].next_key
+        if w.joints.list[id.to_u64()].set_index == DISABLED_SET { continue }
+        unlink_joint(mut w, id)
+        transfer_joint(mut w, id, DISABLED_SET)
+    }
+}
+
+/// Takes the joints of a body that was enabled out of the disabled set, but for those whose other body still is there.
+priv fn enable_joints(mut w: World, body: i32) {
+    let key = w.bodies[body.to_u64()].head_joint_key
+    while key != NONE {
+        let id = key >> 1
+        let joint = w.joints.list[id.to_u64()]
+        key = joint.edges[(key & 1).to_u64()].next_key
+        let set_a = w.bodies[joint.edges[0].body.to_u64()].set_index
+        let set_b = w.bodies[joint.edges[1].body.to_u64()].set_index
+        if set_a == DISABLED_SET || set_b == DISABLED_SET { continue }
+        let set = if !holds_dynamic_body(w, joint) { STATIC_SET } else if set_a == STATIC_SET { set_b } else { set_a }
+        transfer_joint(mut w, id, set)
+        if set != STATIC_SET { link_joint(mut w, id) }
+    }
+}

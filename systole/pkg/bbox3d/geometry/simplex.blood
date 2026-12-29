@@ -12,19 +12,20 @@ pub struct SimplexCache {
     pub index_b: [u8; 4] = [0; 4]
 }
 
-/// A vertex of the difference of two shapes.
-@derive(Copy)
+/// A vertex of the difference of two shapes. Each vector is in a register's width with a number that is written with it. The weight, which is written
+/// by itself, is not beside `w`, which is read right after that.
+@repr(C) @derive(Copy)
 pub struct SimplexVertex {
-    /// The point of shape A.
-    pub w_a: Vec3 = Vec3 {}
-    /// The point of shape B.
-    pub w_b: Vec3 = Vec3 {}
     /// `w_b - w_a`
     pub w: Vec3 = Vec3 {}
+    pub index_a: u32 = 0
+    /// The point of shape A.
+    pub w_a: Vec3 = Vec3 {}
+    pub index_b: u32 = 0
+    /// The point of shape B.
+    pub w_b: Vec3 = Vec3 {}
     /// Its weight in the nearest point.
     pub a: f32 = 0.0
-    pub index_a: u32 = 0
-    pub index_b: u32 = 0
 }
 
 /// One to four vertices.

@@ -1,0 +1,320 @@
+/// A tire that is no body of its own. The user looks for the ground under the wheel, and the joint holds the second body, the car, above it: a
+/// suspension with a stop, and friction along and across the way that the wheel rolls. The suspension is the x axis of the second frame, and the
+/// axle its z axis.
+namespace bbox3d
+
+priv const DEFAULT_RADIUS: f32 = 0.5 * LENGTH_UNITS_PER_METER
+priv const DEFAULT_SUSPENSION_LENGTH: f32 = 0.1 * LENGTH_UNITS_PER_METER
+
+@derive(Copy)
+pub struct TireJointDef {
+    pub base: JointDef = JointDef {},
+    /// Of the ground, a unit vector in the world. Where the ground is, is the first frame.
+    pub normal: Vec3 = Vec3 { x: 0.0, y: 1.0, z: 0.0 },
+    pub radius: f32 = DEFAULT_RADIUS,
+    /// Not more than the radius.
+    pub half_width: f32 = 0.0,
+    pub max_suspension_length: f32 = DEFAULT_SUSPENSION_LENGTH,
+    /// Longer than the suspension it presses down also when that is all the way out.
+    pub rest_length: f32 = DEFAULT_SUSPENSION_LENGTH,
+    /// In cycles per second.
+    pub suspension_hertz: f32 = 2.0,
+    /// While the suspension goes out.
+    pub suspension_damping_ratio: f32 = 0.5,
+    /// While it goes in.
+    pub bump_damping_ratio: f32 = 0.5,
+    pub max_suspension_force: f32 = std.f32.MAX,
+    /// Of what stops the suspension at its end. With 0 it is as stiff as a contact.
+    pub bump_stop_hertz: f32 = 0.0,
+    pub bump_stop_damping_ratio: f32 = 1.0,
+    pub lateral_friction: f32 = 0.8,
+    pub rolling_friction: f32 = 0.8,
+    pub rolling_resistance: f32 = 0.02,
+    pub brake_force: f32 = 0.0,
+    /// How far above the ground the friction pushes the car. Higher it rolls over less.
+    pub tire_force_height: f32 = 0.0,
+    /// These four are of the tire before this one, if there is a new one for each step.
+    pub suspension_impulse: f32 = 0.0,
+    pub stop_impulse: f32 = 0.0,
+    pub lateral_impulse: f32 = 0.0,
+    pub rolling_impulse: f32 = 0.0,
+}
+
+/// As `RevoluteJoint`.
+@derive(Copy)
+pub struct TireJoint {
+    pub suspension_impulse: f32 = 0.0, pub stop_impulse: f32 = 0.0, pub lateral_impulse: f32 = 0.0, pub rolling_impulse: f32 = 0.0,
+    pub normal: Vec3 = Vec3 {}, pub lateral_axis: Vec3 = Vec3 {}, pub rolling_axis: Vec3 = Vec3 {},
+    /// In the frame of the first body.
+    pub local_normal: Vec3 = Vec3 {},
+    pub radius: f32 = 0.0, pub half_width: f32 = 0.0, pub max_length: f32 = 0.0, pub rest_length: f32 = 0.0,
+    pub hertz: f32 = 0.0, pub damping_ratio: f32 = 0.0, pub bump_damping_ratio: f32 = 0.0, pub max_suspension_force: f32 = 0.0,
+    pub stop_hertz: f32 = 0.0, pub stop_damping_ratio: f32 = 0.0,
+    pub lateral_friction: f32 = 0.0, pub rolling_friction: f32 = 0.0, pub rolling_resistance: f32 = 0.0, pub brake_force: f32 = 0.0,
+    pub force_height: f32 = 0.0,
+    /// The tire slips.
+    pub saturated: bool = false,
+}
+
+/// Holds the second body, a car, above the ground that the first one is.
+pub fn World.create_tire_joint(mut w: World, def: TireJointDef) -> JointId fails { WorldError } {
+    if !(def.normal.is_valid() && def.normal.is_normalized() && is_not_negative(def.radius) && is_not_negative(def.half_width) && def.half_width <= def.radius &&
+        is_not_negative(def.max_suspension_length) && is_not_negative(def.rest_length) && is_not_negative(def.suspension_hertz) &&
+        is_not_negative(def.suspension_damping_ratio) && is_not_negative(def.bump_damping_ratio) && is_not_negative(def.max_suspension_force) &&
+        is_not_negative(def.bump_stop_hertz) && is_not_negative(def.bump_stop_damping_ratio) && is_not_negative(def.lateral_friction) &&
+        is_not_negative(def.rolling_friction) && is_not_negative(def.rolling_resistance) && is_not_negative(def.brake_force) &&
+        def.tire_force_height.is_finite() && def.suspension_impulse.is_finite() && def.stop_impulse.is_finite() && def.lateral_impulse.is_finite() &&
+        def.rolling_impulse.is_finite()) { fail .InvalidInput }
+    let id = create_joint(mut w, def.base, .Tire)?
+    let rotation = w.sim_at(w.joints.sims[id.to_u64()].body_a).transform.q
+    w.joints.sims[id.to_u64()].slot = w.joints.tires.add(TireJoint {
+        local_normal: rotation.inv_rotate(def.normal), radius: def.radius, half_width: def.half_width, max_length: def.max_suspension_length,
+        rest_length: def.rest_length, hertz: def.suspension_hertz, damping_ratio: def.suspension_damping_ratio, bump_damping_ratio: def.bump_damping_ratio,
+        max_suspension_force: def.max_suspension_force, stop_hertz: def.bump_stop_hertz, stop_damping_ratio: def.bump_stop_damping_ratio,
+        lateral_friction: def.lateral_friction, rolling_friction: def.rolling_friction, rolling_resistance: def.rolling_resistance,
+        brake_force: def.brake_force, force_height: def.tire_force_height,
+        suspension_impulse: max_f32(def.suspension_impulse, 0.0), stop_impulse: max_f32(def.stop_impulse, 0.0),
+        lateral_impulse: def.lateral_impulse, rolling_impulse: def.rolling_impulse,
+    })
+    note_joint(mut w, OP_CREATE_TIRE_JOINT, id, { mut out => push_tire_def(mut out, def) })
+    joint_id(w, id)
+}
+
+priv fn World.tire(w: World, id: JointId) -> u64 fails { WorldError } { joint_slot(w, id, .Tire)? }
+
+/// Tells the tire where the ground is now: a point in the frame of the first body, and a normal in the world.
+pub fn World.set_tire_contact(mut w: World, id: JointId, local_point_a: Vec3, normal: Vec3) fails { WorldError } {
+    if !local_point_a.is_valid() || !normal.is_valid() || !normal.is_normalized() { fail .InvalidInput }
+    let i = w.tire(id)?
+    let joint = joint_index(w, id)?.to_u64()
+    let local_normal = w.sim_at(w.joints.sims[joint].body_a).transform.q.inv_rotate(normal)
+    if w.joints.sims[joint].local_frame_a.p == local_point_a && w.joints.tires.items[i].local_normal == local_normal { return }
+    w.note(OP_TIRE_JOINT_SET_CONTACT, id.to_u64(), { mut out =>
+        push_vec3(mut out, local_point_a)
+        push_vec3(mut out, normal)
+    })
+    w.joints.tires.items[i].local_normal = local_normal
+    w.joints.sims[joint].local_frame_a.p = local_point_a
+}
+
+/// Of the ground, in the world.
+pub fn World.tire_normal(w: World, id: JointId) -> Vec3 fails { WorldError } {
+    let i = w.tire(id)?
+    w.sim_at(w.joints.sims[joint_index(w, id)?.to_u64()].body_a).transform.q.rotate(w.joints.tires.items[i].local_normal)
+}
+
+pub fn World.tire_brake_force(w: World, id: JointId) -> f32 fails { WorldError } { w.joints.tires.items[w.tire(id)?].brake_force }
+pub fn World.set_tire_brake_force(mut w: World, id: JointId, force: f32) fails { WorldError } {
+    let i = w.tire(id)?
+    let _ = zero_or_more(force)?
+    if w.joints.tires.items[i].brake_force == force { return }
+    w.joints.tires.items[i].brake_force = force
+    w.note_f32(OP_TIRE_JOINT_SET_BRAKE_FORCE, id.to_u64(), force)
+}
+
+/// How far out the suspension is now.
+pub fn World.tire_suspension_length(w: World, id: JointId) -> f32 fails { WorldError } {
+    let j = w.joints.tires.items[w.tire(id)?]
+    suspension_length(w, w.joints.sims[joint_index(w, id)?.to_u64()], j)
+}
+
+priv fn suspension_length(w: World, sim: JointSim, j: TireJoint) -> f32 {
+    let (a, b) = (w.sim_at(sim.body_a).transform, w.sim_at(sim.body_b).transform)
+    let normal = a.q.rotate(j.local_normal)
+    let frame_b = b.q.mul(sim.local_frame_b.q)
+    let cosine = max_f32(frame_b.rotate(Vec3.AXIS_X).dot(normal), LEAST_COSINE)
+    let clearance = b.point(sim.local_frame_b.p).sub(a.point(sim.local_frame_a.p)).dot(normal) - tire_reach(j, normal, frame_b.rotate(Vec3.AXIS_Z))
+    clearance / cosine
+}
+
+/// How hard the ground carried the car in the last step.
+pub fn World.tire_normal_force(w: World, id: JointId) -> f32 fails { WorldError } {
+    let j = w.joints.tires.items[w.tire(id)?]
+    w.inv_h * (j.suspension_impulse + j.stop_impulse)
+}
+
+/// How hard the tire held the car across its way in the last step.
+pub fn World.tire_lateral_force(w: World, id: JointId) -> f32 fails { WorldError } { w.inv_h * w.joints.tires.items[w.tire(id)?].lateral_impulse }
+/// How hard the tire held the car along its way in the last step.
+pub fn World.tire_rolling_force(w: World, id: JointId) -> f32 fails { WorldError } { w.inv_h * w.joints.tires.items[w.tire(id)?].rolling_impulse }
+/// Whether the tire slipped.
+pub fn World.is_tire_saturated(w: World, id: JointId) -> bool fails { WorldError } { w.joints.tires.items[w.tire(id)?].saturated }
+
+/// These four are for the tire after this one, if there is a new one for each step.
+pub fn World.tire_suspension_impulse(w: World, id: JointId) -> f32 fails { WorldError } { w.joints.tires.items[w.tire(id)?].suspension_impulse }
+pub fn World.tire_stop_impulse(w: World, id: JointId) -> f32 fails { WorldError } { w.joints.tires.items[w.tire(id)?].stop_impulse }
+pub fn World.tire_lateral_impulse(w: World, id: JointId) -> f32 fails { WorldError } { w.joints.tires.items[w.tire(id)?].lateral_impulse }
+pub fn World.tire_rolling_impulse(w: World, id: JointId) -> f32 fails { WorldError } { w.joints.tires.items[w.tire(id)?].rolling_impulse }
+
+/// The least cosine of the suspension with the normal, so that a wall does not press it in without end.
+priv const LEAST_COSINE: f32 = 0.25
+
+/// From the axle to the ground. It is the radius while the tire is upright.
+@inline
+priv fn tire_reach(j: TireJoint, normal: Vec3, axle: Vec3) -> f32 {
+    let lean = normal.dot(axle)
+    (j.radius - j.half_width) * max_f32(0.0, 1.0 - lean * lean).sqrt() + j.half_width
+}
+
+/// All that it does to the car.
+@inline
+pub fn TireJoint.linear_impulse(j: TireJoint) -> Vec3 {
+    j.normal.scale(j.suspension_impulse + j.stop_impulse).mul_add(j.lateral_impulse, j.lateral_axis).mul_add(j.rolling_impulse, j.rolling_axis)
+}
+
+/// One in the solver.
+@derive(Copy)
+pub struct TireSolver {
+    pub base: JointBase = JointBase {},
+    pub j: TireJoint = TireJoint {},
+    /// Where the ground is, from the center of the first body, and where the tire meets it, from that of the second.
+    anchor_a: Vec3 = Vec3 {}, anchor_b: Vec3 = Vec3 {},
+    /// Where the friction pushes the car.
+    friction_b: Vec3 = Vec3 {},
+    normal_mass: f32 = 0.0, lateral_mass: f32 = 0.0, rolling_mass: f32 = 0.0,
+    cosine: f32 = 0.0,
+    reach: f32 = 0.0,
+    spring: Softness = Softness {}, bump: Softness = Softness {}, stop: Softness = Softness {},
+}
+
+@inline
+priv fn mass_along(c: JointBase, r_a: Vec3, r_b: Vec3, axis: Vec3) -> f32 { inverse_or_zero(axial_inverse_mass(c, r_a.cross(axis), r_b.cross(axis))) }
+
+/// `rotation_a` is that of the first body.
+pub fn TireSolver.new(base: JointBase, joint: TireJoint, rotation_a: Quat, step: JointStep) -> TireSolver {
+    let j = joint
+    let mount = base.frame_b.p
+    let axis = base.frame_b.q.rotate(Vec3.AXIS_X)
+    let axle = base.frame_b.q.rotate(Vec3.AXIS_Z)
+    let normal = rotation_a.rotate(j.local_normal)
+    let cosine = max_f32(axis.dot(normal), LEAST_COSINE)
+    let reach = tire_reach(j, normal, axle)
+
+    let clearance = base.delta_center.add(mount).sub(base.frame_a.p).dot(normal) - reach
+    let length = clamp_f32(clearance / cosine, 0.0, j.max_length)
+    let anchor_b = mount.mul_sub(length, axis).sub(normal.scale(reach))
+    let from_a = base.delta_center.add(anchor_b)
+    let height = from_a.sub(base.frame_a.p).dot(normal)
+    let anchor_a = from_a.mul_sub(height, normal)
+    let friction_b = anchor_b.mul_add(j.force_height, normal)
+
+    let (across, unit) = axle.mul_sub(axle.dot(normal), normal).length_and_normal()
+    let lateral = if across < 0.1 { normal.perp() } else { unit }
+    let rolling = normal.cross(lateral)
+    j.normal = normal
+    j.lateral_axis = lateral
+    j.rolling_axis = rolling
+    if !step.warm_starting {
+        j.suspension_impulse = 0.0
+        j.stop_impulse = 0.0
+        j.lateral_impulse = 0.0
+        j.rolling_impulse = 0.0
+    }
+    TireSolver {
+        base: base, j: j, anchor_a: anchor_a, anchor_b: anchor_b, friction_b: friction_b,
+        normal_mass: mass_along(base, anchor_a, anchor_b, normal), lateral_mass: mass_along(base, anchor_a, friction_b, lateral),
+        rolling_mass: mass_along(base, anchor_a, friction_b, rolling), cosine: cosine, reach: reach,
+        spring: Softness.new(j.hertz, j.damping_ratio, step.h), bump: Softness.new(j.hertz, j.bump_damping_ratio, step.h),
+        stop: Softness.new(j.stop_hertz, j.stop_damping_ratio, step.h),
+    }
+}
+
+pub fn TireSolver.warm_start<B: MovingBodies>(s: TireSolver, mut states: B, shared: [SharedState]) {
+    let p = JointPair.load(states, shared, s.base)
+    let up = s.j.normal.scale(s.j.suspension_impulse + s.j.stop_impulse)
+    let friction = s.j.lateral_axis.scale(s.j.lateral_impulse).mul_add(s.j.rolling_impulse, s.j.rolling_axis)
+    let push = up.add(friction)
+    p.push_turning(s.base, push, s.anchor_a.cross(push), s.anchor_b.cross(up).add(s.friction_b.cross(friction)))
+    p.store(mut states, shared, s.base)
+}
+
+/// Of a contact with what the car stands on: `gap` is how far it is from it.
+@inline
+priv fn ground_row(gap: f32, s: TireSolver, step: JointStep, use_bias: bool) -> Row {
+    if gap > 0.0 { return Row { bias: gap * step.inv_h } }
+    if !use_bias { return Row {} }
+    let soft = if s.base.index_a == NONE { step.contact.static_softness } else { step.contact.contact_softness }
+    Row { bias: max_f32(soft.mass_scale * soft.bias_rate * gap, -step.contact.contact_speed), mass_scale: soft.mass_scale, impulse_scale: soft.impulse_scale }
+}
+
+pub fn TireSolver.solve<B: MovingBodies>(mut s: TireSolver, mut states: B, shared: [SharedState], step: JointStep, use_bias: bool) {
+    let p = JointPair.load(states, shared, s.base)
+    let normal = s.j.normal
+    let mount = p.dq_b.rotate(s.base.frame_b.p)
+    let origin = p.dq_a.rotate(s.base.frame_a.p)
+    let clearance = p.dp.add(s.base.delta_center).add(mount.sub(origin)).dot(normal) - s.reach
+
+    {
+        let old = s.j.suspension_impulse
+        s.j.suspension_impulse = new_suspension_impulse(s, p, clearance, step, use_bias)
+        p.push(s.base, s.anchor_a, s.anchor_b, normal.scale(s.j.suspension_impulse - old))
+    }
+
+    {
+        let row = if s.j.stop_hertz > 0.0 {
+            Row { bias: s.stop.mass_scale * s.stop.bias_rate * clearance, mass_scale: s.stop.mass_scale, impulse_scale: s.stop.impulse_scale }
+        } else { ground_row(clearance, s, step, use_bias) }
+        let old = s.j.stop_impulse
+        let speed = point_speed(p, s.anchor_a, s.anchor_b).dot(normal)
+        let impulse = -s.normal_mass * (row.mass_scale * speed + row.bias) - row.impulse_scale * old
+        s.j.stop_impulse = if s.j.stop_hertz > 0.0 && !(clearance <= 0.0) { 0.0 } else { max_f32(old + impulse, 0.0) }
+        p.push(s.base, s.anchor_a, s.anchor_b, normal.scale(s.j.stop_impulse - old))
+    }
+
+    solve_tire_friction(mut s, mut p, step)
+    p.store(mut states, shared, s.base)
+}
+
+/// What the suspension gives in all. Once it is all the way out it only keeps the tire from leaving the ground faster than it can follow.
+@inline
+priv fn new_suspension_impulse(s: TireSolver, p: JointPair, clearance: f32, step: JointStep, use_bias: bool) -> f32 {
+    if !(s.j.hertz > 0.0) { return 0.0 }
+    let old = s.j.suspension_impulse
+    let extension = clearance - s.j.max_length * s.cosine
+    if extension <= -LINEAR_SLOP {
+        let speed = point_speed(p, s.anchor_a, s.anchor_b).dot(s.j.normal)
+        let soft = if speed < 0.0 { s.bump } else { s.spring }
+        let impulse = Row.soft(soft, clearance - s.j.rest_length * s.cosine).impulse(s.normal_mass, speed, old)
+        return clamp_f32(old + impulse, 0.0, step.h * s.j.max_suspension_force)
+    }
+    let omega = 2.0 * PI * s.j.hertz
+    let preload = s.normal_mass * omega * omega * ((s.j.rest_length - s.j.max_length) * s.cosine + LINEAR_SLOP)
+    let most = step.h * min_f32(preload, s.j.max_suspension_force)
+    if !(most > 0.0) { return 0.0 }
+    let row = ground_row(extension, s, step, use_bias)
+    let speed = point_speed(p, s.anchor_a, s.anchor_b).dot(s.j.normal)
+    clamp_f32(old + (-s.normal_mass * (row.mass_scale * speed + row.bias) - row.impulse_scale * old), 0.0, most)
+}
+
+/// Friction across and along the way of the wheel, both together no more than an ellipse lets them be.
+@inline
+priv fn solve_tire_friction(mut s: TireSolver, mut p: JointPair, step: JointStep) {
+    let load = s.j.suspension_impulse + s.j.stop_impulse
+    let speed = point_speed(p, s.anchor_a, s.friction_b)
+    let lateral = s.j.lateral_impulse - s.lateral_mass * speed.dot(s.j.lateral_axis)
+    let rolling = s.j.rolling_impulse - s.rolling_mass * speed.dot(s.j.rolling_axis)
+    let most_braking = step.h * s.j.brake_force + s.j.rolling_resistance * load
+    rolling = clamp_f32(rolling, -most_braking, most_braking)
+
+    let most_lateral = s.j.lateral_friction * load
+    let most_rolling = s.j.rolling_friction * load
+    s.j.saturated = false
+    if most_lateral > 0.0 && most_rolling > 0.0 {
+        let x = lateral / most_lateral
+        let y = rolling / most_rolling
+        let length_squared = x * x + y * y
+        if length_squared > 1.0 {
+            let scale = 1.0 / length_squared.sqrt()
+            lateral = lateral * scale
+            rolling = rolling * scale
+            s.j.saturated = true
+        }
+    } else {
+        lateral = clamp_f32(lateral, -most_lateral, most_lateral)
+        rolling = clamp_f32(rolling, -most_rolling, most_rolling)
+    }
+    let push = s.j.lateral_axis.scale(lateral - s.j.lateral_impulse).mul_add(rolling - s.j.rolling_impulse, s.j.rolling_axis)
+    s.j.lateral_impulse = lateral
+    s.j.rolling_impulse = rolling
+    p.push(s.base, s.anchor_a, s.friction_b, push)
+}

@@ -16,6 +16,30 @@ priv fn push_vec3(mut out: std.bytes.Bytes, v: Vec3) {
     push_f32(mut out, v.z)
 }
 
+@inline
+priv fn same_f32(a: f32, b: f32) -> bool { a.to_bits() == b.to_bits() }
+
+@inline
+priv fn same_vec3(a: Vec3, b: Vec3) -> bool { same_f32(a.x, b.x) && same_f32(a.y, b.y) && same_f32(a.z, b.z) }
+
+@inline
+priv fn same_aabb(a: AABB, b: AABB) -> bool { same_vec3(a.lower_bound, b.lower_bound) && same_vec3(a.upper_bound, b.upper_bound) }
+
+@inline
+priv fn same_transform(a: Transform, b: Transform) -> bool { same_vec3(a.p, b.p) && same_vec3(a.q.v, b.q.v) && same_f32(a.q.s, b.q.s) }
+
+priv fn same_f32s(a: [f32], b: [f32]) -> bool {
+    if a.len != b.len { return false }
+    for i in 0..a.len { if !same_f32(a[i], b[i]) { return false } }
+    true
+}
+
+priv fn same_vec3s(a: [Vec3], b: [Vec3]) -> bool {
+    if a.len != b.len { return false }
+    for i in 0..a.len { if !same_vec3(a[i], b[i]) { return false } }
+    true
+}
+
 priv fn pad8(mut out: std.bytes.Bytes, start: u64) {
     while (out.len() - start) & 7 != 0 { out.push_byte(0) }
 }

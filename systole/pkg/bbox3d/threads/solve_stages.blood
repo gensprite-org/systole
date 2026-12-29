@@ -1,0 +1,255 @@
+/// The stages of the solver for a crew: the same as in `solve_constraints`, and in the same order. The blocks of a color can be solved in any
+/// order and at the same time, since no two have the same dynamic body.
+namespace bbox3d
+
+@derive(Copy, Eq)
+priv enum SolverStageKind { Prepare, IntegrateVelocities, WarmStart, Push, IntegratePositions, Relax, Bounce }
+
+@derive(Copy)
+priv struct SolverStage {
+    kind: SolverStageKind
+    units: UnitRange
+    /// Of the last sub-step.
+    is_last: bool = false
+}
+
+/// Lists the stages of a step.
+priv fn plan_stages(mut stages: Vec<SolverStage>, b: SolverBlocks, sub_steps: i32, rounds: u32, has_slow: bool) {
+    let slow = UnitRange { start: 0, end: 1 }
+    stages.clear()
+    stages.push(SolverStage { kind: .Prepare, units: UnitRange { start: 1, end: b.units.len() } })
+    for i in 0..sub_steps {
+        stages.push(SolverStage { kind: .IntegrateVelocities, units: b.body_units })
+        for kind in [SolverStageKind.WarmStart, SolverStageKind.Push] {
+            if has_slow { stages.push(SolverStage { kind: kind, units: slow }) }
+            for units in b.color_units { stages.push(SolverStage { kind: kind, units: units }) }
+        }
+        stages.push(SolverStage { kind: .IntegratePositions, units: b.body_units })
+        if has_slow { stages.push(SolverStage { kind: .Relax, units: slow }) }
+        for units in b.color_units { stages.push(SolverStage { kind: .Relax, units: units, is_last: i == sub_steps - 1 }) }
+    }
+    for _ in 0..rounds {
+        if has_slow { stages.push(SolverStage { kind: .Bounce, units: slow }) }
+        for units in b.color_units { stages.push(SolverStage { kind: .Bounce, units: units }) }
+    }
+}
+
+/// Locks that only keep the compiler sure of what the stages make sure of anyway: a block is in one stage once, so nobody ever waits for one.
+priv linear struct LockedBlocks {
+    contacts: Vec<std.sync.Mutex<ContactBlock>>
+    runs: Vec<std.sync.Mutex<RunBlock>>
+    joints: Vec<std.sync.Mutex<std.Box<JointBlock>>>
+    bodies: Vec<std.sync.Mutex<BodyBlock>>
+    slow: std.sync.Mutex<SlowBlock>
+}
+
+/// Moves every block into a lock (in reverse order), keeping `items`'s allocation for `unlock_all`.
+priv fn lock_all<T: std.Portable + std.Storable>(mut items: Vec<T>) -> Vec<std.sync.Mutex<T>> {
+    let locks: Vec<std.sync.Mutex<T>> = Vec.new_linear()
+    locks.reserve(items.len())
+    while items.try_pop() is .Some(item) { locks.push_linear(std.sync.Mutex.new(move item)) }
+    locks
+}
+
+priv fn unlock_all<T: std.Portable + std.Storable>(mut items: Vec<T>, move locks: Vec<std.sync.Mutex<T>>) {
+    while locks.try_pop() is .Some(lock) { items.push(std.sync.Mutex.into_inner(move lock)) }
+    // Consumes the now-empty linear list.
+    for lock in move locks { items.push(std.sync.Mutex.into_inner(move lock)) }
+}
+
+/// What all threads of the crew see.
+@derive(Copy)
+priv struct SolverWork {
+    w: view World
+    from: RunSources
+    shared: view [SharedState]
+    contacts: view [std.sync.Mutex<ContactBlock>]
+    runs: view [std.sync.Mutex<RunBlock>]
+    joints: view [std.sync.Mutex<std.Box<JointBlock>>]
+    bodies: view [std.sync.Mutex<BodyBlock>]
+    slow: view std.sync.Mutex<SlowBlock>
+    units: view [Unit]
+    stages: view [SolverStage]
+    /// Whether any contact can bounce. Known after the first stage.
+    any_restitution: view std.sync.Atomic<bool>
+    times: StepTimes
+    contact_step: ContactStep
+    joint_step: JointStep
+    warm: f32
+}
+
+impl Stages for SolverWork {
+    fn stage_count(work: SolverWork) -> u64 { work.stages.len }
+
+    @inline
+    fn part_count(work: SolverWork, stage: u64) -> u64 {
+        let s = work.stages[stage]
+        if s.kind == .Bounce && !is_raised(work.any_restitution) { return 0 }
+        s.units.end - s.units.start
+    }
+
+    fn run(work: SolverWork, stage: u64, part: u64) {
+        let s = work.stages[stage]
+        let unit = work.units[s.units.start + part]
+        match unit.kind {
+            .Slow => with_slow(work, work.slow, s)
+            .Bodies => with_bodies(work, work.bodies[..], unit.index, s)
+            .Contacts => with_contacts(work, work.contacts[..], unit.index, s)
+            .Runs => with_runs(work, work.runs[..], unit.index, s)
+            .Joints => with_joints(work, work.joints[..], unit.index, s)
+        }
+    }
+}
+
+priv fn with_slow(work: SolverWork, lock: std.sync.Mutex<SlowBlock>, s: SolverStage) { lock.with { (mut b: SlowBlock) -> () => run_slow(work, mut b, s) } }
+priv fn with_bodies(work: SolverWork, locks: [std.sync.Mutex<BodyBlock>], i: u64, s: SolverStage) { locks[locks.len - 1 - i].with { (mut b: BodyBlock) -> () => run_bodies(work, mut b, s) } }
+priv fn with_contacts(work: SolverWork, locks: [std.sync.Mutex<ContactBlock>], i: u64, s: SolverStage) { locks[locks.len - 1 - i].with { (mut b: ContactBlock) -> () => run_contacts(work, mut b, s) } }
+priv fn with_runs(work: SolverWork, locks: [std.sync.Mutex<RunBlock>], i: u64, s: SolverStage) { locks[locks.len - 1 - i].with { (mut b: RunBlock) -> () => run_surfaces(work, mut b, s) } }
+priv fn with_joints(work: SolverWork, locks: [std.sync.Mutex<std.Box<JointBlock>>], i: u64, s: SolverStage) {
+    locks[locks.len - 1 - i].with { (mut b: std.Box<JointBlock>) -> () =>
+        let slot = b.view_of_mut()
+        run_joints(work, mut slot[0], s)
+    }
+}
+
+/// For the overflow nothing is prepared here: that changes the world, and was done before.
+priv fn run_slow(work: SolverWork, mut b: SlowBlock, s: SolverStage) {
+    if !b.has_work { return }
+    let bodies = Elsewhere {}
+    match s.kind {
+        .WarmStart => {
+            warm_start_joints(b.joints, mut bodies, work.shared, b.joints.overflow)
+            warm_start_overflow(mut bodies, work.shared, b.contacts, b.manifolds)
+        }
+        .Push => {
+            solve_joints(mut b.joints, mut bodies, work.shared, b.joints.overflow, work.joint_step, true, false)
+            push_overflow(mut bodies, work.shared, b.contacts, mut b.manifolds, work.contact_step)
+        }
+        .Relax => {
+            solve_joints(mut b.joints, mut bodies, work.shared, b.joints.overflow, work.joint_step, false, s.is_last)
+            solve_overflow(mut bodies, work.shared, b.contacts, mut b.manifolds, work.contact_step)
+        }
+        .Bounce => restitution_overflow(mut bodies, work.shared, b.contacts, mut b.manifolds, work.contact_step)
+        .Prepare | .IntegrateVelocities | .IntegratePositions => ()
+    }
+}
+
+/// Copies the states of the bodies from `start` to `end`.
+priv fn fill_states(shared: [SharedState], states: [BodyState], start: u64, end: u64) { for i in start..end { shared[i].put(states[i]) } }
+
+/// Moves up to eight bodies.
+@inline
+priv fn move_shared(shared: [SharedState], start: u64, end: u64, limits: SpeedLimits) {
+    let eight: [BodyState; 8] = [BodyState.identity(0); 8]
+    for i in start..end { eight[i - start] = shared[i].get() }
+    move_eight(mut eight, limits)
+    for i in start..end { shared[i].put(eight[i - start]) }
+}
+
+priv fn run_bodies(work: SolverWork, mut b: BodyBlock, s: SolverStage) {
+    let bodies = Elsewhere {}
+    match s.kind {
+        .Prepare => {
+            let sims: [BodySim] = work.w.sets[AWAKE_SET.to_u64()].sims
+            let states: [BodyState] = work.w.sets[AWAKE_SET.to_u64()].states
+            let turning = Turning {}
+            b.motions.clear()
+            b.gyroscopes.clear()
+            fill_states(work.shared, states, b.start, b.end)
+            for i in b.start..b.end {
+                b.motions.push(BodyMotion.of(sims[i], work.w.gravity, work.times.h))
+                turning.add(mut b.gyroscopes, sims, i)
+            }
+            turning.close(mut b.gyroscopes, sims)
+        }
+        .IntegrateVelocities => {
+            for i in b.start..b.end {
+                let m = b.motions[i - b.start]
+                let velocity = bodies.velocity(work.shared, i)
+                bodies.set_velocity(work.shared, i, m.add + m.scale * velocity)
+            }
+            for g in b.gyroscopes { turn_gyroscopes(mut bodies, work.shared, g, splat_x8(work.times.h)) }
+        }
+        .IntegratePositions => {
+            let limits = SpeedLimits.new(work.times.h, work.w.max_linear_speed, work.times.inv_dt)
+            let i = b.start
+            while i < b.end {
+                move_shared(work.shared, i, std.num.min(i + 8, b.end), limits)
+                i += 8
+            }
+        }
+        .WarmStart | .Push | .Relax | .Bounce => ()
+    }
+}
+
+/// The load and the store by themselves, since the compiler takes none through a view in a struct.
+@inline
+priv fn is_raised(flag: std.sync.Atomic<bool>) -> bool { flag.load(.Relaxed) }
+
+@inline
+priv fn raise_flag(flag: std.sync.Atomic<bool>) { flag.store(true, .Relaxed) }
+
+priv fn prepare_contacts(work: SolverWork, mut b: ContactBlock) -> bool {
+    let any = false
+    if b.is_stored { for i in 0..b.rest.len() { close_group(b.wide[i], mut b.rest[i]) } }
+    b.is_stored = true
+    let ids: [i32] = work.w.graph.colors[b.color].convex[b.start..b.end]
+    for i in 0..(ids.len + 7) / 8 {
+        let lanes: [i32; 8] = [NONE; 8]
+        for lane in 0..std.num.min(8u64, ids.len - 8 * i) { lanes[lane] = ids[8 * i + lane] }
+        let bounces = prepare_group(mut b.wide[i], mut b.rest[i], mut b.warm[i], lanes, work.from, work.w.step.outdated, work.warm)
+        if bounces { any = true }
+    }
+    any
+}
+
+priv fn run_contacts(work: SolverWork, mut b: ContactBlock, s: SolverStage) {
+    let bodies = Elsewhere {}
+    let n = (b.end - b.start + 7) / 8
+    match s.kind {
+        .Prepare => if prepare_contacts(work, mut b) { raise_flag(work.any_restitution) }
+        .WarmStart => warm_start_wide(mut bodies, work.shared, b.warm[0..n])
+        .Push => push_wide(mut bodies, work.shared, mut b.wide[0..n], work.contact_step)
+        .Relax => solve_wide(mut bodies, work.shared, mut b.wide[0..n], mut b.rest[0..n], mut b.warm[0..n], work.contact_step, s.is_last)
+        .Bounce => restitution_wide(mut bodies, work.shared, mut b.wide[0..n], mut b.rest[0..n], work.contact_step)
+        .IntegrateVelocities | .IntegratePositions => ()
+    }
+}
+
+priv fn prepare_surfaces(work: SolverWork, mut b: RunBlock) -> bool {
+    if b.is_stored { for i in 0..b.runs.rest.len() { close_group(b.runs.wide[i], mut b.runs.rest[i]) } }
+    b.is_stored = true
+    prepare_runs(mut b.runs, work.from, work.w.step.outdated, work.warm)
+}
+
+priv fn run_surfaces(work: SolverWork, mut b: RunBlock, s: SolverStage) {
+    let bodies = Elsewhere {}
+    let all = RunRange { start: 0, end: b.runs.runs.len() }
+    match s.kind {
+        .Prepare => if prepare_surfaces(work, mut b) { raise_flag(work.any_restitution) }
+        .WarmStart => warm_start_wide(mut bodies, work.shared, b.runs.warm[0..all.end])
+        .Push => push_runs(mut bodies, work.shared, mut b.runs, all, work.contact_step)
+        .Relax => solve_runs(mut bodies, work.shared, mut b.runs, all, work.contact_step, s.is_last)
+        .Bounce => restitution_runs(mut bodies, work.shared, mut b.runs, all, work.contact_step)
+        .IntegrateVelocities | .IntegratePositions => ()
+    }
+}
+
+priv fn run_joints(work: SolverWork, mut b: JointBlock, s: SolverStage) {
+    let bodies = Elsewhere {}
+    match s.kind {
+        .Prepare => {
+            b.loud.clear()
+            b.joints.clear()
+            let ids: [i32] = work.w.graph.colors[b.color].joints[b.start..b.end]
+            b.range = add_joints(mut b.joints, work.w, ids, work.joint_step, false)
+        }
+        .WarmStart => warm_start_joints(b.joints, mut bodies, work.shared, b.range)
+        .Push => {
+            solve_joints(mut b.joints, mut bodies, work.shared, b.range, work.joint_step, true, false)
+            note_loud_joints(b.joints, mut b.loud, work.w.joints.sims, b.range, work.times.inv_h)
+        }
+        .Relax => solve_joints(mut b.joints, mut bodies, work.shared, b.range, work.joint_step, false, s.is_last)
+        .Bounce | .IntegrateVelocities | .IntegratePositions => ()
+    }
+}

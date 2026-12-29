@@ -1,0 +1,299 @@
+/// A ball in a socket: a point of each body is held together. With a spring for the rotation, a motor, and limits for how far the z axis
+/// leans and for how far the body turns about it.
+namespace bbox3d
+
+@derive(Copy)
+pub struct SphericalJointDef {
+    pub base: JointDef = JointDef {},
+    /// Do not let it work against the limits.
+    pub enable_spring: bool = false,
+    /// In cycles per second.
+    pub hertz: f32 = 0.0,
+    pub damping_ratio: f32 = 0.0,
+    /// The rotation that the spring turns to, of the second frame seen from the first.
+    pub target_rotation: Quat = Quat {},
+    pub enable_cone_limit: bool = false,
+    /// How far the z axis of the second frame can lean from that of the first, in radians. Not above half of pi.
+    pub cone_angle: f32 = 0.0,
+    pub enable_twist_limit: bool = false,
+    /// Not below -0.99 pi.
+    pub lower_twist_angle: f32 = 0.0,
+    /// Not above 0.99 pi.
+    pub upper_twist_angle: f32 = 0.0,
+    pub enable_motor: bool = false,
+    pub max_motor_torque: f32 = 0.0,
+    /// In the first frame, in radians per second.
+    pub motor_velocity: Vec3 = Vec3 {},
+}
+
+/// As `RevoluteJoint`.
+@derive(Copy)
+pub struct SphericalJoint {
+    pub linear_impulse: Vec3 = Vec3 {}, pub spring_impulse: Vec3 = Vec3 {}, pub motor_impulse: Vec3 = Vec3 {},
+    pub lower_twist_impulse: f32 = 0.0, pub upper_twist_impulse: f32 = 0.0, pub swing_impulse: f32 = 0.0,
+    pub swing_axis: Vec3 = Vec3 {}, pub twist_axis: Vec3 = Vec3 {},
+    pub hertz: f32 = 0.0, pub damping_ratio: f32 = 0.0,
+    pub max_motor_torque: f32 = 0.0, pub motor_velocity: Vec3 = Vec3 {},
+    pub lower_twist_angle: f32 = 0.0, pub upper_twist_angle: f32 = 0.0, pub cone_angle: f32 = 0.0,
+    pub target_rotation: Quat = Quat {},
+    pub enable_spring: bool = false, pub enable_motor: bool = false, pub enable_cone_limit: bool = false, pub enable_twist_limit: bool = false,
+}
+
+/// Makes a ball joint between two bodies.
+pub fn World.create_spherical_joint(mut w: World, def: SphericalJointDef) -> JointId fails { WorldError } {
+    if !(def.hertz.is_finite() && def.damping_ratio.is_finite() && def.target_rotation.is_valid() && 0.0 <= def.cone_angle && def.cone_angle <= MAX_JOINT_ANGLE &&
+        def.lower_twist_angle.is_finite() && def.upper_twist_angle.is_finite() && def.max_motor_torque.is_finite() && def.motor_velocity.is_valid()) {
+        fail .InvalidInput
+    }
+    let id = create_joint(mut w, def.base, .Spherical)?
+    w.joints.sims[id.to_u64()].slot = w.joints.sphericals.add(SphericalJoint {
+        hertz: def.hertz, damping_ratio: def.damping_ratio, target_rotation: def.target_rotation, cone_angle: clamp_f32(def.cone_angle, 0.0, 0.5 * PI),
+        lower_twist_angle: clamp_f32(min_f32(def.lower_twist_angle, def.upper_twist_angle), -MAX_JOINT_ANGLE, MAX_JOINT_ANGLE),
+        upper_twist_angle: clamp_f32(max_f32(def.lower_twist_angle, def.upper_twist_angle), -MAX_JOINT_ANGLE, MAX_JOINT_ANGLE),
+        max_motor_torque: def.max_motor_torque, motor_velocity: def.motor_velocity,
+        enable_spring: def.enable_spring, enable_motor: def.enable_motor, enable_cone_limit: def.enable_cone_limit, enable_twist_limit: def.enable_twist_limit,
+    })
+    note_joint(mut w, OP_CREATE_SPHERICAL_JOINT, id, { mut out => push_spherical_def(mut out, def) })
+    joint_id(w, id)
+}
+
+priv fn World.spherical(w: World, id: JointId) -> u64 fails { WorldError } { joint_slot(w, id, .Spherical)? }
+
+pub fn World.is_spherical_cone_limit_enabled(w: World, id: JointId) -> bool fails { WorldError } { w.joints.sphericals.items[w.spherical(id)?].enable_cone_limit }
+pub fn World.enable_spherical_cone_limit(mut w: World, id: JointId, on: bool) fails { WorldError } {
+    let i = w.spherical(id)?
+    w.note_bool(OP_SPHERICAL_JOINT_ENABLE_CONE_LIMIT, id.to_u64(), on)
+    if on != w.joints.sphericals.items[i].enable_cone_limit { w.joints.sphericals.items[i].swing_impulse = 0.0 }
+    w.joints.sphericals.items[i].enable_cone_limit = on
+}
+
+pub fn World.spherical_cone_limit(w: World, id: JointId) -> f32 fails { WorldError } { w.joints.sphericals.items[w.spherical(id)?].cone_angle }
+/// In radians, from 0 to half of pi.
+pub fn World.set_spherical_cone_limit(mut w: World, id: JointId, radians: f32) fails { WorldError } {
+    if !(0.0 <= radians && radians <= 0.5 * PI) { fail .InvalidInput }
+    w.joints.sphericals.items[w.spherical(id)?].cone_angle = radians
+    w.note_f32(OP_SPHERICAL_JOINT_SET_CONE_LIMIT, id.to_u64(), radians)
+}
+
+/// How far the z axis of the second frame leans from that of the first now, in radians.
+pub fn World.spherical_cone_angle(w: World, id: JointId) -> f32 fails { WorldError } {
+    let _ = w.spherical(id)?
+    relative_rotation_near(w, joint_index(w, id)?).swing_angle()
+}
+
+pub fn World.is_spherical_twist_limit_enabled(w: World, id: JointId) -> bool fails { WorldError } { w.joints.sphericals.items[w.spherical(id)?].enable_twist_limit }
+pub fn World.enable_spherical_twist_limit(mut w: World, id: JointId, on: bool) fails { WorldError } {
+    let i = w.spherical(id)?
+    w.note_bool(OP_SPHERICAL_JOINT_ENABLE_TWIST_LIMIT, id.to_u64(), on)
+    if on != w.joints.sphericals.items[i].enable_twist_limit {
+        w.joints.sphericals.items[i].lower_twist_impulse = 0.0
+        w.joints.sphericals.items[i].upper_twist_impulse = 0.0
+    }
+    w.joints.sphericals.items[i].enable_twist_limit = on
+}
+
+pub fn World.spherical_lower_twist_limit(w: World, id: JointId) -> f32 fails { WorldError } { w.joints.sphericals.items[w.spherical(id)?].lower_twist_angle }
+pub fn World.spherical_upper_twist_limit(w: World, id: JointId) -> f32 fails { WorldError } { w.joints.sphericals.items[w.spherical(id)?].upper_twist_angle }
+/// In radians, cut to 0.99 pi on either side.
+pub fn World.set_spherical_twist_limits(mut w: World, id: JointId, lower: f32, upper: f32) fails { WorldError } {
+    if !lower.is_finite() || !upper.is_finite() { fail .InvalidInput }
+    let i = w.spherical(id)?
+    w.note(OP_SPHERICAL_JOINT_SET_TWIST_LIMITS, id.to_u64(), { mut out =>
+        push_f32(mut out, lower)
+        push_f32(mut out, upper)
+    })
+    w.joints.sphericals.items[i].lower_twist_angle = clamp_f32(min_f32(lower, upper), -MAX_JOINT_ANGLE, MAX_JOINT_ANGLE)
+    w.joints.sphericals.items[i].upper_twist_angle = clamp_f32(max_f32(lower, upper), -MAX_JOINT_ANGLE, MAX_JOINT_ANGLE)
+}
+
+/// How far the second body is turned about its z axis now, in radians.
+pub fn World.spherical_twist_angle(w: World, id: JointId) -> f32 fails { WorldError } {
+    let _ = w.spherical(id)?
+    relative_rotation_near(w, joint_index(w, id)?).twist_angle()
+}
+
+pub fn World.is_spherical_spring_enabled(w: World, id: JointId) -> bool fails { WorldError } { w.joints.sphericals.items[w.spherical(id)?].enable_spring }
+pub fn World.enable_spherical_spring(mut w: World, id: JointId, on: bool) fails { WorldError } {
+    let i = w.spherical(id)?
+    w.note_bool(OP_SPHERICAL_JOINT_ENABLE_SPRING, id.to_u64(), on)
+    if on != w.joints.sphericals.items[i].enable_spring { w.joints.sphericals.items[i].spring_impulse = Vec3.ZERO }
+    w.joints.sphericals.items[i].enable_spring = on
+}
+
+pub fn World.spherical_spring_hertz(w: World, id: JointId) -> f32 fails { WorldError } { w.joints.sphericals.items[w.spherical(id)?].hertz }
+pub fn World.set_spherical_spring_hertz(mut w: World, id: JointId, hertz: f32) fails { WorldError } {
+    w.joints.sphericals.items[w.spherical(id)?].hertz = zero_or_more(hertz)?
+    w.note_f32(OP_SPHERICAL_JOINT_SET_SPRING_HERTZ, id.to_u64(), hertz)
+}
+
+pub fn World.spherical_spring_damping_ratio(w: World, id: JointId) -> f32 fails { WorldError } { w.joints.sphericals.items[w.spherical(id)?].damping_ratio }
+pub fn World.set_spherical_spring_damping_ratio(mut w: World, id: JointId, damping_ratio: f32) fails { WorldError } {
+    w.joints.sphericals.items[w.spherical(id)?].damping_ratio = zero_or_more(damping_ratio)?
+    w.note_f32(OP_SPHERICAL_JOINT_SET_SPRING_DAMPING_RATIO, id.to_u64(), damping_ratio)
+}
+
+/// The rotation that the spring turns to, of the second frame seen from the first.
+pub fn World.spherical_target_rotation(w: World, id: JointId) -> Quat fails { WorldError } { w.joints.sphericals.items[w.spherical(id)?].target_rotation }
+pub fn World.set_spherical_target_rotation(mut w: World, id: JointId, rotation: Quat) fails { WorldError } {
+    if !rotation.is_valid() { fail .InvalidInput }
+    w.joints.sphericals.items[w.spherical(id)?].target_rotation = rotation
+    w.note(OP_SPHERICAL_JOINT_SET_TARGET_ROTATION, id.to_u64(), { mut out => push_quat(mut out, rotation) })
+}
+
+pub fn World.is_spherical_motor_enabled(w: World, id: JointId) -> bool fails { WorldError } { w.joints.sphericals.items[w.spherical(id)?].enable_motor }
+pub fn World.enable_spherical_motor(mut w: World, id: JointId, on: bool) fails { WorldError } {
+    let i = w.spherical(id)?
+    w.note_bool(OP_SPHERICAL_JOINT_ENABLE_MOTOR, id.to_u64(), on)
+    if on != w.joints.sphericals.items[i].enable_motor { w.joints.sphericals.items[i].motor_impulse = Vec3.ZERO }
+    w.joints.sphericals.items[i].enable_motor = on
+}
+
+/// In the first frame, in radians per second.
+pub fn World.spherical_motor_velocity(w: World, id: JointId) -> Vec3 fails { WorldError } { w.joints.sphericals.items[w.spherical(id)?].motor_velocity }
+pub fn World.set_spherical_motor_velocity(mut w: World, id: JointId, velocity: Vec3) fails { WorldError } {
+    if !velocity.is_valid() { fail .InvalidInput }
+    w.joints.sphericals.items[w.spherical(id)?].motor_velocity = velocity
+    w.note(OP_SPHERICAL_JOINT_SET_MOTOR_VELOCITY, id.to_u64(), { mut out => push_vec3(mut out, velocity) })
+}
+
+pub fn World.max_spherical_motor_torque(w: World, id: JointId) -> f32 fails { WorldError } { w.joints.sphericals.items[w.spherical(id)?].max_motor_torque }
+pub fn World.set_max_spherical_motor_torque(mut w: World, id: JointId, torque: f32) fails { WorldError } {
+    w.joints.sphericals.items[w.spherical(id)?].max_motor_torque = zero_or_more(torque)?
+    w.note_f32(OP_SPHERICAL_JOINT_SET_MAX_MOTOR_TORQUE, id.to_u64(), torque)
+}
+
+/// How hard the motor turned in the last step.
+pub fn World.spherical_motor_torque(w: World, id: JointId) -> Vec3 fails { WorldError } { w.joints.sphericals.items[w.spherical(id)?].motor_impulse.scale(w.inv_h) }
+
+/// One in the solver.
+@derive(Copy)
+pub struct SphericalSolver {
+    pub base: JointBase = JointBase {},
+    pub j: SphericalJoint = SphericalJoint {},
+    rotation_mass: Matrix3 = Matrix3 {},
+    swing_mass: f32 = 0.0,
+    twist_mass: f32 = 0.0,
+    spring: Softness = Softness {},
+}
+
+/// All that it does to how the bodies turn.
+@inline
+pub fn SphericalJoint.angular_impulse(j: SphericalJoint) -> Vec3 {
+    j.spring_impulse.add(j.motor_impulse).mul_sub(j.swing_impulse, j.swing_axis).mul_add(j.lower_twist_impulse - j.upper_twist_impulse, j.twist_axis)
+}
+
+pub fn SphericalSolver.new(base: JointBase, joint: SphericalJoint, step: JointStep) -> SphericalSolver {
+    let j = joint
+    let inv_inertia = base.inv_i_a.add(base.inv_i_b)
+    let swing_mass: f32 = 0.0
+    let twist_mass: f32 = 0.0
+    if j.enable_cone_limit || j.enable_twist_limit {
+        let cone_axis = base.frame_a.q.rotate(Vec3.AXIS_Z)
+        // Zero while the two axes are one.
+        let swing_axis = cone_axis.cross(base.frame_b.q.rotate(Vec3.AXIS_Z)).normalize()
+        if j.enable_cone_limit {
+            swing_mass = inverse_or_zero(swing_axis.dot(inv_inertia.mul_vec(swing_axis)))
+            j.swing_axis = swing_axis
+        }
+        if j.enable_twist_limit {
+            let q = base.frame_a.q.inv_mul(base.frame_b.q)
+            let half_tangent = ((q.v.x * q.v.x + q.v.y * q.v.y) / (q.v.z * q.v.z + q.s * q.s)).sqrt()
+            j.twist_axis = cone_axis.mul_add(half_tangent, swing_axis.cross(cone_axis))
+            twist_mass = inverse_or_zero(j.twist_axis.dot(inv_inertia.mul_vec(j.twist_axis)))
+        }
+    }
+    if !step.warm_starting { j.linear_impulse = Vec3.ZERO }
+    if !step.warm_starting || base.fixed_rotation {
+        j.motor_impulse = Vec3.ZERO
+        j.spring_impulse = Vec3.ZERO
+        j.swing_impulse = 0.0
+        j.lower_twist_impulse = 0.0
+        j.upper_twist_impulse = 0.0
+    }
+    SphericalSolver {
+        base: base, j: j, rotation_mass: if base.fixed_rotation { Matrix3.ZERO } else { inv_inertia.invert() },
+        swing_mass: swing_mass, twist_mass: twist_mass, spring: Softness.new(j.hertz, j.damping_ratio, step.h),
+    }
+}
+
+pub fn SphericalSolver.warm_start<B: MovingBodies>(s: SphericalSolver, mut states: B, shared: [SharedState]) {
+    let p = JointPair.load(states, shared, s.base)
+    let r_a = p.dq_a.rotate(s.base.frame_a.p)
+    let r_b = p.dq_b.rotate(s.base.frame_b.p)
+    let turn = s.j.angular_impulse()
+    let push = s.j.linear_impulse
+    p.push_turning(s.base, push, r_a.cross(push).add(turn), r_b.cross(push).add(turn))
+    p.store(mut states, shared, s.base)
+}
+
+pub fn SphericalSolver.solve<B: MovingBodies>(mut s: SphericalSolver, mut states: B, shared: [SharedState], step: JointStep, use_bias: bool) {
+    let p = JointPair.load(states, shared, s.base)
+    if !s.base.fixed_rotation && (s.j.enable_spring || s.j.enable_motor || s.j.enable_twist_limit || s.j.enable_cone_limit) {
+        solve_spherical_rotation(mut s, mut p, step, use_bias)
+    }
+    hold_points(mut p, mut s.j.linear_impulse, s.base, use_bias)
+    p.store(mut states, shared, s.base)
+}
+
+/// The spring, the motor and the limits. They see what the ones before them did, and the bodies get it all at once.
+@inline
+priv fn solve_spherical_rotation(mut s: SphericalSolver, mut p: JointPair, step: JointStep, use_bias: bool) {
+    let q_a = p.dq_a.mul(s.base.frame_a.q)
+    let rel_q = q_a.inv_mul(p.dq_b.mul(s.base.frame_b.q))
+    let inv_inertia = s.base.inv_i_a.add(s.base.inv_i_b)
+    let speed = p.w_b.sub(p.w_a)
+    let total = Vec3.ZERO
+
+    if s.j.enable_spring {
+        let error = q_a.rotate(rel_q.delta_rotation(s.j.target_rotation)).neg()
+        let row = Row3.soft(s.spring, error)
+        let impulse = s.rotation_mass.mul_vec(speed.add(row.bias)).scale(-row.mass_scale).mul_sub(row.impulse_scale, s.j.spring_impulse)
+        s.j.spring_impulse = s.j.spring_impulse.add(impulse)
+        speed = speed.add(inv_inertia.mul_vec(impulse))
+        total = total.add(impulse)
+    }
+
+    if s.j.enable_motor {
+        let wanted = s.rotation_mass.mul_vec(speed.sub(q_a.rotate(s.j.motor_velocity))).neg()
+        let new = s.j.motor_impulse.add(wanted)
+        let length = new.length()
+        let most = s.j.max_motor_torque * step.h
+        if length > most { new = new.scale(most / length) }
+        let impulse = new.sub(s.j.motor_impulse)
+        s.j.motor_impulse = new
+        speed = speed.add(inv_inertia.mul_vec(impulse))
+        total = total.add(impulse)
+    }
+
+    if s.j.enable_twist_limit {
+        let angle = rel_q.twist_angle()
+        let axis = s.j.twist_axis
+        let response = inv_inertia.mul_vec(axis)
+
+        let old_lower = s.j.lower_twist_impulse
+        let row = Row.limit(angle - s.j.lower_twist_angle, s.base, step, use_bias)
+        let lower = max_f32(row.impulse(s.twist_mass, speed.dot(axis), old_lower), -old_lower)
+        s.j.lower_twist_impulse = old_lower + lower
+        speed = speed.mul_add(lower, response)
+        total = total.mul_add(lower, axis)
+
+        // The other way round, so that this impulse is positive too.
+        let old_upper = s.j.upper_twist_impulse
+        let row = Row.limit(s.j.upper_twist_angle - angle, s.base, step, use_bias)
+        let upper = max_f32(row.impulse(s.twist_mass, -speed.dot(axis), old_upper), -old_upper)
+        s.j.upper_twist_impulse = old_upper + upper
+        speed = speed.mul_sub(upper, response)
+        total = total.mul_sub(upper, axis)
+    }
+
+    if s.j.enable_cone_limit {
+        let axis = s.j.swing_axis
+        let old = s.j.swing_impulse
+        let row = Row.limit(s.j.cone_angle - rel_q.swing_angle(), s.base, step, use_bias)
+        let impulse = max_f32(row.impulse(s.swing_mass, -speed.dot(axis), old), -old)
+        s.j.swing_impulse = old + impulse
+        total = total.mul_sub(impulse, axis)
+    }
+
+    p.turn(s.base, total)
+}

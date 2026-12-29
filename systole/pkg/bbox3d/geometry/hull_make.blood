@@ -66,10 +66,13 @@ priv fn finish_hull(mut h: Hull) -> bool {
         let n2 = h.planes[h.edges[2 * i + 1].face.to_u64()].normal
         h.edge_cosines.push(n1.dot(n2))
     }
+    group_edges(mut h)
+    group_sides(mut h)
     let bounds = AABB { lower_bound: h.points[0], upper_bound: h.points[0] }
     for i in 1..h.points.len() { bounds = bounds.add_point(h.points[i]) }
     h.aabb = bounds
     if !set_bulk_properties(mut h) { return false }
+    set_outer_radius(mut h)
     set_hash(mut h)
     true
 }
@@ -82,6 +85,7 @@ priv fn fill_soa(mut h: Hull) {
     let face_stride = soa_stride(faces)
     h.soa_points = Vec.filled(3 * vertex_stride, 0.0f32)
     h.soa_normals = Vec.filled(3 * face_stride, 0.0f32)
+    h.soa_offsets = Vec.filled(face_stride, std.f32.INFINITY)
     for i in 0..vertex_stride {
         let p = h.points[if i < vertices { i } else { 0 }]
         h.soa_points[i] = p.x
@@ -93,7 +97,86 @@ priv fn fill_soa(mut h: Hull) {
         h.soa_normals[i] = n.x
         h.soa_normals[face_stride + i] = n.y
         h.soa_normals[2 * face_stride + i] = n.z
+        h.soa_offsets[i] = h.planes[i].offset
     }
+}
+
+/// Writes the planes at each edge again, and where it is, for eight edges at a time.
+priv fn group_edges(mut h: Hull) {
+    h.edge_groups.clear()
+    h.edge_lines.clear()
+    let count = h.edges.len() / 2
+    for group in 0..(count + 7) / 8 {
+        // The planes in rows, and then the cosines: nine lists of eight.
+        let rows: [[f32; 8]; 9] = [[0.0; 8]; 9]
+        rows[3] = [std.f32.NAN; 8]
+        rows[7] = [std.f32.NAN; 8]
+        let lines: [[f32; 8]; 6] = [[0.0; 8]; 6]
+        for lane in 0..std.num.min(8u64, count - 8 * group) {
+            let i = 8 * group + lane
+            for side in 0..2u64 {
+                let plane = h.planes[h.edges[2 * i + side].face.to_u64()]
+                rows[4 * side][lane] = plane.normal.x
+                rows[4 * side + 1][lane] = plane.normal.y
+                rows[4 * side + 2][lane] = plane.normal.z
+                rows[4 * side + 3][lane] = plane.offset
+            }
+            rows[8][lane] = h.edge_cosines[i]
+            let start = h.points[h.edges[2 * i].origin.to_u64()]
+            let along = h.points[h.edges[2 * i + 1].origin.to_u64()].sub(start)
+            let line = [start.x, start.y, start.z, along.x, along.y, along.z]
+            for k in 0..6u64 { lines[k][lane] = line[k] }
+        }
+        h.edge_groups.push(EdgeGroup {
+            normal1: Vec3x8.load(rows[0], rows[1], rows[2], 0), offset1: std.simd.f32x8.from_array(rows[3])
+            normal2: Vec3x8.load(rows[4], rows[5], rows[6], 0), offset2: std.simd.f32x8.from_array(rows[7])
+            cosine: std.simd.f32x8.from_array(rows[8])
+        })
+        h.edge_lines.push(EdgeLines { start: Vec3x8.load(lines[0], lines[1], lines[2], 0), along: Vec3x8.load(lines[3], lines[4], lines[5], 0) })
+    }
+}
+
+priv fn set_outer_radius(mut h: Hull) {
+    h.outer_radius = 0.0
+    let center = h.aabb.center()
+    for p in h.points { h.outer_radius = max_f32(h.outer_radius, p.distance(center)) }
+}
+
+/// Works out the directions of the edges and the sides of the faces, to clip one face by another.
+priv fn group_sides(mut h: Hull) {
+    h.edge_axes.clear()
+    for edge in h.edges {
+        let end = h.points[h.edges[edge.twin.to_u64()].origin.to_u64()]
+        h.edge_axes.push(end.sub(h.points[edge.origin.to_u64()]).normalize())
+    }
+    h.side_groups.clear()
+    h.face_sides.clear()
+    for f in 0..h.planes.len() {
+        h.face_sides.push(h.side_groups.len().to_u16())
+        let first = h.face_edges[f]
+        let at = first
+        loop {
+            let (xs, ys, zs) = ([0.0f32; 8], [0.0f32; 8], [0.0f32; 8])
+            let offsets: [f32; 8] = [std.f32.INFINITY; 8]
+            let edges: [u8; 8] = [0; 8]
+            let n: u64 = 0
+            loop {
+                let normal = h.edge_axes[at.to_u64()].cross(h.planes[f].normal)
+                let side = Plane.from_normal_and_point(normal, h.points[h.edges[at.to_u64()].origin.to_u64()])
+                xs[n] = normal.x
+                ys[n] = normal.y
+                zs[n] = normal.z
+                offsets[n] = side.offset
+                edges[n] = at
+                n = n + 1
+                at = h.edges[at.to_u64()].next
+                if at == first || n == 8 { break }
+            }
+            h.side_groups.push(SideGroup { normal: Vec3x8.load(xs, ys, zs, 0), offset: std.simd.f32x8.from_array(offsets), edges: edges })
+            if at == first { break }
+        }
+    }
+    h.face_sides.push(h.side_groups.len().to_u16())
 }
 
 /// The area, volume, center, inertia and inner radius, as sums over the tetrahedra from the first point to every triangle

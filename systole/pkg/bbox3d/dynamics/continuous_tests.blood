@@ -1,0 +1,36 @@
+/// Sweeps that a face can settle before searching for the time of impact.
+namespace bbox3d
+
+test "a sphere must clear the same fixed face at both ends" {
+    let box = Hull.from_cube(1.0)
+    let ball = Sphere { radius: 0.25 }
+    let path = Sweep { c1: Vec3.new(-2.0, 1.3, 0.0), c2: Vec3.new(2.0, 1.3, 0.0) }
+    assert sphere_clears_hull(box, Sweep {}, path, ball)
+    assert !sphere_clears_hull(box, Sweep {}, Sweep { c2: Vec3.new(2.0, -1.3, 0.0), ..path }, ball)
+    assert !sphere_clears_hull(box, Sweep {}, Sweep { c1: Vec3.new(0.0, 1.251, 0.0), ..path }, ball)
+    assert !sphere_clears_hull(box, Sweep { c2: Vec3.AXIS_Y }, path, ball)
+    assert !sphere_clears_hull(box, Sweep { q2: Quat.from_axis_angle(Vec3.AXIS_Z, 0.5) }, path, ball)
+    assert !sphere_clears_hull(box, Sweep {}, path, Sphere { center: Vec3.AXIS_Y, ..ball })
+    assert !sphere_clears_hull(box, Sweep {}, Sweep { local_center: Vec3.AXIS_X, ..path }, ball)
+}
+
+test "a sphere that clears a hull also passes it in the full impact search" {
+    let .Some(rock) = Hull.from_rock(1.0) else { assert false; return }
+    let points = [Vec3.ZERO]
+    let r = TestRandom { state: 1754 }
+    let clear: i32 = 0
+    for _ in 0..4000 {
+        let p = random_vec3(mut r, -2.0, 2.0)
+        let q = random_quat(mut r)
+        let a = Sweep { c1: p, c2: p, q1: q, q2: q, local_center: random_vec3(mut r, -0.5, 0.5) }
+        let b = Sweep { c2: random_vec3(mut r, -3.0, 3.0), q1: random_quat(mut r), q2: random_quat(mut r) }
+        let ball = Sphere { radius: random_in(mut r, 0.05, 0.5) }
+        if !sphere_clears_hull(rock, a, b, ball) { continue }
+        let hit = time_of_impact(ToiInput {
+            proxy_a: ShapeProxy.new(rock.points, 0.0), proxy_b: ShapeProxy.new(points, ball.radius), sweep_a: a, sweep_b: b,
+        })
+        assert hit.fraction == 1.0
+        clear += 1
+    }
+    assert clear > 1000
+}

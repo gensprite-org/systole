@@ -1,0 +1,246 @@
+/// What the solvers of all joints have in common: the two bodies, how stiff a row is, and the row that holds two points together.
+///
+/// A sum here has the order that it has for that joint in the original, and those differ from joint to joint.
+namespace bbox3d
+
+/// What joints need to know of a step.
+@derive(Copy)
+pub struct JointStep {
+    /// Of a sub-step.
+    pub h: f32 = 0.0,
+    pub inv_h: f32 = 0.0,
+    pub warm_starting: bool = true,
+    /// For a tire, that stands on the ground as a contact does.
+    pub contact: ContactStep = ContactStep {},
+}
+
+/// What solving a joint needs of its bodies, made anew in each step.
+@derive(Copy)
+pub struct JointBase {
+    /// Places in the awake set, or `NONE`.
+    pub index_a: i32 = NONE, pub index_b: i32 = NONE,
+    pub inv_mass_a: f32 = 0.0, pub inv_mass_b: f32 = 0.0,
+    pub inv_i_a: Matrix3 = Matrix3 {}, pub inv_i_b: Matrix3 = Matrix3 {},
+    /// The frames of the joint, turned as the world is, from the centers of mass.
+    pub frame_a: Transform = Transform {}, pub frame_b: Transform = Transform {},
+    /// From the center of the first body to that of the second. The deltas of the step come on top.
+    pub delta_center: Vec3 = Vec3 {},
+    /// Of the rows that are no spring.
+    pub softness: Softness = Softness {},
+    /// Neither body can turn.
+    pub fixed_rotation: bool = false,
+    /// Ids, for the end of the step.
+    pub joint: i32 = NONE, pub slot: i32 = NONE,
+}
+
+pub fn JointBase.new(id: i32, sim: JointSim, body_a: Body, body_b: Body, sim_a: BodySim, sim_b: BodySim, step: JointStep) -> JointBase {
+    // It cannot be stiffer than the sub-steps let it be.
+    let hertz = min_f32(sim.constraint_hertz, 0.25 * step.inv_h)
+    JointBase {
+        index_a: if body_a.set_index == AWAKE_SET { body_a.local_index } else { NONE },
+        index_b: if body_b.set_index == AWAKE_SET { body_b.local_index } else { NONE },
+        inv_mass_a: sim_a.inv_mass, inv_mass_b: sim_b.inv_mass, inv_i_a: sim_a.inv_inertia_world, inv_i_b: sim_b.inv_inertia_world,
+        frame_a: world_frame(sim_a, sim.local_frame_a), frame_b: world_frame(sim_b, sim.local_frame_b),
+        delta_center: sim_b.center.sub(sim_a.center),
+        softness: Softness.new(hertz, sim.constraint_damping_ratio, step.h),
+        fixed_rotation: sim_a.inv_inertia_world.add(sim_b.inv_inertia_world).det() < TINY,
+        joint: id, slot: sim.slot,
+    }
+}
+
+/// The frame of a joint turned with its body, from the center of mass.
+@inline
+priv fn world_frame(sim: BodySim, frame: Transform) -> Transform {
+    Transform { p: sim.transform.q.rotate(frame.p.sub(sim.local_center)), q: sim.transform.q.mul(frame.q) }
+}
+
+/// The velocities of the bodies of a joint while it is solved, and how they moved in the step.
+@derive(Copy)
+pub struct JointPair {
+    pub v_a: Vec3, pub w_a: Vec3, pub v_b: Vec3, pub w_b: Vec3,
+    pub dq_a: Quat, pub dq_b: Quat,
+    /// How far the second moved, less how far the first did.
+    pub dp: Vec3,
+    /// Whether the solver can write to them.
+    pub dynamic_a: bool, pub dynamic_b: bool,
+}
+
+@inline
+pub fn JointPair.load<B: MovingBodies>(states: B, shared: [SharedState], c: JointBase) -> JointPair {
+    let a = state_or_fixed(states, shared, c.index_a)
+    let b = state_or_fixed(states, shared, c.index_b)
+    JointPair {
+        v_a: a.linear_velocity(), w_a: a.angular_velocity(), v_b: b.linear_velocity(), w_b: b.angular_velocity(),
+        dq_a: a.delta_rotation(), dq_b: b.delta_rotation(), dp: b.delta_position().sub(a.delta_position()),
+        dynamic_a: a.flags() & BODY_DYNAMIC != 0, dynamic_b: b.flags() & BODY_DYNAMIC != 0,
+    }
+}
+
+@inline
+pub fn JointPair.store<B: MovingBodies>(p: JointPair, mut states: B, shared: [SharedState], c: JointBase) {
+    if p.dynamic_a { put_velocities(mut states, shared, c.index_a, p.v_a, p.w_a) }
+    if p.dynamic_b { put_velocities(mut states, shared, c.index_b, p.v_b, p.w_b) }
+}
+
+/// Pushes the first body back and the second one on, at a point of each.
+@inline
+pub fn JointPair.push(mut p: JointPair, c: JointBase, r_a: Vec3, r_b: Vec3, impulse: Vec3) { p.push_turning(c, impulse, r_a.cross(impulse), r_b.cross(impulse)) }
+
+/// Pushes both bodies, with what that does to how each turns.
+@inline
+pub fn JointPair.push_turning(mut p: JointPair, c: JointBase, impulse: Vec3, turn_a: Vec3, turn_b: Vec3) {
+    p.v_a = p.v_a.mul_sub(c.inv_mass_a, impulse)
+    p.w_a = p.w_a.sub(c.inv_i_a.mul_vec(turn_a))
+    p.v_b = p.v_b.mul_add(c.inv_mass_b, impulse)
+    p.w_b = p.w_b.add(c.inv_i_b.mul_vec(turn_b))
+}
+
+/// Turns the first body back and the second one on.
+@inline
+pub fn JointPair.turn(mut p: JointPair, c: JointBase, impulse: Vec3) {
+    p.w_a = p.w_a.sub(c.inv_i_a.mul_vec(impulse))
+    p.w_b = p.w_b.add(c.inv_i_b.mul_vec(impulse))
+}
+
+/// The reverse of `push_turning`.
+@inline
+pub fn JointPair.pull_turning(mut p: JointPair, c: JointBase, impulse: Vec3, turn_a: Vec3, turn_b: Vec3) {
+    p.v_a = p.v_a.mul_add(c.inv_mass_a, impulse)
+    p.w_a = p.w_a.add(c.inv_i_a.mul_vec(turn_a))
+    p.v_b = p.v_b.mul_sub(c.inv_mass_b, impulse)
+    p.w_b = p.w_b.sub(c.inv_i_b.mul_vec(turn_b))
+}
+
+/// The reverse of `turn`.
+@inline
+pub fn JointPair.turn_back(mut p: JointPair, c: JointBase, impulse: Vec3) {
+    p.w_a = p.w_a.add(c.inv_i_a.mul_vec(impulse))
+    p.w_b = p.w_b.sub(c.inv_i_b.mul_vec(impulse))
+}
+
+/// How a row works against its error: the speed that it adds, and how much of the impulse of a rigid one it takes and gives back.
+@derive(Copy)
+pub struct Row { pub bias: f32 = 0.0, pub mass_scale: f32 = 1.0, pub impulse_scale: f32 = 0.0 }
+
+/// Of a limit that has `room` left. While there is some, the row only keeps the speed from using more of it than there is.
+@inline
+pub fn Row.limit(room: f32, c: JointBase, step: JointStep, use_bias: bool) -> Row {
+    if room > 0.0 { return Row { bias: room * step.inv_h } }
+    if use_bias { Row.soft(c.softness, room) } else { Row {} }
+}
+
+/// Of something soft that is `error` away from where it should be.
+@inline
+pub fn Row.soft(s: Softness, error: f32) -> Row { Row { bias: s.bias_rate * error, mass_scale: s.mass_scale, impulse_scale: s.impulse_scale } }
+
+/// The impulse that a row adds to what it has given already, for the speed that it has.
+@inline
+pub fn Row.impulse(row: Row, mass: f32, speed: f32, given: f32) -> f32 { -row.mass_scale * mass * (speed + row.bias) - row.impulse_scale * given }
+
+/// The same for three rows.
+@derive(Copy)
+pub struct Row3 { pub bias: Vec3 = Vec3 {}, pub mass_scale: f32 = 1.0, pub impulse_scale: f32 = 0.0 }
+
+@inline
+pub fn Row3.soft(s: Softness, error: Vec3) -> Row3 { Row3 { bias: error.scale(s.bias_rate), mass_scale: s.mass_scale, impulse_scale: s.impulse_scale } }
+
+/// The same for two rows.
+@derive(Copy)
+pub struct Row2 { pub bias: Vec2 = Vec2 {}, pub mass_scale: f32 = 1.0, pub impulse_scale: f32 = 0.0 }
+
+@inline
+pub fn Row2.soft(s: Softness, error: Vec2) -> Row2 { Row2 { bias: error.scale(s.bias_rate), mass_scale: s.mass_scale, impulse_scale: s.impulse_scale } }
+
+/// The impulse of two rows, for the inverse of whose mass there is a matrix.
+@inline
+pub fn Row2.impulse(row: Row2, inv_mass: Matrix2, speed: Vec2, given: Vec2) -> Vec2 {
+    inv_mass.solve(speed.add(row.bias)).scale(-row.mass_scale).sub(given.scale(row.impulse_scale))
+}
+
+/// What takes an impulse about an axis, or none if nothing can turn that way.
+@inline
+pub fn inverse_or_zero(k: f32) -> f32 { if k > 0.0 { 1.0 / k } else { 0.0 } }
+
+/// How much an impulse along `axis` at a point of each body changes the speed there.
+@inline
+pub fn axial_inverse_mass(c: JointBase, turn_a: Vec3, turn_b: Vec3) -> f32 {
+    c.inv_mass_a + c.inv_mass_b + turn_a.dot(c.inv_i_a.mul_vec(turn_a)) + turn_b.dot(c.inv_i_b.mul_vec(turn_b))
+}
+
+/// The two axes about which the second frame leaves the z axis of the first one. `rel_q` is the second one seen from the first.
+@inline
+pub fn lean_axes(q_a: Quat, rel_q: Quat) -> (Vec3, Vec3) {
+    let x = q_a.rotate(Vec3.AXIS_X.scale(rel_q.s).add(rel_q.v.cross(Vec3.AXIS_X))).scale(0.5)
+    let y = q_a.rotate(Vec3.AXIS_Y.scale(rel_q.s).add(rel_q.v.cross(Vec3.AXIS_Y))).scale(0.5)
+    (x, y)
+}
+
+/// The inverse mass of two rows that turn about these axes.
+@inline
+pub fn turning_inverse_mass(c: JointBase, x: Vec3, y: Vec3) -> Matrix2 {
+    let sum = c.inv_i_a.add(c.inv_i_b)
+    let kxx = x.dot(sum.mul_vec(x))
+    let kyy = y.dot(sum.mul_vec(y))
+    let kxy = x.dot(sum.mul_vec(y))
+    Matrix2 { cx: Vec2.new(kxx, kxy), cy: Vec2.new(kxy, kyy) }
+}
+
+/// The impulse at two points, `r_a` and `r_b` from the centers of the bodies, that changes their speed against each other by `rhs`.
+pub fn solve_point(c: JointBase, r_a: Vec3, r_b: Vec3, rhs: Vec3) -> Vec3 {
+    let i_a = c.inv_i_a
+    let i_b = c.inv_i_b
+    let axy = r_a.z * i_a.cy.y - r_a.y * i_a.cz.y
+    let axz = r_a.z * i_a.cy.z - r_a.y * i_a.cz.z
+    let ay = i_a.cz.scale(r_a.x).sub(i_a.cx.scale(r_a.z))
+    let az = i_a.cx.scale(r_a.y).sub(i_a.cy.scale(r_a.x))
+
+    let bxy = r_b.z * i_b.cy.y - r_b.y * i_b.cz.y
+    let bxz = r_b.z * i_b.cy.z - r_b.y * i_b.cz.z
+    let by = i_b.cz.scale(r_b.x).sub(i_b.cx.scale(r_b.z))
+    let bz = i_b.cx.scale(r_b.y).sub(i_b.cy.scale(r_b.x))
+
+    let m = c.inv_mass_a + c.inv_mass_b
+    let kxx = (axy * r_a.z - axz * r_a.y) + (bxy * r_b.z - bxz * r_b.y) + m
+    let kyy = (ay.z * r_a.x - ay.x * r_a.z) + (by.z * r_b.x - by.x * r_b.z) + m
+    let kzz = (az.x * r_a.y - az.y * r_a.x) + (bz.x * r_b.y - bz.y * r_b.x) + m
+    let kxy = (ay.y * r_a.z - ay.z * r_a.y) + (by.y * r_b.z - by.z * r_b.y)
+    let kxz = (az.y * r_a.z - az.z * r_a.y) + (bz.y * r_b.z - bz.z * r_b.y)
+    let kyz = (az.z * r_a.x - az.x * r_a.z) + (bz.z * r_b.x - bz.x * r_b.z)
+
+    let cxx = kyy * kzz - kyz * kyz
+    let cyy = kxx * kzz - kxz * kxz
+    let czz = kxx * kyy - kxy * kxy
+    let cxy = kxz * kyz - kxy * kzz
+    let cxz = kxy * kyz - kyy * kxz
+    let cyz = kxy * kxz - kxx * kyz
+
+    let det = kxx * cxx + kxy * cxy + kxz * cxz
+    if !(abs_f32(det) > TINY) { return Vec3.ZERO }
+    let inv_det = 1.0 / det
+    Vec3 {
+        x: inv_det * (cxx * rhs.x + cxy * rhs.y + cxz * rhs.z),
+        y: inv_det * (cxy * rhs.x + cyy * rhs.y + cyz * rhs.z),
+        z: inv_det * (cxz * rhs.x + cyz * rhs.y + czz * rhs.z),
+    }
+}
+
+/// Holds two points together. `given` is what the row has given so far, and gets what it gives now.
+@inline
+pub fn hold_points(mut p: JointPair, mut given: Vec3, c: JointBase, use_bias: bool) {
+    let r_a = p.dq_a.rotate(c.frame_a.p)
+    let r_b = p.dq_b.rotate(c.frame_b.p)
+    let speed = p.v_b.add(p.w_b.cross(r_b)).sub(p.v_a).sub(p.w_a.cross(r_a))
+    let row = Row3 {}
+    if use_bias { row = Row3.soft(c.softness, p.dp.add(r_b.sub(r_a)).add(c.delta_center)) }
+    let impulse = solve_point(c, r_a, r_b, speed.add(row.bias)).scale(-row.mass_scale).mul_sub(row.impulse_scale, given)
+    given = given.add(impulse)
+    p.push(c, r_a, r_b, impulse)
+}
+
+/// How fast the second point moves against the first.
+@inline
+pub fn point_speed(p: JointPair, r_a: Vec3, r_b: Vec3) -> Vec3 { p.v_b.add(p.w_b.cross(r_b)).sub(p.v_a.add(p.w_a.cross(r_a))) }
+
+/// How far the second frame is turned from the first, as a vector in the world. `rel_q` is the second one seen from the first.
+@inline
+pub fn turn_from_rest(q_a: Quat, rel_q: Quat) -> Vec3 { q_a.rotate(rel_q.delta_rotation(Quat.IDENTITY)).neg() }

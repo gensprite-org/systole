@@ -30,13 +30,15 @@ pub fn Vec3V.div(a: Vec3V, b: Vec3V) -> Vec3V { Vec3V { v: a.v / b.v } }
 pub fn Vec3V.neg(a: Vec3V) -> Vec3V { Vec3V { v: std.simd.f32x4.splat(0.0) - a.v } }
 
 @inline(always)
-pub fn Vec3V.abs(a: Vec3V) -> Vec3V { Vec3V { v: std.simd.f32x4.max(std.simd.f32x4.splat(0.0) - a.v, a.v) } }
+pub fn Vec3V.abs(a: Vec3V) -> Vec3V { a.neg().max(a) }
 
+/// The smaller of each lane, and `b` if they are equal. Never a call, for the loops over boxes.
 @inline(always)
-pub fn Vec3V.min(a: Vec3V, b: Vec3V) -> Vec3V { Vec3V { v: std.simd.f32x4.min(a.v, b.v) } }
+pub fn Vec3V.min(a: Vec3V, b: Vec3V) -> Vec3V { Vec3V { v: std.simd.f32x4.select(a.v < b.v, a.v, b.v) } }
 
+/// The greater of each lane, and `b` if they are equal.
 @inline(always)
-pub fn Vec3V.max(a: Vec3V, b: Vec3V) -> Vec3V { Vec3V { v: std.simd.f32x4.max(a.v, b.v) } }
+pub fn Vec3V.max(a: Vec3V, b: Vec3V) -> Vec3V { Vec3V { v: std.simd.f32x4.select(a.v > b.v, a.v, b.v) } }
 
 /// (y, z, x)
 @inline(always)
@@ -125,6 +127,43 @@ priv fn edge_overlaps(edge: Vec3V, sum: Vec3V, other: Vec3V, extent: Vec3V) -> b
     let separation = edge.cross(sum).abs().sub(edge.cross(other).abs())
         .sub(Vec3V.splat(2.0).mul(edge.abs().modified_cross(extent)))
     !separation.any_greater(Vec3V.splat(0.0))
+}
+
+/// Of four triangles, a bit for each that `test_bounds_triangle_overlap` says yes to.
+@inline
+pub fn test_bounds_triangles_overlap(center: Vec3V, extent: Vec3V, corners: [Vec3x4; 3]) -> u32 {
+    let zero = std.simd.f32x4.splat(0.0)
+    let middle = Vec3x4.splat(center.to_vec3())
+    let half = Vec3x4.splat(extent.to_vec3())
+    let v1 = corners[0].sub(middle)
+    let v2 = corners[1].sub(middle)
+    let v3 = corners[2].sub(middle)
+
+    let lower = Vec3x4 { x: min_x4(v1.x, min_x4(v2.x, v3.x)), y: min_x4(v1.y, min_x4(v2.y, v3.y)), z: min_x4(v1.z, min_x4(v2.z, v3.z)) }.sub(half)
+    let upper = Vec3x4 { x: max_x4(v1.x, max_x4(v2.x, v3.x)), y: max_x4(v1.y, max_x4(v2.y, v3.y)), z: max_x4(v1.z, max_x4(v2.z, v3.z)) }.add(half)
+    let apart = above_zero(lower) | (upper.x < zero) | (upper.y < zero) | (upper.z < zero)
+    if apart.bitmask() == 15 { return 0 }
+
+    let edge1 = v2.sub(v1)
+    let edge2 = v3.sub(v2)
+    let edge3 = v1.sub(v3)
+    let normal = edge1.cross(edge2)
+    apart = apart | (abs_x4(normal.dot(v1)) - normal.abs().dot(half) > zero)
+    apart = apart | edges_part(edge1, v1.add(v3), edge3, half) | edges_part(edge2, v1.add(v2), edge1, half) | edges_part(edge3, v2.add(v3), edge2, half)
+    apart.bitmask() ^ 15
+}
+
+/// The other answer of `edge_overlaps`, for four.
+@inline(always)
+priv fn edges_part(edge: Vec3x4, sum: Vec3x4, other: Vec3x4, extent: Vec3x4) -> simd<bool, 4> {
+    above_zero(edge.cross(sum).abs().sub(edge.cross(other).abs()).sub(edge.abs().modified_cross(extent).scale(std.simd.f32x4.splat(2.0))))
+}
+
+/// Where any of the three is.
+@inline(always)
+priv fn above_zero(a: Vec3x4) -> simd<bool, 4> {
+    let zero = std.simd.f32x4.splat(0.0)
+    (a.x > zero) | (a.y > zero) | (a.z > zero)
 }
 
 /// How far along a ray it meets the front of a triangle, as a fraction, or 1 if it does not.

@@ -48,7 +48,7 @@ priv fn update_extents(mut w: World, body: i32, center: Vec3) {
     let most = Vec3.ZERO
     let shape = b.head_shape
     while shape != NONE {
-        let extent = w.shapes[shape.to_u64()].geometry.extent(w.hulls.hulls, center)
+        let extent = w.shapes[shape.to_u64()].geometry.extent(w.solids, center)
         least = min_f32(least, extent.min_extent)
         most = most.max(extent.max_extent)
         shape = w.shapes[shape.to_u64()].next_shape
@@ -109,7 +109,7 @@ pub fn update_body_mass(mut w: World, body: i32) {
         let k = shape.to_u64()
         shape = w.shapes[k].next_shape
         if w.shapes[k].density == 0.0 { continue }
-        let m = w.shapes[k].geometry.mass(w.hulls.hulls, w.shapes[k].density)
+        let m = w.shapes[k].geometry.mass(w.solids, w.shapes[k].density)
         mass += m.mass
         center = center.mul_add(m.mass, m.center)
         w.step.masses.push(m)
@@ -138,6 +138,7 @@ pub fn update_body_mass(mut w: World, body: i32) {
 pub fn World.set_mass_data(mut w: World, id: BodyId, data: MassData) fails { WorldError } {
     if !data.mass.is_finite() || data.mass < 0.0 || !data.inertia.is_valid() || !data.center.is_valid() { fail .InvalidInput }
     let body = w.body_index(id)?
+    w.note(OP_BODY_SET_MASS_DATA, id.to_u64(), { mut out => push_mass(mut out, data) })
     let at = body.to_u64()
     w.bodies[at].flags = w.bodies[at].flags & ~BODY_DIRTY_MASS
     sync_body_flags(mut w, body)
@@ -154,4 +155,7 @@ pub fn World.set_mass_data(mut w: World, id: BodyId, data: MassData) fails { Wor
 }
 
 /// Computes the mass from the shapes, for a body whose shapes were made without doing so.
-pub fn World.apply_mass_from_shapes(mut w: World, id: BodyId) fails { WorldError } { update_body_mass(mut w, w.body_index(id)?) }
+pub fn World.apply_mass_from_shapes(mut w: World, id: BodyId) fails { WorldError } {
+    update_body_mass(mut w, w.body_index(id)?)
+    w.note_only(OP_BODY_APPLY_MASS_FROM_SHAPES, id.to_u64())
+}

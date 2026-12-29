@@ -29,6 +29,13 @@ pub fn grow_to<T: std.Copy>(mut items: Vec<T>, n: u64, fill: T) {
     if items.len() < n { grow_slowly(mut items, n, fill) }
 }
 
+/// Makes a list at least `n` long with things that cannot be copied.
+pub fn grow_with<T: ?Discard>(mut items: Vec<T>, n: u64, make: || -> T from { make }) {
+    if items.len() >= n { return }
+    items.reserve(n - items.len())
+    while items.len() < n { items.push(make()) }
+}
+
 @cold
 priv fn grow_slowly<T: std.Copy>(mut items: Vec<T>, n: u64, fill: T) {
     let target = std.num.max(n, 2 * items.len())

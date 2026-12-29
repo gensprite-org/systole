@@ -1,0 +1,78 @@
+/// Things that many shapes have, like a hull or a mesh. Those that are alike are one until the last use ends.
+namespace bbox3d
+
+/// What can be shared.
+pub trait Shareable {
+    /// The same for two that are alike.
+    fn content_hash(self_: Self) -> u64
+    fn is_alike(self_: Self, other: Self) -> bool
+    /// One with nothing in it, for a place that is free.
+    fn nothing() -> Self
+}
+
+pub struct SharedTable<T> {
+    pub items: Vec<T>
+    priv uses: Vec<i32>
+    priv ids: IdPool
+    /// From the hash of an item to where it is.
+    priv by_hash: Map<u64, i32>
+}
+
+pub fn SharedTable.new<T>() -> SharedTable<T> { SharedTable { items: [], uses: [], ids: IdPool.new(), by_hash: Map.new() } }
+
+/// Where an item like this one is, or `NONE`.
+priv fn find_alike<T: Shareable>(table: SharedTable<T>, item: T) -> i32 {
+    let first = table.by_hash.get_cloned(item.content_hash()) ?? NONE
+    if first == NONE { return NONE }
+    if table.items[first.to_u64()].is_alike(item) { return first }
+    // Another one with the same hash, which may never happen.
+    for i in 0..table.items.len() { if table.uses[i] > 0 && table.items[i].is_alike(item) { return i.to_i32() } }
+    NONE
+}
+
+/// Counts one more use of an item, and copies it if it is new. Gives where it is.
+pub fn SharedTable.add<T: Shareable + std.Clone>(mut table: SharedTable<T>, item: T) -> i32 {
+    let found = find_alike(table, item)
+    if found != NONE {
+        table.uses[found.to_u64()] += 1
+        return found
+    }
+    let id = table.ids.alloc()
+    if id == count_of(table.items) {
+        table.items.push(item.clone())
+        table.uses.push(1)
+    } else {
+        table.items[id.to_u64()] = item.clone()
+        table.uses[id.to_u64()] = 1
+    }
+    if !table.by_hash.contains(item.content_hash()) { let _ = table.by_hash.insert(item.content_hash(), id) }
+    id
+}
+
+/// Counts one use less, and drops the item if it was the last.
+pub fn SharedTable.remove<T: Shareable>(mut table: SharedTable<T>, id: i32) {
+    let at = id.to_u64()
+    table.uses[at] -= 1
+    if table.uses[at] > 0 { return }
+    let hash = table.items[at].content_hash()
+    if (table.by_hash.get_cloned(hash) ?? NONE) == id {
+        let _ = table.by_hash.remove(hash)
+        // If two items had the same hash, the one still in use must remain findable.
+        if table.by_hash.len() + 1 < table.ids.count().to_u64() {
+            for i in 0..table.items.len() {
+                if table.uses[i] > 0 && table.items[i].content_hash() == hash {
+                    let _ = table.by_hash.insert(hash, i.to_i32())
+                    break
+                }
+            }
+        }
+    }
+    table.items[at] = T.nothing()
+    table.ids.release(id)
+}
+
+/// How many different items there are.
+pub fn SharedTable.len<T>(table: SharedTable<T>) -> i32 { table.ids.count() }
+
+/// Counts one more use of an item that is there.
+pub fn SharedTable.add_use<T>(mut table: SharedTable<T>, id: i32) { table.uses[id.to_u64()] += 1 }

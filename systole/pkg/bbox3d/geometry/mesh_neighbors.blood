@@ -1,0 +1,104 @@
+/// What is on the other side of the edges and vertices of a triangle of a mesh.
+namespace bbox3d
+
+/// The sines of the angles from none to a quarter of a turn, in 127 steps.
+priv const SINES: [f32; 128] = [
+    0.0, 0.012368159, 0.024734428, 0.03709691, 0.04945372, 0.061802965, 0.074142754, 0.0864712, 0.09878642, 0.111086525, 0.12336964,
+    0.13563387, 0.14787737, 0.16009824, 0.17229462, 0.18446463, 0.19660644, 0.20871817, 0.22079796, 0.23284398, 0.24485438,
+    0.25682732, 0.26876098, 0.2806535, 0.29250312, 0.304308, 0.3160663, 0.32777625, 0.33943605, 0.35104394, 0.36259815, 0.37409684,
+    0.38553834, 0.39692086, 0.40824264, 0.419502, 0.43069714, 0.44182643, 0.4528881, 0.4638805, 0.47480196, 0.48565078, 0.4964253,
+    0.5071239, 0.51774484, 0.52828664, 0.5387476, 0.5491262, 0.55942076, 0.5696297, 0.57975155, 0.58978474, 0.59972763, 0.60957885,
+    0.6193367, 0.62899995, 0.6385669, 0.6480362, 0.65740633, 0.66667587, 0.6758435, 0.6849077, 0.6938671, 0.70272034, 0.71146613,
+    0.7201031, 0.7286299, 0.73704517, 0.74534774, 0.7535363, 0.76160955, 0.7695663, 0.7774054, 0.78512543, 0.79272544, 0.8002042,
+    0.8075605, 0.8147933, 0.82190144, 0.8288838, 0.83573943, 0.8424672, 0.8490661, 0.8555351, 0.8618732, 0.8680794, 0.8741529,
+    0.8800927, 0.88589776, 0.89156735, 0.89710057, 0.9024965, 0.9077544, 0.91287345, 0.9178528, 0.9226918, 0.9273896, 0.9319456,
+    0.936359, 0.9406291, 0.9447554, 0.9487371, 0.9525737, 0.95626456, 0.9598091, 0.9632069, 0.9664573, 0.96955985, 0.9725141,
+    0.97531956, 0.97797585, 0.98048246, 0.98283917, 0.9850455, 0.9871011, 0.9890057, 0.990759, 0.9923608, 0.9938107, 0.99510866,
+    0.9962543, 0.99724764, 0.99808836, 0.99877644, 0.9993117, 0.99969405, 0.9999235, 1.0,
+]
+
+/// Cosine and sine of as many 254ths of half a turn, of either sign.
+@inline
+priv fn quantized_cos_sin(steps: i32) -> CosSin {
+    let i = std.num.min(if steps < 0 { -steps } else { steps }, 254).to_u64()
+    let sine = SINES[if i <= 127 { i } else { 254 - i }]
+    CosSin { cosine: if i <= 127 { SINES[127 - i] } else { -SINES[i - 127] }, sine: if steps < 0 { -sine } else { sine } }
+}
+
+/// Whether the three components are as large as each other, whatever their signs.
+@inline
+priv fn is_uniform(scale: Vec3) -> bool {
+    let s = scale.abs()
+    s.y == s.x && s.z == s.x
+}
+
+/// The vector with the signs of a scale.
+@inline
+priv fn mirror(v: Vec3, scale: Vec3) -> Vec3 {
+    Vec3.new(if scale.x < 0.0 { -v.x } else { v.x }, if scale.y < 0.0 { -v.y } else { v.y }, if scale.z < 0.0 { -v.z } else { v.z })
+}
+
+/// The normal of the triangle on the other side of an edge, 0 to 2 as the corners at that scale go. False if there is none, or if nobody
+/// looked.
+pub fn Mesh.neighbor_normal(m: Mesh, scale: Vec3, triangle: u64, edge: u64, mut normal: Vec3) -> bool {
+    if m.edge_angles.is_empty() { return false }
+    let k = if is_mirrored(scale) { 2 - edge } else { edge }
+    let angle = m.edge_angles[3 * triangle + k]
+    if angle == BOUNDARY_EDGE_ANGLE { return false }
+
+    let corners = m.triangles[triangle].corners
+    let a = m.vertices[corners[k].to_u64()]
+    let b = m.vertices[corners[next_corner(k)].to_u64()]
+    let c = m.vertices[corners[previous_corner(k)].to_u64()]
+    let n = b.sub(a).cross(c.sub(a)).normalize()
+    let outward = b.sub(a).normalize().cross(n)
+    let turn = quantized_cos_sin(2 * angle.to_i32())
+    let unscaled = n.scale(turn.cosine).add(outward.scale(turn.sine))
+    normal = if is_uniform(scale) { mirror(unscaled, scale) } else {
+        Vec3.new(1.0 / scale.x, 1.0 / scale.y, 1.0 / scale.z).mul(unscaled).normalize()
+    }
+    true
+}
+
+/// The place of a corner of a triangle, 0 to 2 as they go at a scale.
+@inline
+priv fn corner_vertex(m: Mesh, scale: Vec3, triangle: u64, corner: u64) -> u64 { m.corner_indices(scale, triangle)[corner].to_u64() }
+
+/// Bits like `MESH_FLAT_VERTEX` for a corner of a triangle. If nobody looked it is flat.
+@inline
+pub fn Mesh.vertex_flag(m: Mesh, scale: Vec3, triangle: u64, corner: u64) -> u8 {
+    if m.vertex_flags.is_empty() { MESH_FLAT_VERTEX } else { m.vertex_flags[corner_vertex(m, scale, triangle, corner)] }
+}
+
+/// Whether a normal, a unit vector, is one that a contact with a corner of a triangle can have: it leans to none of the edges there by more than
+/// `tolerance`, which is a sine. True if nobody looked at the edges.
+pub fn Mesh.is_in_vertex_ring(m: Mesh, scale: Vec3, triangle: u64, corner: u64, normal: Vec3, tolerance: f32) -> bool {
+    if m.ring_starts.is_empty() { return true }
+    let vertex = corner_vertex(m, scale, triangle, corner)
+
+    // A cliff is always straight down from the triangle, so it scales as a normal does and not as an edge.
+    let uniform = is_uniform(scale)
+    let edge_scale = if uniform { mirror(Vec3.ONE, scale) } else { scale }
+    let cliff_scale = if uniform { edge_scale } else { Vec3.new(1.0 / scale.x, 1.0 / scale.y, 1.0 / scale.z) }
+
+    let start = m.ring_starts[vertex].to_u64()
+    let end = m.ring_starts[vertex + 1].to_u64()
+    if start == end {
+        let c = m.triangles[triangle].corners
+        let face = normal_from_points(m.vertices[c[0].to_u64()], m.vertices[c[1].to_u64()], m.vertices[c[2].to_u64()])
+        let cos_angle = normal.dot(cliff_scale.mul(face).normalize())
+        return cos_angle > 0.0 && cos_angle * cos_angle >= 1.0 - tolerance * tolerance
+    }
+
+    let edge_normal = edge_scale.mul(normal)
+    let cliff_normal = cliff_scale.mul(normal)
+    let first_cliff = end - m.ring_cliffs[vertex].to_u64()
+    for i in start..end {
+        let direction = decode_direction(m.ring_codes[i])
+        let lean = (if i >= first_cliff { cliff_normal } else { edge_normal }).dot(direction)
+        let limit = tolerance
+        if !uniform { limit = limit * (if i >= first_cliff { cliff_scale } else { edge_scale }).mul(direction).length() }
+        if lean > limit { return false }
+    }
+    true
+}

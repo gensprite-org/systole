@@ -1,4 +1,4 @@
-/// Moves bodies, contacts and islands between sets: waking up, falling asleep, and changing what a body is.
+/// Moves bodies, contacts, joints and islands between sets: waking up, falling asleep, and changing what a body is.
 namespace bbox3d
 
 /// The set and the place of a body in one value, to index with.
@@ -12,7 +12,9 @@ pub fn World.sim_at(w: World, body: i32) -> view BodySim from { w } {
 /// A free place for a set, empty.
 pub fn create_solver_set(mut w: World) -> i32 {
     let id = w.set_ids.alloc()
-    if id == count_of(w.sets) { w.sets.push(SolverSet.new(id)) }
+    if id == count_of(w.sets) {
+        if w.spare_sets.try_pop() is .Some(slot) { w.sets.push(move slot) } else { w.sets.push(SolverSet.new(id)) }
+    }
     w.sets[id.to_u64()].set_index = id
     id
 }
@@ -23,6 +25,7 @@ pub fn destroy_solver_set(mut w: World, set_index: i32) {
     w.sets[at].sims.clear()
     w.sets[at].states.clear()
     w.sets[at].contacts.clear()
+    w.sets[at].joints.clear()
     w.sets[at].islands.clear()
     w.sets[at].set_index = NONE
     w.set_ids.release(set_index)
@@ -36,7 +39,8 @@ pub fn refresh_contact_codes(mut w: World, body: i32) {
         let side = (key & 1).to_u64()
         let at = (key >> 1).to_u64()
         key = w.contacts[at].edges[side].next_key
-        if side == 0 { w.contacts[at].sim_code_a = code } else { w.contacts[at].sim_code_b = code }
+        if side == 0 { w.contact_sims[at].sim_code_a = code } else { w.contact_sims[at].sim_code_b = code }
+        w.step.outdated.set_grow(at.to_i32())
     }
 }
 
@@ -58,6 +62,10 @@ pub fn take_contact(mut w: World, set_index: i32, local_index: i32) {
         w.contacts[moved.to_u64()].local_index = local_index
     }
 }
+
+/// Makes the narrow phase look at the boxes of a contact again: they may be new since it went to sleep.
+@inline
+priv fn forget_boxes(mut w: World, contact: u64) { w.contact_sims[contact].flags = w.contact_sims[contact].flags & ~SIM_BOXES_OVERLAP }
 
 /// Wakes everything in a sleeping set. Its islands do not join any other yet.
 pub fn wake_solver_set(mut w: World, set_index: i32) {
@@ -81,9 +89,12 @@ pub fn wake_solver_set(mut w: World, set_index: i32) {
             let at = contact.to_u64()
             key = w.contacts[at].edges[side].next_key
             let was_in = w.contacts[at].set_index
-            if was_in == DISABLED_SET { move_contact(mut w, contact, DISABLED_SET, AWAKE_SET) }
+            if was_in == DISABLED_SET {
+                move_contact(mut w, contact, DISABLED_SET, AWAKE_SET)
+                forget_boxes(mut w, at)
+            }
             if was_in == DISABLED_SET || was_in == AWAKE_SET {
-                if side == 0 { w.contacts[at].sim_code_a = local_index } else { w.contacts[at].sim_code_b = local_index }
+                if side == 0 { w.contact_sims[at].sim_code_a = local_index } else { w.contact_sims[at].sim_code_b = local_index }
             }
         }
     }
@@ -92,7 +103,9 @@ pub fn wake_solver_set(mut w: World, set_index: i32) {
         let contact = w.sets[set].contacts[i]
         add_contact_to_graph(mut w, contact)
         w.contacts[contact.to_u64()].set_index = AWAKE_SET
+        forget_boxes(mut w, contact.to_u64())
     }
+    wake_joints(mut w, set_index)
 
     for i in 0..w.sets[set].islands.len() {
         let island = w.sets[set].islands[i]
@@ -151,7 +164,7 @@ pub fn try_sleep_island(mut w: World, island: i32) {
             let c = contact.to_u64()
             key = w.contacts[c].edges[side].next_key
             if w.contacts[c].color_index != NONE { continue }
-            if side == 0 { w.contacts[c].sim_code_a = NONE } else { w.contacts[c].sim_code_b = NONE }
+            if side == 0 { w.contact_sims[c].sim_code_a = NONE } else { w.contact_sims[c].sim_code_b = NONE }
             // While the other body is awake it stays. If that one sleeps later it takes the contact along.
             let other = w.contacts[c].edges[side ^ 1].body
             if w.bodies[other.to_u64()].set_index == AWAKE_SET { continue }
@@ -165,13 +178,14 @@ pub fn try_sleep_island(mut w: World, island: i32) {
         let sleep_index = count_of(w.sets[set].contacts)
         w.sets[set].contacts.push(contact)
         remove_contact_from_graph(mut w, w.contacts[c].edges[0].body, w.contacts[c].edges[1].body, w.contacts[c].color_index,
-            w.contacts[c].local_index, w.contacts[c].flags)
+            w.contacts[c].local_index, w.contact_sims[c].flags)
         w.contacts[c].set_index = sleep_set
         w.contacts[c].color_index = NONE
         w.contacts[c].local_index = sleep_index
-        w.contacts[c].sim_code_a = sleep_code(w.contacts[c].sim_code_a)
-        w.contacts[c].sim_code_b = sleep_code(w.contacts[c].sim_code_b)
+        w.contact_sims[c].sim_code_a = sleep_code(w.contact_sims[c].sim_code_a)
+        w.contact_sims[c].sim_code_b = sleep_code(w.contact_sims[c].sim_code_b)
     }
+    sleep_joints(mut w, island, sleep_set)
 
     let index = w.islands[k].local_index
     w.sets[set].islands.push(island)

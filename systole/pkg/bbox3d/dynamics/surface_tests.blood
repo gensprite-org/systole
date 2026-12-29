@@ -1,0 +1,295 @@
+/// The tests of Box3D for what touches meshes: the second half of `test_mesh.c`.
+namespace bbox3d
+
+/// A world with a mesh that does not move.
+priv fn world_on(mesh: Mesh, scale: Vec3) -> World fails { WorldError } {
+    let w = World.new(WorldDef {})?
+    let ground = w.create_body(BodyDef {})?
+    let _ = w.create_mesh(ground, ShapeDef {}, mesh, scale)?
+    w
+}
+
+/// All the manifolds that a body has, with their normals away from whatever it touches.
+priv fn normals_on(w: World, id: BodyId) -> Vec<Vec3> fails { WorldError } {
+    let out: Vec<Vec3> = []
+    for c in w.body_contacts(id)? {
+        let is_first = w.shape_body(c.shape_a)? == id
+        for m in w.contact_manifolds(c.id)? { out.push(if is_first { m.normal.neg() } else { m.normal }) }
+    }
+    out
+}
+
+/// Slides a box without friction over a fine grid. It must not notice the edges in it.
+priv fn slide_box(scale: Vec3) fails { WorldError } {
+    let w = world_on(made(Mesh.from_grid(120, 40, 0.25, 0, true)), scale)?
+    let speed: f32 = 4.0
+    let box = w.create_body(BodyDef { body_type: .Dynamic, position: Pos.new(-10.0, 0.5, 0.0), linear_velocity: Vec3.new(speed, 0.0, 0.0) })?
+    let _ = w.create_hull(box, ShapeDef { material: SurfaceMaterial { friction: 0.0 } }, Hull.from_box(1.25, 0.5, 1.25))?
+    for _ in 0..120 {
+        step_checked(mut w, 1)?
+        for n in normals_on(w, box)? { assert abs_f32(n.y) >= 0.99 }
+    }
+    let v = w.body_linear_velocity(box)?
+    assert v.x > 0.99 * speed && abs_f32(v.y) < 0.01
+}
+
+test "a wide box slides over the edges in a flat mesh, also in a mirror" {
+    slide_box(Vec3.ONE)?
+    slide_box(Vec3.new(-1.0, 1.0, 1.0))?
+}
+
+test "a box that lies on a thousand triangles is held at its corners" {
+    let w = world_on(made(Mesh.from_grid(40, 40, 0.25, 0, true)), Vec3.ONE)?
+    let box = box_body(mut w, .Dynamic, 0.0, 0.5, 0.0, Vec3.new(3.0, 0.5, 3.0))?
+    step_checked(mut w, 30)?
+    let t = w.body_transform(box)?
+    assert abs_f32(t.p.y - 0.5) < 0.02 && abs_f32(t.q.v.x) < 0.001 && abs_f32(t.q.v.z) < 0.001
+    let lower = Vec3.splat(std.f32.MAX)
+    let upper = Vec3.splat(-std.f32.MAX)
+    for c in w.body_contacts(box)? {
+        let is_first = w.shape_body(c.shape_a)? == box
+        for m in w.contact_manifolds(c.id)? {
+            for j in 0..m.point_count.to_u64() {
+                let anchor = if is_first { m.points[j].anchor_a } else { m.points[j].anchor_b }
+                lower = lower.min(anchor)
+                upper = upper.max(anchor)
+            }
+        }
+    }
+    assert lower.x < -2.5 && upper.x > 2.5 && lower.z < -2.5 && upper.z > 2.5
+}
+
+priv fn has_vertex(m: Mesh, triangle: i32, p: Vec3) -> bool {
+    for c in m.corners(Vec3.ONE, triangle.to_u64()) { if c.distance_squared(p) < 1.0e-8 { return true } }
+    false
+}
+
+test "a face that rests on a ridge is held up straight, also where the ridge meets a wall" {
+    // The ridge hangs a little, so the vertex where it ends is the deepest point, though by next to nothing.
+    let ridge = Vec3.new(-2.0, -0.004, 0.0)
+    let saddle = Vec3.ZERO
+    let mesh = mesh_of(
+        [
+            Vec3.new(-2.0, -0.7, -1.0), ridge, Vec3.new(-2.0, -0.7, 1.0), Vec3.new(0.0, -0.7, -1.0), saddle, Vec3.new(0.0, -0.7, 1.0),
+            Vec3.new(1.0, -0.4, -1.0), Vec3.new(1.0, 0.3, 0.0), Vec3.new(1.0, -0.4, 1.0),
+        ], [0, 1, 3, 3, 1, 4, 1, 2, 4, 4, 2, 5, 3, 4, 6, 6, 4, 7, 4, 5, 7, 7, 5, 8])
+    let at = Transform { p: Vec3.new(-0.44, 0.1 - 0.004, 0.0), q: Quat.IDENTITY }
+    let on_ridge: i32 = 0
+    for m in collide_mesh_and_hull(mesh, Vec3.ONE, Hull.from_box(0.46, 0.1, 0.5), at, SurfaceOptions {}) {
+        for j in 0..m.point_count.to_u64() {
+            let t = m.points[j].triangle_index
+            if has_vertex(mesh, t, ridge) && has_vertex(mesh, t, saddle) {
+                on_ridge += 1
+                assert m.normal.y > 0.999
+            }
+        }
+    }
+    assert on_ridge > 0
+}
+
+test "a ball stays on a ridge, where only edges hold it" {
+    let mesh = mesh_of(
+        [
+            Vec3.new(-2.0, -0.7, -1.0), Vec3.new(0.0, 0.0, -1.0), Vec3.new(2.0, -0.7, -1.0), Vec3.new(-2.0, -0.7, 1.0), Vec3.new(0.0, 0.0, 1.0),
+            Vec3.new(2.0, -0.7, 1.0),
+        ], [0, 3, 1, 3, 4, 1, 1, 4, 2, 4, 5, 2])
+    let w = world_on(mesh, Vec3.ONE)?
+    let ball = w.create_body(BodyDef { body_type: .Dynamic, position: Pos.new(0.0, 0.25, 0.0) })?
+    let _ = w.create_sphere(ball, ShapeDef {}, Sphere { radius: 0.25 })?
+    for _ in 0..30 {
+        step_checked(mut w, 1)?
+        let normals = normals_on(w, ball)?
+        assert w.body_contacts(ball)?.len() == 1 && !normals.is_empty()
+        for n in normals { assert abs_f32(n.y) > 0.99 }
+    }
+    assert w.body_position(ball)?.y > 0.9 * 0.25
+}
+
+/// A strip along x that is as high as a profile says, with cells about `cell` long. With `mirrored` it is made the other way around, for a scale that
+/// turns it back.
+priv fn strip(profile: [Vec2], cell: f32, half_width: f32, z_count: u32, alternate: bool, mirrored: bool) -> Mesh {
+    let points: Vec<Vec2> = [profile[0]]
+    for k in 0..profile.len - 1 {
+        let (a, b) = (profile[k], profile[k + 1])
+        let length = ((b.x - a.x) * (b.x - a.x) + (b.y - a.y) * (b.y - a.y)).sqrt()
+        let n = if cell > 0.0 { (length / cell - 0.01).ceil().to_i32() } else { 1 }
+        for s in 1..=n {
+            let t = s.to_f32() / n.to_f32()
+            points.push(Vec2 { x: a.x + t * (b.x - a.x), y: a.y + t * (b.y - a.y) })
+        }
+    }
+    let vertices: Vec<Vec3> = []
+    for p in points {
+        for j in 0..=z_count {
+            vertices.push(Vec3.new(if mirrored { -p.x } else { p.x }, p.y, -half_width + 2.0 * half_width * j.to_f32() / z_count.to_f32()))
+        }
+    }
+    let indices: Vec<u32> = []
+    let stride = z_count + 1
+    for i in 0..points.len().to_u32() - 1 {
+        for j in 0..z_count {
+            let a = i * stride + j
+            let (b, c, d) = (a + 1, a + stride + 1, a + stride)
+            let corners: [u32; 6] = if alternate && (i + j) & 1 == 1 { [a, b, d, b, c, d] } else { [a, b, c, c, d, a] }
+            for k in 0..2u64 {
+                let (second, third) = (corners[3 * k + 1], corners[3 * k + 2])
+                indices.push(corners[3 * k])
+                indices.push(if mirrored { third } else { second })
+                indices.push(if mirrored { second } else { third })
+            }
+        }
+    }
+    made(Mesh.from_triangles(vertices, indices, MeshOptions { identify_edges: true }))
+}
+
+/// Whether a normal is one that nothing on the profile between two places has: not between those of the faces there.
+priv fn is_ghost(profile: [Vec2], normal: Vec3, x_min: f32, x_max: f32) -> bool {
+    let tolerance = 5.0 * PI / 180.0
+    if abs_f32(normal.z) > sin(tolerance) { return true }
+    let lower = PI
+    let upper = -PI
+    for k in 0..profile.len - 1 {
+        let (a, b) = (profile[k], profile[k + 1])
+        if b.x < x_min || x_max < a.x { continue }
+        let angle = atan2(b.x - a.x, a.y - b.y)
+        lower = min_f32(lower, angle)
+        upper = max_f32(upper, angle)
+    }
+    let angle = atan2(normal.y, normal.x)
+    angle < lower - tolerance || upper + tolerance < angle
+}
+
+/// The normals of the manifolds of a body that pushed it. One that was only near did no harm.
+priv fn pushing_normals(w: World, id: BodyId) -> Vec<Vec3> fails { WorldError } {
+    let out: Vec<Vec3> = []
+    for c in w.body_contacts(id)? {
+        if !(w.shape_geometry(c.shape_a)? is .Mesh { .. }) { continue }
+        for m in w.contact_manifolds(c.id)? {
+            let impulse: f32 = 0.0
+            for j in 0..m.point_count.to_u64() { impulse += m.points[j].total_normal_impulse }
+            if impulse > 0.0 { out.push(m.normal) }
+        }
+    }
+    out
+}
+
+/// A capsule that lies across its way goes over a crest without a push from an edge that it should not feel.
+priv fn cross_crest(mirrored: bool) fails { WorldError } {
+    let profile = [
+        Vec2 { x: -20.0, y: 0.0 }, Vec2 { x: -10.0, y: 0.0 }, Vec2 { x: 0.0, y: 1.0 }, Vec2 { x: 10.0, y: 0.0 }, Vec2 { x: 20.0, y: 0.0 },
+    ]
+    let w = world_on(strip(profile, 0.25, 3.0, 24, true, mirrored), Vec3.new(if mirrored { -1.0 } else { 1.0 }, 1.0, 1.0))?
+    let capsule = w.create_body(BodyDef {
+        body_type: .Dynamic, position: Pos.new(-16.0, 0.21, 0.0), linear_velocity: Vec3.new(6.0, 0.0, 0.0), enable_sleep: false,
+    })?
+    let shape = w.create_capsule(capsule, ShapeDef { material: SurfaceMaterial { friction: 0.0 } },
+        Capsule { center1: Vec3.new(0.0, 0.0, -0.4), center2: Vec3.new(0.0, 0.0, 0.4), radius: 0.2 })?
+    for _ in 0..600 {
+        if w.body_position(capsule)?.x >= 15.0 { break }
+        w.step(DT, 4)?
+        let box = w.shape_aabb(shape)?
+        for n in pushing_normals(w, capsule)? { assert !is_ghost(profile, n, box.lower_bound.x - 0.1, box.upper_bound.x + 0.1) }
+    }
+    assert w.body_position(capsule)?.x >= 15.0
+}
+
+test "a capsule goes over a crest of many triangles as over a smooth one" {
+    cross_crest(false)?
+    cross_crest(true)?
+}
+
+/// Throws a ball, or the end of a capsule, at the origin, and says how deep it got.
+priv fn hit_apex(mesh: Mesh, direction: Vec3, is_capsule: bool) -> f32 fails { WorldError } {
+    let w = world_on(mesh, Vec3.ONE)?
+    w.set_gravity(Vec3.ZERO)?
+    let radius: f32 = 0.25
+    let id = w.create_body(BodyDef {
+        body_type: .Dynamic, position: Pos.from_vec3(direction.scale(radius + 0.1)), linear_velocity: direction.scale(-2.0),
+    })?
+    let tip = if is_capsule { direction.scale(0.5) } else { Vec3.ZERO }
+    let _ = if is_capsule { w.create_capsule(id, ShapeDef {}, Capsule { center1: Vec3.ZERO, center2: tip, radius: radius })? } else {
+        w.create_sphere(id, ShapeDef {}, Sphere { radius: radius })?
+    }
+    let least = std.f32.MAX
+    for _ in 0..60 {
+        step_checked(mut w, 1)?
+        let t = w.body_transform(id)?
+        let a = t.p.to_vec3()
+        let along = t.q.rotate(tip)
+        let length_squared = along.length_squared()
+        let s = if length_squared > 0.0 { clamp_f32(-a.dot(along) / length_squared, 0.0, 1.0) } else { 0.0 }
+        least = min_f32(least, a.mul_add(s, along).length() - radius)
+    }
+    least
+}
+
+test "a sharp point stops what falls on it from any side" {
+    let mesh = mesh_of(
+        [
+            Vec3.ZERO, Vec3.new(1.08, -1.9, -0.45), Vec3.new(-1.1, -0.89, -0.35), Vec3.new(-1.73, -1.91, -0.06), Vec3.new(-0.8, -1.45, 0.27),
+            Vec3.new(0.35, -1.63, 0.35), Vec3.new(0.79, -1.96, 0.07),
+        ], [0, 1, 2, 0, 2, 3, 0, 3, 4, 0, 4, 5, 0, 5, 6, 0, 6, 1])
+    // Of the six triangles only one lets pass each of these.
+    for d in [Vec3.new(-0.5703, 0.7369, 0.3629), Vec3.new(0.8019, 0.4956, 0.3337)] {
+        assert hit_apex(mesh, d.normalize(), false)? > -LINEAR_SLOP
+        assert hit_apex(mesh, d.normalize(), true)? > -LINEAR_SLOP
+    }
+}
+
+test "a cylinder slides down a slide of narrow triangles, along an edge between them" {
+    // Thirty-two rows, each higher than the one before it by a quarter more.
+    let profile: Vec<Vec2> = []
+    let heights: Vec<f32> = [0.1]
+    for i in 1..32u64 { heights.push(heights[i - 1] * 1.25) }
+    for i in 0..32u64 { profile.push(Vec2 { x: 62.0 - 4.0 * (31 - i).to_f32(), y: 1.0 + heights[31 - i] }) }
+    let mesh = strip(profile, 0.0, 0.6, 3, false, false)
+    let w = World.new(WorldDef {})?
+    let ground = w.create_body(BodyDef {})?
+    let _ = w.create_mesh(ground, ShapeDef { material: SurfaceMaterial { friction: 0.0 } }, mesh, Vec3.ONE)?
+    let _ = w.create_hull(ground, ShapeDef {}, Hull.from_offset_box(140.0, 1.0, 30.0, Vec3.new(65.0, -1.0, 0.0)))?
+    let id = w.create_body(BodyDef { body_type: .Dynamic, position: Pos.new(-55.0, 80.0, 0.0), enable_sleep: false, enable_contact_recycling: false })?
+    let .Some(cylinder) = Hull.from_cylinder(2.0, 1.0, -1.0, 16) else { return }
+    let shape = w.create_hull(id, ShapeDef { material: SurfaceMaterial { friction: 0.0 } }, cylinder)?
+    let steps: i32 = 0
+    while w.body_position(id)?.x <= 100.0 {
+        // Where it was when its contacts were computed.
+        let box = w.shape_aabb(shape)?
+        w.step(DT, 4)?
+        for n in pushing_normals(w, id)? { assert !is_ghost(profile, n, box.lower_bound.x - 0.1, box.upper_bound.x + 0.1) }
+        steps += 1
+        assert steps < 900
+    }
+}
+
+test "what a manifold of a mesh has no points for is zero, also after it had more" {
+    let w = world_on(made(Mesh.from_grid(40, 40, 0.5, 0, true)), Vec3.ONE)?
+    let r = TestRandom { state: 7 }
+    for i in 0..12i32 {
+        let at = Pos.new(random_in(mut r, -4.0, 4.0), 1.5 + i.to_f32(), random_in(mut r, -4.0, 4.0))
+        let id = w.create_body(BodyDef { body_type: .Dynamic, position: at, rotation: random_quat(mut r), angular_velocity: random_vec3(mut r, -6.0, 6.0) })?
+        let _ = w.create_hull(id, ShapeDef {}, Hull.from_box(0.5, 0.3, 0.4))?
+    }
+    let had: Vec<i32> = []
+    let fewer: u64 = 0
+    for _ in 0..240 {
+        step_checked(mut w, 1)?
+        for i in 0..w.contacts.len() {
+            let s = w.contact_surfaces[i]
+            let count: i32 = 0
+            if w.contacts[i].id != NONE && w.contact_sims[i].flags & SIM_MESH != 0 {
+                for m in w.manifolds.run(s.manifold_start, s.manifold_count) {
+                    count = m.point_count
+                    for j in m.point_count.to_u64()..4 {
+                        let p = m.points[j]
+                        assert p.anchor_a == Vec3.ZERO && p.anchor_b == Vec3.ZERO && p.separation == 0.0 && p.normal_impulse == 0.0 && p.feature_id == 0
+                    }
+                }
+                if s.manifold_count != 1 { count = 0 }
+            }
+            if i == had.len() { had.push(0) }
+            if 0 < count && count < had[i] { fewer += 1 }
+            had[i] = count
+        }
+    }
+    assert fewer > 0
+}

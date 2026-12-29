@@ -1,0 +1,97 @@
+/// The awake bodies as the stages of the solver see them: velocities that change, and deltas that only `integrate_positions` changes. One thread
+/// has them in a plain list. Several share `SharedState`s. The stages are written once, for both.
+///
+/// So every stage gets the bodies twice: as `states`, which it can change because nobody else has them, and as `shared`, which it can change because
+/// they are atomic. One of the two is empty: `shared` for one thread, and otherwise `states` is `Elsewhere`.
+namespace bbox3d
+
+pub trait MovingBodies {
+    /// The body at a place in the awake set.
+    fn state(b: Self, shared: [SharedState], i: u64) -> BodyState
+
+    /// Only the velocities, laid out as `BodyState.velocity`.
+    fn velocity(b: Self, shared: [SharedState], i: u64) -> simd<f32, 8>
+    fn set_velocity(mut b: Self, shared: [SharedState], i: u64, velocity: simd<f32, 8>)
+
+    /// The velocities of the bodies in eight lanes. The indices are as in `WideContact`: 0 gives one that does not move.
+    fn gather_velocities(b: Self, shared: [SharedState], index: [u32; 8]) -> Velocityx8
+
+    /// How the bodies in eight lanes moved. Index 0 gives one that did not.
+    fn gather_deltas(b: Self, shared: [SharedState], index: [u32; 8]) -> Deltax8
+
+    /// Writes the velocities back, but not where the index is 0 or read only.
+    fn scatter_velocities(mut b: Self, shared: [SharedState], index: [u32; 8], v: Vec3x8, w: Vec3x8)
+
+    /// Adds to the velocities of the bodies that `scatter_velocities` writes to.
+    fn add_velocities(mut b: Self, shared: [SharedState], index: [u32; 8], add: [simd<f32, 8>; 8])
+}
+
+impl MovingBodies for [BodyState] {
+    @inline(always)
+    fn state(b: [BodyState], shared: [SharedState], i: u64) -> BodyState { b[i] }
+
+    @inline(always)
+    fn velocity(b: [BodyState], shared: [SharedState], i: u64) -> simd<f32, 8> { b[i].velocity }
+
+    @inline(always)
+    fn set_velocity(mut b: [BodyState], shared: [SharedState], i: u64, velocity: simd<f32, 8>) { b[i].velocity = velocity }
+
+    @inline(always)
+    fn gather_velocities(b: [BodyState], shared: [SharedState], index: [u32; 8]) -> Velocityx8 {
+        let rows: [simd<f32, 8>; 8] = [splat_x8(0.0); 8]
+        for i in 0..8u64 {
+            // For index 0 this is beyond the end.
+            let at = (index[i] & ~INDEX_READ_ONLY).to_u64().wrapping_sub(1)
+            if at < b.len { rows[i] = b[at].velocity }
+        }
+        let a = transpose_x8(rows)
+        Velocityx8 { v: Vec3x8 { x: a[0], y: a[1], z: a[2] }, w: Vec3x8 { x: a[4], y: a[5], z: a[6] } }
+    }
+
+    @inline(always)
+    fn gather_deltas(b: [BodyState], shared: [SharedState], index: [u32; 8]) -> Deltax8 {
+        let rows: [simd<f32, 8>; 8] = [BodyState.identity(0).delta; 8]
+        for i in 0..8u64 {
+            let at = (index[i] & ~INDEX_READ_ONLY).to_u64().wrapping_sub(1)
+            if at < b.len { rows[i] = b[at].delta }
+        }
+        deltas_of_rows(rows)
+    }
+
+    @inline(always)
+    fn scatter_velocities(mut b: [BodyState], shared: [SharedState], index: [u32; 8], v: Vec3x8, w: Vec3x8) {
+        let zero = splat_x8(0.0)
+        let rows = transpose_x8([v.x, v.y, v.z, zero, w.x, w.y, w.z, zero])
+        for i in 0..8u64 {
+            let at = index[i].to_u64().wrapping_sub(1)
+            if at < b.len { b[at].velocity = rows[i] }
+        }
+    }
+
+    @inline(always)
+    fn add_velocities(mut b: [BodyState], shared: [SharedState], index: [u32; 8], add: [simd<f32, 8>; 8]) {
+        for i in 0..8u64 {
+            let at = index[i].to_u64().wrapping_sub(1)
+            if at < b.len { b[at].velocity = b[at].velocity + add[i] }
+        }
+    }
+}
+
+/// From eight `BodyState.delta`.
+@inline(always)
+pub fn deltas_of_rows(rows: [simd<f32, 8>; 8]) -> Deltax8 {
+    let d = transpose_x8(rows)
+    Deltax8 { dp: Vec3x8 { x: d[0], y: d[1], z: d[2] }, dq: Quatx8 { v: Vec3x8 { x: d[4], y: d[5], z: d[6] }, s: d[7] } }
+}
+
+/// The body at `index`, or one that does not move if that is `NONE`.
+@inline(always)
+pub fn state_or_fixed<B: MovingBodies>(states: B, shared: [SharedState], index: i32) -> BodyState {
+    if index == NONE { BodyState.identity(0) } else { states.state(shared, index.to_u64()) }
+}
+
+/// Both velocities of a body.
+@inline(always)
+pub fn put_velocities<B: MovingBodies>(mut states: B, shared: [SharedState], index: i32, linear: Vec3, angular: Vec3) {
+    states.set_velocity(shared, index.to_u64(), std.simd.f32x8.from_array([linear.x, linear.y, linear.z, 0.0, angular.x, angular.y, angular.z, 0.0]))
+}

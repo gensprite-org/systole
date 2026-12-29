@@ -91,7 +91,10 @@ pub fn DynamicTree.from_bytes(data: [u8], scale: f32) -> Option<DynamicTree> {
 
 /// Whether the tree is sound: every node is in the one around it and marked if something inside is, every proxy knows its leaf, and
 /// everything else is free. It looks at all of it: for tests, and for trees from outside.
-pub fn DynamicTree.is_valid(t: DynamicTree) -> bool {
+pub fn DynamicTree.is_valid(t: DynamicTree) -> bool { is_sound_tree(t, true) }
+
+/// The same. The boxes only have to be right with `boxes`: around a body that ran away they are none, and nothing goes wrong in such a tree.
+priv fn is_sound_tree(t: DynamicTree, boxes: bool) -> bool {
     let end = t.node_end
     if end < 2 || end & 1 != 0 || t.nodes.len() < end.to_u64() || t.parents.len() < end.to_u64() { return false }
     if t.parents[0] != -1 || !t.nodes[1].is_empty() { return false }
@@ -105,6 +108,7 @@ pub fn DynamicTree.is_valid(t: DynamicTree) -> bool {
         pairs = pairs + 1
     }
     let proxies = t.proxies.len().to_i32()
+    if t.count < 0 || t.count > proxies { return false }
     let free: i32 = 0
     let proxy = t.free_proxy
     while proxy != -1 {
@@ -122,7 +126,7 @@ pub fn DynamicTree.is_valid(t: DynamicTree) -> bool {
         let index = pop_node(mut stack)
         let node = t.nodes[index.to_u64()]
         let inside = node.index()
-        if node.is_empty() || !node.aabb.is_valid() { return false }
+        if node.is_empty() || (boxes && !node.aabb.is_valid()) { return false }
         if node.is_leaf() {
             if inside >= proxies || t.proxies[inside.to_u64()].node != index { return false }
             if t.proxies[inside.to_u64()].user_data.to_u32().to_i32() != node.height { return false }
@@ -133,9 +137,10 @@ pub fn DynamicTree.is_valid(t: DynamicTree) -> bool {
         let c1 = t.nodes[inside.to_u64()]
         let c2 = t.nodes[inside.to_u64() + 1]
         if t.parents[inside.to_u64()] != index || t.parents[inside.to_u64() + 1] != index { return false }
-        if !node.aabb.contains(c1.aabb) || !node.aabb.contains(c2.aabb) { return false }
+        if boxes && (!node.aabb.contains(c1.aabb) || !node.aabb.contains(c2.aabb)) { return false }
         if node.is_moved() != (c1.is_moved() || c2.is_moved()) { return false }
-        if node.height != 1 + std.num.max(node_height(c1), node_height(c2)) { return false }
+        // None has more levels than there are nodes.
+        if node_height(c1) >= end || node_height(c2) >= end || node.height != 1 + std.num.max(node_height(c1), node_height(c2)) { return false }
         push_node(mut stack, inside)
         push_node(mut stack, inside + 1)
     }

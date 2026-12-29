@@ -1,0 +1,250 @@
+/// Shows what is in a world, to look for mistakes: a program says how to draw a line, a point and so on, and `World.draw` calls it.
+namespace bbox3d
+
+/// How a program draws. What it does not write draws nothing. Positions are in the world.
+pub trait DebugDraw {
+    /// A shape of a body that is at `transform`. `World.shape_geometry` and `World.shape_hull` tell what it is. To keep something that was made
+    /// for a hull, keep it by `Hull.hash`: a shape can get another hull and keep its id.
+    fn shape(mut self_: Self, w: World, shape: ShapeId, transform: WorldTransform, color: Color) {}
+    fn segment(mut self_: Self, p1: Pos, p2: Pos, color: Color) {}
+    /// The three axes of a frame, as long as the program likes.
+    fn transform(mut self_: Self, transform: WorldTransform) {}
+    /// The size is in pixels.
+    fn point(mut self_: Self, p: Pos, size: f32, color: Color) {}
+    fn sphere(mut self_: Self, p: Pos, radius: f32, color: Color, alpha: f32) {}
+    fn capsule(mut self_: Self, p1: Pos, p2: Pos, radius: f32, color: Color, alpha: f32) {}
+    /// A box along the axes of the world.
+    fn bounds(mut self_: Self, aabb: AABB, color: Color) {}
+    /// A box from half of its widths.
+    fn box(mut self_: Self, extents: Vec3, transform: WorldTransform, color: Color) {}
+    fn text(mut self_: Self, p: Pos, s: str, color: Color) {}
+}
+
+/// What `World.draw` shows. Only shapes, if nothing else is said.
+@derive(Copy)
+pub struct DrawOptions {
+    /// Only shapes whose boxes in the trees touch this, and their bodies.
+    pub bounds: AABB = AABB { lower_bound: Vec3 { x: -100.0, y: -100.0, z: -100.0 }, upper_bound: Vec3 { x: 100.0, y: 100.0, z: 100.0 } },
+    /// Meters for each newton.
+    pub force_scale: f32 = 0.001,
+    pub joint_scale: f32 = 1.0,
+    pub shapes: bool = true,
+    pub joints: bool = false,
+    /// More about each joint.
+    pub joint_extras: bool = false,
+    /// The boxes of shapes in the trees.
+    pub shape_bounds: bool = false,
+    /// The centers of mass, and how heavy dynamic bodies are.
+    pub mass: bool = false,
+    /// How fast bodies are, by which they fall asleep.
+    pub sleep: bool = false,
+    pub body_names: bool = false,
+    /// Where dynamic bodies that are awake touch others. The next ones say what else of that.
+    pub contacts: bool = false,
+    /// Points as the first shape of a contact has them, and not the second.
+    pub anchor_a: bool = false,
+    /// The color of each contact in the constraint graph.
+    pub graph_colors: bool = false,
+    pub contact_normals: bool = false,
+    /// If there are no normals.
+    pub contact_forces: bool = false,
+    /// If there are neither normals nor forces.
+    pub contact_features: bool = false,
+    /// The box around each island.
+    pub islands: bool = false,
+}
+
+/// Draws the shapes that have a bit of the mask in their category, and what belongs to their bodies.
+pub fn World.draw<D: DebugDraw>(w: World, mut draw: D, options: DrawOptions, mask_bits: u64) fails { WorldError } {
+    if !options.bounds.is_valid() { fail .InvalidInput }
+    let bodies = marks_for(w.bodies.len())
+    let joints = marks_for(if options.joints { w.joints.list.len() } else { 0 })
+    let contacts = marks_for(if options.contacts { w.contacts.len() } else { 0 })
+    let islands = marks_for(if options.islands { w.islands.len() } else { 0 })
+    for kind in 0..3u64 {
+        let _ = w.broad_phase.trees[kind].query(options.bounds, mask_bits, false, { _proxy, user =>
+            let index = user.to_i32()
+            let shape = w.shapes[index.to_u64()]
+            bodies.set(shape.body)
+            if options.shapes { draw.shape(w, w.shape_id(index), w.sim_at(shape.body).transform, shape_color(w, shape)) }
+            if options.shape_bounds { draw.bounds(w.fat_aabbs[index.to_u64()], Color.GOLD) }
+            true
+        })
+    }
+    for word in 0..bodies.word_len() {
+        let bits = bodies.word(word)
+        while bits != 0 {
+            let body = (64 * word + bits.trailing_zeros()).to_i32()
+            bits = bits.clear_lowest()
+            draw_body(w, mut draw, options, body)
+            let b = w.bodies[body.to_u64()]
+            if options.joints { draw_joints(w, mut draw, mut joints, options, b.head_joint_key) }
+            if options.contacts && b.body_type == .Dynamic && b.set_index == AWAKE_SET { draw_contacts(w, mut draw, mut contacts, options, b.head_contact_key) }
+            if options.islands && b.island != NONE && !islands.get(b.island) {
+                islands.set(b.island)
+                draw_island(w, mut draw, b.island)
+            }
+        }
+    }
+}
+
+/// None is marked yet.
+priv fn marks_for(count: u64) -> BitSet {
+    let marks = BitSet.new(count)
+    marks.reset(count)
+    marks
+}
+
+/// What the material says, or else a color that tells the state of the body.
+priv fn shape_color(w: World, shape: Shape) -> Color {
+    if shape.material.custom_color.bits != 0 { return shape.material.custom_color }
+    let body = w.bodies[shape.body.to_u64()]
+    let flags = w.sim_at(shape.body).flags
+    let awake = body.set_index == AWAKE_SET
+    // What may be a mistake has a strong color.
+    if body.body_type == .Dynamic && body.mass == 0.0 { return Color.RED }
+    if body.set_index == DISABLED_SET { return Color.SLATE_GRAY }
+    if shape.flags & SHAPE_SENSOR != 0 { return Color.WHEAT }
+    if flags & BODY_HAD_TIME_OF_IMPACT != 0 { return Color.LIME }
+    if flags & BODY_IS_BULLET != 0 && awake { return Color.TURQUOISE }
+    if body.flags & BODY_IS_SPEED_CAPPED != 0 { return Color.YELLOW }
+    if flags & BODY_IS_FAST != 0 { return Color.ORANGE.with_material(.Glossy) }
+    match body.body_type {
+        .Static => Color.DARK_GRAY.with_material(.Matte),
+        .Kinematic => if awake { Color.STEEL_BLUE.with_material(.Metallic) } else { Color.LIGHT_STEEL_BLUE.with_material(.Matte) },
+        .Dynamic => if awake { Color.TAN.with_material(.Soft) } else { Color.LIGHT_SLATE_GRAY.with_material(.Dead) },
+    }
+}
+
+/// A number after some spaces, as C prints it.
+priv fn number_text(spaces: str, x: f32, decimals: u8) -> str {
+    let s = spaces.clone()
+    s.push_f32_ties_even(x, decimals)
+    s
+}
+
+/// The name of a body, its mass and how still it is.
+priv fn draw_body<D: DebugDraw>(w: World, mut draw: D, options: DrawOptions, index: i32) {
+    let body = w.bodies[index.to_u64()]
+    let sim = w.sim_at(index)
+    let center = WorldTransform { p: sim.center, q: sim.transform.q }
+    let beside = center.point(Vec3.splat(0.05))
+    if options.body_names && w.body_names[index.to_u64()].len() > 0 { draw.text(beside, w.body_names[index.to_u64()], Color.WHITE) }
+    if options.mass {
+        draw.transform(center)
+        if body.body_type == .Dynamic {
+            let s = number_text("", body.mass, 2)
+            draw.text(beside, s, Color.WHITE)
+        }
+    }
+    if options.sleep && body.set_index == AWAKE_SET {
+        let color = Color.BLACK
+        if body.sleep_threshold > 0.0 {
+            // From one that will sleep to one that is far from it.
+            color = SLEEP_COLORS[std.num.clamp((body.sleep_velocity / body.sleep_threshold).to_i32(), 0, 3).to_u64()]
+        }
+        draw.point(sim.center, 10.0, color)
+        let s = number_text("  ", body.sleep_velocity, 3)
+        draw.text(sim.center.offset(Vec3.splat(0.1)), s, color)
+    }
+}
+
+priv const SLEEP_COLORS: [Color; 4] = [Color.BLUE, Color.SKY_BLUE, Color.ORANGE, Color.RED]
+
+/// Not those of `graph_color`: here they have to differ from points that are close by.
+priv const CONTACT_COLORS: [Color; 24] = [
+    Color.RED, Color.ORANGE, Color.YELLOW, Color.GREEN, Color.CYAN, Color.BLUE, Color.VIOLET, Color.PINK,
+    Color.CHOCOLATE, Color.GOLDEN_ROD, Color.CORAL, Color.ROSY_BROWN, Color.AQUA, Color.PERU, Color.LIME, Color.GOLD,
+    Color.PLUM, Color.SNOW, Color.TEAL, Color.KHAKI, Color.SALMON, Color.PEACH_PUFF, Color.HONEY_DEW, Color.BLACK,
+]
+
+/// The contacts of a body from `key` on that are solved, but for those that were drawn with another body.
+priv fn draw_contacts<D: DebugDraw>(w: World, mut draw: D, mut drawn: BitSet, options: DrawOptions, key: i32) {
+    let next = key
+    while next != NONE {
+        let id = next >> 1
+        let contact = w.contacts[id.to_u64()]
+        next = contact.edges[(next & 1).to_u64()].next_key
+        if contact.set_index != AWAKE_SET || contact.color_index == NONE || drawn.get(id) { continue }
+        drawn.set(id)
+        let center = w.sim_at(contact.edges[if options.anchor_a { 0 } else { 1 }].body).center
+        let surface = w.contact_surfaces[id.to_u64()]
+        for m in w.manifolds.run(surface.manifold_start, surface.manifold_count) { draw_manifold(w, mut draw, options, m, center, contact.color_index) }
+    }
+}
+
+priv fn draw_manifold<D: DebugDraw>(w: World, mut draw: D, options: DrawOptions, m: Manifold, center: Pos, color_index: i32) {
+    // After a step without time it is that of a usual one.
+    let inv_dt: f32 = if w.inv_dt > 0.0 { w.inv_dt } else { 60.0 }
+    let forces = options.contact_forces && !options.contact_normals
+    let friction_anchor = Vec3.ZERO
+    let total_weight: f32 = 0.0
+    for i in 0..m.point_count.to_u64() {
+        let mp = m.points[i]
+        let anchor = if options.anchor_a { mp.anchor_a } else { mp.anchor_b }
+        let p = center.offset(anchor)
+        // As the solver has it: the center of friction is nearer to points that touch.
+        let weight = clamp_f32(2.0 - mp.separation * (1.0 / SPECULATIVE_DISTANCE), MIN_FRICTION_WEIGHT, 1.0)
+        friction_anchor = friction_anchor.mul_add(weight, anchor)
+        total_weight += weight
+
+        if options.contact_normals {
+            draw.segment(p, p.offset(m.normal.scale(0.3 * LENGTH_UNITS_PER_METER)), Color.LIGHT_GRAY)
+            // In centimeters.
+            let s = number_text("   ", 100.0 * mp.separation, 2)
+            draw.text(p, s, Color.WHITE)
+        } else if forces {
+            let force = mp.total_normal_impulse * inv_dt
+            draw.segment(p, p.offset(m.normal.scale(options.force_scale * force)), Color.MAGENTA)
+            let s = number_text("  ", force, 1)
+            draw.text(p, s, Color.WHITE)
+        } else if options.contact_features {
+            let s = feature_text(mp.feature_id)
+            draw.text(p, s, Color.WHITE)
+        }
+
+        if options.graph_colors {
+            draw.point(p, if color_index == GRAPH_COLOR_COUNT.to_i32() - 1 { 15.0 } else { 10.0 }, CONTACT_COLORS[color_index.to_u64()])
+        } else if !mp.persisted {
+            draw.point(p, 20.0, Color.LIME_GREEN)
+        } else {
+            let color = if mp.separation > SPECULATIVE_DISTANCE { Color.DARK_BLUE } else if mp.separation > 0.0 { Color.BLUE } else { Color.LIGHT_BLUE }
+            draw.point(p, 10.0, color)
+        }
+    }
+
+    if options.contact_forces {
+        let p1 = center.offset(friction_anchor.scale(1.0 / total_weight))
+        let friction = m.friction_impulse.scale(0.5 * inv_dt)
+        draw.segment(p1, p1.offset(friction.scale(options.force_scale)), Color.YELLOW)
+        draw.point(p1, 5.0, Color.YELLOW)
+        let s = number_text("", friction.length(), 2)
+        draw.text(p1.offset(m.normal.scale(0.05 * LENGTH_UNITS_PER_METER)), s, Color.WHITE)
+    }
+}
+
+/// The features that made a point, in hexadecimal.
+priv fn feature_text(id: u32) -> str {
+    if id == 0 { return "   0" }
+    let s = "   0X"
+    let digits: u32 = 8 - id.leading_zeros() / 4
+    for i in 0..digits {
+        let digit = (id >> (4 * (digits - 1 - i))) & 15
+        s.push("0123456789ABCDEF"[digit.to_u64()..digit.to_u64() + 1])
+    }
+    s
+}
+
+/// The box around the shapes of an island.
+priv fn draw_island<D: DebugDraw>(w: World, mut draw: D, island: i32) {
+    let around: Option<AABB> = .None
+    for body in w.islands[island.to_u64()].bodies {
+        let shape = w.bodies[body.to_u64()].head_shape
+        while shape != NONE {
+            let box = w.fat_aabbs[shape.to_u64()]
+            around = Option.Some(if around is .Some(a) { a.union(box) } else { box })
+            shape = w.shapes[shape.to_u64()].next_shape
+        }
+    }
+    if around is .Some(box) { draw.bounds(box, Color.ORANGE_RED) }
+}

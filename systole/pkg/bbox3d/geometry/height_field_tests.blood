@@ -1,0 +1,241 @@
+/// The tests of Box3D for height fields: `test_height_field.c`. Files are texts here, since the package reads and writes none.
+namespace bbox3d
+
+/// The field that has to be there.
+priv fn made_field(f: Option<HeightField>) -> HeightField {
+    if f is .Some(field) { return field.clone() }
+    assert false
+    HeightField {}
+}
+
+/// A flat field of two by two cells, at a height of 0, with these materials.
+priv fn flat_field(materials: [u8], is_clockwise: bool) -> HeightField {
+    made_field(HeightField.new(HeightFieldDef {
+        heights: Vec.filled(9, 0.0f32), material_indices: materials.to_vec(), count_x: 3, count_z: 3, min_height: -1.0, max_height: 1.0, is_clockwise: is_clockwise,
+    }))
+}
+
+/// Uneven ground of 8 by 6 cells with three holes, so that cells have all kinds of neighbors.
+priv fn bumpy_field(is_clockwise: bool) -> HeightField {
+    let heights: Vec<f32> = []
+    for i in 0..7 { for j in 0..9 { heights.push(sin(0.9 * i.to_f32()) * cos(0.7 * j.to_f32()) + 0.1 * ((i * j) % 3).to_f32()) } }
+    let materials: Vec<u8> = Vec.filled(48, 0u8)
+    for hole in [9u64, 20, 47] { materials[hole] = HEIGHT_FIELD_HOLE }
+    made_field(HeightField.new(HeightFieldDef {
+        heights: move heights, material_indices: move materials, scale: Vec3.new(1.5, 0.8, 0.5), count_x: 9, count_z: 7, min_height: -2.0, max_height: 2.0,
+        is_clockwise: is_clockwise,
+    }))
+}
+
+priv fn is_hole(f: HeightField, triangle: u64) -> bool { f.material_indices[triangle >> 1] == HEIGHT_FIELD_HOLE }
+
+test "a flat grid has the size that it was asked for" {
+    let f = made_field(HeightField.from_grid(4, 4, Vec3.ONE, false))
+    assert f.row_count == 4 && f.column_count == 4 && !f.is_clockwise && f.is_valid() && f.triangle_count() == 18
+    let box = f.aabb
+    assert near_vec(box.lower_bound, Vec3.ZERO, 1.0e-6) && near_vec(box.upper_bound, Vec3.new(3.0, 0.0, 3.0), 1.0e-6)
+}
+
+test "the triangles of a field are where their number says" {
+    // More columns than rows, so that nobody can take one for the other.
+    let f = made_field(HeightField.from_grid(4, 5, Vec3.ONE, false))
+    for i in 0..f.triangle_count().to_u32() {
+        let cell = i >> 1
+        let first = cell / 4 * 5 + cell % 4
+        let expected: [u32; 3] = if i & 1 == 0 { [first, first + 5, first + 1] } else { [first + 6, first + 1, first + 5] }
+        assert f.corner_indices(i.to_u64()) == expected
+    }
+}
+
+test "a field that is clockwise faces down" {
+    for (is_clockwise, up) in [(false, 1.0f32), (true, -1.0)] {
+        let c = flat_field([0, 0, 0, 0], is_clockwise).corners(0)
+        assert near_vec(normal_from_points(c[0], c[1], c[2]), Vec3.new(0.0, up, 0.0), 1.0e-6)
+    }
+}
+
+test "a ray meets a flat field at half of its way" {
+    let f = made_field(HeightField.new(HeightFieldDef { heights: Vec.filled(16, 0.0f32), count_x: 4, count_z: 4, min_height: -1.0, max_height: 1.0 }))
+    let out = f.ray_cast(RayCastInput { origin: Vec3.new(1.25, 10.0, 1.25), translation: Vec3.new(0.0, -20.0, 0.0) })
+    assert out.hit && small(out.fraction - 0.5, 1.0e-5) && near_vec(out.normal, Vec3.AXIS_Y, 1.0e-5)
+}
+
+test "a ball overlaps a field that it touches" {
+    let f = made_field(HeightField.from_grid(4, 4, Vec3.ONE, false))
+    for (y, hit) in [(1.0f32, false), (0.0, true)] {
+        let center: [Vec3; 1] = [Vec3.new(1.5, y, 1.5)]
+        assert f.overlap(Transform.IDENTITY, ShapeProxy.new(center, 0.5)) == hit
+    }
+}
+
+test "what a field is made of comes back from its text, and the field from its bytes" {
+    let def = HeightFieldDef {
+        heights: [0.0, 0.5, -0.3, 0.1, 0.0, 0.0, 0.0, 0.2, 0.0], material_indices: [0, HEIGHT_FIELD_HOLE, 1, 2], scale: Vec3.new(1.5, 2.0, 0.75), count_x: 3, count_z: 3,
+        min_height: -1.0, max_height: 1.0, is_clockwise: true,
+    }
+    let text = def.to_text()
+    assert text.starts_with("3 3\n1.500000000 2.000000000 0.750000000\n-1.000000000 1.000000000\n1\n0.000000000\n0.500000000\n-0.300000012\n")
+    let .Some(back) = HeightFieldDef.from_text(text) else { assert false; return }
+    assert back.heights == def.heights && back.material_indices == def.material_indices
+    let f = made_field(HeightField.new(back))
+    assert f.row_count == 3 && f.column_count == 3 && f.is_clockwise && f.scale == def.scale && f.min_height == -1.0 && f.max_height == 1.0
+    for i in 0..9u64 { assert small(f.min_height + f.height_scale * f.heights[i].to_f32() - def.heights[i], 2.0 * 2.0 / 65535.0) }
+    assert HeightFieldDef.from_text("3 3\n1 1") is .None && HeightFieldDef.from_text("") is .None && HeightFieldDef.from_text("3 x") is .None
+
+    let bytes = std.bytes.Bytes.new()
+    f.write_bytes(mut bytes)
+    let .Some(read) = HeightField.from_bytes(bytes.view_of()) else { assert false; return }
+    assert read.same(f) && read.hash == f.hash && read.corners(5) == f.corners(5)
+    assert HeightField.from_bytes(bytes.view_of()[0..bytes.len() - 8]) is .None && HeightField.from_bytes([]) is .None
+    // A byte of the version, of the count of bytes, of the columns, and of where the materials are.
+    for i in [0u64, 16, 68, 80] {
+        let broken = bytes.view_of().to_vec()
+        broken[i] = broken[i] ^ 1
+        assert HeightField.from_bytes(broken) is .None
+    }
+}
+
+test "height fields that are different have different hashes" {
+    // From `test_hash.c`. The waves of the smallest are flat, and so the same as the grids.
+    let all: Vec<HeightField> = []
+    for rows in 2..15i32 {
+        for columns in 2..15i32 {
+            all.push(made_field(HeightField.from_grid(rows, columns, Vec3.ONE, false)))
+            all.push(made_field(HeightField.from_wave(rows, columns, Vec3.ONE, 0.25 * rows.to_f32(), 0.125 * columns.to_f32(), false)))
+        }
+    }
+    let alike: i32 = 0
+    for i in 0..all.len() {
+        assert all[i].hash != 0
+        for j in 0..i {
+            if all[i].hash != all[j].hash { continue }
+            assert all[i].same(all[j])
+            alike += 1
+        }
+    }
+    assert all.len() == 338 && alike < 100
+}
+
+test "what is no field is refused" {
+    let good = HeightFieldDef { heights: Vec.filled(4, 0.0f32), count_x: 2, count_z: 2, min_height: -1.0, max_height: 1.0 }
+    assert HeightField.new(good) is .Some(_)
+    let bad: Vec<HeightFieldDef> = [
+        HeightFieldDef { count_x: 1, ..good.clone() }, HeightFieldDef { count_x: 3, ..good.clone() }, HeightFieldDef { min_height: 2.0, ..good.clone() },
+        HeightFieldDef { scale: Vec3.new(1.0, 1.0, 0.0), ..good.clone() }, HeightFieldDef { scale: Vec3.new(-1.0, 1.0, 1.0), ..good.clone() },
+        HeightFieldDef { material_indices: [0, 0], ..good.clone() }, HeightFieldDef { heights: [0.0, 0.0, std.f32.NAN, 0.0], ..good.clone() },
+        HeightFieldDef { count_x: 65536, count_z: 65536, ..good.clone() }, HeightFieldDef { max_height: std.f32.INFINITY, ..good.clone() },
+    ]
+    for def in bad { assert HeightField.new(def) is .None }
+    assert !(HeightField {}).is_valid() && HeightField.from_grid(1, 4, Vec3.ONE, false) is .None && HeightField.from_wave(4, 0, Vec3.ONE, 0.1, 0.1, true) is .None
+}
+
+test "a ball that falls beside a cell still meets it" {
+    // Only the first cell is there.
+    let f = flat_field([0, HEIGHT_FIELD_HOLE, HEIGHT_FIELD_HOLE, HEIGHT_FIELD_HOLE], false)
+    for (x, z, fraction) in [(1.05f32, 0.5f32, 0.4852098f32), (0.5, 1.05, 0.4852098), (1.05, 1.05, 0.4854226)] {
+        let center: [Vec3; 1] = [Vec3.new(x, 10.0, z)]
+        let out = f.shape_cast(ShapeCastInput { proxy: ShapeProxy.new(center, 0.3), translation: Vec3.new(0.0, -20.0, 0.0) })
+        assert out.hit && small(out.fraction - fraction, 2.0e-3)
+    }
+}
+
+/// The first hit of a cast that tries every triangle. A ray if the radius is 0.
+priv fn cast_at_all(f: HeightField, center: Vec3, radius: f32, translation: Vec3) -> Option<f32> {
+    let points: [Vec3; 1] = [center]
+    let best: f32 = 1.0
+    let hit = false
+    for i in 0..f.triangle_count() {
+        if is_hole(f, i) { continue }
+        let c = f.corners(i)
+        let fraction: f32 = if radius == 0.0 {
+            intersect_ray_triangle(Vec3V.from_vec3(center), Vec3V.from_vec3(translation), Vec3V.from_vec3(c[0]), Vec3V.from_vec3(c[1]), Vec3V.from_vec3(c[2]))
+        } else {
+            let out = shape_cast(ShapeCastPairInput {
+                proxy_a: ShapeProxy.new(c, 0.0), proxy_b: ShapeProxy.new(points, radius), transform: Transform.IDENTITY, translation_b: translation, max_fraction: best,
+                can_encroach: false,
+            })
+            if out.hit { out.fraction } else { 1.0 }
+        }
+        if fraction < best {
+            best = fraction
+            hit = true
+        }
+    }
+    if hit { .Some(best) } else { .None }
+}
+
+/// Whether a cast through the grid finds what one that tries every triangle does.
+priv fn finds_the_first(f: HeightField, center: Vec3, radius: f32, translation: Vec3, tolerance: f32) -> bool {
+    let points: [Vec3; 1] = [center]
+    let out = if radius == 0.0 { f.ray_cast(RayCastInput { origin: center, translation: translation }) } else {
+        f.shape_cast(ShapeCastInput { proxy: ShapeProxy.new(points, radius), translation: translation })
+    }
+    match cast_at_all(f, center, radius, translation) {
+        .Some(fraction) => out.hit && small(out.fraction - fraction, tolerance),
+        .None => !out.hit,
+    }
+}
+
+test "a ball and a ray meet in the grid what they would among all triangles" {
+    let f = made_field(HeightField.from_wave(10, 10, Vec3.new(2.0, 1.5, 2.0), 0.1, 0.03333, false))
+    // One that goes only along z once ended a row too early.
+    assert finds_the_first(f, Vec3.new(14.5, 4.0, 11.913), 0.2, Vec3.new(0.0, -8.0, 6.397), 2.0e-3)
+    let ways: [Vec3; 8] = [
+        Vec3.new(0.0, -8.0, 0.0), Vec3.new(0.0, -8.0, 6.4), Vec3.new(5.1, -8.0, 0.0), Vec3.new(0.0, -8.0, -6.4), Vec3.new(-5.1, -8.0, 0.0), Vec3.new(6.0, -8.0, 5.0),
+        Vec3.new(-7.0, -8.0, 4.0), Vec3.new(9.0, -3.0, -9.0),
+    ]
+    let ray_ways: [Vec3; 8] = [
+        Vec3.new(0.0, -8.0, 0.0), Vec3.new(0.0, -8.0, 12.0), Vec3.new(12.0, -8.0, 0.0), Vec3.new(0.0, -8.0, -12.0), Vec3.new(-12.0, -8.0, 0.0),
+        Vec3.new(14.0, -8.0, 11.0), Vec3.new(-13.0, -8.0, 9.0), Vec3.new(16.0, -4.0, -15.0),
+    ]
+    for i in 0..25i32 {
+        let center = Vec3.new(1.05 + 4.0 * (i / 5).to_f32(), 4.0, 1.05 + 4.0 * (i % 5).to_f32())
+        for way in ways { for radius in [0.15f32, 0.4, 0.9] { assert finds_the_first(f, center, radius, way, 2.0e-3) } }
+        for way in ray_ways { assert finds_the_first(f, center, 0.0, way, 1.0e-4) }
+    }
+}
+
+test "only the front of a field stops what is cast at it" {
+    for is_clockwise in [false, true] {
+        let f = flat_field([1, 0, 0, 0], is_clockwise)
+        for up in [false, true] {
+            let center = Vec3.new(0.3, if up { -5.0 } else { 5.0 }, 0.25)
+            let way = Vec3.new(0.0, if up { 10.0 } else { -10.0 }, 0.0)
+            let points: [Vec3; 1] = [center]
+            let ball = f.shape_cast(ShapeCastInput { proxy: ShapeProxy.new(points, 0.2), translation: way })
+            let ray = f.ray_cast(RayCastInput { origin: center, translation: way })
+            // The clockwise one faces down.
+            assert ball.hit == (up == is_clockwise) && ray.hit == ball.hit
+            if !ball.hit { continue }
+            assert small(ball.fraction - 0.48, 1.0e-2) && small(ray.fraction - 0.5, 1.0e-3)
+            for out in [ball, ray] { assert out.normal.y * way.y < -9.9 && out.triangle_index >> 1 == 0 && out.material_index == 1 }
+        }
+    }
+}
+
+test "each edge of a field knows the triangle on its other side" {
+    for is_clockwise in [false, true] {
+        let f = bumpy_field(is_clockwise)
+        let surface = HeightSurface { field: f }
+        let (inside, border) = (0i32, 0i32)
+        for i in 0..f.triangle_count() {
+            if is_hole(f, i) { continue }
+            let c = f.corner_indices(i)
+            for k in 0..3u64 {
+                let other: Option<u64> = .None
+                for j in 0..f.triangle_count() {
+                    if j == i || is_hole(f, j) { continue }
+                    let o = f.corner_indices(j)
+                    for m in 0..3u64 { if o[m] == c[(k + 1) % 3] && o[(m + 1) % 3] == c[k] { other = .Some(j) } }
+                }
+                let normal = Vec3.ZERO
+                assert surface.neighbor_normal(i, k, mut normal) == (other is .Some(_))
+                let .Some(j) = other else { border += 1; continue }
+                let t = surface.corners(j)
+                assert normal.dot(normal_from_points(t[0], t[1], t[2])) > 0.99999
+                inside += 1
+            }
+        }
+        assert inside > 0 && border > 0
+    }
+}

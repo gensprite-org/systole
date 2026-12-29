@@ -61,3 +61,103 @@ test "stacks that fall asleep, wake and fall apart ask for no memory" {
     }
     assert slept > 6 && std.perf.heap_allocs() == before
 }
+
+test "chains that swing, break and are joined again ask for no memory" {
+    let w = World.new(WorldDef {})?
+    let ground = w.create_body(BodyDef { position: Pos.new(0.0, -1.0, 0.0) })?
+    let _ = w.create_hull(ground, ShapeDef {}, Hull.from_box(40.0, 1.0, 40.0))?
+    let ids: Vec<BodyId> = []
+    for i in 0..40 { ids.push(box_body(mut w, .Dynamic, 1.1 * (i % 8).to_f32(), 0.6, 2.0 * (i / 8).to_f32(), Vec3.splat(0.5))?) }
+    let joints: Vec<JointId> = Vec.with_capacity(40)
+    let before: u64 = 0
+    for cycle in 0..12 {
+        if cycle == 6 { before = std.perf.heap_allocs() }
+        for joint in joints { w.destroy_joint(joint, true)? }
+        joints.clear()
+        for i in 0..40 {
+            w.set_transform(ids[i], Pos.new(1.1 * (i % 8).to_f32(), 0.6, 2.0 * (i / 8).to_f32()), Quat.IDENTITY)?
+            w.set_linear_velocity(ids[i], Vec3.ZERO)?
+            w.set_angular_velocity(ids[i], Vec3.ZERO)?
+            if i % 8 == 0 { continue }
+            let ends = JointDef {
+                body_a: ids[i - 1], body_b: ids[i], local_frame_a: Transform { p: Vec3.new(0.55, 0.0, 0.0) }, local_frame_b: Transform { p: Vec3.new(-0.55, 0.0, 0.0) },
+                force_threshold: 0.0,
+            }
+            joints.push(match i % 3 {
+                0 => w.create_revolute_joint(RevoluteJointDef { base: ends })?
+                1 => w.create_spherical_joint(SphericalJointDef { base: ends })?
+                _ => w.create_weld_joint(WeldJointDef { base: ends })?
+            })
+        }
+        w.set_linear_velocity(ids[3 * (cycle % 6)], Vec3.new(0.0, 4.0, 2.0))?
+        for _ in 0..240 { w.step(DT, 4)? }
+    }
+    assert std.perf.heap_allocs() == before && w.counters().joint_count == 35
+}
+
+/// Issue #6. A different stack is knocked each time. Replay from the settled scene with no second warm-up.
+test "reserved islands and sets need no memory in late steps or after a reload" {
+    for sleep in [true, false] {
+        let w = World.new(WorldDef {
+            enable_sleep: sleep,
+            capacity: Capacity {
+                static_shape_count: 8, dynamic_shape_count: 64, static_body_count: 8, dynamic_body_count: 64, contact_count: 1024,
+                island_count: 13, sleeping_set_count: 12,
+            },
+        })?
+        let ground = w.create_body(BodyDef { position: Pos.new(0.0, -1.0, 0.0) })?
+        let _ = w.create_hull(ground, ShapeDef {}, Hull.from_box(30.0, 1.0, 30.0))?
+        let tops: Vec<BodyId> = []
+        for s in 0..3i32 {
+            for k in 0..4i32 {
+                let b = w.create_body(BodyDef { body_type: .Dynamic, position: Pos.new(4.0 * s.to_f32() - 4.0, 0.5 + k.to_f32(), 0.0) })?
+                let _ = w.create_hull(b, ShapeDef { density: 1.0 }, Hull.from_cube(0.5))?
+                if k == 3 { tops.push(b) }
+            }
+        }
+        let shapes = GeometryTable.new()
+        let out = std.bytes.Bytes.new()
+        for replay in [false, true] {
+            if replay { w.load_state(mut shapes, out.view_of())? }
+            let start: u64 = if replay { 600 } else { 0 }
+            for tick in start..6000u64 {
+                if tick == 600 && !replay { w.save_state(mut shapes, mut out) }
+                if tick % 240 == 0 { w.apply_linear_impulse_to_center(tops[(tick / 240) % 3], Vec3.new(1.5, 0.0, 0.7), true)? }
+                let before = std.perf.heap_allocs()
+                w.step(DT, 4)?
+                assert std.perf.heap_allocs() == before
+            }
+            assert w.find_fault() is .None
+        }
+    }
+}
+
+test "a loaded chain can split and sleep in reserved sets on its first try" {
+    let source = World.new(WorldDef {})?
+    let ids: Vec<BodyId> = []
+    let joints: Vec<JointId> = []
+    for i in 0..8 {
+        ids.push(source.create_body(BodyDef { body_type: .Dynamic })?)
+        if i > 0 {
+            let ends = JointDef { body_a: ids[i - 1], body_b: ids[i] }
+            joints.push(source.create_weld_joint(WeldJointDef { base: ends })?)
+        }
+    }
+    let shapes = GeometryTable.new()
+    let out = std.bytes.Bytes.new()
+    source.save_state(mut shapes, mut out)
+    let w = World.new(WorldDef { capacity: Capacity { dynamic_body_count: 8, island_count: 9, sleeping_set_count: 2, joint_count: 7 } })?
+    w.load_state(mut shapes, out.view_of())?
+    w.destroy_joint(joints[3], true)?
+    let before = std.perf.heap_allocs()
+    for _ in 0..3 {
+        w.set_awake(ids[0], false)?
+        assert w.awake_body_count() == 4
+        w.set_awake(ids[7], false)?
+        assert w.awake_body_count() == 0
+        w.set_awake(ids[0], true)?
+        w.set_awake(ids[7], true)?
+    }
+    assert std.perf.heap_allocs() == before
+    assert w.awake_body_count() == 8 && w.find_fault() is .None
+}

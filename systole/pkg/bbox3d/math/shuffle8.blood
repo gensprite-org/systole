@@ -67,47 +67,31 @@ priv fn weave(a: simd<u8, 32>, b: simd<u8, 32>, from_a: [u8; 32], from_b: [u8; 3
     std.simd.u8x32.swizzle(a, std.simd.u8x32.from_array(from_a)) | std.simd.u8x32.swizzle(b, std.simd.u8x32.from_array(from_b))
 }
 
-/// The first halves of both.
-@inline(always)
-priv fn first_halves(a: simd<u8, 32>, b: simd<u8, 32>) -> simd<f32, 8> {
-    floats_x8(std.simd.u8x32.select(std.simd.boolx32.from_array(FIRST_HALF), a, std.simd.u8x32.alignr(b, b, 16)))
-}
-
-/// The second halves of both.
-@inline(always)
-priv fn second_halves(a: simd<u8, 32>, b: simd<u8, 32>) -> simd<f32, 8> {
-    floats_x8(std.simd.u8x32.select(std.simd.boolx32.from_array(FIRST_HALF), std.simd.u8x32.alignr(a, a, 16), b))
-}
-
-/// Rows into columns.
+/// Rows into columns. As short as it can be, and with no function of its own: how much of such things becomes part of a loop is limited, both by how
+/// deep the calls go and by how much there is. The compiler writes these loops out.
 @inline(always)
 pub fn transpose_x8(rows: [simd<f32, 8>; 8]) -> [simd<f32, 8>; 8] {
-    let r0 = bytes_x8(rows[0])
-    let r1 = bytes_x8(rows[1])
-    let r2 = bytes_x8(rows[2])
-    let r3 = bytes_x8(rows[3])
-    let r4 = bytes_x8(rows[4])
-    let r5 = bytes_x8(rows[5])
-    let r6 = bytes_x8(rows[6])
-    let r7 = bytes_x8(rows[7])
-    let t0 = weave(r0, r1, LO_A, LO_B)
-    let t1 = weave(r0, r1, HI_A, HI_B)
-    let t2 = weave(r2, r3, LO_A, LO_B)
-    let t3 = weave(r2, r3, HI_A, HI_B)
-    let t4 = weave(r4, r5, LO_A, LO_B)
-    let t5 = weave(r4, r5, HI_A, HI_B)
-    let t6 = weave(r6, r7, LO_A, LO_B)
-    let t7 = weave(r6, r7, HI_A, HI_B)
-    let u0 = weave(t0, t2, PAIR_LO_A, PAIR_LO_B)
-    let u1 = weave(t0, t2, PAIR_HI_A, PAIR_HI_B)
-    let u2 = weave(t1, t3, PAIR_LO_A, PAIR_LO_B)
-    let u3 = weave(t1, t3, PAIR_HI_A, PAIR_HI_B)
-    let u4 = weave(t4, t6, PAIR_LO_A, PAIR_LO_B)
-    let u5 = weave(t4, t6, PAIR_HI_A, PAIR_HI_B)
-    let u6 = weave(t5, t7, PAIR_LO_A, PAIR_LO_B)
-    let u7 = weave(t5, t7, PAIR_HI_A, PAIR_HI_B)
-    [
-        first_halves(u0, u4), first_halves(u1, u5), first_halves(u2, u6), first_halves(u3, u7),
-        second_halves(u0, u4), second_halves(u1, u5), second_halves(u2, u6), second_halves(u3, u7),
-    ]
+    let a: [u8; 256] = [0; 256]
+    let b: [u8; 256] = [0; 256]
+    for i in 0..8u64 { std.simd.f32x8.store(rows[i], mut a, 32 * i) }
+    // Two rows each, then four, and then all eight.
+    for i in 0..4u64 {
+        let (x, y) = (std.simd.u8x32.load(a, 64 * i), std.simd.u8x32.load(a, 64 * i + 32))
+        std.simd.u8x32.store(std.simd.u8x32.swizzle(x, std.simd.u8x32.from_array(LO_A)) | std.simd.u8x32.swizzle(y, std.simd.u8x32.from_array(LO_B)), mut b, 64 * i)
+        std.simd.u8x32.store(std.simd.u8x32.swizzle(x, std.simd.u8x32.from_array(HI_A)) | std.simd.u8x32.swizzle(y, std.simd.u8x32.from_array(HI_B)), mut b, 64 * i + 32)
+    }
+    for i in 0..4u64 {
+        let at = 32 * (i + (i & 2))
+        let (x, y) = (std.simd.u8x32.load(b, at), std.simd.u8x32.load(b, at + 64))
+        std.simd.u8x32.store(std.simd.u8x32.swizzle(x, std.simd.u8x32.from_array(PAIR_LO_A)) | std.simd.u8x32.swizzle(y, std.simd.u8x32.from_array(PAIR_LO_B)), mut a, 64 * i)
+        std.simd.u8x32.store(std.simd.u8x32.swizzle(x, std.simd.u8x32.from_array(PAIR_HI_A)) | std.simd.u8x32.swizzle(y, std.simd.u8x32.from_array(PAIR_HI_B)), mut a, 64 * i + 32)
+    }
+    for i in 0..4u64 {
+        let (x, y) = (std.simd.u8x32.load(a, 32 * i), std.simd.u8x32.load(a, 32 * i + 128))
+        std.simd.u8x32.store(std.simd.u8x32.select(std.simd.boolx32.from_array(FIRST_HALF), x, std.simd.u8x32.alignr(y, y, 16)), mut b, 32 * i)
+        std.simd.u8x32.store(std.simd.u8x32.select(std.simd.boolx32.from_array(FIRST_HALF), std.simd.u8x32.alignr(x, x, 16), y), mut b, 32 * i + 128)
+    }
+    let columns: [simd<f32, 8>; 8] = rows
+    for i in 0..8u64 { columns[i] = std.simd.f32x8.load(b, 32 * i) }
+    columns
 }

@@ -1,0 +1,97 @@
+/// A lane of a group gives what the joint gives alone, bit for bit.
+namespace bbox3d
+
+/// One color of joints between bodies that nobody shares, but for one that is static and one that is only moved. Some bodies cannot turn, and any
+/// joint can have any of the springs, motors and limits.
+priv fn joints_at_random(seed: u32) -> (World, Vec<i32>) fails { WorldError } {
+    let r = TestRandom { state: seed }
+    let w = World.new(WorldDef { gravity: Vec3.ZERO })?
+    let ground = w.create_body(BodyDef { rotation: random_quat(mut r) })?
+    let lift = w.create_body(BodyDef { body_type: .Kinematic, linear_velocity: Vec3.new(0.3, 0.1, -0.2), angular_velocity: Vec3.new(0.2, -0.4, 0.1) })?
+    let ids: Vec<i32> = []
+    for i in 0..61i32 {
+        let bodies: [BodyId; 2] = [ground, lift]
+        for side in 0..2u64 {
+            // The first can be one of the two that do not move by themselves.
+            if side == 0 && i % 7 < 2 {
+                bodies[0] = if i % 7 == 0 { ground } else { lift }
+                continue
+            }
+            let def = BodyDef {
+                body_type: .Dynamic, position: Pos.new(3.0 * i.to_f32(), side.to_f32(), 0.0), rotation: random_quat(mut r),
+                linear_velocity: random_vec3(mut r, -2.0, 2.0), angular_velocity: random_vec3(mut r, -5.0, 5.0),
+                fixed_rotation: i % 9 == 4,
+            }
+            bodies[side] = w.create_body(def)?
+            let _ = w.create_hull(bodies[side], ShapeDef { density: random_in(mut r, 0.5, 2.0) }, Hull.from_box(random_in(mut r, 0.1, 0.6), 0.3, 0.2))?
+        }
+        let base = JointDef {
+            body_a: bodies[0], body_b: bodies[1], local_frame_a: Transform { p: random_vec3(mut r, -0.5, 0.5), q: random_quat(mut r) },
+            local_frame_b: Transform { p: random_vec3(mut r, -0.5, 0.5), q: random_quat(mut r) },
+            constraint_hertz: random_in(mut r, 10.0, 80.0), constraint_damping_ratio: random_in(mut r, 0.0, 3.0),
+        }
+        // A few in a row have nothing, so that there is a group of joints that only hold a point.
+        let plain = i / 2 % 16 > 11
+        let has: [bool; 4] = [false; 4]
+        for k in 0..4u64 { has[k] = !plain && random_in(mut r, 0.0, 1.0) < 0.6 }
+        let (low, high) = (random_in(mut r, -1.0, 0.2), random_in(mut r, 0.0, 1.0))
+        let id = if i % 2 == 0 {
+            w.create_spherical_joint(SphericalJointDef {
+                base: base, enable_spring: has[0], hertz: random_in(mut r, 0.0, 9.0), damping_ratio: random_in(mut r, 0.0, 2.0), target_rotation: random_quat(mut r),
+                enable_cone_limit: has[1], cone_angle: high, enable_twist_limit: has[2], lower_twist_angle: low, upper_twist_angle: high,
+                enable_motor: has[3], max_motor_torque: random_in(mut r, 0.0, 3.0), motor_velocity: random_vec3(mut r, -2.0, 2.0),
+            })?
+        } else {
+            w.create_revolute_joint(RevoluteJointDef {
+                base: base, enable_spring: has[0], hertz: random_in(mut r, 0.0, 9.0), damping_ratio: random_in(mut r, 0.0, 2.0), target_angle: 3.0 * low,
+                max_spring_torque: random_in(mut r, 0.0, 9.0), enable_limit: has[1], lower_angle: low, upper_angle: high,
+                enable_motor: has[2], max_motor_torque: random_in(mut r, 0.0, 3.0), motor_speed: random_in(mut r, -3.0, 3.0),
+            })?
+        }
+        ids.push(joint_index(w, id)?)
+    }
+    (w, ids)
+}
+
+/// Plays the joints alone for some steps, all in the order that they have or in groups. Says after each step what the bodies and the joints have.
+priv fn play_joints(seed: u32, grouped: bool, warm: bool) -> Vec<u32> fails { WorldError } {
+    let (w, ids) = joints_at_random(seed)?
+    let out: Vec<u32> = []
+    let step = JointStep { h: 1.0 / 240.0, inv_h: 240.0, warm_starting: warm }
+    let awake = AWAKE_SET.to_u64()
+    for _ in 0..5 {
+        let b = JointBuffers.new()
+        let color = add_joints(mut b, w, ids[..], step, !grouped)
+        for sub_step in 0..4 {
+            warm_start_joints(b, mut w.sets[awake].states[..], [], color)
+            solve_joints(mut b, mut w.sets[awake].states[..], [], color, step, true, false)
+            integrate_positions(mut w.sets[awake].states[..], step.h, 400.0, 60.0)
+            solve_joints(mut b, mut w.sets[awake].states[..], [], color, step, false, sub_step == 3)
+        }
+        store_joints(mut w.joints, b)
+        for s in w.sets[awake].states {
+            for lane in 0..8u64 { out.push(s.velocity.lane(lane).to_bits()) }
+            for lane in 0..8u64 { out.push(s.delta.lane(lane).to_bits()) }
+        }
+        for j in w.joints.sphericals.items {
+            for v in [j.linear_impulse, j.spring_impulse, j.motor_impulse, j.swing_axis, j.twist_axis] { for x in [v.x, v.y, v.z] { out.push(x.to_bits()) } }
+            for x in [j.lower_twist_impulse, j.upper_twist_impulse, j.swing_impulse] { out.push(x.to_bits()) }
+        }
+        for j in w.joints.revolutes.items {
+            for v in [j.linear_impulse, j.axis, j.perp_x, j.perp_y] { for x in [v.x, v.y, v.z] { out.push(x.to_bits()) } }
+            for x in [j.perp_impulse.x, j.perp_impulse.y, j.spring_impulse, j.motor_impulse, j.lower_impulse, j.upper_impulse] { out.push(x.to_bits()) }
+        }
+        // The next step begins where this one ended, for the joints, with the bodies as they were.
+        for i in 0..w.sets[awake].states.len() { w.sets[awake].states[i].delta = BodyState.identity(w.sets[awake].sims[i].flags).delta }
+    }
+    out
+}
+
+test "eight ball joints or hinges at once give the bits of each alone" {
+    for seed in 1..25u32 {
+        let alone = play_joints(seed, false, seed % 5 != 0)?
+        let grouped = play_joints(seed, true, seed % 5 != 0)?
+        assert alone.len() == grouped.len()
+        for i in 0..alone.len() { assert alone[i] == grouped[i] }
+    }
+}

@@ -1,0 +1,70 @@
+/// Eight matrices at once, one in each lane, with the operations in the order of `Matrix3`.
+namespace bbox3d
+
+/// Eight matrices by their columns.
+@derive(Copy)
+pub struct Matrix3x8 { pub cx: Vec3x8, pub cy: Vec3x8, pub cz: Vec3x8 }
+
+/// As `Matrix3.from_quat`.
+@inline(always)
+pub fn Matrix3x8.from_quat(q: Quatx8) -> Matrix3x8 {
+    let one = std.simd.f32x8.splat(1.0)
+    let two = std.simd.f32x8.splat(2.0)
+    let xx = q.v.x * q.v.x
+    let yy = q.v.y * q.v.y
+    let zz = q.v.z * q.v.z
+    let xy = q.v.x * q.v.y
+    let xz = q.v.x * q.v.z
+    let xw = q.v.x * q.s
+    let yz = q.v.y * q.v.z
+    let yw = q.v.y * q.s
+    let zw = q.v.z * q.s
+    Matrix3x8 {
+        cx: Vec3x8 { x: one - two * (yy + zz), y: two * (xy + zw), z: two * (xz - yw) },
+        cy: Vec3x8 { x: two * (xy - zw), y: one - two * (xx + zz), z: two * (yz + xw) },
+        cz: Vec3x8 { x: two * (xz + yw), y: two * (yz - xw), z: one - two * (xx + yy) },
+    }
+}
+
+/// `m * a`, as `Matrix3.mul_vec`.
+@inline(always)
+pub fn Matrix3x8.mul_vec(m: Matrix3x8, a: Vec3x8) -> Vec3x8 {
+    Vec3x8 {
+        x: m.cx.x * a.x + m.cy.x * a.y + m.cz.x * a.z,
+        y: m.cx.y * a.x + m.cy.y * a.y + m.cz.y * a.z,
+        z: m.cx.z * a.x + m.cy.z * a.y + m.cz.z * a.z,
+    }
+}
+
+/// `a * b`
+@inline(always)
+pub fn Matrix3x8.mul(a: Matrix3x8, b: Matrix3x8) -> Matrix3x8 { Matrix3x8 { cx: a.mul_vec(b.cx), cy: a.mul_vec(b.cy), cz: a.mul_vec(b.cz) } }
+
+@inline(always)
+pub fn Matrix3x8.transpose(m: Matrix3x8) -> Matrix3x8 {
+    Matrix3x8 {
+        cx: Vec3x8 { x: m.cx.x, y: m.cy.x, z: m.cz.x },
+        cy: Vec3x8 { x: m.cx.y, y: m.cy.y, z: m.cz.y },
+        cz: Vec3x8 { x: m.cx.z, y: m.cy.z, z: m.cz.z },
+    }
+}
+
+@inline(always)
+pub fn Matrix3x8.add(a: Matrix3x8, b: Matrix3x8) -> Matrix3x8 { Matrix3x8 { cx: a.cx.add(b.cx), cy: a.cy.add(b.cy), cz: a.cz.add(b.cz) } }
+
+/// As `Matrix3.det`.
+@inline(always)
+pub fn Matrix3x8.det(m: Matrix3x8) -> simd<f32, 8> { m.cx.dot(m.cy.cross(m.cz)) }
+
+/// As `Matrix3.invert`: zero where there is no inverse.
+@inline(always)
+pub fn Matrix3x8.invert(m: Matrix3x8) -> Matrix3x8 {
+    let det = m.det()
+    let has_one = abs_x8(det) > std.simd.f32x8.splat(TINY)
+    let inv_det = std.simd.f32x8.splat(1.0) / det
+    Matrix3x8 {
+        cx: keep3_x8(m.cy.cross(m.cz).scale(inv_det), has_one),
+        cy: keep3_x8(m.cz.cross(m.cx).scale(inv_det), has_one),
+        cz: keep3_x8(m.cx.cross(m.cy).scale(inv_det), has_one),
+    }.transpose()
+}

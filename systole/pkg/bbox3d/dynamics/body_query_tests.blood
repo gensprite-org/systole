@@ -1,0 +1,307 @@
+/// The tests of Box3D for the queries of one body, `test_body_query.c`, and those of `test_mover.c` that need a world. Those with meshes and
+/// compounds are not here.
+namespace bbox3d
+
+priv const ALL: QueryFilter = QueryFilter {}
+priv const FAR: Pos = Pos { x: 1.0e6, y: -2.0e6, z: 5.0e5 }
+/// Stands on the point of the query.
+priv const STANDING: Capsule = Capsule { center2: Vec3 { x: 0.0, y: 1.0, z: 0.0 }, radius: 0.25 }
+
+/// A body that does not move, at the origin.
+priv fn lone_body() -> (World, BodyId) fails { WorldError } {
+    let w = World.new(WorldDef {})?
+    let body = w.create_body(BodyDef {})?
+    (w, body)
+}
+
+priv fn boxed_body(half_width: f32) -> (World, BodyId, ShapeId) fails { WorldError } {
+    let (w, body) = lone_body()?
+    let shape = w.create_hull(body, ShapeDef {}, Hull.from_cube(half_width))?
+    (w, body, shape)
+}
+
+priv fn pose_at(x: f32, y: f32, z: f32) -> WorldTransform { WorldTransform { p: Pos.new(x, y, z) } }
+priv fn quarter_turn(axis: Vec3) -> WorldTransform { WorldTransform { q: Quat.from_axis_angle(axis, 0.5 * PI) } }
+
+test "a ray hits a body, and passes by it" {
+    let (w, body) = lone_body()?
+    let ball = w.create_sphere(body, ShapeDef {}, Sphere { radius: 1.0 })?
+    // Far from the origin the same, for all is computed from that of the ray.
+    for origin in [Pos.ZERO, FAR] {
+        let pose = WorldTransform { p: origin.offset(Vec3.new(5.0, 0.0, 0.0)) }
+        let .Some(hit) = w.cast_ray_at_body(body, origin, Vec3.new(10.0, 0.0, 0.0), ALL, 1.0, pose)? else { assert false; return }
+        assert hit.shape == ball && near(hit.fraction, 0.4, 1.0e-5) && near_vec(hit.normal, Vec3.new(-1.0, 0.0, 0.0), 1.0e-5)
+        if origin == Pos.ZERO { assert near_vec(hit.point.to_vec3(), Vec3.new(4.0, 0.0, 0.0), 1.0e-4) }
+        assert w.cast_ray_at_body(body, origin, Vec3.new(0.0, 10.0, 0.0), ALL, 1.0, pose)? is .None
+        assert w.cast_ray_at_body(body, origin, Vec3.new(10.0, 0.0, 0.0), ALL, 0.3, pose)? is .None
+    }
+}
+
+test "a ray finds the nearest shape of a body" {
+    let (w, body) = lone_body()?
+    let nearest = w.create_sphere(body, ShapeDef {}, Sphere { radius: 1.0 })?
+    let _ = w.create_sphere(body, ShapeDef {}, Sphere { center: Vec3.new(4.0, 0.0, 0.0), radius: 1.0 })?
+    let .Some(hit) = w.cast_ray_at_body(body, Pos.new(-5.0, 0.0, 0.0), Vec3.new(10.0, 0.0, 0.0), ALL, 1.0, WorldTransform {})? else { assert false; return }
+    assert hit.shape == nearest && near(hit.fraction, 0.4, 1.0e-5)
+}
+
+test "a body is asked as it is turned" {
+    let (w, body) = lone_body()?
+    // Turned, it is at (-2, 0, 0).
+    let small = w.create_sphere(body, ShapeDef {}, Sphere { center: Vec3.new(0.0, 2.0, 0.0), radius: 0.5 })?
+    let pose = quarter_turn(Vec3.AXIS_Z)
+    let way = Vec3.new(-4.0, 0.0, 0.0)
+    let .Some(ray) = w.cast_ray_at_body(body, Pos.ZERO, way, ALL, 1.0, pose)? else { assert false; return }
+    assert near(ray.fraction, 0.375, 1.0e-5) && near(ray.normal.x, 1.0, 1.0e-5) && near(ray.point.x, -1.5, 1.0e-4)
+
+    w.set_sphere(small, Sphere { center: Vec3.new(0.0, 2.0, 0.0), radius: 1.0 })?
+    let point = [Vec3.ZERO]
+    let .Some(cast) = w.cast_shape_at_body(body, Pos.ZERO, ShapeProxy.new(point, 0.5), way, ALL, 1.0, false, pose)? else { assert false; return }
+    assert near(cast.fraction, 0.125, 1.0e-2) && near(cast.normal.x, 1.0, 1.0e-4) && near(cast.point.x, -1.0, 1.0e-3)
+}
+
+test "a shape is cast at a body" {
+    let (w, body, box) = boxed_body(1.0)?
+    let point = [Vec3.ZERO]
+    let ball = ShapeProxy.new(point, 0.5)
+    for origin in [Pos.ZERO, FAR] {
+        let pose = WorldTransform { p: origin.offset(Vec3.new(5.0, 0.0, 0.0)) }
+        let .Some(hit) = w.cast_shape_at_body(body, origin, ball, Vec3.new(10.0, 0.0, 0.0), ALL, 1.0, false, pose)? else { assert false; return }
+        assert hit.shape == box && near(hit.fraction, 0.35, 1.0e-2) && near(hit.normal.x, -1.0, 1.0e-4)
+        if origin == Pos.ZERO { assert near(hit.point.x, 4.0, 1.0e-3) }
+        assert w.cast_shape_at_body(body, origin, ball, Vec3.new(0.0, 10.0, 0.0), ALL, 1.0, false, pose)? is .None
+    }
+}
+
+test "a shape overlaps a body where that is said to be" {
+    let (w, body, _) = boxed_body(1.0)?
+    let point = [Vec3.ZERO]
+    let ball = ShapeProxy.new(point, 0.5)
+    assert w.overlaps_body(body, Pos.new(5.0, 0.0, 0.0), ball, ALL, pose_at(5.0, 0.0, 0.0))?
+    assert !w.overlaps_body(body, Pos.new(20.0, 0.0, 0.0), ball, ALL, pose_at(5.0, 0.0, 0.0))?
+    assert w.overlaps_body(body, Pos.ZERO, ball, ALL, WorldTransform {})?
+    assert !w.overlaps_body(body, Pos.ZERO, ball, ALL, pose_at(20.0, 0.0, 0.0))?
+    assert !w.overlaps_body(body, Pos.ZERO, ball, QueryFilter { mask_bits: 0 }, WorldTransform {})?
+}
+
+/// How many shapes of a world overlap the points of a hull.
+priv fn overlap_count(w: World, origin: Pos, hull: Hull) -> i32 fails { WorldError } {
+    let count: i32 = 0
+    let _ = w.overlap_shape(origin, ShapeProxy.new(hull.points, 0.0), ALL, { _shape =>
+        count += 1
+        true
+    })?
+    count
+}
+
+test "a hull made at a place overlaps the same as one that is asked about from there" {
+    let w = World.new(WorldDef {})?
+    let body = w.create_body(BodyDef { position: Pos.new(10.0, 0.0, 0.0) })?
+    let _ = w.create_hull(body, ShapeDef {}, Hull.from_cube(1.0))?
+    w.step(DT, 1)?
+    for x in [10.0f32, 100.0] {
+        let there = overlap_count(w, Pos.ZERO, Hull.from_offset_box(5.0, 5.0, 5.0, Vec3.new(x, 0.0, 0.0)))?
+        assert there == (if x == 10.0 { 1 } else { 0 }) && overlap_count(w, Pos.new(x, 0.0, 0.0), Hull.from_cube(5.0))? == there
+    }
+}
+
+test "a long hull overlaps what it reaches as it is turned" {
+    let w = World.new(WorldDef {})?
+    let body = w.create_body(BodyDef { position: Pos.new(3.0, 0.0, 0.0) })?
+    let _ = w.create_hull(body, ShapeDef {}, Hull.from_cube(0.5))?
+    w.step(DT, 1)?
+    assert overlap_count(w, Pos.ZERO, Hull.from_box(4.0, 0.3, 0.3))? == 1
+    assert overlap_count(w, Pos.ZERO, Hull.from_transformed_box(4.0, 0.3, 0.3, quarter_turn(Vec3.AXIS_Y).relative_to(Pos.ZERO)))? == 0
+}
+
+/// The planes between a mover and a body, four at most.
+priv fn planes_at(w: World, body: BodyId, mover: Capsule, pose: WorldTransform) -> Vec<BodyPlane> fails { WorldError } {
+    let planes: Vec<BodyPlane> = []
+    w.collide_mover_with_body(mut planes, body, 4, Pos.ZERO, mover, ALL, pose)?
+    planes
+}
+
+test "a mover touches a body, also a turned one, and is apart from it" {
+    let (w, body, box) = boxed_body(0.5)?
+    let above = planes_at(w, body, Capsule { center1: Vec3.new(-0.3, 0.6, 0.0), center2: Vec3.new(0.3, 0.6, 0.0), radius: 0.2 }, WorldTransform {})?
+    assert above.len() == 1 && above[0].shape == box
+    assert above[0].result.plane.normal.is_normalized() && above[0].result.plane.normal.y > 0.99 && near(above[0].result.plane.offset, 0.1, 1.0e-4)
+    assert planes_at(w, body, Capsule { center1: Vec3.new(-0.3, 5.0, 0.0), center2: Vec3.new(0.3, 5.0, 0.0), radius: 0.2 }, WorldTransform {})?.len() == 0
+    // Its upper side is in front now.
+    let front = planes_at(w, body, Capsule { center1: Vec3.new(-0.3, 0.0, 0.6), center2: Vec3.new(0.3, 0.0, 0.6), radius: 0.2 }, quarter_turn(Vec3.AXIS_X))?
+    assert front.len() == 1 && front[0].result.plane.normal.is_normalized() && front[0].result.plane.normal.z > 0.99
+    assert near(front[0].result.plane.offset, 0.1, 1.0e-4)
+}
+
+test "a mover gets no more planes of a body than it asks for" {
+    let (w, body) = lone_body()?
+    for x in [-0.4f32, 0.4] { let _ = w.create_sphere(body, ShapeDef {}, Sphere { center: Vec3.new(x, 0.6, 0.0), radius: 0.5 })? }
+    let mover = Capsule { center1: Vec3.new(-1.0, 0.0, 0.0), center2: Vec3.AXIS_X, radius: 0.2 }
+    assert planes_at(w, body, mover, WorldTransform {})?.len() == 2
+    let planes: Vec<BodyPlane> = []
+    w.collide_mover_with_body(mut planes, body, 1, Pos.ZERO, mover, ALL, WorldTransform {})?
+    assert planes.len() == 1
+}
+
+test "a mover gets a plane of every kind of shape" {
+    let (w, body) = lone_body()?
+    let _ = w.create_sphere(body, ShapeDef {}, Sphere { center: Vec3.new(0.0, 0.5, 0.0), radius: 0.5 })?
+    let _ = w.create_hull(body, ShapeDef {}, Hull.from_offset_box(0.5, 0.5, 0.5, Vec3.new(5.0, 0.0, 0.0)))?
+    let _ = w.create_capsule(body, ShapeDef {}, Capsule { center1: Vec3.new(9.0, 0.0, 0.0), center2: Vec3.new(11.0, 0.0, 0.0), radius: 0.3 })?
+    for (x, y) in [(0.0f32, 1.15f32), (5.0, 0.65), (10.0, 0.45)] {
+        let mover = Capsule { center1: Vec3.new(x, y, 0.0), center2: Vec3.new(x, y + 0.2, 0.0), radius: 0.2 }
+        let planes = planes_at(w, body, mover, WorldTransform {})?
+        assert planes.len() == 1 && w.is_shape_valid(planes[0].shape) && planes[0].result.plane.normal.y > 0.99
+        assert planes[0].result.material_index == 0 && planes[0].result.child_index == 0
+        // The world finds the same one.
+        let count: i32 = 0
+        w.collide_mover(Pos.ZERO, mover, ALL, { shape, found =>
+            assert shape == planes[0].shape && found.len == 1 && found[0] == planes[0].result
+            count += 1
+            true
+        })?
+        assert count == 1
+    }
+}
+
+test "a mover goes as far as the first thing that counts" {
+    let w = World.new(WorldDef {})?
+    let ids: Vec<ShapeId> = []
+    for x in [0.0f32, 5.0, 8.0] {
+        let body = w.create_body(BodyDef { position: Pos.new(x, 0.5, 0.0) })?
+        ids.push(w.create_hull(body, ShapeDef {}, Hull.from_cube(0.5))?)
+    }
+    let way = Vec3.new(10.0, 0.0, 0.0)
+    // It starts in the first one, which does not hold it.
+    assert near(w.cast_mover(Pos.ZERO, STANDING, way, ALL, { _ => true })?, 0.425, 1.0e-2)
+    assert near(w.cast_mover(Pos.ZERO, STANDING, way, ALL, { shape => shape != ids[1] })?, 0.725, 1.0e-2)
+    assert w.cast_mover(Pos.ZERO, STANDING, way, QueryFilter { mask_bits: 0 }, { _ => true })? == 1.0
+}
+
+/// When a standing mover meets a body that stays where it is.
+priv fn impact_at(w: World, body: BodyId, translation: Vec3, pose: WorldTransform) -> Option<BodyImpact> fails { WorldError } {
+    w.mover_impact_with_body(body, Pos.ZERO, STANDING, translation, ALL, pose, pose)?
+}
+
+test "a mover meets a body" {
+    let (w, body, box) = boxed_body(0.5)?
+    let way = Vec3.new(10.0, 0.0, 0.0)
+    let pose = pose_at(5.0, 0.0, 0.0)
+    let .Some(hit) = impact_at(w, body, way, pose)? else { assert false; return }
+    assert hit.shape == box && near(hit.fraction, 0.425, 1.0e-2) && hit.normal.is_normalized() && near(hit.normal.x, -1.0, 1.0e-3)
+    // Beside it, inside of it from the start, and with a filter that lets nothing through.
+    assert impact_at(w, body, Vec3.new(0.0, 10.0, 0.0), pose)? is .None && impact_at(w, body, way, WorldTransform {})? is .None
+    assert w.mover_impact_with_body(body, Pos.ZERO, STANDING, way, QueryFilter { mask_bits: 0 }, pose, pose)? is .None
+
+    // Both moved by as much, and both far away.
+    let beside = Capsule { center1: Vec3.new(2.0, 0.0, 0.0), center2: Vec3.new(2.0, 1.0, 0.0), radius: 0.25 }
+    let .Some(moved) = w.mover_impact_with_body(body, Pos.ZERO, beside, way, ALL, pose_at(7.0, 0.0, 0.0), pose_at(7.0, 0.0, 0.0))? else { assert false; return }
+    assert near(moved.fraction, hit.fraction, 1.0e-4) && near(moved.point.x - hit.point.x, 2.0, 1.0e-3)
+    let there = WorldTransform { p: FAR.offset(Vec3.new(5.0, 0.0, 0.0)) }
+    let .Some(far) = w.mover_impact_with_body(body, FAR, STANDING, way, ALL, there, there)? else { assert false; return }
+    assert near(far.fraction, 0.425, 1.0e-2) && near(far.normal.x, -1.0, 1.0e-3) && near(far.point.x - FAR.x, 4.4, 0.5)
+}
+
+test "a mover meets the nearest shape of a body, in whatever order they were made" {
+    let nearest = Sphere { center: Vec3.new(5.0, 0.0, 0.0), radius: 0.5 }
+    for other in [Vec3.new(9.0, 0.0, 0.0), Vec3.new(5.0, 0.0, 20.0)] {
+        for first in [true, false] {
+            let (w, body) = lone_body()?
+            if !first { let _ = w.create_sphere(body, ShapeDef {}, Sphere { center: other, radius: 0.5 })? }
+            let wanted = w.create_sphere(body, ShapeDef {}, nearest)?
+            if first { let _ = w.create_sphere(body, ShapeDef {}, Sphere { center: other, radius: 0.5 })? }
+            let .Some(hit) = impact_at(w, body, Vec3.new(10.0, 0.0, 0.0), WorldTransform {})? else { assert false; return }
+            assert hit.shape == wanted && near(hit.fraction, 0.425, 1.0e-2)
+        }
+    }
+}
+
+test "a mover that begins in one shape of a body meets the next" {
+    let (w, body, _) = boxed_body(0.5)?
+    let next = w.create_hull(body, ShapeDef {}, Hull.from_offset_box(0.5, 0.5, 0.5, Vec3.new(5.0, 0.0, 0.0)))?
+    let .Some(hit) = impact_at(w, body, Vec3.new(10.0, 0.0, 0.0), WorldTransform {})? else { assert false; return }
+    assert hit.shape == next && near(hit.fraction, 0.425, 1.0e-2) && near(hit.normal.x, -1.0, 1.0e-3)
+}
+
+test "a bar that turns meets a mover that stands still" {
+    let (w, body) = lone_body()?
+    let _ = w.create_hull(body, ShapeDef {}, Hull.from_box(2.0, 0.25, 0.25))?
+    let origin = Pos.new(0.0, 0.0, 2.1)
+    let hit = w.mover_impact_with_body(body, origin, STANDING, Vec3.ZERO, ALL, WorldTransform {}, quarter_turn(Vec3.AXIS_Y))?
+    assert hit is .Some(_)
+    assert w.mover_impact_with_body(body, origin, STANDING, Vec3.ZERO, ALL, WorldTransform {}, WorldTransform {})? is .None
+}
+
+/// The random numbers of Box3D's test.
+@derive(Copy)
+priv struct XorShift { state: u32 }
+
+@overflow(wrap)
+priv fn float_of(mut r: XorShift, lower: f32, upper: f32) -> f32 {
+    let x = r.state
+    x = x ^ (x << 13)
+    x = x ^ (x >> 17)
+    x = x ^ (x << 5)
+    r.state = x
+    lower + (upper - lower) * ((x >> 8).to_f32() / 16777216.0)
+}
+
+priv fn vec3_of(mut r: XorShift, lower: f32, upper: f32) -> Vec3 {
+    let x = float_of(mut r, lower, upper)
+    let y = float_of(mut r, lower, upper)
+    let z = float_of(mut r, lower, upper)
+    Vec3.new(x, y, z)
+}
+
+priv fn direction_of(mut r: XorShift) -> Vec3 {
+    loop {
+        let v = vec3_of(mut r, -1.0, 1.0)
+        let length = v.length()
+        if 0.1 < length && length < 1.0 { return v.scale(1.0 / length) }
+    }
+}
+
+test "a mover meets a body when the time of impact says so" {
+    let (w, body) = lone_body()?
+    let bar = Hull.from_box(2.0, 0.25, 0.25)
+    let shape = w.create_hull(body, ShapeDef {}, bar)?
+    let r = XorShift { state: 0x9E3779B9 }
+    let hits: i32 = 0
+    for _ in 0..2000 {
+        let center = vec3_of(mut r, -0.2, 0.2)
+        let length = float_of(mut r, 0.05, 1.5)
+        let end = center.mul_add(length, direction_of(mut r))
+        let mover = Capsule { center1: center, center2: end, radius: float_of(mut r, 0.05, 0.5) }
+        let origin = Pos.from_vec3(vec3_of(mut r, -3.5, 3.5))
+        let distance = float_of(mut r, 0.0, 3.0)
+        let translation = direction_of(mut r).scale(distance)
+        let axis = direction_of(mut r)
+        let pose1 = WorldTransform { q: Quat.from_axis_angle(axis, float_of(mut r, 0.0, PI)) }
+        let spin_axis = direction_of(mut r)
+        let spin = Quat.from_axis_angle(spin_axis, float_of(mut r, 0.001, PI))
+        let pose2 = WorldTransform { p: Pos.from_vec3(vec3_of(mut r, -1.0, 1.0)), q: spin.mul(pose1.q) }
+
+        let found = w.mover_impact_with_body(body, origin, mover, translation, ALL, pose1, pose2)?
+        let points = [mover.center1, mover.center2]
+        let raw = time_of_impact(ToiInput {
+            proxy_a: ShapeProxy.new(bar.points, 0.0), proxy_b: ShapeProxy.new(points, mover.radius),
+            sweep_a: Sweep { c1: pose1.relative_to(origin).p, c2: pose2.relative_to(origin).p, q1: pose1.q, q2: pose2.q }, sweep_b: Sweep { c2: translation },
+        })
+        if 0.0 < raw.fraction && raw.fraction < 1.0 {
+            let .Some(hit) = found else { assert false; return }
+            assert near(hit.fraction, raw.fraction, 1.0e-6) && hit.shape == shape && hit.normal.is_normalized()
+            assert hit.point.sub(origin).distance(raw.point) < 1.0e-4
+            hits += 1
+        } else { assert found is .None }
+    }
+    assert hits > 0
+}
+
+test "the nearest point of a body" {
+    let (w, body, _) = boxed_body(1.0)?
+    let (distance, point) = w.closest_point_of_body(body, Vec3.new(3.0, 0.5, 0.0))?
+    assert near(distance, 2.0, 1.0e-5) && near_vec(point, Vec3.new(1.0, 0.5, 0.0), 1.0e-5)
+    let empty = w.create_body(BodyDef { position: Pos.new(1.0, 2.0, 3.0) })?
+    let (nothing, origin) = w.closest_point_of_body(empty, Vec3.ZERO)?
+    assert nothing == std.f32.MAX && origin == Vec3.new(1.0, 2.0, 3.0)
+}

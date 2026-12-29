@@ -107,17 +107,24 @@ test "a shape has a name" {
 
 test "what a shape tells of is asked for one by one" {
     let (w, body) = world_with_body(Vec3.ZERO, Pos.ZERO)?
-    let def = ShapeDef { enable_contact_events: true, enable_hit_events: true, enable_pre_solve_events: true }
+    let def = ShapeDef { enable_contact_events: true, enable_hit_events: true, enable_pre_solve_events: true, enable_sensor_events: true }
     let s = w.create_sphere(body, def, Sphere { radius: 0.5 })?
-    assert w.are_contact_events_enabled(s)? && w.are_hit_events_enabled(s)? && w.are_pre_solve_events_enabled(s)?
+    assert told(w, s)? == (true, true, true, true)
     w.enable_contact_events(s, false)?
-    assert !w.are_contact_events_enabled(s)? && w.are_hit_events_enabled(s)? && w.are_pre_solve_events_enabled(s)?
+    assert told(w, s)? == (false, true, true, true)
     w.enable_contact_events(s, true)?
     w.enable_hit_events(s, false)?
-    assert w.are_contact_events_enabled(s)? && !w.are_hit_events_enabled(s)? && w.are_pre_solve_events_enabled(s)?
+    assert told(w, s)? == (true, false, true, true)
     w.enable_contact_events(s, false)?
     w.enable_pre_solve_events(s, false)?
-    assert !w.are_contact_events_enabled(s)? && !w.are_hit_events_enabled(s)? && !w.are_pre_solve_events_enabled(s)?
+    assert told(w, s)? == (false, false, false, true)
+    w.enable_sensor_events(s, false)?
+    assert told(w, s)? == (false, false, false, false)
+}
+
+/// Whether a shape tells of contacts and of hits, asks before it is solved, and is seen by sensors.
+priv fn told(w: World, s: ShapeId) -> (bool, bool, bool, bool) fails { WorldError } {
+    (w.are_contact_events_enabled(s)?, w.are_hit_events_enabled(s)?, w.are_pre_solve_events_enabled(s)?, w.are_sensor_events_enabled(s)?)
 }
 
 test "wind wakes a body if it is told to" {

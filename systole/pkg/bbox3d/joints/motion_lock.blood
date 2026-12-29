@@ -1,0 +1,228 @@
+/// Locks axes of the motion of a body against another, all seen from the first frame: to keep it on a point, on a line or in a plane.
+namespace bbox3d
+
+@derive(Copy)
+pub struct MotionLockJointDef {
+    pub base: JointDef = JointDef {},
+    pub lock_linear_x: bool = false,
+    pub lock_linear_y: bool = false,
+    pub lock_linear_z: bool = false,
+    /// Lets the body turn only about the z axis.
+    pub lock_angular_xy: bool = false,
+}
+
+/// As `RevoluteJoint`.
+@derive(Copy)
+pub struct MotionLockJoint {
+    pub linear_impulse: Vec3 = Vec3 {}, pub angular_impulse: Vec2 = Vec2 {},
+    pub perp_x: Vec3 = Vec3 {}, pub perp_y: Vec3 = Vec3 {},
+    pub lock_linear: [bool; 3] = [false; 3], pub lock_angular_xy: bool = false,
+}
+
+/// Locks axes of the motion of the second body against the first.
+pub fn World.create_motion_lock_joint(mut w: World, def: MotionLockJointDef) -> JointId fails { WorldError } {
+    let id = create_joint(mut w, def.base, .MotionLock)?
+    w.joints.sims[id.to_u64()].slot = w.joints.motion_locks.add(MotionLockJoint {
+        lock_linear: [def.lock_linear_x, def.lock_linear_y, def.lock_linear_z], lock_angular_xy: def.lock_angular_xy,
+    })
+    note_joint(mut w, OP_CREATE_MOTION_LOCK_JOINT, id, { mut out => push_motion_lock_def(mut out, def) })
+    joint_id(w, id)
+}
+
+priv fn World.motion_lock(w: World, id: JointId) -> u64 fails { WorldError } { joint_slot(w, id, .MotionLock)? }
+
+/// Whether it cannot move along an axis: 0, 1 or 2 for x, y or z.
+pub fn World.is_motion_lock_linear_enabled(w: World, id: JointId, axis: u64) -> bool fails { WorldError } {
+    if axis >= 3 { fail .InvalidInput }
+    w.joints.motion_locks.items[w.motion_lock(id)?].lock_linear[axis]
+}
+pub fn World.enable_motion_lock_linear(mut w: World, id: JointId, axis: u64, on: bool) fails { WorldError } {
+    if axis >= 3 { fail .InvalidInput }
+    let i = w.motion_lock(id)?
+    w.note(OP_MOTION_LOCK_JOINT_ENABLE_LINEAR_LOCK, id.to_u64(), { mut out =>
+        out.push_u32_le(axis.to_u32())
+        push_bool(mut out, on)
+    })
+    if on == w.joints.motion_locks.items[i].lock_linear[axis] { return }
+    w.joints.motion_locks.items[i].lock_linear[axis] = on
+    match axis {
+        0 => w.joints.motion_locks.items[i].linear_impulse.x = 0.0
+        1 => w.joints.motion_locks.items[i].linear_impulse.y = 0.0
+        _ => w.joints.motion_locks.items[i].linear_impulse.z = 0.0
+    }
+}
+
+/// Whether it can turn only about the z axis.
+pub fn World.is_motion_lock_angular_enabled(w: World, id: JointId) -> bool fails { WorldError } { w.joints.motion_locks.items[w.motion_lock(id)?].lock_angular_xy }
+pub fn World.enable_motion_lock_angular(mut w: World, id: JointId, on: bool) fails { WorldError } {
+    let i = w.motion_lock(id)?
+    w.note_bool(OP_MOTION_LOCK_JOINT_ENABLE_ANGULAR_LOCK, id.to_u64(), on)
+    if on == w.joints.motion_locks.items[i].lock_angular_xy { return }
+    w.joints.motion_locks.items[i].lock_angular_xy = on
+    w.joints.motion_locks.items[i].angular_impulse = Vec2 {}
+}
+
+/// One in the solver.
+@derive(Copy)
+pub struct MotionLockSolver {
+    pub base: JointBase = JointBase {},
+    pub j: MotionLockJoint = MotionLockJoint {},
+    /// From the point of the first body to that of the second, at the start of the step.
+    separation: Vec3 = Vec3 {},
+    /// No axis has a say about another.
+    diagonal: bool = false,
+}
+
+@inline
+pub fn MotionLockJoint.angular_part(j: MotionLockJoint) -> Vec3 { blend2(j.angular_impulse.x, j.perp_x, j.angular_impulse.y, j.perp_y) }
+
+@inline
+priv fn has_no_inertia(m: Matrix3) -> bool { m.cx.x == 0.0 && m.cy.y == 0.0 && m.cz.z == 0.0 }
+
+/// `separation` is made of whole positions, since the first body can be far away.
+pub fn MotionLockSolver.new(base: JointBase, joint: MotionLockJoint, separation: Vec3, step: JointStep) -> MotionLockSolver {
+    let j = joint
+    let q_a = base.frame_a.q
+    let (x, y) = lean_axes(q_a, q_a.inv_mul(nearer(q_a, base.frame_b.q)))
+    j.perp_x = x
+    j.perp_y = y
+    if !step.warm_starting { j.linear_impulse = Vec3.ZERO }
+    if !step.warm_starting || base.fixed_rotation { j.angular_impulse = Vec2 {} }
+    let at_center = base.frame_b.p.x == 0.0 && base.frame_b.p.y == 0.0 && base.frame_b.p.z == 0.0
+    MotionLockSolver { base: base, j: j, separation: separation, diagonal: has_no_inertia(base.inv_i_a) && (has_no_inertia(base.inv_i_b) || at_center) }
+}
+
+/// The points in a sub-step. The way between them is what it was plus what each moved, which is exact also far away.
+@inline
+priv fn MotionLockSolver.slide(s: MotionLockSolver, p: JointPair, at_a: Vec3, at_b: Vec3) -> Slide {
+    let r_a = p.dq_a.rotate(s.base.frame_a.p)
+    let r_b = p.dq_b.rotate(s.base.frame_b.p)
+    let moved_a = at_a.add(r_a.sub(s.base.frame_a.p))
+    let moved_b = at_b.add(r_b.sub(s.base.frame_b.p))
+    let d = s.separation.add(moved_b.sub(moved_a))
+    Slide { reach_a: r_a.add(d), r_b: r_b, d: d }
+}
+
+/// How far each body moved in the step.
+@inline
+priv fn moves_of<B: MovingBodies>(states: B, shared: [SharedState], c: JointBase) -> (Vec3, Vec3) { (state_or_fixed(states, shared, c.index_a).delta_position(), state_or_fixed(states, shared, c.index_b).delta_position()) }
+
+pub fn MotionLockSolver.warm_start<B: MovingBodies>(s: MotionLockSolver, mut states: B, shared: [SharedState]) {
+    let p = JointPair.load(states, shared, s.base)
+    let (moved_a, moved_b) = moves_of(states, shared, s.base)
+    let at = s.slide(p, moved_a, moved_b)
+    let axes = Matrix3.from_quat(p.dq_a.mul(s.base.frame_a.q))
+    let push = blend3(s.j.linear_impulse.x, axes.cx, s.j.linear_impulse.y, axes.cy, s.j.linear_impulse.z, axes.cz)
+    let turn = s.j.angular_part()
+    p.push_turning(s.base, push, at.reach_a.cross(push).add(turn), at.r_b.cross(push).add(turn))
+    p.store(mut states, shared, s.base)
+}
+
+pub fn MotionLockSolver.solve<B: MovingBodies>(mut s: MotionLockSolver, mut states: B, shared: [SharedState], use_bias: bool) {
+    let p = JointPair.load(states, shared, s.base)
+    let (moved_a, moved_b) = moves_of(states, shared, s.base)
+    let q_a = p.dq_a.mul(s.base.frame_a.q)
+    if s.j.lock_angular_xy && !s.base.fixed_rotation { solve_lock_rotation(mut s, mut p, q_a, use_bias) }
+    if s.j.lock_linear[0] || s.j.lock_linear[1] || s.j.lock_linear[2] { solve_lock_position(mut s, mut p, q_a, s.slide(p, moved_a, moved_b), use_bias) }
+    p.store(mut states, shared, s.base)
+}
+
+@inline
+priv fn solve_lock_rotation(mut s: MotionLockSolver, mut p: JointPair, q_a: Quat, use_bias: bool) {
+    let rel_q = q_a.inv_mul(nearer(q_a, p.dq_b.mul(s.base.frame_b.q)))
+    let (x, y) = lean_axes(q_a, rel_q)
+    s.j.perp_x = x
+    s.j.perp_y = y
+    let row = Row2 {}
+    if use_bias { row = Row2.soft(s.base.softness, Vec2.new(rel_q.v.x, rel_q.v.y)) }
+    let sum = s.base.inv_i_a.add(s.base.inv_i_b)
+    let kx = sum.mul_vec(x)
+    let ky = sum.mul_vec(y)
+    let kxy = y.dot(kx)
+    let inv_mass = Matrix2 { cx: Vec2.new(x.dot(kx), kxy), cy: Vec2.new(kxy, y.dot(ky)) }
+    let speed = p.w_b.sub(p.w_a)
+    let impulse = row.impulse(inv_mass, Vec2.new(speed.dot(x), speed.dot(y)), s.j.angular_impulse)
+    s.j.angular_impulse = s.j.angular_impulse.add(impulse)
+    p.turn(s.base, blend2(impulse.x, x, impulse.y, y))
+}
+
+/// The locked axes, one, two or three of them, all at once.
+@inline
+priv fn solve_lock_position(mut s: MotionLockSolver, mut p: JointPair, q_a: Quat, at: Slide, use_bias: bool) {
+    let c = s.base
+    let mass_scale: f32 = if use_bias { c.softness.mass_scale } else { 1.0 }
+    let impulse_scale: f32 = if use_bias { c.softness.impulse_scale } else { 0.0 }
+    let bias_rate: f32 = if use_bias { c.softness.bias_rate } else { 0.0 }
+    let frame = Matrix3.from_quat(q_a)
+    let all: [Vec3; 3] = [frame.cx, frame.cy, frame.cz]
+    let v = p.v_b.add(p.w_b.cross(at.r_b)).sub(p.v_a.add(p.w_a.cross(at.reach_a)))
+
+    let which: [u64; 3] = [0; 3]
+    let axes: [Vec3; 3] = [Vec3.ZERO; 3]
+    let turn_a: [Vec3; 3] = [Vec3.ZERO; 3]
+    let turn_b: [Vec3; 3] = [Vec3.ZERO; 3]
+    let rhs: [f32; 3] = [0.0; 3]
+    let count: u64 = 0
+    for i in 0..3u64 {
+        if !s.j.lock_linear[i] { continue }
+        let axis = all[i]
+        which[count] = i
+        axes[count] = axis
+        turn_a[count] = at.reach_a.cross(axis)
+        turn_b[count] = at.r_b.cross(axis)
+        rhs[count] = v.dot(axis) + bias_rate * at.d.dot(axis)
+        count += 1
+    }
+
+    let given: [f32; 3] = [s.j.linear_impulse.x, s.j.linear_impulse.y, s.j.linear_impulse.z]
+    let m = c.inv_mass_a + c.inv_mass_b
+    let impulses: [f32; 3] = [0.0; 3]
+    if s.diagonal {
+        let mass = inverse_or_zero(m)
+        for i in 0..count { impulses[i] = -mass_scale * mass * rhs[i] - impulse_scale * given[which[i]] }
+    } else {
+        let k: [[f32; 3]; 3] = [[0.0; 3]; 3]
+        for i in 0..count {
+            let ia = c.inv_i_a.mul_vec(turn_a[i])
+            let ib = c.inv_i_b.mul_vec(turn_b[i])
+            for j in i..count {
+                let x = turn_a[j].dot(ia) + turn_b[j].dot(ib)
+                if i == j { x += m }
+                k[i][j] = x
+                k[j][i] = x
+            }
+        }
+        let solution = solve_rows(k, rhs, count)
+        for i in 0..count { impulses[i] = -mass_scale * solution[i] - impulse_scale * given[which[i]] }
+    }
+
+    let push = Vec3.ZERO
+    let sum_a = Vec3.ZERO
+    let sum_b = Vec3.ZERO
+    for i in 0..count {
+        given[which[i]] += impulses[i]
+        push = push.mul_add(impulses[i], axes[i])
+        sum_a = sum_a.mul_add(impulses[i], turn_a[i])
+        sum_b = sum_b.mul_add(impulses[i], turn_b[i])
+    }
+    s.j.linear_impulse = Vec3.new(given[0], given[1], given[2])
+    if s.diagonal { push_centers(mut p, c, push) } else { p.push_turning(c, push, sum_a, sum_b) }
+}
+
+/// The solution of one, two or three rows. `k` is symmetric.
+priv fn solve_rows(k: [[f32; 3]; 3], rhs: [f32; 3], count: u64) -> [f32; 3] {
+    match count {
+        1 => [if k[0][0] > 0.0 { rhs[0] / k[0][0] } else { 0.0 }, 0.0, 0.0]
+        2 => {
+            let x = (Matrix2 { cx: Vec2.new(k[0][0], k[1][0]), cy: Vec2.new(k[0][1], k[1][1]) }).solve(Vec2.new(rhs[0], rhs[1]))
+            [x.x, x.y, 0.0]
+        }
+        _ => {
+            let m = Matrix3 {
+                cx: Vec3.new(k[0][0], k[1][0], k[2][0]), cy: Vec3.new(k[0][1], k[1][1], k[2][1]), cz: Vec3.new(k[0][2], k[1][2], k[2][2]),
+            }
+            let x = m.solve(Vec3.new(rhs[0], rhs[1], rhs[2]))
+            [x.x, x.y, x.z]
+        }
+    }
+}

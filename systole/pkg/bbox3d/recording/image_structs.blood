@@ -1,0 +1,331 @@
+/// The structs of a snapshot, as Box3D has them in memory: bodies, shapes, contacts and what hangs from them. The numbers are the places of their
+/// fields. What Box3D has there and nobody needs is zero: its pointers, and what it works out anew in each step.
+namespace bbox3d
+
+priv const BODY_SIZE: u64 = 96
+priv const SIM_SIZE: u64 = 252
+priv const STATE_SIZE: u64 = 64
+priv const SHAPE_SIZE: u64 = 208
+priv const MATERIAL_SIZE: u64 = 40
+priv const CONTACT_SIZE: u64 = 216
+priv const MANIFOLD_SIZE: u64 = 268
+priv const POINT_SIZE: u64 = 56
+priv const TRIANGLE_CACHE_SIZE: u64 = 20
+
+/// Adds `n` zeros, for a struct that is filled in next, and says where they start.
+@inline
+priv fn make_place(mut out: std.bytes.Bytes, n: u64) -> u64 {
+    let at = out.len()
+    out.resize(at + n, 0)
+    at
+}
+
+priv fn write_body(mut b: [u8], body: Body, name: u32) {
+    put_u64(mut b, 0, body.user_data)
+    for f in [
+        (8u64, body.set_index), (12, body.local_index), (16, body.head_contact_key), (20, body.contact_count), (24, body.head_shape), (28, body.shape_count),
+        // Chains are of Box2D, and its place among the events is only for one step.
+        (32, NONE), (72, NONE), (36, body.head_joint_key), (40, body.joint_count), (44, body.island), (48, body.island_index), (76, body.id),
+        (88, body_type_index(body.body_type)),
+    ] { put_i32(mut b, f.0, f.1) }
+    put_f32(mut b, 52, body.sleep_threshold)
+    put_f32(mut b, 56, body.sleep_time)
+    put_f32(mut b, 60, body.sleep_velocity)
+    put_f32(mut b, 64, body.safety_factor)
+    put_f32(mut b, 68, body.mass)
+    put_u32(mut b, 80, body.flags)
+    put_u32(mut b, 84, name)
+    std.bytes.store_u16_le_slice(mut b, 92, body.generation)
+}
+
+priv fn body_type_of(index: i32) -> BodyType fails { RecordingError } {
+    match index {
+        0 => .Static,
+        1 => .Kinematic,
+        2 => .Dynamic,
+        _ => fail .Broken,
+    }
+}
+
+/// The name is a number of the list of names.
+priv fn read_body(b: [u8]) -> (Body, u32) fails { RecordingError } {
+    check_floats(b[52..72])?
+    let body = Body {
+        user_data: u64_at(b, 0), set_index: i32_at(b, 8), local_index: i32_at(b, 12), head_contact_key: i32_at(b, 16), contact_count: i32_at(b, 20),
+        head_shape: i32_at(b, 24), shape_count: i32_at(b, 28), head_joint_key: i32_at(b, 36), joint_count: i32_at(b, 40), island: i32_at(b, 44),
+        island_index: i32_at(b, 48), sleep_threshold: f32_at(b, 52), sleep_time: f32_at(b, 56), sleep_velocity: f32_at(b, 60), safety_factor: f32_at(b, 64),
+        mass: f32_at(b, 68), id: i32_at(b, 76), flags: u32_at(b, 80), body_type: body_type_of(i32_at(b, 88))?, generation: std.bytes.load_u16_le(b, 92),
+    }
+    (body, u32_at(b, 84))
+}
+
+priv fn write_sim(mut b: [u8], s: BodySim) {
+    put_pos(mut b, 0, s.transform.p)
+    put_quat(mut b, 12, s.transform.q)
+    put_pos(mut b, 28, s.center)
+    put_u32(mut b, 40, s.flags)
+    put_f32(mut b, 44, s.min_extent)
+    put_vec3_at(mut b, 48, s.max_extent)
+    put_quat(mut b, 60, s.rotation0)
+    put_pos(mut b, 76, s.center0)
+    put_vec3_at(mut b, 88, s.local_center)
+    put_vec3_at(mut b, 100, s.force)
+    put_vec3_at(mut b, 112, s.torque)
+    put_f32(mut b, 124, s.inv_mass)
+    put_matrix(mut b, 128, s.inertia)
+    put_matrix(mut b, 164, s.inv_inertia_local)
+    put_matrix(mut b, 200, s.inv_inertia_world)
+    put_f32(mut b, 236, s.linear_damping)
+    put_f32(mut b, 240, s.angular_damping)
+    put_f32(mut b, 244, s.gravity_scale)
+    put_i32(mut b, 248, s.body)
+}
+
+priv fn read_sim(b: [u8]) -> BodySim fails { RecordingError } {
+    check_floats(b[0..40])?
+    check_floats(b[44..248])?
+    BodySim {
+        transform: world_transform_at(b, 0), center: pos_at(b, 28), flags: u32_at(b, 40), min_extent: f32_at(b, 44), max_extent: vec3_at(b, 48),
+        rotation0: quat_at(b, 60), center0: pos_at(b, 76), local_center: vec3_at(b, 88), force: vec3_at(b, 100), torque: vec3_at(b, 112), inv_mass: f32_at(b, 124),
+        inertia: matrix_at(b, 128), inv_inertia_local: matrix_at(b, 164), inv_inertia_world: matrix_at(b, 200), linear_damping: f32_at(b, 236),
+        angular_damping: f32_at(b, 240), gravity_scale: f32_at(b, 244), body: i32_at(b, 248),
+    }
+}
+
+priv fn write_state(mut b: [u8], s: BodyState) {
+    put_vec3_at(mut b, 0, s.linear_velocity())
+    put_vec3_at(mut b, 16, s.angular_velocity())
+    put_vec3_at(mut b, 32, s.delta_position())
+    put_u32(mut b, 44, s.flags())
+    put_quat(mut b, 48, s.delta_rotation())
+}
+
+priv fn read_state(b: [u8]) -> BodyState fails { RecordingError } {
+    check_floats(b[0..12])?
+    check_floats(b[16..28])?
+    check_floats(b[32..44])?
+    check_floats(b[48..64])?
+    let s = BodyState.new(vec3_at(b, 0), vec3_at(b, 16), 0)
+    s.set_deltas(vec3_at(b, 32), quat_at(b, 48), u32_at(b, 44))
+    s
+}
+
+priv fn write_material(mut b: [u8], m: SurfaceMaterial) {
+    put_f32(mut b, 0, m.friction)
+    put_f32(mut b, 4, m.restitution)
+    put_f32(mut b, 8, m.rolling_resistance)
+    put_vec3_at(mut b, 12, m.tangent_velocity)
+    put_u64(mut b, 24, m.user_material_id)
+    put_u32(mut b, 32, m.custom_color.bits)
+}
+
+priv fn read_material(b: [u8]) -> SurfaceMaterial fails { RecordingError } {
+    check_floats(b[0..24])?
+    SurfaceMaterial {
+        friction: f32_at(b, 0), restitution: f32_at(b, 4), rolling_resistance: f32_at(b, 8), tangent_velocity: vec3_at(b, 12), user_material_id: u64_at(b, 24),
+        custom_color: Color { bits: u32_at(b, 32) },
+    }
+}
+
+/// What Box3D calls each kind of shape.
+priv const CAPSULE_KIND: i32 = 0
+priv const COMPOUND_KIND: i32 = 1
+priv const HEIGHT_KIND: i32 = 2
+priv const HULL_KIND: i32 = 3
+priv const MESH_KIND: i32 = 4
+priv const SPHERE_KIND: i32 = 5
+
+priv fn kind_of(g: Geometry) -> i32 {
+    match g {
+        .Sphere { .. } => SPHERE_KIND,
+        .Capsule { .. } => CAPSULE_KIND,
+        .Hull { .. } => HULL_KIND,
+        .Mesh { .. } => MESH_KIND,
+        .HeightField { .. } => HEIGHT_KIND,
+        .Compound { .. } => COMPOUND_KIND,
+    }
+}
+
+/// All but its geometry, which comes after it.
+priv fn write_shape(mut b: [u8], s: Shape, name: u32) {
+    for f in [
+        (0u64, s.id), (4, s.body), (8, s.prev_shape), (12, s.next_shape), (16, s.sensor_index), (20, s.proxy_key), (24, kind_of(s.geometry)), (76, s.material_count),
+    ] { put_i32(mut b, f.0, f.1) }
+    put_f32(mut b, 28, s.density)
+    put_f32(mut b, 32, s.explosion_scale)
+    put_f32(mut b, 36, s.aabb_margin)
+    put_aabb(mut b, 40, s.aabb)
+    put_vec3_at(mut b, 64, s.local_centroid)
+    write_material(mut b[80..120], s.material)
+    put_u64(mut b, 128, s.filter.category_bits)
+    put_u64(mut b, 136, s.filter.mask_bits)
+    put_i32(mut b, 144, s.filter.group_index)
+    put_u64(mut b, 152, s.user_data)
+    put_u32(mut b, 168, name)
+    std.bytes.store_u16_le_slice(mut b, 172, s.generation)
+    // That it is a sensor is said by its place among them.
+    b[174] = s.flags.to_u8()
+}
+
+priv fn read_shape(b: [u8]) -> (Shape, u32) fails { RecordingError } {
+    check_floats(b[28..76])?
+    let sensor = i32_at(b, 16)
+    let shape = Shape {
+        id: i32_at(b, 0), body: i32_at(b, 4), prev_shape: i32_at(b, 8), next_shape: i32_at(b, 12), sensor_index: sensor, proxy_key: i32_at(b, 20),
+        density: f32_at(b, 28), explosion_scale: f32_at(b, 32), aabb_margin: f32_at(b, 36), aabb: aabb_at(b, 40), local_centroid: vec3_at(b, 64),
+        material_count: i32_at(b, 76), material: read_material(b[80..120])?,
+        filter: Filter { category_bits: u64_at(b, 128), mask_bits: u64_at(b, 136), group_index: i32_at(b, 144) }, user_data: u64_at(b, 152),
+        generation: std.bytes.load_u16_le(b, 172), flags: b[174].to_u32() | (if sensor != NONE { SHAPE_SENSOR } else { 0 }),
+    }
+    (shape, u32_at(b, 168))
+}
+
+/// What a contact of ours knows and one of Box3D does not. It is worked out again when it is missing: the boxes are looked at, and the faces that
+/// parted two hulls are found with the axis of the last step. That a shape is a compound is seen in the shape. That a contact was used again counts only while a step runs, and Box3D has forgotten it
+/// at its end.
+priv const OWN_CONTACT_FLAGS: u32 = SIM_BOXES_OVERLAP | SIM_ANY_GAP | CONTACT_ROUND | SIM_RECYCLED | SIM_COMPOUND
+
+priv const FEATURE_KINDS: [SeparatingFeature; 9] = [.Invalid, .Backside, .FaceA, .FaceB, .EdgePair, .ClosestPoints, .ManualFaceA, .ManualFaceB, .ManualEdgePair]
+priv const TRIANGLE_FEATURES: [TriangleFeature; 9] = [.None, .TriangleFace, .HullFace, .Edge1, .Edge2, .Edge3, .Vertex1, .Vertex2, .Vertex3]
+
+/// The place of an item in a list that has it.
+@inline
+priv fn place_in<T: std.Eq>(list: [T], item: T) -> u8 {
+    for i in 0..list.len { if list[i] == item { return i.to_u8() } }
+    0
+}
+
+/// Two shapes have only one of the two, in the same 16 bytes: hulls the first, and round things the other.
+priv fn write_cache_bytes(mut b: [u8], sat: SatCache, simplex: SimplexCache, is_round: bool) {
+    if is_round {
+        put_f32(mut b, 0, simplex.metric)
+        std.bytes.store_u16_le_slice(mut b, 4, simplex.count.to_u16())
+        // Past the count is what was last there.
+        for i in 0..std.num.min(simplex.count, 4).to_u64() {
+            b[6 + i] = simplex.index_a[i]
+            b[10 + i] = simplex.index_b[i]
+        }
+        return
+    }
+    put_f32(mut b, 0, sat.separation)
+    b[4] = place_in(FEATURE_KINDS, sat.kind)
+    b[5] = sat.index_a
+    // Whether it served is only for the counters of the step.
+    b[6] = sat.index_b
+}
+
+priv fn read_sat(b: [u8]) -> SatCache fails { RecordingError } {
+    check_floats(b[0..4])?
+    if b[4] >= 9 { fail .Broken }
+    SatCache { separation: f32_at(b, 0), kind: FEATURE_KINDS[b[4].to_u64()], index_a: b[5], index_b: b[6] }
+}
+
+priv fn read_simplex(b: [u8]) -> SimplexCache fails { RecordingError } {
+    check_floats(b[0..4])?
+    let c = SimplexCache { metric: f32_at(b, 0), count: std.bytes.load_u16_le(b, 4).to_u32() }
+    for i in 0..std.num.min(c.count, 4).to_u64() {
+        c.index_a[i] = b[6 + i]
+        c.index_b[i] = b[10 + i]
+    }
+    c
+}
+
+/// All but its manifolds and triangles, which come after it. The box is that of its `Patch`.
+priv fn write_contact(mut b: [u8], c: Contact, sim: ContactSim, surface: ContactSurface, box: AABB, is_round: bool) {
+    for f in [
+        (0u64, c.set_index), (4, c.color_index), (8, c.local_index), (36, sim.shape_a), (40, sim.shape_b), (44, c.child_index), (48, c.island), (52, c.island_index),
+        (56, c.id), (60, sim.sim_code_a), (64, sim.sim_code_b), (80, surface.manifold_count),
+    ] { put_i32(mut b, f.0, f.1) }
+    for side in 0..2u64 {
+        put_i32(mut b, 12 + 12 * side, c.edges[side].body)
+        put_i32(mut b, 16 + 12 * side, c.edges[side].prev_key)
+        put_i32(mut b, 20 + 12 * side, c.edges[side].next_key)
+    }
+    put_u32(mut b, 68, sim.flags & ~OWN_CONTACT_FLAGS)
+    if sim.flags & SIM_RELATIVE_TRANSFORM_VALID != 0 {
+        put_quat(mut b, 84, sim.cached_rotation_a)
+        put_quat(mut b, 100, sim.cached_rotation_b)
+        put_vec3_at(mut b, 116, sim.cached_position)
+        // It follows from the other two, and Box3D keeps it too.
+        put_quat(mut b, 128, sim.cached_rotation_a.inv_mul(sim.cached_rotation_b))
+    }
+    put_f32(mut b, 144, surface.friction)
+    if sim.flags & SIM_MESH != 0 { put_aabb(mut b, 168, box) } else { write_cache_bytes(mut b[152..168], c.sat_cache, c.simplex_cache, is_round) }
+    put_f32(mut b, 192, surface.restitution)
+    put_f32(mut b, 196, surface.rolling_resistance)
+    put_vec3_at(mut b, 200, surface.tangent_velocity)
+    put_u32(mut b, 212, c.generation)
+}
+
+priv fn read_contact(b: [u8]) -> Contact {
+    let edge = [12u64, 24]
+    Contact {
+        set_index: i32_at(b, 0), color_index: i32_at(b, 4), local_index: i32_at(b, 8), child_index: i32_at(b, 44), island: i32_at(b, 48), island_index: i32_at(b, 52),
+        id: i32_at(b, 56), generation: u32_at(b, 212),
+        edges: [
+            ContactEdge { body: i32_at(b, edge[0]), prev_key: i32_at(b, edge[0] + 4), next_key: i32_at(b, edge[0] + 8) },
+            ContactEdge { body: i32_at(b, edge[1]), prev_key: i32_at(b, edge[1] + 4), next_key: i32_at(b, edge[1] + 8) },
+        ],
+    }
+}
+
+priv fn read_contact_sim(b: [u8]) -> ContactSim fails { RecordingError } {
+    let sim = ContactSim {
+        shape_a: i32_at(b, 36), shape_b: i32_at(b, 40), sim_code_a: i32_at(b, 60), sim_code_b: i32_at(b, 64), flags: u32_at(b, 68) & ~OWN_CONTACT_FLAGS,
+    }
+    if sim.flags & SIM_RELATIVE_TRANSFORM_VALID != 0 {
+        check_floats(b[84..128])?
+        sim.cached_rotation_a = quat_at(b, 84)
+        sim.cached_rotation_b = quat_at(b, 100)
+        sim.cached_position = vec3_at(b, 116)
+    }
+    sim
+}
+
+/// Without its manifolds.
+priv fn read_contact_surface(b: [u8]) -> ContactSurface fails { RecordingError } {
+    check_floats(b[144..148])?
+    check_floats(b[192..212])?
+    ContactSurface { friction: f32_at(b, 144), restitution: f32_at(b, 192), rolling_resistance: f32_at(b, 196), tangent_velocity: vec3_at(b, 200) }
+}
+
+priv fn write_manifold(mut b: [u8], m: Manifold) {
+    // The points that it does not use too: Box3D keeps what was last there.
+    for i in 0..4u64 {
+        let at = POINT_SIZE * i
+        put_vec3_at(mut b, at, m.points[i].anchor_a)
+        put_vec3_at(mut b, at + 12, m.points[i].anchor_b)
+        put_f32(mut b, at + 24, m.points[i].separation)
+        put_f32(mut b, at + 28, m.points[i].normal_impulse)
+        put_f32(mut b, at + 32, m.points[i].total_normal_impulse)
+        put_f32(mut b, at + 36, m.points[i].normal_velocity)
+        put_f32(mut b, at + 40, m.points[i].base_separation)
+        put_u32(mut b, at + 44, m.points[i].feature_id)
+        put_i32(mut b, at + 48, m.points[i].triangle_index)
+        put_bool(mut b, at + 52, m.points[i].persisted)
+        b[at + 53] = place_in(TRIANGLE_FEATURES, m.points[i].triangle_feature)
+        b[at + 54] = m.points[i].mesh_flags
+    }
+    put_vec3_at(mut b, 224, m.normal)
+    put_f32(mut b, 236, m.twist_impulse)
+    put_vec3_at(mut b, 240, m.friction_impulse)
+    put_vec3_at(mut b, 252, m.rolling_impulse)
+    put_i32(mut b, 264, m.point_count)
+}
+
+priv fn read_manifold(b: [u8]) -> Manifold fails { RecordingError } {
+    check_floats(b[224..264])?
+    let m = Manifold { normal: vec3_at(b, 224), twist_impulse: f32_at(b, 236), friction_impulse: vec3_at(b, 240), rolling_impulse: vec3_at(b, 252), point_count: i32_at(b, 264) }
+    if m.point_count < 1 || m.point_count > 4 { fail .Broken }
+    for i in 0..4u64 {
+        let at = POINT_SIZE * i
+        check_floats(b[at..at + 44])?
+        if b[at + 53] >= 9 { fail .Broken }
+        m.points[i] = ManifoldPoint {
+            anchor_a: vec3_at(b, at), anchor_b: vec3_at(b, at + 12), separation: f32_at(b, at + 24), normal_impulse: f32_at(b, at + 28),
+            total_normal_impulse: f32_at(b, at + 32), normal_velocity: f32_at(b, at + 36), base_separation: f32_at(b, at + 40), feature_id: u32_at(b, at + 44),
+            triangle_index: i32_at(b, at + 48), persisted: b[at + 52] != 0, triangle_feature: TRIANGLE_FEATURES[b[at + 53].to_u64()], mesh_flags: b[at + 54],
+        }
+    }
+    m
+}

@@ -1,0 +1,97 @@
+/// Hulls and meshes that are written and read again, and bytes that are neither.
+namespace bbox3d
+
+test "a hull comes back from its bytes with all that it had" {
+    let hulls = [Hull.from_box(0.5, 1.0, 0.25), Hull.from_cylinder(2.0, 0.5, 0.1, 13) ?? Hull {}, Hull.from_rock(1.5) ?? Hull {}, Hull.from_complex(1.0) ?? Hull {}]
+    for h in hulls {
+        let bytes = std.bytes.Bytes.new()
+        h.write_bytes(mut bytes)
+        let .Some(back) = Hull.from_bytes(bytes.view_of()) else { assert false; return }
+        assert back.same(h) && back.outer_radius == h.outer_radius && back.edge_groups.len() == h.edge_groups.len() && back.face_sides == h.face_sides
+        assert back.soa_offsets == h.soa_offsets && back.edge_axes == h.edge_axes && back.edge_cosines == h.edge_cosines
+    }
+}
+
+test "a mesh comes back from its bytes with all that it had" {
+    let meshes = [made(Mesh.from_wave(9, 7, 0.5, 0.4, 0.3, 0.2)), made(Mesh.from_box(Vec3.ONE, Vec3.ONE, false)), made(Mesh.from_grid(6, 5, 1.0, 3, true)), valley()]
+    for m in meshes {
+        let bytes = std.bytes.Bytes.new()
+        m.write_bytes(mut bytes)
+        let .Some(back) = Mesh.from_bytes(bytes.view_of()) else { assert false; return }
+        assert back.same(m) && back.ring_starts == m.ring_starts && back.ring_codes == m.ring_codes && back.ring_cliffs == m.ring_cliffs
+        for i in 0..m.nodes.len() { assert back.nodes[i].link == m.nodes[i].link && back.nodes[i].data == m.nodes[i].data }
+    }
+}
+
+test "bytes that were changed are refused or are still sound" {
+    let hull = std.bytes.Bytes.new()
+    Hull.from_box(0.5, 1.0, 0.25).write_bytes(mut hull)
+    let mesh = std.bytes.Bytes.new()
+    made(Mesh.from_wave(3, 3, 0.5, 0.4, 0.3, 0.2)).write_bytes(mut mesh)
+    let (refused, kept) = (0i32, 0i32)
+    for (bytes, is_hull) in [(hull.view_of(), true), (mesh.view_of(), false)] {
+        for cut in [0u64, 8, 100, bytes.len - 8] {
+            let part: [u8] = bytes[0..cut]
+            assert if is_hull { Hull.from_bytes(part) is .None } else { Mesh.from_bytes(part) is .None }
+        }
+        let copy = bytes.to_vec()
+        for i in 0..bytes.len {
+            for bit in [1u8, 128] {
+                copy[i] = bytes[i] ^ bit
+                let sound = if is_hull { if Hull.from_bytes(copy) is .Some(h) { h.is_valid() } else { false } } else {
+                    if Mesh.from_bytes(copy) is .Some(m) { m.is_valid() && m.height() < 64 } else { false }
+                }
+                if sound { kept += 1 } else { refused += 1 }
+            }
+            copy[i] = bytes[i]
+        }
+    }
+    assert refused > 1000 && kept > 100
+}
+
+test "comparing solids asks for no memory and checks every bit" {
+    let h = Hull.from_box(0.5, 1.0, 0.25)
+    let h2 = h.clone()
+    let m = made(Mesh.from_wave(5, 5, 0.5, 0.4, 0.3, 0.2))
+    let m2 = m.clone()
+    let f = hills()
+    let f2 = f.clone()
+    let c = small_village()
+    let c2 = c.clone()
+    let before = std.perf.heap_allocs()
+    assert h.same(h2) && m.same(m2) && f.same(f2) && c.same(c2)
+    assert std.perf.heap_allocs() == before
+
+    // Even with the same hash, a flipped sign bit on zero or a changed field is seen.
+    h2.center.x = std.f32.from_bits(h2.center.x.to_bits() ^ 0x8000_0000)
+    assert !h.same(h2)
+    h2.center.x = h.center.x
+    h2.soa_points[0] = std.f32.from_bits(h2.soa_points[0].to_bits() ^ 1)
+    assert !h.same(h2)
+
+    m2.surface_area = std.f32.from_bits(m2.surface_area.to_bits() ^ 1)
+    assert !m.same(m2)
+    m2.surface_area = m.surface_area
+    m2.edge_angles[0] = m2.edge_angles[0] ^ 1
+    assert !m.same(m2)
+    m2.edge_angles[0] = m.edge_angles[0]
+    // Non-leaf node links are written as zero by `write_bytes`.
+    if !m2.nodes[0].is_leaf() {
+        m2.nodes[0].link = m2.nodes[0].link ^ 1
+        assert m.same(m2)
+    }
+
+    f2.min_height = std.f32.from_bits(f2.min_height.to_bits() ^ 0x8000_0000)
+    assert !f.same(f2)
+    f2.min_height = f.min_height
+    f2.heights[0] = f2.heights[0] ^ 1
+    assert !f.same(f2)
+
+    c2.aabb.lower_bound.x = std.f32.from_bits(c2.aabb.lower_bound.x.to_bits() ^ 0x8000_0000)
+    assert !c.same(c2)
+    c2.aabb.lower_bound.x = c.aabb.lower_bound.x
+    if !c2.shared_hulls.is_empty() {
+        c2.shared_hulls[0].volume = std.f32.from_bits(c2.shared_hulls[0].volume.to_bits() ^ 1)
+        assert !c.same(c2)
+    }
+}

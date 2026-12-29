@@ -61,3 +61,52 @@ pub fn closest_point_on_triangle(a: Vec3, b: Vec3, c: Vec3, p: Vec3) -> Triangle
     let t2 = vc / (va + vb + vc)
     TrianglePoint { point: a.mul_add(t1, ab).mul_add(t2, ac), feature: .TriangleFace }
 }
+
+/// What `closest_point_on_triangle` gives for eight triangles, to the bit. The features are places in `FEATURES_IN_LANES`.
+@derive(Copy)
+pub struct TrianglePointx8 { pub point: Vec3x8, pub feature: simd<f32, 8> }
+
+pub const FEATURES_IN_LANES: [TriangleFeature; 8] = [.TriangleFace, .Edge2, .Edge3, .Vertex3, .Edge1, .Vertex2, .Vertex1, .None]
+
+@inline
+pub fn closest_points_on_triangles(a: Vec3x8, b: Vec3x8, c: Vec3x8, p: Vec3x8) -> TrianglePointx8 {
+    let zero = splat_x8(0.0)
+    let ab = b.sub(a)
+    let ac = c.sub(a)
+    let ap = p.sub(a)
+    let d1 = ab.dot(ap)
+    let d2 = ac.dot(ap)
+    let bp = p.sub(b)
+    let d3 = ab.dot(bp)
+    let d4 = ac.dot(bp)
+    let cp = p.sub(c)
+    let d5 = ab.dot(cp)
+    let d6 = ac.dot(cp)
+    let vc = d1 * d4 - d3 * d2
+    let vb = d5 * d2 - d1 * d6
+    let va = d3 * d6 - d5 * d4
+
+    // The other way round, so that the first one that holds is the last to write.
+    let sum = va + vb + vc
+    let point = a.mul_add(vb / sum, ab).mul_add(vc / sum, ac)
+    let t = (d4 - d3) / ((d4 - d3) + (d5 - d6))
+    let on_edge2 = (va <= zero) & (d4 >= d3) & (d5 >= d6)
+    point = blend3_x8(point, b.mul_add(t, c.sub(b)), on_edge2)
+    let on_edge3 = (vb <= zero) & (d2 >= zero) & (d6 <= zero)
+    point = blend3_x8(point, a.mul_add(d2 / (d2 - d6), ac), on_edge3)
+    let on_c = (d6 >= zero) & (d5 <= d6)
+    point = blend3_x8(point, c, on_c)
+    let on_edge1 = (vc <= zero) & (d1 >= zero) & (d3 <= zero)
+    point = blend3_x8(point, a.mul_add(d1 / (d1 - d3), ab), on_edge1)
+    let on_b = (d3 >= zero) & (d4 <= d3)
+    point = blend3_x8(point, b, on_b)
+    let on_a = (d1 <= zero) & (d2 <= zero)
+    point = blend3_x8(point, a, on_a)
+
+    let feature = keep_x8(splat_x8(1.0), on_edge2)
+    feature = blend_x8(feature, splat_x8(2.0), on_edge3)
+    feature = blend_x8(feature, splat_x8(3.0), on_c)
+    feature = blend_x8(feature, splat_x8(4.0), on_edge1)
+    feature = blend_x8(feature, splat_x8(5.0), on_b)
+    TrianglePointx8 { point: point, feature: blend_x8(feature, splat_x8(6.0), on_a) }
+}

@@ -1,0 +1,268 @@
+/// Shapes that are meshes, in a world: what they are made of, who has them, and what characters, rays and sensors make of them. The tests for characters are
+/// those of `test_mover.c` of Box3D, and that for how far a body reaches is of `test_body.c`.
+namespace bbox3d
+
+/// Two triangles that face up, the left one with the material 0 and the right one with 1.
+priv fn two_material_mesh() -> Mesh {
+    made(Mesh.from_triangles(
+        [
+            Vec3.new(-3.0, 0.0, -1.0), Vec3.new(-2.0, 0.0, 1.0), Vec3.new(-1.0, 0.0, -1.0), Vec3.new(1.0, 0.0, -1.0), Vec3.new(2.0, 0.0, 1.0),
+            Vec3.new(3.0, 0.0, -1.0),
+        ], [0, 1, 2, 3, 4, 5], MeshOptions { material_indices: [0, 1] }))
+}
+
+/// Two materials, by their friction.
+priv fn two_materials() -> Vec<SurfaceMaterial> { [SurfaceMaterial { friction: 0.2, user_material_id: 1 }, SurfaceMaterial { friction: 0.8, user_material_id: 2 }] }
+
+/// A small capsule that stands at x, with its lowest point at `y - 0.2`.
+priv fn standing(x: f32, y: f32) -> Capsule { Capsule { center1: Vec3.new(x, y, 0.0), center2: Vec3.new(x, y + 0.2, 0.0), radius: 0.2 } }
+
+priv fn planes_under(w: World, mover: Capsule) -> Vec<PlaneResult> fails { WorldError } {
+    let out: Vec<PlaneResult> = []
+    w.collide_mover(Pos.ZERO, mover, QueryFilter {}, { _shape, planes =>
+        for p in planes { out.push(p) }
+        true
+    })?
+    out
+}
+
+test "a mover learns the triangle that it touches, and its material" {
+    let mesh = two_material_mesh()
+    assert mesh.material_count == 2
+    let w = World.new(WorldDef {})?
+    let ground = w.create_body(BodyDef {})?
+    let _ = w.create_mesh(ground, ShapeDef { materials: two_materials() }, mesh, Vec3.ONE)?
+    w.step(DT, 1)?
+    for (x, material) in [(-2.0f32, 0i32), (2.0, 1)] {
+        let planes = planes_under(w, standing(x, 0.15))?
+        assert planes.len() == 1 && planes[0].plane.normal.y > 0.99 && planes[0].material_index == material
+        assert small(planes[0].plane.offset - 0.05, 1.0e-4) && small(planes[0].point.y, 1.0e-4)
+        assert mesh.material_indices[planes[0].triangle_index.to_u64()].to_i32() == material
+    }
+}
+
+test "a mover gets no material that the shape does not have" {
+    let w = World.new(WorldDef {})?
+    let ground = w.create_body(BodyDef {})?
+    let shape = w.create_mesh(ground, ShapeDef {}, two_material_mesh(), Vec3.ONE)?
+    assert w.shape_materials(shape)?.len() == 1
+    let planes = planes_under(w, standing(2.0, 0.15))?
+    assert planes.len() == 1 && planes[0].material_index == 0
+}
+
+test "a mover only meets the front of a mesh, also in a mirror" {
+    let mesh = two_material_mesh()
+    let planes: Vec<PlaneResult> = []
+    for scale in [Vec3.ONE, Vec3.new(-1.0, 1.0, 1.0)] {
+        mesh.collide_mover(scale, standing(-2.0, 0.15), mut planes, 4)
+        assert planes.len() == 1 && planes[0].plane.normal.y > 0.99 && planes[0].child_index == 0
+        // In the mirror the other triangle is there.
+        assert planes[0].material_index == (if scale.x < 0.0 { 1 } else { 0 })
+        assert mesh.material_indices[planes[0].triangle_index.to_u64()].to_i32() == planes[0].material_index
+        mesh.collide_mover(scale, standing(-2.0, -0.35), mut planes, 4)
+        assert planes.is_empty()
+    }
+    mesh.collide_mover(Vec3.ONE, standing(-2.0, 0.15), mut planes, 0)
+    assert planes.is_empty()
+}
+
+test "the queries of one body leave out its meshes where only convex shapes count" {
+    let w = World.new(WorldDef {})?
+    let ground = w.create_body(BodyDef {})?
+    let _ = w.create_mesh(ground, ShapeDef {}, two_material_mesh(), Vec3.ONE)?
+    let here = WorldTransform.IDENTITY
+    let planes: Vec<BodyPlane> = []
+    w.collide_mover_with_body(mut planes, ground, 4, Pos.ZERO, standing(-2.0, 0.15), QueryFilter {}, here)?
+    assert planes.is_empty()
+    assert w.mover_impact_with_body(ground, Pos.ZERO, standing(-2.0, 1.0), Vec3.new(0.0, -2.0, 0.0), QueryFilter {}, here, here)? is .None
+    let (distance, _) = w.closest_point_of_body(ground, Vec3.ONE)?
+    assert distance == std.f32.MAX
+    // But a ray sees them.
+    let hit = w.cast_ray_at_body(ground, Pos.new(-2.0, 1.0, 0.0), Vec3.new(0.0, -2.0, 0.0), QueryFilter {}, 1.0, here)?
+    assert (hit ?? RayHit {}).fraction == 0.5
+}
+
+test "a mesh has no mass, but it counts for how far a body reaches" {
+    let w = World.new(WorldDef {})?
+    let id = w.create_body(BodyDef { body_type: .Dynamic })?
+    let _ = w.create_sphere(id, ShapeDef { density: 1.0 }, Sphere { center: Vec3.AXIS_X, radius: 0.2 })?
+    let mass = w.body_mass(id)?
+    let _ = w.create_mesh(id, ShapeDef { density: 1.0 }, two_material_mesh(), Vec3.ONE)?
+    assert w.body_mass(id)? == mass && small(w.body_local_center(id)?.x - 1.0, 1.0e-5)
+    let e = w.body_extent(id)?
+    assert near_vec(e.max_extent, Vec3.new(4.0, 0.2, 1.0), 1.0e-4) && small(e.min_extent - 0.2, 1.0e-5)
+}
+
+test "a ray tells the triangle and the material that it hits" {
+    let mesh = two_material_mesh()
+    let w = World.new(WorldDef {})?
+    let ground = w.create_body(BodyDef {})?
+    let shape = w.create_mesh(ground, ShapeDef { materials: two_materials() }, mesh, Vec3.ONE)?
+    for (x, material) in [(-2.0f32, 1u64), (2.0, 2)] {
+        let hit = w.cast_ray_closest(Pos.new(x, 1.0, 0.0), Vec3.new(0.0, -2.0, 0.0), QueryFilter {})? ?? RayHit {}
+        assert hit.fraction == 0.5 && hit.normal.y == 1.0 && hit.user_material_id == material
+        assert mesh.material_indices[hit.triangle_index.to_u64()].to_u64() + 1 == material
+        // From behind there is nothing.
+        assert w.cast_ray_closest(Pos.new(x, -1.0, 0.0), Vec3.new(0.0, 2.0, 0.0), QueryFilter {})? is .None
+    }
+    // One can be changed, and none that is not there.
+    w.set_mesh_material(shape, 1, SurfaceMaterial { user_material_id: 7 })?
+    let after = w.cast_ray_closest(Pos.new(2.0, 1.0, 0.0), Vec3.new(0.0, -2.0, 0.0), QueryFilter {})? ?? RayHit {}
+    assert after.user_material_id == 7 && w.shape_materials(shape)?.len() == 2
+    assert (try { w.set_mesh_material(shape, 2, SurfaceMaterial {})? }).is_err()
+}
+
+test "a body slides on ice and stops on rock, in one mesh" {
+    let materials = [SurfaceMaterial { friction: 0.0, user_material_id: 3 }, SurfaceMaterial { friction: 1.0, user_material_id: 4 }]
+    // The left half is ice.
+    let indices: Vec<u32> = []
+    let kinds: Vec<u8> = []
+    let vertices: Vec<Vec3> = []
+    for i in 0..9 { for z in [-2.0f32, 2.0] { vertices.push(Vec3.new(-16.0 + 4.0 * i.to_f32(), 0.0, z)) } }
+    for i in 0..8u32 {
+        for k in [0u32, 1, 3, 3, 2, 0] { indices.push(2 * i + k) }
+        for _ in 0..2 { kinds.push(if i < 4 { 0 } else { 1 }) }
+    }
+    let ground = made(Mesh.from_triangles(vertices, indices, MeshOptions { material_indices: move kinds, identify_edges: true }))
+    let w = World.new(WorldDef { hit_event_threshold: 0.5 })?
+    let id = w.create_body(BodyDef {})?
+    let shape_def = ShapeDef { enable_hit_events: true }
+    for m in materials { shape_def.materials.push(m) }
+    let _ = w.create_mesh(id, shape_def, ground, Vec3.ONE)?
+    let box = w.create_body(BodyDef { body_type: .Dynamic, position: Pos.new(-14.0, 0.6, 0.0), linear_velocity: Vec3.new(8.0, -2.0, 0.0) })?
+    let _ = w.create_hull(box, ShapeDef { material: SurfaceMaterial { friction: 1.0 } }, Hull.from_box(0.5, 0.25, 0.5))?
+    let landed = false
+    while w.body_position(box)?.x < -1.0 {
+        step_checked(mut w, 1)?
+        for e in w.contact_hit_events() {
+            assert e.user_material_id_a == 3
+            landed = true
+        }
+    }
+    assert landed && w.body_linear_velocity(box)?.x > 7.9
+    step_checked(mut w, 200)?
+    assert w.body_position(box)?.x < 8.0 && w.body_linear_velocity(box)?.length() < 0.01
+}
+
+test "shapes share their meshes, and can change them" {
+    let w = World.new(WorldDef {})?
+    let grid = made(Mesh.from_grid(8, 8, 1.0, 1, true))
+    let wave = made(Mesh.from_wave(8, 8, 1.0, 0.5, 0.1, 0.1))
+    let ids: Vec<BodyId> = []
+    let shapes: Vec<ShapeId> = []
+    for i in 0..3 {
+        ids.push(w.create_body(BodyDef { position: Pos.new(20.0 * i.to_f32(), 0.0, 0.0) })?)
+        shapes.push(w.create_mesh(ids[i], ShapeDef {}, grid, Vec3.new(1.0, 1.0, 1.0 + i.to_f32()))?)
+    }
+    assert w.counters().mesh_count == 1
+    let box = box_body(mut w, .Dynamic, 0.0, 0.5, 0.0, Vec3.splat(0.5))?
+    step_checked(mut w, 10)?
+    assert w.body_contacts(box)?.len() == 1
+
+    // The contacts with the old one go.
+    w.set_mesh(shapes[0], wave, Vec3.new(-1.0, 1.0, 1.0))?
+    assert w.counters().mesh_count == 2 && w.find_fault() is .None && w.body_contacts(box)?.is_empty()
+    assert w.shape_mesh(shapes[0])? is .Some(kept) && kept.same(wave)
+    step_checked(mut w, 60)?
+    assert w.body_contacts(box)?.len() == 1
+
+    // A shape can also become another kind, and back.
+    w.set_sphere(shapes[1], Sphere { radius: 1.0 })?
+    assert w.shape_mesh(shapes[1])? is .None && w.counters().mesh_count == 2
+    w.set_mesh(shapes[1], grid, Vec3.ONE)?
+    w.destroy_shape(shapes[0], true)?
+    assert w.counters().mesh_count == 1
+    for id in ids { w.destroy_body(id)? }
+    assert w.counters().mesh_count == 0 && w.find_fault() is .None
+
+    // No mesh is no shape.
+    let last = w.create_body(BodyDef {})?
+    assert (try { w.create_mesh(last, ShapeDef {}, Mesh {}, Vec3.ONE)? }).is_err()
+    assert (try { w.create_mesh(last, ShapeDef {}, grid, Vec3.new(std.f32.NAN, 1.0, 1.0))? }).is_err()
+    assert w.counters().mesh_count == 0
+}
+
+test "a sensor can be a mesh, but a mesh is not seen by one" {
+    let w = World.new(WorldDef {})?
+    let grid = made(Mesh.from_grid(8, 8, 1.0, 1, true))
+    let a = w.create_body(BodyDef {})?
+    let sensor = w.create_mesh(a, ShapeDef { is_sensor: true, enable_sensor_events: true }, grid, Vec3.ONE)?
+    let ball = w.create_body(BodyDef { body_type: .Kinematic, position: Pos.new(0.0, 2.0, 0.0), linear_velocity: Vec3.new(0.0, -6.0, 0.0) })?
+    let visitor = w.create_sphere(ball, ShapeDef { enable_sensor_events: true }, Sphere { radius: 0.5 })?
+    let other = w.create_body(BodyDef { body_type: .Kinematic })?
+    let _ = w.create_mesh(other, ShapeDef { enable_sensor_events: true }, grid, Vec3.new(1.0, 1.0, -1.0))?
+    let (came, left) = (0i32, 0i32)
+    for _ in 0..60 {
+        step_checked(mut w, 1)?
+        for e in w.sensor_begin_events() {
+            assert e.sensor == sensor && e.visitor == visitor
+            came += 1
+        }
+        left += w.sensor_end_events().len.to_i32()
+    }
+    assert came == 1 && left == 1 && w.body_contacts(ball)?.is_empty()
+}
+
+test "nothing fast goes through a mesh, and what lies on it falls asleep" {
+    let w = World.new(WorldDef {})?
+    let ground = w.create_body(BodyDef {})?
+    let _ = w.create_mesh(ground, ShapeDef {}, made(Mesh.from_wave(120, 120, 0.5, 0.2, 0.2, 0.15)), Vec3.ONE)?
+    let ids: Vec<BodyId> = []
+    for i in 0..36 {
+        let at = Pos.new(-5.0 + 2.0 * (i % 6).to_f32(), 2.0 + (i % 3).to_f32(), -5.0 + 2.0 * (i / 6).to_f32())
+        let id = w.create_body(BodyDef { body_type: .Dynamic, position: at, linear_velocity: Vec3.new(0.0, -100.0, 0.0), is_bullet: i % 4 == 0 })?
+        let def = ShapeDef { material: SurfaceMaterial { rolling_resistance: 0.4 } }
+        match i % 3 {
+            0 => { let _ = w.create_hull(id, def, Hull.from_box(0.02, 0.2, 0.04))? }
+            1 => { let _ = w.create_sphere(id, def, Sphere { radius: 0.05 })? }
+            _ => { let _ = w.create_capsule(id, def, Capsule { center1: Vec3.new(0.0, -0.1, 0.0), center2: Vec3.new(0.0, 0.1, 0.0), radius: 0.05 })? }
+        }
+        ids.push(id)
+    }
+    let steps: i32 = 0
+    while w.awake_body_count() > 0 {
+        step_checked(mut w, 1)?
+        steps += 1
+        assert steps < 3000
+    }
+    for id in ids { assert w.body_position(id)?.y > -0.3 }
+    assert w.counters().toi.distance > 0
+    // Somebody comes and wakes one.
+    w.set_awake(ids[7], true)?
+    step_checked(mut w, 5)?
+}
+
+/// Where a body of the next test starts.
+priv fn start_of(i: i32) -> Pos { Pos.new(-3.0 + (i % 7).to_f32(), 1.5, -3.0 + (i / 7).to_f32()) }
+
+test "bodies on a mesh step without asking for memory" {
+    let w = World.new(WorldDef { enable_sleep: false })?
+    let ground = w.create_body(BodyDef {})?
+    let _ = w.create_mesh(ground, ShapeDef {}, made(Mesh.from_wave(20, 20, 0.5, 0.3, 0.2, 0.3)), Vec3.ONE)?
+    for side in [-1.0f32, 1.0] {
+        let _ = w.create_hull(ground, ShapeDef {}, Hull.from_offset_box(0.5, 4.0, 8.0, Vec3.new(4.5 * side, 4.0, 0.0)))?
+        let _ = w.create_hull(ground, ShapeDef {}, Hull.from_offset_box(8.0, 4.0, 0.5, Vec3.new(0.0, 4.0, 4.5 * side)))?
+    }
+    let ids: Vec<BodyId> = []
+    for i in 0..49i32 {
+        let id = w.create_body(BodyDef { body_type: .Dynamic, position: start_of(i) })?
+        match i % 3 {
+            0 => { let _ = w.create_hull(id, ShapeDef {}, Hull.from_box(0.4, 0.2, 0.4))? }
+            1 => { let _ = w.create_sphere(id, ShapeDef {}, Sphere { radius: 0.35 })? }
+            _ => { let _ = w.create_capsule(id, ShapeDef {}, Capsule { center1: Vec3.new(-0.2, 0.0, 0.0), center2: Vec3.new(0.2, 0.0, 0.0), radius: 0.2 })? }
+        }
+        ids.push(id)
+    }
+    let before: u64 = 0
+    for round in 0..10 {
+        if round == 6 { before = std.perf.heap_allocs() }
+        for i in 0..49i32 {
+            w.set_transform(ids[i.to_u64()], start_of(i), Quat.IDENTITY)?
+            w.set_angular_velocity(ids[i.to_u64()], Vec3.new(0.0, 0.0, (i % 5).to_f32() - 2.0))?
+            w.set_linear_velocity(ids[i.to_u64()], Vec3.new((i % 3).to_f32() - 1.0, 2.0, (i % 4).to_f32() - 1.5))?
+        }
+        for _ in 0..100 { w.step(DT, 4)? }
+    }
+    assert std.perf.heap_allocs() == before
+    assert w.find_fault() is .None && w.memory_use().meshes > 0 && w.memory_use().manifolds > 0
+}

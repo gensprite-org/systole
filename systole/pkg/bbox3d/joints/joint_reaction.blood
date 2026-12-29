@@ -1,0 +1,184 @@
+/// How hard each kind of joint pulls and turns, and how far it is from where it should be.
+namespace bbox3d
+
+// For the thresholds of events: how hard a joint pulls, and how hard it turns. That of a slider is without its spring.
+@inline
+pub fn ParallelJoint.reaction(j: ParallelJoint, inv_h: f32) -> (f32, f32) { (0.0, j.angular_impulse().scale(inv_h).length()) }
+@inline
+pub fn DistanceJoint.reaction(j: DistanceJoint, inv_h: f32) -> (f32, f32) { (abs_f32(j.axial_impulse()) * inv_h, 0.0) }
+@inline
+pub fn MotorJoint.reaction(j: MotorJoint, inv_h: f32) -> (f32, f32) { (j.linear_impulse().length() * inv_h, j.angular_impulse().scale(inv_h).length()) }
+@inline
+pub fn PrismaticJoint.reaction(j: PrismaticJoint, inv_h: f32) -> (f32, f32) {
+    let impulse = Vec3.new(j.motor_impulse + j.lower_impulse - j.upper_impulse, j.perp_impulse.x, j.perp_impulse.y)
+    (impulse.length() * inv_h, j.angular_impulse.scale(inv_h).length())
+}
+@inline
+pub fn RevoluteJoint.reaction(j: RevoluteJoint, inv_h: f32) -> (f32, f32) { (j.linear_impulse.length() * inv_h, j.angular_impulse().scale(inv_h).length()) }
+@inline
+pub fn SphericalJoint.reaction(j: SphericalJoint, inv_h: f32) -> (f32, f32) { (j.linear_impulse.length() * inv_h, j.angular_impulse().scale(inv_h).length()) }
+@inline
+pub fn WeldJoint.reaction(j: WeldJoint, inv_h: f32) -> (f32, f32) { (j.linear_impulse.length() * inv_h, j.angular_impulse.scale(inv_h).length()) }
+@inline
+pub fn WheelJoint.reaction(j: WheelJoint, q_a: Quat, q_b: Quat, inv_h: f32) -> (f32, f32) {
+    let axial = j.suspension_impulse()
+    ((j.line_impulse.x * j.line_impulse.x + j.line_impulse.y * j.line_impulse.y + axial * axial).sqrt() * inv_h, j.angular_impulse(q_a, q_b).scale(inv_h).length())
+}
+@inline
+pub fn MoverJoint.reaction(j: MoverJoint, inv_h: f32) -> (f32, f32) { (j.impulse.length() * inv_h, 0.0) }
+@inline
+pub fn PogoJoint.reaction(j: PogoJoint, inv_h: f32) -> (f32, f32) { (abs_f32(j.impulse) * inv_h, 0.0) }
+@inline
+pub fn MotionLockJoint.reaction(j: MotionLockJoint, inv_h: f32) -> (f32, f32) { (j.linear_impulse.length() * inv_h, j.angular_part().scale(inv_h).length()) }
+@inline
+pub fn TireJoint.reaction(j: TireJoint, inv_h: f32) -> (f32, f32) {
+    (Vec3.new(j.suspension_impulse + j.stop_impulse, j.lateral_impulse, j.rolling_impulse).length() * inv_h, 0.0)
+}
+
+/// How hard the joint pulled its second body in the last step. The first one was pulled the other way.
+pub fn World.joint_constraint_force(w: World, id: JointId) -> Vec3 fails { WorldError } { force_of(w, joint_index(w, id)?) }
+
+priv fn force_of(w: World, joint: i32) -> Vec3 {
+    let sim = w.joints.sims[joint.to_u64()]
+    let at = sim.slot.to_u64()
+    match sim.joint_type {
+        .Parallel | .Filter => Vec3.ZERO
+        .Distance => joint_offset(w, joint).normalize().scale(w.joints.distances.items[at].axial_impulse() * w.inv_h)
+        .Motor => w.joints.motors.items[at].linear_impulse().scale(w.inv_h)
+        .Prismatic => {
+            let j = w.joints.prismatics.items[at]
+            force_in_frame(w, sim, Vec3.new(j.motor_impulse + j.lower_impulse - j.upper_impulse + j.spring_impulse, j.perp_impulse.x, j.perp_impulse.y))
+        }
+        .Revolute => w.joints.revolutes.items[at].linear_impulse.scale(w.inv_h)
+        .Spherical => w.joints.sphericals.items[at].linear_impulse.scale(w.inv_h)
+        .Weld => w.joints.welds.items[at].linear_impulse.scale(w.inv_h)
+        .Wheel => {
+            let j = w.joints.wheels.items[at]
+            force_in_frame(w, sim, Vec3.new(j.suspension_impulse(), j.line_impulse.x, j.line_impulse.y))
+        }
+        .Mover => w.joints.movers.items[at].linear_impulse().scale(w.inv_h)
+        .Pogo => w.joints.pogos.items[at].normal.scale(w.inv_h * w.joints.pogos.items[at].impulse)
+        .MotionLock => force_in_frame(w, sim, w.joints.motion_locks.items[at].linear_impulse)
+        .Tire => w.joints.tires.items[at].linear_impulse().scale(w.inv_h)
+    }
+}
+
+/// The force of an impulse that is along the axes of the first frame.
+priv fn force_in_frame(w: World, sim: JointSim, impulse: Vec3) -> Vec3 {
+    w.sim_at(sim.body_a).transform.q.rotate(sim.local_frame_a.q.rotate(impulse.scale(w.inv_h)))
+}
+
+/// How hard the joint turned its second body in the last step, about where the joint is. The first one was turned the other way.
+pub fn World.joint_constraint_torque(w: World, id: JointId) -> Vec3 fails { WorldError } { torque_of(w, joint_index(w, id)?) }
+
+priv fn torque_of(w: World, joint: i32) -> Vec3 {
+    let sim = w.joints.sims[joint.to_u64()]
+    let at = sim.slot.to_u64()
+    match sim.joint_type {
+        .Distance | .Filter | .Mover | .Pogo | .Tire => Vec3.ZERO
+        .Parallel => w.joints.parallels.items[at].angular_impulse().scale(w.inv_h)
+        .Motor => w.joints.motors.items[at].angular_impulse().scale(w.inv_h)
+        .Prismatic => w.joints.prismatics.items[at].angular_impulse.scale(w.inv_h)
+        .Revolute => w.joints.revolutes.items[at].angular_impulse().scale(w.inv_h)
+        .Spherical => w.joints.sphericals.items[at].angular_impulse().scale(w.inv_h)
+        .Weld => w.joints.welds.items[at].angular_impulse.scale(w.inv_h)
+        .Wheel => {
+            let (q_a, q_b) = frame_rotations(w, joint)
+            w.joints.wheels.items[at].angular_impulse(q_a, q_b).scale(w.inv_h)
+        }
+        .MotionLock => w.joints.motion_locks.items[at].angular_part().scale(w.inv_h)
+    }
+}
+
+/// How far the points that a joint should hold together are from it, in meters. Zero for one that only pushes.
+pub fn World.joint_linear_separation(w: World, id: JointId) -> f32 fails { WorldError } {
+    let joint = joint_index(w, id)?
+    let sim = w.joints.sims[joint.to_u64()]
+    let at = sim.slot.to_u64()
+    let offset = joint_offset(w, joint)
+    let q_a = w.sim_at(sim.body_a).transform.q
+    match sim.joint_type {
+        .Parallel | .Filter | .Motor | .Mover | .Pogo | .Tire => 0.0
+        .Revolute | .Spherical => offset.length()
+        .Weld => if w.joints.welds.items[at].linear_hertz == 0.0 { offset.length() } else { 0.0 }
+        .Distance => {
+            let j = w.joints.distances.items[at]
+            let length = offset.length()
+            if !j.enable_spring { return abs_f32(length - j.length) }
+            if j.enable_limit && length < j.min_length { return j.min_length - length }
+            if j.enable_limit && length > j.max_length { return length - j.max_length }
+            0.0
+        }
+        .Prismatic => {
+            let j = w.joints.prismatics.items[at]
+            separation_from_line(q_a, offset, j.enable_limit, j.lower_translation, j.upper_translation)
+        }
+        .Wheel => {
+            let j = w.joints.wheels.items[at]
+            separation_from_line(q_a, offset, j.enable_suspension_limit, j.lower_suspension_limit, j.upper_suspension_limit)
+        }
+        .MotionLock => {
+            let locked = w.joints.motion_locks.items[at].lock_linear
+            let d = q_a.mul(sim.local_frame_a.q).inv_rotate(offset)
+            Vec3.new(if locked[0] { d.x } else { 0.0 }, if locked[1] { d.y } else { 0.0 }, if locked[2] { d.z } else { 0.0 }).length()
+        }
+    }
+}
+
+/// How far from the x axis of the first body, and past the limits along it.
+priv fn separation_from_line(q_a: Quat, offset: Vec3, limited: bool, lower: f32, upper: f32) -> f32 {
+    let axis = q_a.rotate(Vec3.AXIS_X)
+    let across = abs_f32(axis.perp().dot(offset))
+    let past: f32 = 0.0
+    if limited {
+        let translation = axis.dot(offset)
+        if translation < lower { past = lower - translation }
+        if upper < translation { past = translation - upper }
+    }
+    (across * across + past * past).sqrt()
+}
+
+/// How far the bodies are turned from where a joint should hold them, in radians. Zero for one that lets them turn, and for a wheel.
+pub fn World.joint_angular_separation(w: World, id: JointId) -> f32 fails { WorldError } {
+    let joint = joint_index(w, id)?
+    let sim = w.joints.sims[joint.to_u64()]
+    let at = sim.slot.to_u64()
+    let (a, b) = joint_transforms(w, joint)
+    let q = a.q.inv_mul(b.q)
+    match sim.joint_type {
+        .Distance | .Filter | .Motor | .Mover | .Pogo | .Tire | .Wheel => 0.0
+        .Parallel => without_twist(q).angle()
+        .Prismatic => q.angle()
+        .Weld => if w.joints.welds.items[at].angular_hertz == 0.0 { q.angle() } else { 0.0 }
+        .Revolute => {
+            let j = w.joints.revolutes.items[at]
+            if j.enable_limit {
+                let angle = q.twist_angle()
+                if angle < j.lower_angle || j.upper_angle < angle { return q.angle() }
+            }
+            without_twist(q).angle()
+        }
+        .Spherical => {
+            let j = w.joints.sphericals.items[at]
+            let sum: f32 = 0.0
+            if j.enable_cone_limit { sum += max_f32(0.0, q.swing_angle() - j.cone_angle) }
+            if j.enable_twist_limit {
+                let angle = q.twist_angle()
+                sum += max_f32(0.0, j.lower_twist_angle - angle)
+                sum += max_f32(0.0, angle - j.upper_twist_angle)
+            }
+            sum
+        }
+        .MotionLock => {
+            if !w.joints.motion_locks.items[at].lock_angular_xy { return 0.0 }
+            let (q_a, q_b) = frame_rotations(w, joint)
+            let axis_a = q_a.rotate(Vec3.AXIS_Z)
+            let axis_b = q_b.rotate(Vec3.AXIS_Z)
+            atan2(axis_a.cross(axis_b).length(), axis_a.dot(axis_b))
+        }
+    }
+}
+
+/// A hinge can turn about its own axis.
+@inline
+priv fn without_twist(q: Quat) -> Quat { Quat.new(q.v.x, q.v.y, 0.0, q.s) }

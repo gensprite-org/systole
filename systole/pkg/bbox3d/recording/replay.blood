@@ -1,0 +1,417 @@
+/// Plays a recording: one made here or one of Box3D. The world in it does all that the recorded one did, to the last bit, and says so if it does not.
+///
+/// ```
+/// let p = Replay.new(move bytes)?
+/// while p.step_frame()? { show(p.world) }
+/// ```
+///
+/// The bytes can come from anywhere. What cannot be is an error, and the world is then as it was before the record that said it.
+namespace bbox3d
+
+/// What a recording says of itself.
+@derive(Copy)
+pub struct ReplayInfo {
+    pub frame_count: u64 = 0
+    /// Of the first step.
+    pub time_step: f32 = 0.0
+    pub sub_steps: i32 = 0
+    /// The box around all that the world was.
+    pub bounds: AABB = AABB {}
+}
+
+/// The world at the end of a frame, to come back to.
+priv struct Keyframe {
+    frame: u64
+    image: std.bytes.Bytes
+    /// Where the next frame begins.
+    at: u64
+    bodies: Vec<BodyId>
+    has_diverged: bool
+    diverge_frame: Option<u64>
+}
+
+/// Keeping frames to come back to: how many bytes they may take, and how many frames are between two.
+@derive(Copy)
+priv struct KeyframePolicy { budget: u64 = 536870912, min_interval: u64 = 16, interval: u64 = 16, bytes: u64 = 0, last: u64 = 0 }
+
+/// A recording that is played. A frame is all that was done before a step, and the step.
+pub struct Replay {
+    /// Look at it and ask it what you like, but what changes it makes it another world than the recorded one.
+    pub world: World
+    priv info: ReplayInfo
+    priv data: Vec<u8>
+    /// Where the records begin, where they end, and the next one.
+    priv start: u64
+    priv end: u64
+    priv at: u64
+    priv shapes: GeometryTable
+    priv tags: Vec<KnownTag>
+    priv frame: u64
+    priv is_at_end: bool
+    priv is_at_pre_step: bool
+    priv has_diverged: bool
+    priv diverge_frame: Option<u64>
+    /// All bodies in the order in which they were made, and nothing in the place of one that was destroyed.
+    priv bodies: Vec<BodyId>
+    priv first_bodies: Vec<BodyId>
+    priv queries: Vec<ReplayQuery>
+    priv hits: Vec<ReplayHit>
+    /// Of the query that comes next.
+    priv next_key: u64
+    priv keyframes: Vec<Keyframe>
+    priv policy: KeyframePolicy
+}
+
+/// Reads a recording and makes its world as it was when the recording began.
+pub fn Replay.new(move data: Vec<u8>) -> Replay fails { RecordingError } {
+    if data.len() < RECORDING_HEADER || u32_at(data, 0) != RECORDING_MAGIC { fail .NotARecording }
+    // A later minor version has only more kinds of records, and those are skipped.
+    if std.bytes.load_u16_le(data, 4) != RECORDING_MAJOR || data[8] != 8 || data[9] != 0 { fail .OtherVersion }
+    if f32_at(data, 12) != LENGTH_UNITS_PER_METER { fail .OtherVersion }
+    let size = data.len()
+    let image = u64_at(data, 24)
+    let table = u64_at(data, 32)
+    let table_size = u64_at(data, 40)
+    if image == 0 || image > size - RECORDING_HEADER { fail .Broken }
+    let start = RECORDING_HEADER + image
+    let end = if table == 0 { size } else { table }
+    if end < start || end > size || table_size > size - end { fail .Broken }
+
+    let shapes = GeometryTable.new()
+    let tags: Vec<KnownTag> = []
+    if table != 0 && table_size != 0 {
+        let r = ByteReader { data: data[end..end + table_size] }
+        shapes = read_table(mut r)?
+        tags = read_tags(mut r)
+    }
+    let world = read_image(data[RECORDING_HEADER..start], mut shapes, 0, false)?
+    let info = scan_records(data[start..end])
+    let bodies = list_bodies(world)
+    Replay {
+        world: move world, info: info, start: start, end: end, at: start, data: move data, shapes: move shapes, tags: move tags, frame: 0, is_at_end: false,
+        is_at_pre_step: false, has_diverged: false, diverge_frame: .None, first_bodies: bodies.clone(), bodies: move bodies, queries: [], hits: [], next_key: 0,
+        keyframes: [], policy: KeyframePolicy {},
+    }
+}
+
+/// Plays a recording to its end. Says whether the world was the recorded one all the way.
+pub fn holds_replay(move data: Vec<u8>) -> bool fails { RecordingError } {
+    let p = Replay.new(move data)?
+    while p.step_frame()? { if p.has_diverged { return false } }
+    !p.has_diverged
+}
+
+/// The tags after the shapes, as many as there are. Those of an old recording are not there at all, and a query can do without.
+priv fn read_tags(mut r: ByteReader) -> Vec<KnownTag> {
+    let tags: Vec<KnownTag> = []
+    let left = if r.left() < 4 { 0 } else { u32_at(r.data, r.at).to_u64() }
+    r.at += 4
+    while left > 0 && (try { read_tag(mut r)? }) is .Ok(tag) {
+        tags.push(tag.clone())
+        left -= 1
+    }
+    tags
+}
+
+priv fn read_tag(mut r: ByteReader) -> KnownTag fails { RecordingError } { KnownTag { key: r.u64()?, tag: QueryTag { id: r.u64()?, name: next_name(mut r)? } } }
+
+/// Goes over the records without playing them.
+priv fn scan_records(data: [u8]) -> ReplayInfo {
+    let info = ReplayInfo {}
+    let at: u64 = 0
+    while at + 4 <= data.len {
+        let (op, size) = (data[at], std.bytes.load_u24_le(data, at + 1).to_u64())
+        let b = at + 4
+        if size > data.len - b { break }
+        if op == OP_STEP {
+            if info.frame_count == 0 && size >= 12 {
+                info.time_step = f32_at(data, b + 4)
+                info.sub_steps = i32_at(data, b + 8)
+            }
+            info.frame_count += 1
+        } else if op == OP_RECORDING_BOUNDS && size >= 24 { info.bounds = aabb_at(data, b) }
+        at = b + size
+    }
+    info
+}
+
+priv fn list_bodies(w: World) -> Vec<BodyId> {
+    let list: Vec<BodyId> = []
+    for b in w.bodies { if b.id != NONE { list.push(w.body_id(b.id)) } }
+    list
+}
+
+/// Plays one frame. False at the end.
+pub fn Replay.step_frame(mut p: Replay) -> bool fails { RecordingError } {
+    let hooks = NoHooks {}
+    p.step_frame_with(mut hooks)?
+}
+
+/// The same with functions of the user, for a recording that was made with them.
+pub fn Replay.step_frame_with<H: StepHooks>(mut p: Replay, mut hooks: H) -> bool fails { RecordingError } {
+    p.is_at_pre_step = false
+    play_frame(mut p, mut hooks, false)?
+}
+
+/// Plays one frame in two halves if bodies are made in it: the first time it stops before the step, where they can be seen as they were made.
+pub fn Replay.sub_step_frame(mut p: Replay) fails { RecordingError } {
+    let hooks = NoHooks {}
+    let _ = play_frame(mut p, mut hooks, true)?
+}
+
+priv fn play_frame<H: StepHooks>(mut p: Replay, mut hooks: H, halves: bool) -> bool fails { RecordingError } {
+    let walk = FrameWalk { halves: halves }
+    loop {
+        match play_to_step(mut p, mut walk)? {
+            .End { played } => return played
+            .Step { step } => {
+                let done = try { p.world.step_with(mut hooks, step.dt, step.sub_steps)? }
+                end_replay_step(mut p, mut walk, done.is_ok())?
+            }
+        }
+    }
+}
+
+/// How far the frame is that is played.
+@derive(Copy)
+priv struct FrameWalk { halves: bool = false, has_begun: bool = false, stepped: bool = false, made_bodies: bool = false }
+
+/// Why `play_to_step` stopped: for a step, which the caller has to do, since only it knows with how many threads, or because the frame is over.
+@derive(Copy)
+priv enum WalkStop { Step { step: StepRecord }, End { played: bool } }
+
+/// Goes on with a frame, up to its step or, after that, to its end.
+priv fn play_to_step(mut p: Replay, mut walk: FrameWalk) -> WalkStop fails { RecordingError } {
+    if p.is_at_end && !walk.stepped { return .End { played: false } }
+    if !p.is_at_pre_step && !walk.has_begun {
+        p.queries.clear()
+        p.hits.clear()
+    }
+    walk.has_begun = true
+    loop {
+        if p.at >= p.end { break }
+        let op = p.data[p.at]
+        // After the step only the number of where everything is belongs to this frame.
+        if walk.stepped && op != OP_STATE_HASH {
+            if p.frame > p.policy.last && p.frame % p.policy.interval == 0 { keep_frame(mut p) }
+            return .End { played: true }
+        }
+        if op == OP_STEP {
+            if walk.halves && !p.is_at_pre_step && walk.made_bodies {
+                p.is_at_pre_step = true
+                return .End { played: true }
+            }
+            let step = read_step(mut p) catch { e => {
+                give_up(mut p)
+                fail e
+            } }
+            return .Step { step }
+        }
+        play_record(mut p) catch { e => {
+            give_up(mut p)
+            fail e
+        } }
+        if op == OP_DESTROY_WORLD { break }
+        if op == OP_CREATE_BODY { walk.made_bodies = true }
+        if op == OP_STATE_HASH && p.has_diverged && p.diverge_frame.is_none() { p.diverge_frame = .Some(p.frame) }
+    }
+    give_up(mut p)
+    .End { played: walk.stepped }
+}
+
+/// Nothing more is played: it is over, or nothing after this can be trusted.
+priv fn give_up(mut p: Replay) {
+    p.is_at_end = true
+    p.is_at_pre_step = false
+}
+
+/// After the world has done the step that `play_to_step` gave. What the recorded world took this one has to take too.
+priv fn end_replay_step(mut p: Replay, mut walk: FrameWalk, was_taken: bool) fails { RecordingError } {
+    if !was_taken {
+        give_up(mut p)
+        fail .Broken
+    }
+    p.is_at_pre_step = false
+    p.frame += 1
+    walk.stepped = true
+}
+
+/// The next record, without its operation, and goes on to the one after it.
+priv fn take_record(mut p: Replay) -> (u64, u64) fails { RecordingError } {
+    if p.end - p.at < 4 { fail .Broken }
+    let size = std.bytes.load_u24_le(p.data, p.at + 1).to_u64()
+    let start = p.at + 4
+    if size > p.end - start { fail .Broken }
+    p.at = start + size
+    (start, start + size)
+}
+
+/// The next record, which is of a step.
+priv fn read_step(mut p: Replay) -> StepRecord fails { RecordingError } {
+    let (start, end) = take_record(mut p)?
+    let r = ByteReader { data: p.data[start..end] }
+    let _ = r.u32()?
+    let step = next_step_record(mut r)?
+    if r.left() != 0 { fail .Broken }
+    step
+}
+
+/// Plays the next record.
+priv fn play_record(mut p: Replay) fails { RecordingError } {
+    let op = if p.at < p.end { p.data[p.at] } else { 0 }
+    let (start, end) = take_record(mut p)?
+    let r = ByteReader { data: p.data[start..end] }
+    if names_world(op) { let _ = r.u32()? }
+    let known = try { play_operation(mut p.world, mut p.bodies, mut p.queries, mut p.hits, mut p.next_key, mut p.has_diverged, mut p.shapes, op, mut r)? } catch {
+        // What the recorded world took this one has to take too.
+        WorldError.StaleId | WorldError.InvalidInput | WorldError.TooManyShapes | WorldError.WrongJointType | WorldError.NotStatic => fail .Broken,
+        _ => ?
+    }
+    if known && r.left() != 0 { fail .Broken }
+}
+
+/// Does what a record says. False if it is of a kind that is not known.
+priv fn play_operation(
+    mut w: World, mut bodies: Vec<BodyId>, mut queries: Vec<ReplayQuery>, mut hits: Vec<ReplayHit>, mut next_key: u64, mut diverged: bool,
+    mut shapes: GeometryTable, op: u8, mut r: ByteReader,
+) -> bool fails { RecordingError, WorldError } {
+    match op {
+        OP_CREATE_BODY => {
+            let made = w.create_body(next_body_def(mut r)?)?
+            same_id(made.to_u64(), mut r)?
+            bodies.push(made)
+        }
+        OP_DESTROY_BODY => {
+            let body = next_body_id(mut r, w.world_id)?
+            w.destroy_body(body)?
+            for b in mut bodies { if b == body { b = BodyId {} } }
+        }
+        OP_STATE_HASH => if r.u64()? != hash_world(w) { diverged = true },
+        OP_QUERY_TAG => next_key = r.u64()?,
+        OP_DESTROY_WORLD => (),
+        OP_RECORDING_BOUNDS => { let _ = r.take(24)? }
+        _ => {
+            if replay_query(w, op, mut r)? is .Some(found) {
+                let (q, l) = move found
+                if l.differs { diverged = true }
+                q.key = next_key
+                next_key = 0
+                q.first_hit = hits.len()
+                q.hit_count = l.hits.len()
+                hits.append_copy(l.hits)
+                queries.push(move q)
+                return true
+            }
+            return replay_call(mut w, mut shapes, op, mut r)? || replay_joint_call(mut w, op, mut r)?
+        }
+    }
+    true
+}
+
+/// Keeps the world as it is, and makes room for it.
+priv fn keep_frame(mut p: Replay) {
+    let image = std.bytes.Bytes.new()
+    write_image(p.world, mut p.shapes, mut image, true)
+    let k = Keyframe { frame: p.frame, image: move image, at: p.at, bodies: p.bodies.clone(), has_diverged: p.has_diverged, diverge_frame: p.diverge_frame }
+    let bytes = keyframe_bytes(k)
+    // Over the budget every other one goes, until there is room or nothing more to win.
+    while !p.keyframes.is_empty() && p.policy.bytes + bytes > p.policy.budget {
+        p.policy.interval = 2 * p.policy.interval
+        let before = p.keyframes.len()
+        let interval = p.policy.interval
+        p.keyframes.retain { kept => kept.frame % interval == 0 }
+        p.policy.bytes = 0
+        for kept in p.keyframes { p.policy.bytes += keyframe_bytes(kept) }
+        if p.keyframes.len() == before { break }
+    }
+    p.policy.bytes += bytes
+    p.policy.last = p.frame
+    p.keyframes.push(move k)
+}
+
+priv fn keyframe_bytes(k: Keyframe) -> u64 { k.image.len() + 8 * k.bodies.len() }
+
+/// Goes back to the beginning.
+pub fn Replay.restart(mut p: Replay) fails { RecordingError } {
+    let first = read_image(p.data[RECORDING_HEADER..p.start], mut p.shapes, 0, false)?
+    take_over(mut p.world, move first)
+    p.at = p.start
+    p.frame = 0
+    p.has_diverged = false
+    p.diverge_frame = .None
+    p.is_at_end = false
+    p.is_at_pre_step = false
+    p.next_key = 0
+    p.queries.clear()
+    p.hits.clear()
+    p.bodies = p.first_bodies.clone()
+}
+
+/// Goes to the end of a frame, back or on, or to the last one if there are not so many. 0 is the beginning.
+pub fn Replay.seek(mut p: Replay, frame: u64) fails { RecordingError } {
+    go_near(mut p, frame)?
+    while p.frame < frame && p.step_frame()? {}
+}
+
+/// Goes to the last frame before `frame` that is known, unless going on from here is nearer.
+priv fn go_near(mut p: Replay, frame: u64) fails { RecordingError } {
+    p.is_at_pre_step = false
+    // The last one before it that was kept, so that the queries of the frame are played.
+    let best: Option<u64> = .None
+    for i in 0..p.keyframes.len() { if p.keyframes[i].frame < frame && (frame < p.frame || p.keyframes[i].frame > p.frame) { best = .Some(i) } }
+    if best is .Some(i) { go_to_kept(mut p, i)? } else if frame < p.frame { p.restart()? }
+}
+
+priv fn go_to_kept(mut p: Replay, i: u64) fails { RecordingError } {
+    let world = read_image(p.keyframes[i].image.view_of(), mut p.shapes, 0, true)?
+    take_over(mut p.world, move world)
+    p.at = p.keyframes[i].at
+    p.frame = p.keyframes[i].frame
+    p.has_diverged = p.keyframes[i].has_diverged
+    p.diverge_frame = p.keyframes[i].diverge_frame
+    p.is_at_end = false
+    p.next_key = 0
+    p.bodies = p.keyframes[i].bodies.clone()
+}
+
+/// How many frames were played.
+pub fn Replay.frame(p: Replay) -> u64 { p.frame }
+pub fn Replay.info(p: Replay) -> ReplayInfo { p.info }
+pub fn Replay.is_at_end(p: Replay) -> bool { p.is_at_end }
+/// After `sub_step_frame`: the bodies of the frame are made, and its step has not been done.
+pub fn Replay.is_at_pre_step(p: Replay) -> bool { p.is_at_pre_step }
+/// Whether the world is another than the recorded one, or found something else.
+pub fn Replay.has_diverged(p: Replay) -> bool { p.has_diverged }
+/// The first frame after which that was seen.
+pub fn Replay.diverge_frame(p: Replay) -> Option<u64> { p.diverge_frame }
+
+/// All bodies that there were, in the order in which they were made. In the place of one that was destroyed is a null id, so that the others keep theirs.
+pub fn Replay.bodies(p: Replay) -> [BodyId] { p.bodies[..] }
+
+/// To go back fast, a replay keeps the world of some frames as it plays them: how many bytes these may take, and how many frames there are at least from one
+/// to the next. It forgets those that it has. 0 leaves a number as it is.
+pub fn Replay.set_keyframe_policy(mut p: Replay, budget: u64, min_interval: u64) {
+    if budget > 0 { p.policy.budget = budget }
+    if min_interval > 0 { p.policy.min_interval = min_interval }
+    p.keyframes.clear()
+    p.policy.bytes = 0
+    p.policy.last = 0
+    p.policy.interval = p.policy.min_interval
+}
+pub fn Replay.keyframe_budget(p: Replay) -> u64 { p.policy.budget }
+pub fn Replay.keyframe_min_interval(p: Replay) -> u64 { p.policy.min_interval }
+/// How many frames there are now from one to the next. It doubles each time that the budget is used up.
+pub fn Replay.keyframe_interval(p: Replay) -> u64 { p.policy.interval }
+pub fn Replay.keyframe_bytes(p: Replay) -> u64 { p.policy.bytes }
+
+/// The queries of the frame that was played last.
+pub fn Replay.queries(p: Replay) -> [ReplayQuery] { p.queries[..] }
+/// What one of these met.
+pub fn Replay.query_hits(p: Replay, q: ReplayQuery) -> [ReplayHit] from { p } { p.hits[q.first_hit..q.first_hit + q.hit_count] }
+
+/// Whose a query was, if it said so.
+pub fn Replay.query_tag(p: Replay, q: ReplayQuery) -> Option<view QueryTag> from { p } {
+    if q.key == 0 { return .None }
+    for t in p.tags { if t.key == q.key { return .Some(t.tag) } }
+    .None
+}

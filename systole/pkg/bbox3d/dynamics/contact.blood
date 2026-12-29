@@ -9,6 +9,8 @@ pub const CONTACT_ENABLE_EVENTS: u32 = 0x4
 pub const CONTACT_STATIC: u32 = 0x8
 /// Both bodies let the contact be used again as it was.
 pub const CONTACT_RECYCLE: u32 = 0x10
+/// Both shapes are spheres or capsules.
+pub const CONTACT_ROUND: u32 = 0x20
 /// The rest are for the narrow phase and the solver.
 pub const SIM_TOUCHING: u32 = 0x10000
 /// The boxes no longer overlap: the contact will be destroyed.
@@ -17,7 +19,7 @@ pub const SIM_STARTED_TOUCHING: u32 = 0x40000
 pub const SIM_STOPPED_TOUCHING: u32 = 0x80000
 pub const SIM_ENABLE_HIT_EVENT: u32 = 0x100000
 pub const SIM_ENABLE_PRE_SOLVE: u32 = 0x200000
-/// The first shape is a mesh, so there can be several manifolds.
+/// The first shape is a surface, like a mesh, or a child of a compound that is one, so there can be several manifolds. The contact has a `Patch`.
 pub const SIM_MESH: u32 = 0x400000
 /// The poses that were kept to use the contact again are good.
 pub const SIM_RELATIVE_TRANSFORM_VALID: u32 = 0x800000
@@ -27,14 +29,30 @@ pub const SIM_SPECULATIVE: u32 = 0x1000000
 pub const SIM_RECYCLED: u32 = 0x2000000
 /// Used again in the last step too.
 pub const SIM_RECYCLE_HINT: u32 = 0x4000000
+/// The boxes of the shapes overlapped in the last step, and still do unless one of them is new. See `StepBuffers.grown`.
+pub const SIM_BOXES_OVERLAP: u32 = 0x8000000
+/// The shapes do not touch and `ContactGap` has a face that parted them: one of the first shape, or one of the second.
+pub const SIM_GAP_A: u32 = 0x10000000
+pub const SIM_GAP_B: u32 = 0x20000000
+/// They do not touch either, and the second one is a sphere or a capsule. `ContactGap` has the plane between them that is nearest to the first one.
+pub const SIM_GAP_ROUND: u32 = 0x80000000
+pub const SIM_ANY_GAP: u32 = SIM_GAP_A | SIM_GAP_B | SIM_GAP_ROUND
+/// The first shape is a compound, and `Contact.child_index` says which child of it the second one is near.
+pub const SIM_COMPOUND: u32 = 0x40000000
 
 /// Ties a contact into the list of contacts of a body. A key is twice the id of a contact, plus which side of it.
 @derive(Copy)
 pub struct ContactEdge { pub body: i32 = NONE, pub prev_key: i32 = NONE, pub next_key: i32 = NONE }
 
-/// Its place in `World.contacts` never changes.
+/// Its place in `World.contacts` never changes. What a step reads of all contacts is apart, in `ContactSim` and `ContactSurface`.
 @derive(Copy)
 pub struct Contact {
+    /// Where the search for the points ended, for the next one to start from. The first for two hulls, the other for a hull and
+    /// something round.
+    pub sat_cache: SatCache = SatCache {},
+    pub simplex_cache: SimplexCache = SimplexCache {},
+    /// Of a compound, which child it is. Otherwise 0.
+    pub child_index: i32 = 0,
     /// The set it is in, or `NONE` if the place is free.
     pub set_index: i32 = NONE,
     /// Its color in the constraint graph, if it touches and is awake.
@@ -42,32 +60,59 @@ pub struct Contact {
     /// Its place in the set, or in the color.
     pub local_index: i32 = NONE,
     pub edges: [ContactEdge; 2] = [ContactEdge {}; 2],
-    pub shape_a: i32 = NONE,
-    pub shape_b: i32 = NONE,
-    pub child_index: i32 = 0,
     /// Only contacts that touch are in an island.
     pub island: i32 = NONE,
     pub island_index: i32 = NONE,
     pub id: i32 = NONE,
+    /// Counts how many contacts have had this place.
+    pub generation: u32 = 0,
+}
+
+/// What a step reads of every contact, in a list that goes with `World.contacts`. Most contacts are used again as they were, and
+/// that needs only this, which is one line of memory.
+@align(64) @derive(Copy)
+pub struct ContactSim {
+    pub shape_a: i32 = NONE,
+    pub shape_b: i32 = NONE,
     /// See `Body.sim_code`.
     pub sim_code_a: i32 = NONE,
     pub sim_code_b: i32 = NONE,
     pub flags: u32 = 0,
+    /// The rotations when its points were computed, and where the second body was in the frame of the first, to know whether the
+    /// points can be used again.
+    pub cached_rotation_a: Quat = Quat {},
+    pub cached_rotation_b: Quat = Quat {},
+    pub cached_position: Vec3 = Vec3 {},
+}
+
+/// Where the points of a contact are and how its surfaces meet, in a list that goes with `World.contacts`. The solver reads it for
+/// every contact that touches, in an order of its own, so it is small.
+@align(32) @derive(Copy)
+pub struct ContactSurface {
     /// Its run in the pool of manifolds.
     pub manifold_start: i32 = NONE,
     pub manifold_count: i32 = 0,
-    /// The rotations and the relative pose when its points were computed, to know whether they can be used again.
-    pub cached_rotation_a: Quat = Quat {},
-    pub cached_rotation_b: Quat = Quat {},
-    pub cached_relative_pose: Transform = Transform {},
     pub friction: f32 = 0.0,
     pub restitution: f32 = 0.0,
     pub rolling_resistance: f32 = 0.0,
     pub tangent_velocity: Vec3 = Vec3 {},
-    /// Where the search for the points ended, for the next one to start from. The first for two hulls, the other for a hull and
-    /// something round.
-    pub sat_cache: SatCache = SatCache {},
-    pub simplex_cache: SimplexCache = SimplexCache {},
-    /// Counts how many contacts have had this place.
-    pub generation: u32 = 0,
+}
+
+/// For two hulls that do not touch, the face that parted them last, in a list that goes with `World.contacts`. As long as the box of the
+/// other hull, or the ball around that box's center, stays in front of it, they are known to be apart without looking at either.
+///
+/// If the second shape is round, the plane touches the first one where they were nearest, `extents` goes from the center of the second one to an
+/// end of it, and `end_radius` is how round it is there.
+@align(16) @derive(Copy)
+pub struct ContactGap {
+    /// Of the face, in the frame of its body.
+    pub normal: Vec3 = Vec3 {},
+    /// How far along the normal, from the origin of its body, the other hull has to stay.
+    pub offset: f32 = 0.0,
+    /// The box of the other hull in the frame of that one's body: its center, half of its size, and how far from the center the
+    /// hull goes at most.
+    pub center: Vec3 = Vec3 {},
+    pub radius: f32 = 0.0,
+    pub extents: Vec3 = Vec3 {},
+    pub end_radius: f32 = 0.0,
 }

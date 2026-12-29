@@ -1,0 +1,12 @@
+/// A joint that does nothing in a step: it only keeps two bodies from colliding, and lets them sleep and wake together.
+namespace bbox3d
+
+@derive(Copy)
+pub struct FilterJointDef { pub base: JointDef = JointDef {} }
+
+/// Keeps two bodies from colliding.
+pub fn World.create_filter_joint(mut w: World, def: FilterJointDef) -> JointId fails { WorldError } {
+    let id = create_joint(mut w, def.base, .Filter)?
+    note_joint(mut w, OP_CREATE_FILTER_JOINT, id, { mut out => push_joint_def(mut out, def.base) })
+    joint_id(w, id)
+}

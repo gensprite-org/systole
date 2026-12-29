@@ -1,0 +1,216 @@
+/// Builds the tree of boxes over the triangles of a mesh. It is made once and not changed, so it can take the time to be a good one.
+namespace bbox3d
+
+priv const BIN_COUNT: u64 = 8
+/// No box of so few triangles is parted.
+priv const FEW_TRIANGLES: u64 = 4
+/// No leaf has more triangles than this.
+priv const MOST_TRIANGLES: u64 = 8
+
+/// How many nodes a walk through a tree keeps for later, at most.
+pub const MESH_STACK_SIZE: u64 = 256
+
+/// A triangle while the tree is made: its box in registers, the center of that, and its place in what was given.
+@derive(Copy)
+priv struct Primitive {
+    lower: Vec3V
+    upper: Vec3V
+    center: Vec3
+    triangle: u32
+}
+
+priv fn new_primitive(box: AABB, triangle: u32) -> Primitive {
+    Primitive { lower: Vec3V.from_vec3(box.lower_bound), upper: Vec3V.from_vec3(box.upper_bound), center: box.center(), triangle: triangle }
+}
+
+/// A box that grows, in registers.
+@derive(Copy)
+priv struct Bounds { lower: Vec3V, upper: Vec3V }
+
+@inline
+priv fn no_bounds() -> Bounds { Bounds { lower: Vec3V.splat(std.f32.MAX), upper: Vec3V.splat(-std.f32.MAX) } }
+
+@inline
+priv fn grow_bounds(a: Bounds, lower: Vec3V, upper: Vec3V) -> Bounds { Bounds { lower: a.lower.min(lower), upper: a.upper.max(upper) } }
+
+@inline
+priv fn box_of(b: Bounds) -> AABB { AABB { lower_bound: b.lower.to_vec3(), upper_bound: b.upper.to_vec3() } }
+
+priv fn bounds_of(primitives: [Primitive]) -> AABB {
+    let b = no_bounds()
+    for p in primitives { b = grow_bounds(b, p.lower, p.upper) }
+    box_of(b)
+}
+
+/// The box around the centers.
+priv fn center_bounds(primitives: [Primitive]) -> AABB {
+    let first = Vec3V.from_vec3(primitives[0].center)
+    let b = Bounds { lower: first, upper: first }
+    for i in 1..primitives.len() {
+        let c = Vec3V.from_vec3(primitives[i].center)
+        b = grow_bounds(b, c, c)
+    }
+    box_of(b)
+}
+
+/// Where some triangles are parted in two: those before `index`, and the others.
+@derive(Copy)
+priv struct Split {
+    /// -1 if they are not.
+    axis: i32 = -1
+    index: u64 = 0
+    left: AABB = AABB {}
+    right: AABB = AABB {}
+}
+
+@derive(Copy)
+priv struct Bin { bounds: Bounds, count: u64 }
+
+/// Which of eight bins along each axis a center is in.
+@inline
+priv fn bins_of(center: Vec3, lower: Vec3, factors: [f32; 3]) -> [u64; 3] {
+    let last = BIN_COUNT - 1
+    [
+        std.num.min((factors[0] * (center.x - lower.x)).to_u64(), last), std.num.min((factors[1] * (center.y - lower.y)).to_u64(), last),
+        std.num.min((factors[2] * (center.z - lower.z)).to_u64(), last),
+    ]
+}
+
+/// Sorts the triangles into bins along each axis and parts them between two bins where the boxes of both sides, each by how many
+/// triangles it has, have the least area.
+priv fn split_by_area(mut primitives: [Primitive]) -> Split {
+    let count = primitives.len()
+    let bounds = center_bounds(primitives)
+    let extent = bounds.extents()
+    let factors: [f32; 3] = [0.0; 3]
+    let bins: [[Bin; 8]; 3] = [[Bin { bounds: no_bounds(), count: 0 }; 8]; 3]
+    for axis in 0..3u64 {
+        let k = axis.to_u32()
+        if extent.at(k) >= LINEAR_SLOP {
+            factors[axis] = BIN_COUNT.to_f32() * (1.0 - std.f32.EPSILON) / (bounds.upper_bound.at(k) - bounds.lower_bound.at(k))
+        }
+    }
+    for p in primitives {
+        let at = bins_of(p.center, bounds.lower_bound, factors)
+        for axis in 0..3u64 {
+            let i = at[axis]
+            bins[axis][i].bounds = grow_bounds(bins[axis][i].bounds, p.lower, p.upper)
+            bins[axis][i].count += 1
+        }
+    }
+
+    let best = Split {}
+    let best_bin: u64 = 0
+    let best_cost = std.f32.MAX
+    for axis in 0..3u64 {
+        if !(extent.at(axis.to_u32()) >= LINEAR_SLOP) { continue }
+        for i in 0..BIN_COUNT - 1 {
+            let (left, right) = (no_bounds(), no_bounds())
+            let left_count: u64 = 0
+            for k in 0..BIN_COUNT {
+                let bin = bins[axis][k]
+                if k <= i {
+                    left = grow_bounds(left, bin.bounds.lower, bin.bounds.upper)
+                    left_count += bin.count
+                } else { right = grow_bounds(right, bin.bounds.lower, bin.bounds.upper) }
+            }
+            if left_count == 0 || left_count == count { continue }
+            let (a, b) = (box_of(left), box_of(right))
+            let cost = left_count.to_f32() * a.area() + (count - left_count).to_f32() * b.area()
+            if cost < best_cost {
+                best_cost = cost
+                best_bin = i
+                best = Split { axis: axis.to_i32(), index: left_count, left: a, right: b }
+            }
+        }
+    }
+    if best.axis < 0 { return best }
+
+    let next: u64 = 0
+    for i in 0..count {
+        let p = primitives[i]
+        if bins_of(p.center, bounds.lower_bound, factors)[best.axis.to_u64()] <= best_bin {
+            primitives[i] = primitives[next]
+            primitives[next] = p
+            next += 1
+        }
+    }
+    best
+}
+
+/// The first half and the others, in the order that they have.
+priv fn split_in_half(primitives: [Primitive]) -> Split {
+    let index = primitives.len() / 2
+    let left = bounds_of(primitives[0..index])
+    let right = bounds_of(primitives[index..primitives.len()])
+    Split { axis: left.union(right).extents().major_axis().to_i32(), index: index, left: left, right: right }
+}
+
+/// Parts the triangles in the middle of the axis along which their centers reach farthest.
+priv fn split_at_median(mut primitives: [Primitive]) -> Split {
+    let bounds = center_bounds(primitives)
+    let d = bounds.upper_bound.sub(bounds.lower_bound)
+    let c = bounds.lower_bound.add(bounds.upper_bound).scale(0.5)
+    let axis: u32 = if d.x >= d.y && d.x >= d.z { 0 } else if d.y >= d.z { 1 } else { 2 }
+    let pivot = c.at(axis)
+    let count = primitives.len()
+    let i: u64 = 0
+    let j = count
+    while i < j {
+        while i < j && primitives[i].center.at(axis) < pivot { i += 1 }
+        while i < j && primitives[j - 1].center.at(axis) >= pivot { j -= 1 }
+        if i < j {
+            let p = primitives[i]
+            primitives[i] = primitives[j - 1]
+            primitives[j - 1] = p
+            i += 1
+            j -= 1
+        }
+    }
+    if i == 0 || i == count - 1 { i = count / 2 }
+    Split { axis: axis.to_i32(), index: i, left: bounds_of(primitives[0..i]), right: bounds_of(primitives[i..count]) }
+}
+
+/// Sorts the triangles into a tree, so that those of a leaf are together, and gives its height.
+priv fn build_mesh_tree(mut nodes: Vec<MeshNode>, mut primitives: Vec<Primitive>, median: bool) -> i32 {
+    build_mesh_node(mut nodes, mut primitives[..], 0, median)
+}
+
+/// Adds the node of some triangles, of which the first is at `first`, and all that is in it. Its height is 1 for a leaf, but 0 for one with
+/// more than `FEW_TRIANGLES` that could not be parted.
+priv fn build_mesh_node(mut nodes: Vec<MeshNode>, mut primitives: [Primitive], first: u64, median: bool) -> i32 {
+    let count = primitives.len()
+    let split = Split {}
+    if count > FEW_TRIANGLES {
+        split = if median { split_at_median(mut primitives) } else { split_by_area(mut primitives) }
+        if split.axis < 0 && count > MOST_TRIANGLES { split = split_in_half(primitives) }
+    }
+    if split.axis < 0 {
+        let box = bounds_of(primitives)
+        nodes.push(MeshNode { lower_bound: box.lower_bound, upper_bound: box.upper_bound, data: (count.to_u32() << 2) | 3, link: first.to_u32() })
+        return if count > FEW_TRIANGLES { 0 } else { 1 }
+    }
+
+    let at = nodes.len()
+    let box = split.left.union(split.right)
+    nodes.push(MeshNode { lower_bound: box.lower_bound, upper_bound: box.upper_bound })
+    let left = build_mesh_node(mut nodes, mut primitives[0..split.index], first, median)
+    let second = nodes.len()
+    let right = build_mesh_node(mut nodes, mut primitives[split.index..count], first + split.index, median)
+    nodes[at].data = ((second - at).to_u32() << 2) | split.axis.to_u32()
+    nodes[at].link = (nodes.len() - at).to_u32()
+    std.num.max(left, right) + 1
+}
+
+/// Whether no walk through the tree keeps more nodes than it has room for.
+priv fn is_shallow_enough(nodes: [MeshNode]) -> bool {
+    // How many second boxes are still to come where a node is reached.
+    let waiting: Vec<u32> = Vec.filled(nodes.len(), 0u32)
+    for i in 0..nodes.len() {
+        if nodes[i].is_leaf() { continue }
+        if waiting[i].to_u64() >= MESH_STACK_SIZE - 2 { return false }
+        waiting[i + 1] = waiting[i] + 1
+        waiting[i + nodes[i].count().to_u64()] = waiting[i]
+    }
+    true
+}

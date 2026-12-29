@@ -1,0 +1,234 @@
+/// Sensors: `TestSensor` of Box3D's `test_world.c`, the scene of its `test_step.c` with loose links for its chain, and what happens when things go.
+namespace bbox3d
+
+priv const SEEN: ShapeDef = ShapeDef { enable_sensor_events: true }
+priv const SENSOR: ShapeDef = ShapeDef { is_sensor: true, enable_sensor_events: true }
+
+/// A sensor that is a box of two meters around the origin on a static body, and a ball in it that does not fall.
+priv fn ball_in_sensor() -> (World, BodyId, ShapeId, BodyId, ShapeId) fails { WorldError } {
+    let w = World.new(WorldDef { gravity: Vec3.ZERO })?
+    let ground = w.create_body(BodyDef {})?
+    let sensor = w.create_hull(ground, SENSOR, Hull.from_cube(1.0))?
+    let body = w.create_body(BodyDef { body_type: .Dynamic })?
+    let ball = w.create_sphere(body, SEEN, Sphere { radius: 0.25 })?
+    (w, ground, sensor, body, ball)
+}
+
+/// How many shapes came and how many left, in one step.
+priv fn step_and_count(mut w: World) -> (u64, u64) fails { WorldError } {
+    w.step(DT, 4)?
+    assert w.find_fault() is .None
+    (w.sensor_begin_events().len(), w.sensor_end_events().len())
+}
+
+test "a sensor on a bullet passes a wall once" {
+    let w = World.new(WorldDef {})?
+    let wall = w.create_body(BodyDef { position: Pos.new(1.5, 11.0, 0.0) })?
+    let _ = w.create_hull(wall, SEEN, Hull.from_box(0.5, 10.0, 1.0))?
+    let bullet = w.create_body(BodyDef {
+        body_type: .Dynamic, is_bullet: true, gravity_scale: 0.0, position: Pos.new(7.39814, 4.0, 0.0), linear_velocity: Vec3.new(-20.0, 0.0, 0.0),
+    })?
+    let _ = w.create_sphere(bullet, SENSOR, Sphere { radius: 0.1 })?
+    let (begins, ends) = (0u64, 0u64)
+    while w.body_position(bullet)?.x >= -1.0 {
+        let (begin, end) = step_and_count(mut w)?
+        begins += begin
+        ends += end
+    }
+    assert begins == 1 && ends == 1
+}
+
+test "a sensor sees a shape, stops nothing and has no contacts" {
+    let (w, _, sensor, body, ball) = ball_in_sensor()?
+    assert w.is_sensor(sensor)? && !w.is_sensor(ball)? && w.sensor_overlaps(sensor)?.len() == 0
+    assert step_and_count(mut w)? == (1, 0)
+    let event = w.sensor_begin_events()[0]
+    assert event.sensor == sensor && event.visitor == ball
+    let there = w.sensor_overlaps(sensor)?
+    assert there.len() == 1 && there[0] == ball
+    assert w.sensor_overlaps(ball)?.len() == 0 && w.counters().contact_count == 0
+    // It stays, and that is no event.
+    assert step_and_count(mut w)? == (0, 0)
+    w.set_linear_velocity(body, Vec3.new(30.0, 0.0, 0.0))?
+    let left: u64 = 0
+    for _ in 0..10 { left += step_and_count(mut w)?.1 }
+    assert left == 1 && w.sensor_overlaps(sensor)?.len() == 0 && near(w.body_linear_velocity(body)?.x, 30.0, 1.0e-4)
+}
+
+test "both have to want the events of a sensor" {
+    let (w, _, sensor, _, ball) = ball_in_sensor()?
+    w.enable_sensor_events(ball, false)?
+    assert step_and_count(mut w)? == (0, 0)
+    w.enable_sensor_events(ball, true)?
+    assert step_and_count(mut w)? == (1, 0)
+    w.enable_sensor_events(sensor, false)?
+    assert step_and_count(mut w)? == (0, 1) && w.sensor_overlaps(sensor)?.len() == 0
+    let w = World.new(WorldDef {})?
+    let body = w.create_body(BodyDef { body_type: .Dynamic })?
+    // As in Box3D, no shape has them unless it is asked for.
+    assert !w.are_sensor_events_enabled(w.create_sphere(body, ShapeDef { is_sensor: true }, Sphere { radius: 1.0 })?)?
+}
+
+test "a sensor goes by filters, sees no shape of its own body, and asks the user" {
+    let (w, ground, sensor, _, ball) = ball_in_sensor()?
+    let _ = w.create_sphere(ground, SEEN, Sphere { radius: 0.5 })?
+    assert step_and_count(mut w)? == (1, 0)
+    w.set_filter(ball, Filter { mask_bits: 0 }, false)?
+    assert step_and_count(mut w)? == (0, 1)
+    w.set_filter(ball, Filter {}, false)?
+    assert step_and_count(mut w)? == (1, 0)
+
+    let other = w.create_body(BodyDef { body_type: .Dynamic, position: Pos.new(0.0, 0.7, 0.0) })?
+    let _ = w.create_sphere(other, ShapeDef { enable_sensor_events: true, enable_custom_filtering: true }, Sphere { radius: 0.1 })?
+    let hooks = RefuseSensor { sensor: sensor, asked: 0 }
+    w.step_with(mut hooks, DT, 4)?
+    assert hooks.asked == 1
+    assert w.sensor_overlaps(sensor)?.len() == 1
+}
+
+@derive(Copy)
+priv struct RefuseSensor { sensor: ShapeId, asked: i32 }
+
+impl StepHooks for RefuseSensor {
+    fn should_collide(mut self_: RefuseSensor, shape_a: ShapeId, shape_b: ShapeId) -> bool {
+        if shape_a != self_.sensor { return true }
+        self_.asked += 1
+        false
+    }
+}
+
+test "what is destroyed leaves a sensor, and so does everything when the sensor goes" {
+    let (w, _, sensor, body, ball) = ball_in_sensor()?
+    let _ = step_and_count(mut w)?
+    w.destroy_body(body)?
+    // Until the next step it is there, with an id that is stale.
+    assert w.sensor_overlaps(sensor)?.len() == 1 && !w.is_shape_valid(w.sensor_overlaps(sensor)?[0])
+    // The place of the old ball, but another ball.
+    let again = w.create_body(BodyDef { body_type: .Dynamic })?
+    let new_ball = w.create_sphere(again, SEEN, Sphere { radius: 0.25 })?
+    assert new_ball.index1 == ball.index1 && step_and_count(mut w)? == (1, 1)
+    assert w.sensor_end_events()[0].visitor == ball && w.sensor_begin_events()[0].visitor == new_ball
+
+    w.destroy_shape(sensor, true)?
+    assert w.find_fault() is .None && step_and_count(mut w)? == (0, 1)
+    let event = w.sensor_end_events()[0]
+    assert event.sensor == sensor && event.visitor == new_ball && !w.is_shape_valid(sensor)
+    assert step_and_count(mut w)? == (0, 0)
+}
+
+test "bodies that are turned off or teleported leave a sensor, and one that sleeps stays in it" {
+    let (w, ground, sensor, body, _) = ball_in_sensor()?
+    assert step_and_count(mut w)? == (1, 0)
+    w.disable_body(body)?
+    assert step_and_count(mut w)? == (0, 1)
+    w.enable_body(body)?
+    assert step_and_count(mut w)? == (1, 0)
+    w.set_transform(body, Pos.new(5.0, 0.0, 0.0), Quat.IDENTITY)?
+    assert step_and_count(mut w)? == (0, 1)
+    w.set_transform(body, Pos.new(0.0, 1.0, 0.0), Quat.IDENTITY)?
+    assert step_and_count(mut w)? == (1, 0)
+    w.set_awake(body, false)?
+    for _ in 0..3 { assert step_and_count(mut w)? == (0, 0) }
+    assert !w.is_body_awake(body)? && w.sensor_overlaps(sensor)?.len() == 1
+    w.disable_body(ground)?
+    assert step_and_count(mut w)? == (0, 1)
+    w.enable_body(ground)?
+    // Also in a step in which no time passes.
+    w.step(0.0, 4)?
+    assert w.sensor_begin_events().len() == 1
+}
+
+test "a sensor that is taken out of the middle leaves the others in their place" {
+    let w = World.new(WorldDef { gravity: Vec3.ZERO })?
+    let ground = w.create_body(BodyDef {})?
+    let sensors: Vec<ShapeId> = []
+    for i in 0..4 { sensors.push(w.create_sphere(ground, SENSOR, Sphere { center: Vec3.new(3.0 * i.to_f32(), 0.0, 0.0), radius: 1.0 })?) }
+    let body = w.create_body(BodyDef { body_type: .Kinematic, position: Pos.new(9.0, 0.0, 0.0) })?
+    let ball = w.create_sphere(body, SEEN, Sphere { radius: 0.25 })?
+    w.destroy_shape(sensors[1], true)?
+    assert step_and_count(mut w)? == (1, 0) && w.sensor_begin_events()[0] == SensorBeginEvent { sensor: sensors[3], visitor: ball }
+    w.destroy_shape(sensors[3], true)?
+    assert step_and_count(mut w)? == (0, 1) && w.sensor_overlaps(sensors[2])?.len() == 0
+}
+
+test "what goes through a sensor within a step is seen, unless a wall is before it" {
+    for wall in [false, true] {
+        let w = World.new(WorldDef { gravity: Vec3.ZERO })?
+        let ground = w.create_body(BodyDef {})?
+        let sensor = w.create_hull(ground, SENSOR, Hull.from_box(0.02, 2.0, 2.0))?
+        if wall { let _ = w.create_hull(ground, ShapeDef {}, Hull.from_offset_box(0.02, 2.0, 2.0, Vec3.new(-1.0, 0.0, 0.0)))? }
+        let body = w.create_body(BodyDef { body_type: .Dynamic, position: Pos.new(-2.0, 0.0, 0.0), linear_velocity: Vec3.new(240.0, 0.0, 0.0) })?
+        let ball = w.create_sphere(body, SEEN, Sphere { radius: 0.1 })?
+        let (begins, ends) = step_and_count(mut w)?
+        assert begins == (if wall { 0 } else { 1 }) && ends == 0
+        if !wall {
+            assert w.sensor_begin_events()[0].visitor == ball && w.body_position(body)?.x > 1.0
+            // It was gone at the end of that step already.
+            assert w.sensor_overlaps(sensor)?.len() == 1 && step_and_count(mut w)? == (0, 1)
+        }
+    }
+}
+
+test "a pyramid, bullets and a sensor tell the same each time" {
+    let first = mixed_scene()?
+    assert first.0 > 0 && first.1 > 0 && first.2 < 55 + 6 + 4
+    assert mixed_scene()? == first
+}
+
+/// How many shapes a sensor saw, how many hits there were, and how many bodies are awake after 400 steps.
+priv fn mixed_scene() -> (u64, u64, i32) fails { WorldError } {
+    let w = World.new(WorldDef {})?
+    let ground = w.create_body(BodyDef {})?
+    let _ = w.create_hull(ground, ShapeDef {}, Hull.from_box(40.0, 1.0, 40.0))?
+    let _ = w.create_hull(ground, SENSOR, Hull.from_offset_box(4.0, 2.0, 4.0, Vec3.new(10.0, 2.0, 0.0)))?
+    let def = ShapeDef { enable_sensor_events: true, enable_hit_events: true }
+    for row in 0..10 {
+        for col in 0..10 - row {
+            let at = Pos.new(-5.0 + col.to_f32() * 1.05 + row.to_f32() * 0.525, 0.5 + row.to_f32(), 0.0)
+            let _ = w.create_hull(w.create_body(BodyDef { body_type: .Dynamic, position: at })?, def, Hull.from_cube(0.5))?
+        }
+    }
+    for i in 0..6 {
+        let link = w.create_body(BodyDef { body_type: .Dynamic, position: Pos.new(12.0 + i.to_f32(), 8.0, 0.0) })?
+        let _ = w.create_hull(link, def, Hull.from_box(0.5, 0.125, 0.125))?
+    }
+    for i in 0..4 {
+        let body = w.create_body(BodyDef {
+            body_type: .Dynamic, is_bullet: true, position: Pos.new(-30.0, 1.0 + 2.0 * i.to_f32(), 0.0), linear_velocity: Vec3.new(200.0, 0.0, 0.0),
+        })?
+        let _ = w.create_sphere(body, SEEN, Sphere { radius: 0.1 })?
+    }
+    let (seen, hits) = (0u64, 0u64)
+    for _ in 0..400 {
+        w.step(DT, 4)?
+        seen += w.sensor_begin_events().len()
+        hits += w.contact_hit_events().len()
+    }
+    (seen, hits, w.awake_body_count())
+}
+
+test "shapes that go in and out of sensors ask for no memory" {
+    let w = World.new(WorldDef { gravity: Vec3.ZERO, enable_sleep: false })?
+    let ground = w.create_body(BodyDef {})?
+    for x in [-1.0f32, 0.0, 1.0] { let _ = w.create_hull(ground, SENSOR, Hull.from_offset_box(0.2, 5.0, 5.0, Vec3.new(x, 0.0, 0.0)))? }
+    let ids: Vec<BodyId> = []
+    for _ in 0..60 {
+        let id = w.create_body(BodyDef { body_type: .Dynamic })?
+        let _ = w.create_hull(id, SEEN, Hull.from_cube(0.1))?
+        ids.push(id)
+    }
+    let before: u64 = 0
+    let seen: u64 = 0
+    for round in 0..8 {
+        if round == 4 { before = std.perf.heap_allocs() }
+        for i in 0..ids.len() {
+            w.set_transform(ids[i], Pos.new(-3.0, (i / 8).to_f32() - 3.5, (i % 8).to_f32() - 3.5), Quat.IDENTITY)?
+            w.set_linear_velocity(ids[i], Vec3.new(6.0 * (1 + i % 5 * 5).to_f32(), 0.0, 0.0))?
+        }
+        for _ in 0..60 {
+            w.step(DT, 4)?
+            seen += w.sensor_begin_events().len()
+        }
+    }
+    assert seen > 8 * 100 && std.perf.heap_allocs() == before
+}

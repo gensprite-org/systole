@@ -1,0 +1,285 @@
+/// Worlds that are saved and taken back.
+namespace bbox3d
+
+/// Numbers that look random, the same each time.
+priv fn next_random(mut seed: u32) -> u32 {
+    seed = seed ^ (seed << 13)
+    seed = seed ^ (seed >> 17)
+    seed = seed ^ (seed << 5)
+    seed
+}
+
+priv fn random_f32(mut seed: u32, low: f32, high: f32) -> f32 { low + (high - low) * ((next_random(mut seed) >> 8).to_f32() / 16777216.0) }
+
+/// A compound with a child of each kind.
+priv fn some_compound() -> Option<Compound> {
+    let b = CompoundBuilder.new()
+    b.add_hull(Hull.from_box(2.0, 0.5, 2.0), Transform.IDENTITY, SurfaceMaterial { friction: 0.7 })
+    b.add_hull(Hull.from_box(2.0, 0.5, 2.0), Transform { p: Vec3.new(3.5, 0.3, 0.0), q: Quat.from_axis_angle(Vec3.new(0.0, 0.0, 1.0), 0.2) }, SurfaceMaterial { friction: 0.2 })
+    b.add_capsule(Capsule { center1: Vec3.new(-3.0, 0.0, -2.0), center2: Vec3.new(-3.0, 0.0, 2.0), radius: 0.6 }, SurfaceMaterial { friction: 0.7 })
+    b.add_sphere(Sphere { center: Vec3.new(0.0, 0.5, 2.5), radius: 0.8 }, SurfaceMaterial { restitution: 0.4 })
+    if Mesh.from_grid(3, 3, 1.5, 2, true) is .Some(mesh) {
+        b.add_mesh(mesh, Transform { p: Vec3.new(0.0, 0.1, -4.0), q: Quat.IDENTITY }, Vec3.new(1.2, 1.0, 1.0), [SurfaceMaterial {}, SurfaceMaterial { friction: 0.1 }])
+    }
+    b.build()
+}
+
+/// A world with something of everything: a floor that is a mesh, and beside it a box, a height field, a compound, a sensor, chains of joints, and bodies
+/// that fall on all of it.
+priv fn busy_world() -> World fails { WorldError } {
+    let w = World.new(WorldDef { world: 3, user_data: 77 })?
+    let floor = w.create_body(BodyDef { name: "floor", position: Pos.new(0.0, -1.0, 0.0), user_data: 5 })?
+    let materials: Vec<SurfaceMaterial> = [SurfaceMaterial { friction: 0.4 }, SurfaceMaterial { friction: 0.9, restitution: 0.3 }, SurfaceMaterial { rolling_resistance: 0.1 }]
+    if Mesh.from_grid(8, 8, 1.5, 3, true) is .Some(mesh) { let _ = w.create_mesh(floor, ShapeDef { materials: move materials, name: "grid" }, mesh, Vec3.ONE)? }
+    let _ = w.create_hull(floor, ShapeDef { name: "slab" }, Hull.from_offset_box(6.0, 0.5, 6.0, Vec3.new(12.0, 0.0, 0.0)))?
+    let _ = w.create_sphere(floor, ShapeDef { is_sensor: true, enable_sensor_events: true }, Sphere { center: Vec3.new(0.0, 2.0, 0.0), radius: 1.5 })?
+
+    if HeightField.from_wave(9, 9, Vec3.new(1.0, 0.5, 1.0), 0.1, 0.13, true) is .Some(field) {
+        let _ = w.create_height_field(w.create_body(BodyDef { position: Pos.new(20.0, 0.0, -4.0), rotation: Quat.IDENTITY })?, ShapeDef { name: "hills" }, field)?
+    }
+    if some_compound() is .Some(compound) { let _ = w.create_compound(w.create_body(BodyDef { position: Pos.new(36.0, 0.0, 0.0) })?, ShapeDef {}, compound)? }
+
+    let before = floor
+    for i in 0..6 {
+        let link = w.create_body(BodyDef { body_type: .Dynamic, position: Pos.new(14.0 + i.to_f32(), 6.0, 0.0), name: "link" })?
+        let _ = w.create_capsule(link, ShapeDef {}, Capsule { center1: Vec3.new(-0.3, 0.0, 0.0), center2: Vec3.new(0.3, 0.0, 0.0), radius: 0.15 })?
+        let base = JointDef {
+            body_a: before, body_b: link, local_frame_b: Transform { p: Vec3.new(-0.5, 0.0, 0.0), q: Quat.IDENTITY },
+            local_frame_a: Transform { p: if i == 0 { Vec3.new(13.5, 7.0, 0.0) } else { Vec3.new(0.5, 0.0, 0.0) }, q: Quat.IDENTITY },
+        }
+        let _ = match i % 3 {
+            0 => w.create_spherical_joint(SphericalJointDef { base: base, enable_cone_limit: true, cone_angle: 0.6, enable_spring: true, hertz: 2.0, damping_ratio: 0.5 })?,
+            1 => w.create_revolute_joint(RevoluteJointDef { base: base, enable_limit: true, lower_angle: -0.4, upper_angle: 0.5, enable_motor: true, max_motor_torque: 3.0, motor_speed: 1.0 })?,
+            _ => w.create_weld_joint(WeldJointDef { base: base, linear_hertz: 5.0, linear_damping_ratio: 1.0 })?,
+        }
+        before = link
+    }
+    w
+}
+
+/// Does to a world what a game would do in a step, and steps it.
+priv fn go_on(mut w: World, step: u32) fails { WorldError } {
+    let seed = 7919 * (step + 1)
+    if step % 3 == 0 && step < 150 {
+        let x: f32 = match step / 3 % 4 { 0 => 0.0, 1 => 12.0, 2 => 24.0, _ => 36.0 }
+        let body = w.create_body(BodyDef {
+            body_type: .Dynamic, position: Pos.new(x + random_f32(mut seed, -2.0, 2.0), random_f32(mut seed, 2.0, 6.0), random_f32(mut seed, -2.0, 2.0)),
+            angular_velocity: Vec3.new(random_f32(mut seed, -4.0, 4.0), 0.0, random_f32(mut seed, -4.0, 4.0)), user_data: step.to_u64(), is_bullet: step % 5 == 0,
+        })?
+        let def = ShapeDef { enable_sensor_events: true, enable_contact_events: true, enable_hit_events: true, material: SurfaceMaterial { restitution: random_f32(mut seed, 0.0, 0.5) } }
+        let _ = match step % 4 {
+            0 => w.create_hull(body, def, Hull.from_box(0.4, 0.3, 0.5))?,
+            1 => w.create_sphere(body, def, Sphere { radius: 0.4 })?,
+            2 => w.create_capsule(body, def, Capsule { center1: Vec3.new(0.0, -0.3, 0.0), center2: Vec3.new(0.0, 0.3, 0.0), radius: 0.25 })?,
+            _ => { if Hull.from_rock(0.5) is .Some(rock) { w.create_hull(body, def, rock)? } else { ShapeId {} } }
+        }
+    }
+    if step % 11 == 10 {
+        // Destroys one body, whichever has that place now.
+        let at = 1 + next_random(mut seed) % (w.bodies.len().to_u32() - 1)
+        if w.bodies[at.to_u64()].id != NONE { w.destroy_body(w.body_id(at.to_i32()))? }
+    }
+    w.step(1.0 / 60.0, 4)?
+}
+
+/// All that a world would be saved as.
+priv fn image_of(w: World, mut shapes: GeometryTable) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    write_image(w, mut shapes, mut out, true)
+    out
+}
+
+/// Whether two worlds tell the same of their last step.
+priv fn same_events(a: World, b: World) -> bool {
+    a.contact_begin_events().len == b.contact_begin_events().len && a.contact_end_events().len == b.contact_end_events().len &&
+        a.contact_hit_events().len == b.contact_hit_events().len && a.sensor_begin_events() == b.sensor_begin_events() &&
+        a.sensor_end_events() == b.sensor_end_events() && a.joint_events() == b.joint_events()
+}
+
+test "a world that is taken back goes on as if it had never stopped" {
+    let w = busy_world()?
+    let shapes = GeometryTable.new()
+    for step in 0u32..240 {
+        go_on(mut w, step)?
+        if step % 17 != 5 { continue }
+        let out = std.bytes.Bytes.new()
+        w.save_state(mut shapes, mut out)
+        // Into an empty world, and into one that has gone on.
+        let other = World.new(WorldDef { world: 3 })?
+        other.load_state(mut shapes, out.view_of())?
+        assert(image_of(other, mut shapes).view_of() == out.view_of())
+        for next in step + 1..step + 25 {
+            go_on(mut w, next)?
+            go_on(mut other, next)?
+            assert(hash_world(w) == hash_world(other) && same_events(w, other))
+            assert(other.find_fault().is_none())
+        }
+        assert(image_of(w, mut shapes).view_of() == image_of(other, mut shapes).view_of())
+        w.load_state(mut shapes, out.view_of())?
+        assert(image_of(w, mut shapes).view_of() == out.view_of())
+    }
+    assert(w.user_data() == 77)
+}
+
+test "a world keeps its names and the data of the user" {
+    let w = busy_world()?
+    let shapes = GeometryTable.new()
+    let out = std.bytes.Bytes.new()
+    w.save_state(mut shapes, mut out)
+    let other = World.new(WorldDef { world: 9 })?
+    other.load_state(mut shapes, out.view_of())?
+    let floor = other.body_id(0)
+    assert(floor.world == 9 && other.body_name(floor)? == "floor" && other.body_user_data(floor)? == 5)
+    assert(other.shape_name(other.shape_id(0))? == "grid" && other.shape_material_count(other.shape_id(0))? == 3)
+}
+
+test "a world that goes back has the names of then" {
+    let w = World.new(WorldDef {})?
+    let ball = w.create_body(BodyDef { body_type: .Dynamic, name: "ball" })?
+    let shape = w.create_sphere(ball, ShapeDef { name: "round" }, Sphere { radius: 0.5 })?
+    let shapes = GeometryTable.new()
+    let then = std.bytes.Bytes.new()
+    w.save_state(mut shapes, mut then)
+    w.set_body_name(ball, "stone")?
+    w.set_shape_name(shape, "")?
+    let other = w.create_body(BodyDef { name: "other" })?
+    w.step(1.0 / 60.0, 4)?
+    let now = std.bytes.Bytes.new()
+    w.save_state(mut shapes, mut now)
+    for _i in 0..2 {
+        w.load_state(mut shapes, then.view_of())?
+        assert(w.body_name(ball)? == "ball" && w.shape_name(shape)? == "round" && !w.is_body_valid(other))
+        w.load_state(mut shapes, now.view_of())?
+        assert(w.body_name(ball)? == "stone" && w.shape_name(shape)? == "" && w.body_name(other)? == "other")
+    }
+}
+
+/// A bad image must leave even a nonempty destination as it was.
+priv fn expect_broken(mut w: World, mut shapes: GeometryTable, bad: std.bytes.Bytes) {
+    let before = image_of(w, mut shapes)
+    assert (try { w.load_state(mut shapes, bad.view_of())? }) is .Err(.Broken)
+    assert(image_of(w, mut shapes).view_of() == before.view_of())
+}
+
+test "a snapshot refuses nonfinite settings, body sims and solver states" {
+    // The stack and fields from issue #9. Find the awake set after the six id pools.
+    let w = World.new(WorldDef { enable_sleep: false })?
+    let floor = w.create_body(BodyDef { position: Pos.new(0.0, -1.0, 0.0) })?
+    let _ = w.create_hull(floor, ShapeDef {}, Hull.from_box(30.0, 1.0, 30.0))?
+    for k in 0..3i32 {
+        let b = w.create_body(BodyDef { body_type: .Dynamic, position: Pos.new(0.3 * k.to_f32(), 0.5 + 1.1 * k.to_f32(), 0.0) })?
+        let _ = w.create_hull(b, ShapeDef { density: 1.0 }, Hull.from_cube(0.5))?
+    }
+    for _i in 0..30 { w.step(1.0 / 60.0, 4)? }
+    let shapes = GeometryTable.new()
+    let good = image_of(w, mut shapes)
+    let at: u64 = 16 + 97
+    for _i in 0..6 { at += 8 + 4 * u32_at(good.view_of(), at + 4).to_u64() }
+    // One static sim, no disabled bodies.
+    let sim = at + 4 + 2 * 24 + SIM_SIZE + 8
+    let state = sim + 3 * SIM_SIZE + 4
+    let other = World.new(WorldDef {})?
+    other.load_state(mut shapes, good.view_of())?
+    other.step(1.0 / 60.0, 4)?
+    for run in [
+        (16u64, 5u64), (40, 6), (76, 2), (sim, 10), (sim + 44, 51),
+        (state, 3), (state + 16, 3), (state + 32, 3), (state + 48, 4),
+    ] {
+        for i in 0..run.1 {
+            for bits in [0x7FC00000u32, 0x7F800000, 0xFF800000] {
+                let bad = good.clone()
+                bad.put_u32_le(run.0 + 4 * i, bits)
+                expect_broken(mut other, mut shapes, bad)
+            }
+        }
+    }
+}
+
+test "a snapshot checks sleeping sims, shapes, contacts, tree nodes and joints" {
+    let w = World.new(WorldDef {})?
+    let floor = w.create_body(BodyDef {})?
+    let _ = w.create_sphere(floor, ShapeDef {}, Sphere { radius: 1.0 })?
+    let ball = w.create_body(BodyDef { body_type: .Dynamic, position: Pos.new(0.0, 1.9, 0.0) })?
+    let _ = w.create_sphere(ball, ShapeDef {}, Sphere { radius: 1.0 })?
+    w.step(1.0 / 60.0, 4)?
+    let sleeper = w.create_body(BodyDef { body_type: .Dynamic, is_awake: false })?
+    let shapes = GeometryTable.new()
+    let good = image_of(w, mut shapes)
+    let other = World.new(WorldDef {})?
+    let _ = other.create_body(BodyDef { name: "keep" })?
+    let set = FIRST_SLEEPING_SET.to_u64()
+    assert(w.sets[set].sims.len() == 1 && w.contact_surfaces[0].manifold_count == 1)
+    for i in 0..9 {
+        w.load_state(mut shapes, good.view_of())?
+        match i {
+            0 => w.sets[set].sims[0].force.y = std.f32.NAN,
+            1 => w.bodies[0].sleep_time = std.f32.INFINITY,
+            2 => w.shapes[0].material.friction = std.f32.NAN,
+            3 => w.shapes[0].geometry = .Sphere { sphere: Sphere { radius: std.f32.INFINITY } },
+            4 => w.fat_aabbs[0].lower_bound.z = std.f32.NEG_INFINITY,
+            5 => w.broad_phase.trees[0].nodes[0].aabb.upper_bound.x = std.f32.NAN,
+            6 => w.contact_surfaces[0].restitution = std.f32.INFINITY,
+            7 => w.contacts[0].simplex_cache.metric = std.f32.NAN,
+            _ => w.manifolds.all[0].points[0].normal_impulse = std.f32.NEG_INFINITY,
+        }
+        let bad = image_of(w, mut shapes)
+        expect_broken(mut other, mut shapes, bad)
+    }
+    w.load_state(mut shapes, good.view_of())?
+    let _ = w.create_revolute_joint(RevoluteJointDef { base: JointDef { body_a: floor, body_b: sleeper } })?
+    let joint = image_of(w, mut shapes)
+    w.load_state(mut shapes, joint.view_of())?
+    w.joints.sims[0].local_frame_b.q.s = std.f32.NAN
+    let frame = image_of(w, mut shapes)
+    expect_broken(mut other, mut shapes, frame)
+    w.load_state(mut shapes, joint.view_of())?
+    w.joints.revolutes.items[0].perp_y.z = std.f32.INFINITY
+    let axis = image_of(w, mut shapes)
+    expect_broken(mut other, mut shapes, axis)
+}
+
+test "a snapshot refuses nonfinite geometry even with the right hash" {
+    let w = World.new(WorldDef {})?
+    let floor = w.create_body(BodyDef {})?
+    let _ = w.create_hull(floor, ShapeDef {}, Hull.from_cube(1.0))?
+    let shapes = GeometryTable.new()
+    let good = image_of(w, mut shapes)
+    let hull = Hull.from_cube(1.0)
+    hull.central_inertia.cy.z = std.f32.NAN
+    set_hash(mut hull)
+    let bad = GeometryTable.new()
+    let _ = intern_hull(mut bad, hull)
+    expect_broken(mut w, mut bad, good)
+    w.load_state(mut shapes, good.view_of())?
+}
+
+test "a snapshot that was spoiled is refused, or is a world that can be used" {
+    let w = busy_world()?
+    for step in 0u32..60 { go_on(mut w, step)? }
+    let shapes = GeometryTable.new()
+    let good = std.bytes.Bytes.new()
+    w.save_state(mut shapes, mut good)
+    let seed: u32 = 99
+    let (taken, refused) = (0u64, 0u64)
+    let size = good.len().to_u32()
+    for i in 0u32..400 {
+        let bad = good.clone()
+        // One in four in what only our own images have, at their end.
+        let at = if i % 4 == 0 { size - 4 - next_random(mut seed) % 100 } else { 4 * (next_random(mut seed) % (size / 4)) }
+        let odd = [0u32, 1, 3, 0xFFFFFFFF, 0x7FFFFFFF, 0x80000000, 0x7FC00000, next_random(mut seed)]
+        bad.put_u32_le(at.to_u64(), odd[(next_random(mut seed) % 8).to_u64()])
+        if i % 40 == 7 { bad.truncate(at.to_u64()) }
+        let before = hash_world(w)
+        let other = World.new(WorldDef { world: 3 })?
+        if (try { other.load_state(mut shapes, bad.view_of())? }).is_err() {
+            refused += 1
+            assert(other.body_ids.count() == 0 && other.find_fault().is_none())
+            continue
+        }
+        taken += 1
+        for _k in 0..4 { other.step(1.0 / 60.0, 2)? }
+        let _ = other.counters()
+        assert(hash_world(w) == before)
+    }
+    assert(taken > 50 && refused > 50)
+}

@@ -1,0 +1,147 @@
+/// Questions about one body alone, wherever it is said to be: the pose is given and not taken from the world, so a game can ask about a
+/// place where the body is not. Everything is computed from `origin`, which keeps precision far from that of the world.
+namespace bbox3d
+
+/// What a ray or a moving shape hits first of a body, looking no farther than `max_fraction` of the translation.
+pub fn World.cast_ray_at_body(
+    w: World, id: BodyId, origin: Pos, translation: Vec3, filter: QueryFilter, max_fraction: f32, pose: WorldTransform,
+) -> Option<RayHit> fails { WorldError } {
+    let input = RayCastInput { translation: translation, max_fraction: max_fraction }
+    let transform = pose.relative_to(origin)
+    let best: Option<RayHit> = .None
+    let next = w.bodies[w.body_index(id)?.to_u64()].head_shape
+    while next != NONE {
+        let index = next
+        let shape = w.shapes[index.to_u64()]
+        next = shape.next_shape
+        if !shape.filter.accepts(filter) { continue }
+        let out = shape.geometry.ray_cast(w.solids, transform, input)
+        if !out.hit || out.fraction > input.max_fraction { continue }
+        best = Option.Some(ray_hit(w, index, origin, out))
+        input.max_fraction = out.fraction
+    }
+    best
+}
+
+/// The same for a proxy whose points are from `origin`. With `can_encroach` one that has a radius and touches the body from the start can go
+/// on a little.
+pub fn World.cast_shape_at_body(
+    w: World, id: BodyId, origin: Pos, proxy: ShapeProxy, translation: Vec3, filter: QueryFilter, max_fraction: f32, can_encroach: bool,
+    pose: WorldTransform,
+) -> Option<RayHit> fails { WorldError } {
+    let left = max_fraction
+    let transform = pose.relative_to(origin)
+    let best: Option<RayHit> = .None
+    let next = w.bodies[w.body_index(id)?.to_u64()].head_shape
+    while next != NONE {
+        let index = next
+        let shape = w.shapes[index.to_u64()]
+        next = shape.next_shape
+        if !shape.filter.accepts(filter) { continue }
+        let input = ShapeCastInput { proxy: proxy, translation: translation, max_fraction: left, can_encroach: can_encroach }
+        let out = shape.geometry.shape_cast(w.solids, transform, input)
+        if !out.hit || out.fraction > left { continue }
+        best = Option.Some(ray_hit(w, index, origin, out))
+        left = out.fraction
+    }
+    best
+}
+
+/// Whether any shape of a body overlaps a proxy whose points are from `origin`.
+pub fn World.overlaps_body(w: World, id: BodyId, origin: Pos, proxy: ShapeProxy, filter: QueryFilter, pose: WorldTransform) -> bool fails { WorldError } {
+    let transform = pose.relative_to(origin)
+    let next = w.bodies[w.body_index(id)?.to_u64()].head_shape
+    while next != NONE {
+        let shape = w.shapes[next.to_u64()]
+        if shape.filter.accepts(filter) && shape.geometry.overlaps(w.solids, transform, proxy) { return true }
+        next = shape.next_shape
+    }
+    false
+}
+
+/// The plane between a character and a shape of a body.
+@derive(Copy, Eq)
+pub struct BodyPlane { pub shape: ShapeId = ShapeId {}, pub result: PlaneResult = PlaneResult {} }
+
+/// Adds to `planes` those between a mover and the convex shapes of a body, until there are `capacity` of them.
+pub fn World.collide_mover_with_body(
+    w: World, mut planes: Vec<BodyPlane>, id: BodyId, capacity: u64, origin: Pos, mover: Capsule, filter: QueryFilter, pose: WorldTransform,
+) fails { WorldError } {
+    let transform = pose.relative_to(origin)
+    let next = w.bodies[w.body_index(id)?.to_u64()].head_shape
+    while next != NONE && planes.len() < capacity {
+        let index = next
+        let shape = w.shapes[index.to_u64()]
+        next = shape.next_shape
+        if !shape.filter.accepts(filter) { continue }
+        if shape.geometry.collide_mover(w.solids, transform, mover) is .Some(plane) { planes.push(BodyPlane { shape: w.shape_id(index), result: plane }) }
+    }
+}
+
+/// Where a mover and a body that both move first touch.
+@derive(Copy, Eq)
+pub struct BodyImpact {
+    pub shape: ShapeId = ShapeId {},
+    pub point: Pos = Pos {},
+    /// From the body to the mover.
+    pub normal: Vec3 = Vec3 {},
+    /// Of the time. Always more than 0 and less than 1.
+    pub fraction: f32 = 0.0,
+}
+
+/// When a mover that goes along `translation` meets the convex shapes of a body that goes from one pose to another, turning, in the same time.
+/// Shapes that it touches from the start do not count.
+pub fn World.mover_impact_with_body(
+    w: World, id: BodyId, origin: Pos, mover: Capsule, translation: Vec3, filter: QueryFilter, pose1: WorldTransform, pose2: WorldTransform,
+) -> Option<BodyImpact> fails { WorldError } {
+    let body = w.body_index(id)?
+    let local_center = w.sim_at(body).local_center
+    let sweep = Sweep {
+        local_center: local_center, c1: pose1.relative_to(origin).point(local_center), c2: pose2.relative_to(origin).point(local_center), q1: pose1.q, q2: pose2.q,
+    }
+    let points: [Vec3; 2] = [mover.center1, mover.center2]
+    let solids: Solids = w.solids
+    let left: f32 = 1.0
+    let best: Option<BodyImpact> = .None
+    let next = w.bodies[body.to_u64()].head_shape
+    while next != NONE {
+        let index = next
+        let shape = w.shapes[index.to_u64()]
+        next = shape.next_shape
+        if !shape.geometry.is_convex() || !shape.filter.accepts(filter) { continue }
+        let core = shape.geometry.core_points()
+        let out = time_of_impact(ToiInput {
+            proxy_a: ShapeProxy.new(shape.geometry.cloud(solids, core), shape.geometry.radius()), proxy_b: ShapeProxy.new(points, mover.radius),
+            sweep_a: sweep, sweep_b: Sweep { c2: translation }, max_fraction: left,
+        })
+        if !(0.0 < out.fraction && out.fraction < left) { continue }
+        left = out.fraction
+        best = Option.Some(BodyImpact { shape: w.shape_id(index), point: origin.offset(out.point), normal: out.normal, fraction: out.fraction })
+    }
+    best
+}
+
+/// How far a point is from the clouds that the convex shapes of a body are wrapped around, without their radii, and the nearest point of
+/// those: for a sphere it is the center. Without such shapes that is the origin of the body, and the distance is the greatest there is.
+pub fn World.closest_point_of_body(w: World, id: BodyId, target: Vec3) -> (f32, Vec3) fails { WorldError } {
+    let body = w.body_index(id)?
+    let transform = w.sim_at(body).transform.relative_to(Pos.ZERO)
+    let points: [Vec3; 1] = [target]
+    let solids: Solids = w.solids
+    let least = std.f32.MAX
+    let nearest = transform.p
+    let next = w.bodies[body.to_u64()].head_shape
+    while next != NONE {
+        let shape = w.shapes[next.to_u64()]
+        next = shape.next_shape
+        if !shape.geometry.is_convex() { continue }
+        let core = shape.geometry.core_points()
+        let cache = SimplexCache {}
+        let out = shape_distance(ShapeProxy.new(points, 0.0), ShapeProxy.new(shape.geometry.cloud(solids, core), shape.geometry.radius()), transform, false, mut cache)
+        if out.distance < least {
+            least = out.distance
+            nearest = out.point_b
+        }
+    }
+    (least, nearest)
+}

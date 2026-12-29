@@ -49,6 +49,10 @@ pub fn World.world_point_velocity(w: World, id: BodyId, point: Pos) -> Vec3 fail
 pub fn World.set_transform(mut w: World, id: BodyId, position: Pos, rotation: Quat) fails { WorldError } {
     if !position.is_valid() || !rotation.is_valid() { fail .InvalidInput }
     let body = w.body_index(id)?
+    w.note(OP_BODY_SET_TRANSFORM, id.to_u64(), { mut out =>
+        push_pos(mut out, position)
+        push_quat(mut out, rotation)
+    })
     let b = w.bodies[body.to_u64()]
     let set = b.set_index.to_u64()
     let i = b.local_index.to_u64()
@@ -64,7 +68,7 @@ pub fn World.set_transform(mut w: World, id: BodyId, position: Pos, rotation: Qu
     let shape = b.head_shape
     while shape != NONE {
         let at = shape.to_u64()
-        w.shapes[at].aabb = w.shapes[at].geometry.fat_aabb(w.hulls.hulls, transform, SPECULATIVE_DISTANCE)
+        w.shapes[at].aabb = w.shapes[at].geometry.fat_aabb(w.solids, transform, SPECULATIVE_DISTANCE)
         if grow_fat_aabb(mut w, shape) && w.shapes[at].proxy_key != NONE { w.broad_phase.move_proxy(w.shapes[at].proxy_key, w.fat_aabbs[at]) }
         shape = w.shapes[at].next_shape
     }
@@ -74,6 +78,7 @@ pub fn World.set_transform(mut w: World, id: BodyId, position: Pos, rotation: Qu
 pub fn World.set_linear_velocity(mut w: World, id: BodyId, v: Vec3) fails { WorldError } {
     if !v.is_valid() { fail .InvalidInput }
     let body = w.body_index(id)?
+    w.note(OP_BODY_SET_LINEAR_VELOCITY, id.to_u64(), { mut out => push_vec3(mut out, v) })
     if w.bodies[body.to_u64()].body_type == .Static { return }
     if v.length_squared() > 0.0 { wake_body(mut w, body) }
     let b = w.bodies[body.to_u64()]
@@ -84,6 +89,7 @@ pub fn World.set_linear_velocity(mut w: World, id: BodyId, v: Vec3) fails { Worl
 pub fn World.set_angular_velocity(mut w: World, id: BodyId, v: Vec3) fails { WorldError } {
     if !v.is_valid() { fail .InvalidInput }
     let body = w.body_index(id)?
+    w.note(OP_BODY_SET_ANGULAR_VELOCITY, id.to_u64(), { mut out => push_vec3(mut out, v) })
     if w.bodies[body.to_u64()].body_type == .Static { return }
     let omega = if w.bodies[body.to_u64()].flags & BODY_FIXED_ROTATION != 0 { Vec3.ZERO } else { v }
     if omega.length_squared() != 0.0 { wake_body(mut w, body) }
@@ -96,6 +102,11 @@ pub fn World.set_angular_velocity(mut w: World, id: BodyId, v: Vec3) fails { Wor
 pub fn World.set_target_transform(mut w: World, id: BodyId, target: WorldTransform, dt: f32, wake: bool) fails { WorldError } {
     if !target.is_valid() || !dt.is_finite() { fail .InvalidInput }
     let body = w.body_index(id)?
+    w.note(OP_BODY_SET_TARGET_TRANSFORM, id.to_u64(), { mut out =>
+        push_transform(mut out, target.relative_to(Pos.ZERO))
+        push_f32(mut out, dt)
+        push_bool(mut out, wake)
+    })
     let b = w.bodies[body.to_u64()]
     if b.set_index == DISABLED_SET || b.body_type == .Static || dt <= 0.0 { return }
     if b.set_index != AWAKE_SET && !wake { return }
@@ -129,6 +140,11 @@ priv fn awake_place(mut w: World, body: i32, wake: bool) -> Option<u64> {
 pub fn World.apply_force(mut w: World, id: BodyId, force: Vec3, point: Pos, wake: bool) fails { WorldError } {
     if !force.is_valid() || !point.is_valid() { fail .InvalidInput }
     let body = w.body_index(id)?
+    w.note(OP_BODY_APPLY_FORCE, id.to_u64(), { mut out =>
+        push_vec3(mut out, force)
+        push_pos(mut out, point)
+        push_bool(mut out, wake)
+    })
     let .Some(i) = awake_place(mut w, body, wake) else { return }
     let sims = AWAKE_SET.to_u64()
     let r = point.sub(w.sets[sims].sims[i].center)
@@ -139,6 +155,10 @@ pub fn World.apply_force(mut w: World, id: BodyId, force: Vec3, point: Pos, wake
 pub fn World.apply_force_to_center(mut w: World, id: BodyId, force: Vec3, wake: bool) fails { WorldError } {
     if !force.is_valid() { fail .InvalidInput }
     let body = w.body_index(id)?
+    w.note(OP_BODY_APPLY_FORCE_TO_CENTER, id.to_u64(), { mut out =>
+        push_vec3(mut out, force)
+        push_bool(mut out, wake)
+    })
     let .Some(i) = awake_place(mut w, body, wake) else { return }
     w.sets[AWAKE_SET.to_u64()].sims[i].force = w.sets[AWAKE_SET.to_u64()].sims[i].force.add(force)
 }
@@ -146,6 +166,10 @@ pub fn World.apply_force_to_center(mut w: World, id: BodyId, force: Vec3, wake: 
 pub fn World.apply_torque(mut w: World, id: BodyId, torque: Vec3, wake: bool) fails { WorldError } {
     if !torque.is_valid() { fail .InvalidInput }
     let body = w.body_index(id)?
+    w.note(OP_BODY_APPLY_TORQUE, id.to_u64(), { mut out =>
+        push_vec3(mut out, torque)
+        push_bool(mut out, wake)
+    })
     let .Some(i) = awake_place(mut w, body, wake) else { return }
     w.sets[AWAKE_SET.to_u64()].sims[i].torque = w.sets[AWAKE_SET.to_u64()].sims[i].torque.add(torque)
 }
@@ -162,6 +186,11 @@ priv fn push_velocity(mut w: World, i: u64, impulse: Vec3) {
 pub fn World.apply_linear_impulse(mut w: World, id: BodyId, impulse: Vec3, point: Pos, wake: bool) fails { WorldError } {
     if !impulse.is_valid() || !point.is_valid() { fail .InvalidInput }
     let body = w.body_index(id)?
+    w.note(OP_BODY_APPLY_LINEAR_IMPULSE, id.to_u64(), { mut out =>
+        push_vec3(mut out, impulse)
+        push_pos(mut out, point)
+        push_bool(mut out, wake)
+    })
     let .Some(i) = awake_place(mut w, body, wake) else { return }
     push_velocity(mut w, i, impulse)
     let awake = AWAKE_SET.to_u64()
@@ -173,6 +202,10 @@ pub fn World.apply_linear_impulse(mut w: World, id: BodyId, impulse: Vec3, point
 pub fn World.apply_linear_impulse_to_center(mut w: World, id: BodyId, impulse: Vec3, wake: bool) fails { WorldError } {
     if !impulse.is_valid() { fail .InvalidInput }
     let body = w.body_index(id)?
+    w.note(OP_BODY_APPLY_LINEAR_IMPULSE_TO_CENTER, id.to_u64(), { mut out =>
+        push_vec3(mut out, impulse)
+        push_bool(mut out, wake)
+    })
     let .Some(i) = awake_place(mut w, body, wake) else { return }
     push_velocity(mut w, i, impulse)
 }
@@ -180,6 +213,10 @@ pub fn World.apply_linear_impulse_to_center(mut w: World, id: BodyId, impulse: V
 pub fn World.apply_angular_impulse(mut w: World, id: BodyId, impulse: Vec3, wake: bool) fails { WorldError } {
     if !impulse.is_valid() { fail .InvalidInput }
     let body = w.body_index(id)?
+    w.note(OP_BODY_APPLY_ANGULAR_IMPULSE, id.to_u64(), { mut out =>
+        push_vec3(mut out, impulse)
+        push_bool(mut out, wake)
+    })
     let .Some(i) = awake_place(mut w, body, wake) else { return }
     let awake = AWAKE_SET.to_u64()
     let sim = w.sets[awake].sims[i]

@@ -1,0 +1,164 @@
+/// Joints come and go, and are tied to their bodies.
+namespace bbox3d
+
+/// Where a joint is, if its id is good.
+@inline
+priv fn joint_index(w: World, id: JointId) -> i32 fails { WorldError } {
+    let i = id.index1 - 1
+    if i < 0 || i >= count_of(w.joints.list) || id.world != w.world_id { fail .StaleId }
+    let joint = w.joints.list[i.to_u64()]
+    if joint.id == NONE || joint.generation != id.generation { fail .StaleId }
+    i
+}
+
+/// Where the part of a joint is that only its kind has, if its id is good and it is of that kind.
+@inline
+priv fn joint_slot(w: World, id: JointId, kind: JointType) -> u64 fails { WorldError } {
+    let sim = w.joints.sims[joint_index(w, id)?.to_u64()]
+    if sim.joint_type != kind { fail .WrongJointType }
+    sim.slot.to_u64()
+}
+
+/// The id of a joint for the user.
+@inline
+priv fn joint_id(w: World, joint: i32) -> JointId { JointId { index1: joint + 1, world: w.world_id, generation: w.joints.list[joint.to_u64()].generation } }
+
+/// Puts one side of a joint at the head of the list of its body.
+priv fn attach_joint_edge(mut w: World, joint: i32, side: i32, body: i32) {
+    let head = w.bodies[body.to_u64()].head_joint_key
+    let key = (joint << 1) | side
+    w.joints.list[joint.to_u64()].edges[side.to_u64()] = JointEdge { body: body, prev_key: NONE, next_key: head }
+    if head != NONE { w.joints.list[(head >> 1).to_u64()].edges[(head & 1).to_u64()].prev_key = key }
+    w.bodies[body.to_u64()].head_joint_key = key
+    w.bodies[body.to_u64()].joint_count += 1
+}
+
+/// Takes one side of a joint out of the list of its body.
+priv fn detach_joint_edge(mut w: World, joint: i32, side: i32) {
+    let edge = w.joints.list[joint.to_u64()].edges[side.to_u64()]
+    if edge.prev_key != NONE { w.joints.list[(edge.prev_key >> 1).to_u64()].edges[(edge.prev_key & 1).to_u64()].next_key = edge.next_key }
+    if edge.next_key != NONE { w.joints.list[(edge.next_key >> 1).to_u64()].edges[(edge.next_key & 1).to_u64()].prev_key = edge.prev_key }
+    let body = edge.body.to_u64()
+    if w.bodies[body].head_joint_key == ((joint << 1) | side) { w.bodies[body].head_joint_key = edge.next_key }
+    w.bodies[body].joint_count -= 1
+}
+
+/// Makes the part of a joint that all kinds have, and puts it where its bodies are. Its slot is for the caller to give.
+priv fn create_joint(mut w: World, def: JointDef, kind: JointType) -> i32 fails { WorldError } {
+    if !def.is_valid() { fail .InvalidInput }
+    let a = w.body_index(def.body_a)?
+    let b = w.body_index(def.body_b)?
+    if a == b { fail .InvalidInput }
+    if !def.collide_connected { destroy_contacts_between(mut w, a, b) }
+
+    let id = w.joints.ids.alloc()
+    if id == count_of(w.joints.list) {
+        w.joints.list.push(Joint {})
+        w.joints.sims.push(JointSim {})
+    }
+    let at = id.to_u64()
+    w.joints.list[at] = Joint {
+        id: id, generation: w.joints.list[at].generation.wrapping_add(1), user_data: def.user_data, collide_connected: def.collide_connected, draw_scale: def.draw_scale,
+    }
+    w.joints.sims[at] = JointSim {
+        joint_type: kind, body_a: a, body_b: b, local_frame_a: def.local_frame_a, local_frame_b: def.local_frame_b,
+        constraint_hertz: def.constraint_hertz, constraint_damping_ratio: def.constraint_damping_ratio,
+        force_threshold: def.force_threshold, torque_threshold: def.torque_threshold,
+    }
+    attach_joint_edge(mut w, id, 0, a)
+    attach_joint_edge(mut w, id, 1, b)
+
+    let body_a = w.bodies[a.to_u64()]
+    let body_b = w.bodies[b.to_u64()]
+    let last_set = std.num.max(body_a.set_index, body_b.set_index)
+    if body_a.set_index == DISABLED_SET || body_b.set_index == DISABLED_SET {
+        put_joint(mut w, id, DISABLED_SET)
+    } else if body_a.body_type != .Dynamic && body_b.body_type != .Dynamic {
+        put_joint(mut w, id, STATIC_SET)
+    } else if body_a.set_index == AWAKE_SET || body_b.set_index == AWAKE_SET {
+        if last_set >= FIRST_SLEEPING_SET { wake_solver_set(mut w, last_set) }
+        put_joint(mut w, id, AWAKE_SET)
+    } else {
+        // Both sleep, or one does and the other is static. They go on sleeping, together.
+        put_joint(mut w, id, last_set)
+        if body_a.set_index != body_b.set_index && body_a.set_index >= FIRST_SLEEPING_SET && body_b.set_index >= FIRST_SLEEPING_SET {
+            merge_solver_sets(mut w, body_a.set_index, body_b.set_index)
+        }
+    }
+    if w.joints.list[at].set_index > DISABLED_SET { link_joint(mut w, id) }
+    id
+}
+
+/// Destroys a joint. With `wake_bodies` its bodies wake up.
+priv fn remove_joint(mut w: World, id: i32, wake_bodies: bool) {
+    let at = id.to_u64()
+    let joint = w.joints.list[at]
+    detach_joint_edge(mut w, id, 0)
+    detach_joint_edge(mut w, id, 1)
+    unlink_joint(mut w, id)
+    take_joint(mut w, id)
+    let sim = w.joints.sims[at]
+    match sim.joint_type {
+        .Filter => ()
+        .Parallel => w.joints.parallels.release(sim.slot)
+        .Distance => w.joints.distances.release(sim.slot)
+        .Motor => w.joints.motors.release(sim.slot)
+        .Prismatic => w.joints.prismatics.release(sim.slot)
+        .Revolute => w.joints.revolutes.release(sim.slot)
+        .Spherical => w.joints.sphericals.release(sim.slot)
+        .Weld => w.joints.welds.release(sim.slot)
+        .Wheel => w.joints.wheels.release(sim.slot)
+        .Mover => w.joints.movers.release(sim.slot)
+        .Pogo => w.joints.pogos.release(sim.slot)
+        .MotionLock => w.joints.motion_locks.release(sim.slot)
+        .Tire => w.joints.tires.release(sim.slot)
+    }
+    w.joints.list[at].id = NONE
+    w.joints.ids.release(id)
+    if wake_bodies {
+        let _ = wake_body(mut w, joint.edges[0].body)
+        let _ = wake_body(mut w, joint.edges[1].body)
+    }
+}
+
+/// Destroys the joints of a body and wakes what they held.
+priv fn destroy_joints_of(mut w: World, body: i32) {
+    let key = w.bodies[body.to_u64()].head_joint_key
+    while key != NONE {
+        let id = key >> 1
+        key = w.joints.list[id.to_u64()].edges[(key & 1).to_u64()].next_key
+        remove_joint(mut w, id, true)
+    }
+}
+
+/// Destroys the contacts that two bodies have with each other, and wakes neither.
+priv fn destroy_contacts_between(mut w: World, a: i32, b: i32) {
+    // Through the shorter of the two lists.
+    let (body, other) = if w.bodies[a.to_u64()].contact_count < w.bodies[b.to_u64()].contact_count { (a, b) } else { (b, a) }
+    let key = w.bodies[body.to_u64()].head_contact_key
+    while key != NONE {
+        let id = key >> 1
+        let side = (key & 1).to_u64()
+        key = w.contacts[id.to_u64()].edges[side].next_key
+        if w.contacts[id.to_u64()].edges[side ^ 1].body == other { destroy_contact(mut w, id, false) }
+    }
+}
+
+/// Whether a joint keeps two bodies from colliding.
+priv fn joint_parts_bodies(w: World, a: i32, b: i32) -> bool {
+    let (body, other) = if w.bodies[a.to_u64()].joint_count < w.bodies[b.to_u64()].joint_count { (a, b) } else { (b, a) }
+    let key = w.bodies[body.to_u64()].head_joint_key
+    while key != NONE {
+        let joint = w.joints.list[(key >> 1).to_u64()]
+        let side = (key & 1).to_u64()
+        if !joint.collide_connected && joint.edges[side ^ 1].body == other { return true }
+        key = joint.edges[side].next_key
+    }
+    false
+}
+
+/// Destroys a joint. With `wake_attached` its bodies wake up.
+pub fn World.destroy_joint(mut w: World, id: JointId, wake_attached: bool) fails { WorldError } {
+    remove_joint(mut w, joint_index(w, id)?, wake_attached)
+    w.note_bool(OP_DESTROY_JOINT, id.to_u64(), wake_attached)
+}

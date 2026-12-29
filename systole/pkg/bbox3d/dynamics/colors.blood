@@ -1,0 +1,178 @@
+/// Colors for `World.draw`: those that browsers know by name, and four of Box2D.
+namespace bbox3d
+
+/// Red, green and blue in the lower three bytes, and a `DebugMaterial` in the highest. All zeros stands for none, or for black.
+@derive(Copy, Eq)
+pub struct Color { pub bits: u32 = 0 }
+
+/// What something looks as if it were made of, for who draws with light. It tells things apart that have colors much alike.
+@derive(Copy, Eq)
+pub enum DebugMaterial { Default, Matte, Soft, Dead, Glossy, Metallic }
+
+pub fn Color.with_material(color: Color, material: DebugMaterial) -> Color {
+    let number: u32 = match material {
+        .Default => 0
+        .Matte => 1
+        .Soft => 2
+        .Dead => 3
+        .Glossy => 4
+        .Metallic => 5
+    }
+    Color { bits: (color.bits & 0x00FF_FFFF) | (number << 24) }
+}
+
+/// The color of each color of the constraint graph. The last one is the overflow.
+pub fn graph_color(index: u64) -> Color requires index < 24 { GRAPH_COLORS[index] }
+
+priv const GRAPH_COLORS: [Color; 24] = [
+    Color.RED, Color.ORANGE, Color.YELLOW, Color.LIME_GREEN, Color.SPRING_GREEN, Color.AQUA,
+    Color.DODGER_BLUE, Color.BLUE_VIOLET, Color.MAGENTA, Color.DEEP_PINK, Color.CRIMSON, Color.CORAL,
+    Color.GOLD, Color.GREEN_YELLOW, Color.MEDIUM_SEA_GREEN, Color.TURQUOISE, Color.DEEP_SKY_BLUE, Color.CORNFLOWER_BLUE,
+    Color.MEDIUM_SLATE_BLUE, Color.MEDIUM_ORCHID, Color.HOT_PINK, Color.TOMATO, Color.KHAKI, Color.SILVER,
+]
+
+pub const Color.ALICE_BLUE: Color = Color { bits: 0xF0F8FF }
+pub const Color.ANTIQUE_WHITE: Color = Color { bits: 0xFAEBD7 }
+pub const Color.AQUA: Color = Color { bits: 0x00FFFF }
+pub const Color.AQUAMARINE: Color = Color { bits: 0x7FFFD4 }
+pub const Color.AZURE: Color = Color { bits: 0xF0FFFF }
+pub const Color.BEIGE: Color = Color { bits: 0xF5F5DC }
+pub const Color.BISQUE: Color = Color { bits: 0xFFE4C4 }
+pub const Color.BLACK: Color = Color { bits: 0x000000 }
+pub const Color.BLANCHED_ALMOND: Color = Color { bits: 0xFFEBCD }
+pub const Color.BLUE: Color = Color { bits: 0x0000FF }
+pub const Color.BLUE_VIOLET: Color = Color { bits: 0x8A2BE2 }
+pub const Color.BROWN: Color = Color { bits: 0xA52A2A }
+pub const Color.BURLYWOOD: Color = Color { bits: 0xDEB887 }
+pub const Color.CADET_BLUE: Color = Color { bits: 0x5F9EA0 }
+pub const Color.CHARTREUSE: Color = Color { bits: 0x7FFF00 }
+pub const Color.CHOCOLATE: Color = Color { bits: 0xD2691E }
+pub const Color.CORAL: Color = Color { bits: 0xFF7F50 }
+pub const Color.CORNFLOWER_BLUE: Color = Color { bits: 0x6495ED }
+pub const Color.CORNSILK: Color = Color { bits: 0xFFF8DC }
+pub const Color.CRIMSON: Color = Color { bits: 0xDC143C }
+pub const Color.CYAN: Color = Color { bits: 0x00FFFF }
+pub const Color.DARK_BLUE: Color = Color { bits: 0x00008B }
+pub const Color.DARK_CYAN: Color = Color { bits: 0x008B8B }
+pub const Color.DARK_GOLDEN_ROD: Color = Color { bits: 0xB8860B }
+pub const Color.DARK_GRAY: Color = Color { bits: 0xA9A9A9 }
+pub const Color.DARK_GREEN: Color = Color { bits: 0x006400 }
+pub const Color.DARK_KHAKI: Color = Color { bits: 0xBDB76B }
+pub const Color.DARK_MAGENTA: Color = Color { bits: 0x8B008B }
+pub const Color.DARK_OLIVE_GREEN: Color = Color { bits: 0x556B2F }
+pub const Color.DARK_ORANGE: Color = Color { bits: 0xFF8C00 }
+pub const Color.DARK_ORCHID: Color = Color { bits: 0x9932CC }
+pub const Color.DARK_RED: Color = Color { bits: 0x8B0000 }
+pub const Color.DARK_SALMON: Color = Color { bits: 0xE9967A }
+pub const Color.DARK_SEA_GREEN: Color = Color { bits: 0x8FBC8F }
+pub const Color.DARK_SLATE_BLUE: Color = Color { bits: 0x483D8B }
+pub const Color.DARK_SLATE_GRAY: Color = Color { bits: 0x2F4F4F }
+pub const Color.DARK_TURQUOISE: Color = Color { bits: 0x00CED1 }
+pub const Color.DARK_VIOLET: Color = Color { bits: 0x9400D3 }
+pub const Color.DEEP_PINK: Color = Color { bits: 0xFF1493 }
+pub const Color.DEEP_SKY_BLUE: Color = Color { bits: 0x00BFFF }
+pub const Color.DIM_GRAY: Color = Color { bits: 0x696969 }
+pub const Color.DODGER_BLUE: Color = Color { bits: 0x1E90FF }
+pub const Color.FIRE_BRICK: Color = Color { bits: 0xB22222 }
+pub const Color.FLORAL_WHITE: Color = Color { bits: 0xFFFAF0 }
+pub const Color.FOREST_GREEN: Color = Color { bits: 0x228B22 }
+pub const Color.FUCHSIA: Color = Color { bits: 0xFF00FF }
+pub const Color.GAINSBORO: Color = Color { bits: 0xDCDCDC }
+pub const Color.GHOST_WHITE: Color = Color { bits: 0xF8F8FF }
+pub const Color.GOLD: Color = Color { bits: 0xFFD700 }
+pub const Color.GOLDEN_ROD: Color = Color { bits: 0xDAA520 }
+pub const Color.GRAY: Color = Color { bits: 0x808080 }
+pub const Color.GREEN: Color = Color { bits: 0x008000 }
+pub const Color.GREEN_YELLOW: Color = Color { bits: 0xADFF2F }
+pub const Color.HONEY_DEW: Color = Color { bits: 0xF0FFF0 }
+pub const Color.HOT_PINK: Color = Color { bits: 0xFF69B4 }
+pub const Color.INDIAN_RED: Color = Color { bits: 0xCD5C5C }
+pub const Color.INDIGO: Color = Color { bits: 0x4B0082 }
+pub const Color.IVORY: Color = Color { bits: 0xFFFFF0 }
+pub const Color.KHAKI: Color = Color { bits: 0xF0E68C }
+pub const Color.LAVENDER: Color = Color { bits: 0xE6E6FA }
+pub const Color.LAVENDER_BLUSH: Color = Color { bits: 0xFFF0F5 }
+pub const Color.LAWN_GREEN: Color = Color { bits: 0x7CFC00 }
+pub const Color.LEMON_CHIFFON: Color = Color { bits: 0xFFFACD }
+pub const Color.LIGHT_BLUE: Color = Color { bits: 0xADD8E6 }
+pub const Color.LIGHT_CORAL: Color = Color { bits: 0xF08080 }
+pub const Color.LIGHT_CYAN: Color = Color { bits: 0xE0FFFF }
+pub const Color.LIGHT_GOLDEN_ROD_YELLOW: Color = Color { bits: 0xFAFAD2 }
+pub const Color.LIGHT_GRAY: Color = Color { bits: 0xD3D3D3 }
+pub const Color.LIGHT_GREEN: Color = Color { bits: 0x90EE90 }
+pub const Color.LIGHT_PINK: Color = Color { bits: 0xFFB6C1 }
+pub const Color.LIGHT_SALMON: Color = Color { bits: 0xFFA07A }
+pub const Color.LIGHT_SEA_GREEN: Color = Color { bits: 0x20B2AA }
+pub const Color.LIGHT_SKY_BLUE: Color = Color { bits: 0x87CEFA }
+pub const Color.LIGHT_SLATE_GRAY: Color = Color { bits: 0x778899 }
+pub const Color.LIGHT_STEEL_BLUE: Color = Color { bits: 0xB0C4DE }
+pub const Color.LIGHT_YELLOW: Color = Color { bits: 0xFFFFE0 }
+pub const Color.LIME: Color = Color { bits: 0x00FF00 }
+pub const Color.LIME_GREEN: Color = Color { bits: 0x32CD32 }
+pub const Color.LINEN: Color = Color { bits: 0xFAF0E6 }
+pub const Color.MAGENTA: Color = Color { bits: 0xFF00FF }
+pub const Color.MAROON: Color = Color { bits: 0x800000 }
+pub const Color.MEDIUM_AQUA_MARINE: Color = Color { bits: 0x66CDAA }
+pub const Color.MEDIUM_BLUE: Color = Color { bits: 0x0000CD }
+pub const Color.MEDIUM_ORCHID: Color = Color { bits: 0xBA55D3 }
+pub const Color.MEDIUM_PURPLE: Color = Color { bits: 0x9370DB }
+pub const Color.MEDIUM_SEA_GREEN: Color = Color { bits: 0x3CB371 }
+pub const Color.MEDIUM_SLATE_BLUE: Color = Color { bits: 0x7B68EE }
+pub const Color.MEDIUM_SPRING_GREEN: Color = Color { bits: 0x00FA9A }
+pub const Color.MEDIUM_TURQUOISE: Color = Color { bits: 0x48D1CC }
+pub const Color.MEDIUM_VIOLET_RED: Color = Color { bits: 0xC71585 }
+pub const Color.MIDNIGHT_BLUE: Color = Color { bits: 0x191970 }
+pub const Color.MINT_CREAM: Color = Color { bits: 0xF5FFFA }
+pub const Color.MISTY_ROSE: Color = Color { bits: 0xFFE4E1 }
+pub const Color.MOCCASIN: Color = Color { bits: 0xFFE4B5 }
+pub const Color.NAVAJO_WHITE: Color = Color { bits: 0xFFDEAD }
+pub const Color.NAVY: Color = Color { bits: 0x000080 }
+pub const Color.OLD_LACE: Color = Color { bits: 0xFDF5E6 }
+pub const Color.OLIVE: Color = Color { bits: 0x808000 }
+pub const Color.OLIVE_DRAB: Color = Color { bits: 0x6B8E23 }
+pub const Color.ORANGE: Color = Color { bits: 0xFFA500 }
+pub const Color.ORANGE_RED: Color = Color { bits: 0xFF4500 }
+pub const Color.ORCHID: Color = Color { bits: 0xDA70D6 }
+pub const Color.PALE_GOLDEN_ROD: Color = Color { bits: 0xEEE8AA }
+pub const Color.PALE_GREEN: Color = Color { bits: 0x98FB98 }
+pub const Color.PALE_TURQUOISE: Color = Color { bits: 0xAFEEEE }
+pub const Color.PALE_VIOLET_RED: Color = Color { bits: 0xDB7093 }
+pub const Color.PAPAYA_WHIP: Color = Color { bits: 0xFFEFD5 }
+pub const Color.PEACH_PUFF: Color = Color { bits: 0xFFDAB9 }
+pub const Color.PERU: Color = Color { bits: 0xCD853F }
+pub const Color.PINK: Color = Color { bits: 0xFFC0CB }
+pub const Color.PLUM: Color = Color { bits: 0xDDA0DD }
+pub const Color.POWDER_BLUE: Color = Color { bits: 0xB0E0E6 }
+pub const Color.PURPLE: Color = Color { bits: 0x800080 }
+pub const Color.REBECCA_PURPLE: Color = Color { bits: 0x663399 }
+pub const Color.RED: Color = Color { bits: 0xFF0000 }
+pub const Color.ROSY_BROWN: Color = Color { bits: 0xBC8F8F }
+pub const Color.ROYAL_BLUE: Color = Color { bits: 0x4169E1 }
+pub const Color.SADDLE_BROWN: Color = Color { bits: 0x8B4513 }
+pub const Color.SALMON: Color = Color { bits: 0xFA8072 }
+pub const Color.SANDY_BROWN: Color = Color { bits: 0xF4A460 }
+pub const Color.SEA_GREEN: Color = Color { bits: 0x2E8B57 }
+pub const Color.SEA_SHELL: Color = Color { bits: 0xFFF5EE }
+pub const Color.SIENNA: Color = Color { bits: 0xA0522D }
+pub const Color.SILVER: Color = Color { bits: 0xC0C0C0 }
+pub const Color.SKY_BLUE: Color = Color { bits: 0x87CEEB }
+pub const Color.SLATE_BLUE: Color = Color { bits: 0x6A5ACD }
+pub const Color.SLATE_GRAY: Color = Color { bits: 0x708090 }
+pub const Color.SNOW: Color = Color { bits: 0xFFFAFA }
+pub const Color.SPRING_GREEN: Color = Color { bits: 0x00FF7F }
+pub const Color.STEEL_BLUE: Color = Color { bits: 0x4682B4 }
+pub const Color.TAN: Color = Color { bits: 0xD2B48C }
+pub const Color.TEAL: Color = Color { bits: 0x008080 }
+pub const Color.THISTLE: Color = Color { bits: 0xD8BFD8 }
+pub const Color.TOMATO: Color = Color { bits: 0xFF6347 }
+pub const Color.TURQUOISE: Color = Color { bits: 0x40E0D0 }
+pub const Color.VIOLET: Color = Color { bits: 0xEE82EE }
+pub const Color.WHEAT: Color = Color { bits: 0xF5DEB3 }
+pub const Color.WHITE: Color = Color { bits: 0xFFFFFF }
+pub const Color.WHITE_SMOKE: Color = Color { bits: 0xF5F5F5 }
+pub const Color.YELLOW: Color = Color { bits: 0xFFFF00 }
+pub const Color.YELLOW_GREEN: Color = Color { bits: 0x9ACD32 }
+pub const Color.BOX2D_RED: Color = Color { bits: 0xDC3132 }
+pub const Color.BOX2D_BLUE: Color = Color { bits: 0x30AEBF }
+pub const Color.BOX2D_GREEN: Color = Color { bits: 0x8CC924 }
+pub const Color.BOX2D_YELLOW: Color = Color { bits: 0xFFEE8C }

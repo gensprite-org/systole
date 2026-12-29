@@ -131,7 +131,9 @@ priv fn search_distance(
 
         let index_a = point_support(points_a, direction.neg())
         let index_b = point_support(points_b, mt.mul_vec(direction))
-        backup = s
+        // Only the vertices that count: what comes after them is never read again once a search ends.
+        for i in 0..s.count.to_u64() { backup.vertices[i] = s.vertices[i] }
+        backup.count = s.count
         // A vertex that is there already means that there is no way on.
         let duplicate = for i in 0..s.count.to_u64() {
             if s.vertices[i].index_a.to_u64() == index_a && s.vertices[i].index_b.to_u64() == index_b { break true }

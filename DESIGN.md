@@ -1234,7 +1234,7 @@ Animation and generated shapes used to be a step here. They were taken out on 24
 | JSON is too slow for frames in big scenes | 5,000 coins run at about 52 frames per second. Switch that one link to binary if a real game needs more. |
 | Bounced light is hard to get both fast and free of flicker | It comes last, stays optional, and is dropped if it can't meet its test |
 | Large drawing features make the engine hard to follow | Each one is separate. A game without effects runs the same few steps as before there were any. |
-| bbox3d is at version 0.1.0 and young | Keep a fixed copy, with its 155 tests. It gave the same results bit for bit as the Box3D version it was made from: see section 14. |
+| bbox3d is at version 0.2.3 and young | Keep a fixed copy, with 352 of its tests. It gave the same results bit for bit as the Box3D version it was made from: see section 14. |
 | Every entity reserves room for every component | Fine for thousands. `particles` are a single component, and so will be tile maps. |
 | Rebuild time grows with the engine | About 2 seconds for the coin game today, also with `--opt 1`, up from 1 before physics and interfaces. Measure again after each step. |
 
@@ -1359,6 +1359,7 @@ This comparison came before the switch to Blood. Tried outside the engine, on th
 - **Against our copy** (Box3D 0.1.0): different in all 14. Resting piles end up nearly alike, and the tower and the pyramid stand in both. Fast hits and mixed heaps go another way. The difference comes from the newer Box3D, not from the port.
 - **Saved in the middle and loaded again:** the same to the last bit as going on without a break.
 - Its own 155 tests pass here.
+- **Version 0.2.3**, which took the place of 0.1.0 on 29 December 2026: the 38 scenes of `pkg/box` go exactly as before, to the last bit. The five scenes in 3D of `tests/speed` take 5 to 10% less time, as games are built, and building a game takes about 0.2 seconds longer.
 - **In the engine**, measured after the switch, the three scenes in the table below take 6.9, 9.2 and 8.5 milliseconds as games are built, and 2.5, 3.7 and 3.4 with `--release`. Pairs of things that may touch are found in a more direct way than in this comparison, about 10% faster. One tick differs by at most 7 millionths of a meter from the way that was compared, because of rounding.
 
 Typical time for one tick with 1,000 bodies, in milliseconds. At 60 ticks per second there are 16.7 for everything.

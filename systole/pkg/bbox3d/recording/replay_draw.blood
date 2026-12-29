@@ -1,0 +1,97 @@
+/// Shows the queries of a frame.
+namespace bbox3d
+
+/// Draws one query of the frame that was played last, or all. The one at `selected` is in a color of its own and has its tag beside it.
+pub fn Replay.draw_queries<D: DebugDraw>(p: Replay, mut d: D, only: Option<u64>, selected: Option<u64>) {
+    for i in 0..p.queries.len() {
+        if only is .Some(k) && k != i { continue }
+        let is_selected = selected is .Some(k) && k == i
+        draw_query(mut d, p, i, is_selected)
+        if is_selected && p.queries[i].key != 0 { label_query(mut d, p, i) }
+    }
+}
+
+priv fn draw_query<D: DebugDraw>(mut d: D, p: Replay, i: u64, is_selected: bool) {
+    let q = p.queries[i]
+    let hits: [ReplayHit] = p.hits[q.first_hit..q.first_hit + q.hit_count]
+    match q.kind {
+        .CastRay | .CastRayClosest => {
+            d.segment(q.origin, q.origin.offset(q.translation), color_of(is_selected, Color.YELLOW))
+            for h in hits { draw_hit(mut d, h, color_of(is_selected, Color.YELLOW), color_of(is_selected, Color.YELLOW_GREEN)) }
+        }
+        .CastShape => {
+            d.segment(q.origin, q.origin.offset(q.translation), color_of(is_selected, Color.SKY_BLUE))
+            draw_points(mut d, q.points, q.radius, q.origin, color_of(is_selected, Color.LIGHT_GREEN))
+            for h in hits {
+                draw_hit(mut d, h, color_of(is_selected, Color.SKY_BLUE), color_of(is_selected, Color.LIGHT_SKY_BLUE))
+                draw_points(mut d, q.points, q.radius, q.origin.offset(q.translation.scale(h.fraction)), color_of(is_selected, Color.SKY_BLUE))
+            }
+        }
+        .CastMover => {
+            let (a, b) = (q.origin.offset(q.points[0]), q.origin.offset(q.points[1]))
+            d.capsule(a, b, q.radius, color_of(is_selected, Color.LIGHT_SKY_BLUE), 0.6)
+            if q.fraction > 0.01 {
+                let way = q.translation.scale(q.fraction)
+                d.capsule(a.offset(way), b.offset(way), q.radius, Color.LIGHT_SKY_BLUE, 0.3)
+            }
+        }
+        .CollideMover => {
+            d.capsule(q.origin.offset(q.points[0]), q.origin.offset(q.points[1]), q.radius, color_of(is_selected, Color.TAN), 0.6)
+            for h in hits {
+                let point = q.origin.offset(h.plane.point)
+                d.segment(point, point.offset(h.plane.plane.normal.scale(0.2)), color_of(is_selected, Color.ORANGE))
+            }
+        }
+        .OverlapAABB => {
+            d.bounds(q.aabb, color_of(is_selected, Color.LIME_GREEN))
+            draw_overlapped(mut d, p.world, hits, color_of(is_selected, Color.MAGENTA))
+        }
+        .OverlapShape => {
+            draw_points(mut d, q.points, q.radius, q.origin, color_of(is_selected, Color.LIME_GREEN))
+            draw_overlapped(mut d, p.world, hits, color_of(is_selected, Color.MAGENTA))
+        }
+    }
+}
+
+@inline
+priv fn color_of(is_selected: bool, color: Color) -> Color { if is_selected { Color.PLUM } else { color } }
+
+/// A point and its normal.
+priv fn draw_hit<D: DebugDraw>(mut d: D, h: ReplayHit, point: Color, normal: Color) {
+    d.point(h.point, 4.0, point)
+    d.segment(h.point, h.point.offset(h.normal.scale(0.2)), normal)
+}
+
+/// A shape that was cast: a point, a sphere, a capsule, or all its points.
+priv fn draw_points<D: DebugDraw>(mut d: D, points: [Vec3], radius: f32, at: Pos, color: Color) {
+    if points.len == 1 {
+        let p = at.offset(points[0])
+        if radius > 0.0 { d.sphere(p, radius, color, 0.5) } else { d.point(p, 10.0, color) }
+    } else if points.len == 2 && radius > 0.0 { d.capsule(at.offset(points[0]), at.offset(points[1]), radius, color, 0.5) } else {
+        for p in points { d.point(at.offset(p), 6.0, color) }
+    }
+}
+
+/// The boxes of shapes that are still there.
+priv fn draw_overlapped<D: DebugDraw>(mut d: D, w: World, hits: [ReplayHit], color: Color) {
+    for h in hits { if (try { w.shape_aabb(h.shape)? }) is .Ok(box) { d.bounds(box, color) } }
+}
+
+/// The name and the number of the tag, beside where the query began, or over a mover.
+priv fn label_query<D: DebugDraw>(mut d: D, p: Replay, i: u64) {
+    let q = p.queries[i]
+    let label = "#0"
+    if p.query_tag(q) is .Some(tag) {
+        let name = cut_text(tag.name, 40)
+        label = if name.is_empty() { "#${tag.id}" } else if tag.id != 0 { "$name (${tag.id})" } else { name.clone() }
+    }
+    let at = match q.kind {
+        .OverlapAABB => Pos.from_vec3(q.aabb.center()),
+        .CastMover | .CollideMover => {
+            let end = q.origin.offset(q.points[1])
+            end.offset(end.sub(q.origin.offset(q.points[0])).normalize().scale(1.25 * q.radius))
+        }
+        .OverlapShape | .CastRay | .CastShape | .CastRayClosest => q.origin,
+    }
+    d.text(at, label, Color.WHITE)
+}

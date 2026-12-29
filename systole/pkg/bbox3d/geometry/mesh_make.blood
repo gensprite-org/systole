@@ -1,0 +1,139 @@
+/// Makes meshes from triangles.
+namespace bbox3d
+
+/// Triangles with less area than this are left out.
+pub const MIN_TRIANGLE_AREA: f32 = 0.01 * LINEAR_SLOP * LINEAR_SLOP
+
+/// How `Mesh.from_triangles` makes a mesh.
+pub struct MeshOptions {
+    /// For each triangle, its place in `ShapeDef.materials`. Empty puts all of them at 0.
+    pub material_indices: Vec<u8> = []
+    /// Vertices that are this near along every axis become one. 0 leaves them as they are.
+    pub weld_tolerance: f32 = 0.0
+    /// Makes the tree faster, by cutting in the middle. Good for triangles that are like a grid.
+    pub use_median_split: bool = false
+    /// Finds which triangles share an edge, and how they are folded there. Without it, what slides over the mesh can catch on edges inside
+    /// of it.
+    pub identify_edges: bool = false
+    /// The triangles turn right seen from the front.
+    pub is_clockwise: bool = false
+}
+
+/// A mesh from vertices, and three places in them for each triangle. `.None` if there is no triangle with an area, if a place has no vertex, if
+/// there are not as many materials as triangles, or if it is not of a sane size.
+pub fn Mesh.from_triangles(vertices: [Vec3], indices: [u32], options: MeshOptions) -> Option<Mesh> {
+    let degenerate: Vec<u32> = []
+    Mesh.from_triangles_listing(vertices, indices, options, mut degenerate)
+}
+
+/// The same, and lists the triangles that were left out though their three vertices are different.
+pub fn Mesh.from_triangles_listing(vertices: [Vec3], indices: [u32], options: MeshOptions, mut degenerate: Vec<u32>) -> Option<Mesh> {
+    degenerate.clear()
+    let given = indices.len() / 3
+    if vertices.len() < 3 || given == 0 || indices.len() % 3 != 0 { return .None }
+    for i in indices { if i.to_u64() >= vertices.len() { return .None } }
+    let has_materials = !options.material_indices.is_empty()
+    if has_materials && options.material_indices.len() != given { return .None }
+
+    let mesh = Mesh { material_count: 1 }
+    let places: Vec<u32> = []
+    if options.weld_tolerance > 0.0 { weld_vertices(mut mesh.vertices, mut places, vertices, options.weld_tolerance) } else {
+        mesh.vertices = vertices.to_vec()
+        for i in 0..vertices.len() { places.push(i.to_u32()) }
+    }
+
+    let primitives: Vec<Primitive> = Vec.with_capacity<Primitive>(given)
+    let bounds = AABB.EMPTY
+    for i in 0..given {
+        let (a, b, c) = (places[indices[3 * i].to_u64()], places[indices[3 * i + 1].to_u64()], places[indices[3 * i + 2].to_u64()])
+        let (p, q, r) = (mesh.vertices[a.to_u64()], mesh.vertices[b.to_u64()], mesh.vertices[c.to_u64()])
+        let area = 0.5 * q.sub(p).cross(r.sub(p)).length()
+        if area < MIN_TRIANGLE_AREA {
+            if a != b && a != c && b != c { degenerate.push(i.to_u32()) }
+            continue
+        }
+        mesh.surface_area = mesh.surface_area + area
+        let box = AABB { lower_bound: p.min(q.min(r)), upper_bound: p.max(q.max(r)) }
+        primitives.push(new_primitive(box, i.to_u32()))
+        if has_materials { mesh.material_count = std.num.max(mesh.material_count, options.material_indices[i].to_i32() + 1) }
+        bounds = bounds.union(box)
+    }
+    mesh.degenerate_count = degenerate.len().to_i32()
+    if !bounds.is_sane() { return .None }
+    mesh.aabb = bounds
+
+    mesh.tree_height = build_mesh_tree(mut mesh.nodes, mut primitives, options.use_median_split)
+    if !is_shallow_enough(mesh.nodes) { return .None }
+    for primitive in primitives {
+        let i = primitive.triangle.to_u64()
+        let (second, third) = if options.is_clockwise { (2u64, 1u64) } else { (1u64, 2u64) }
+        mesh.triangles.push(MeshTriangle {
+            corners: [places[indices[3 * i].to_u64()], places[indices[3 * i + second].to_u64()], places[indices[3 * i + third].to_u64()]]
+        })
+        mesh.material_indices.push(if has_materials { options.material_indices[i] } else { 0 })
+        mesh.flags.push(0)
+    }
+    mesh.leaf_boxes = LeafBoxes.of(mesh.nodes, mesh.triangles, mesh.vertices)
+    if options.identify_edges {
+        let normals = identify_edges(mut mesh)
+        build_vertex_rings(mut mesh, normals)
+    }
+    set_mesh_hash(mut mesh)
+    .Some(move mesh)
+}
+
+/// Vertices sorted into cells, to find those that are near each other.
+priv struct WeldGrid {
+    cell_size: f32
+    /// Lists of vertices, each with the next of its list or -1.
+    vertices: Vec<u32> = []
+    next: Vec<i32> = []
+    /// Where the list of a cell begins, by a hash of the cell. Two cells can have the same one, and then share a list.
+    heads: Map<u64, i32>
+}
+
+@overflow(wrap)
+priv fn cell_key(x: i32, y: i32, z: i32) -> u64 {
+    let key: u64 = 0
+    for v in [x, y, z] { key = key ^ (v.to_u64() + 0x9e3779b9 + (key << 6) + (key >> 2)) }
+    key
+}
+
+/// The first of the vertices found that is as near to `p` as the tolerance.
+@overflow(wrap)
+priv fn find_near(grid: WeldGrid, source: [Vec3], p: Vec3, cell: [i32; 3], tolerance: f32) -> i32 {
+    for dx in -1i32..2 {
+        for dy in -1i32..2 {
+            for dz in -1i32..2 {
+                let at = grid.heads.get_cloned(cell_key(cell[0] + dx, cell[1] + dy, cell[2] + dz)) ?? NONE
+                while at != NONE {
+                    let vertex = grid.vertices[at.to_u64()]
+                    let d = p.sub(source[vertex.to_u64()]).abs()
+                    if d.x <= tolerance && d.y <= tolerance && d.z <= tolerance { return vertex.to_i32() }
+                    at = grid.next[at.to_u64()]
+                }
+            }
+        }
+    }
+    NONE
+}
+
+/// Keeps one of the vertices that are near each other, and says in `places` where each of `source` went.
+priv fn weld_vertices(mut kept: Vec<Vec3>, mut places: Vec<u32>, source: [Vec3], tolerance: f32) {
+    let grid = WeldGrid { cell_size: 2.0 * tolerance, heads: Map.new() }
+    for i in 0..source.len() {
+        let p = source[i]
+        let cell = [(p.x / grid.cell_size).floor().to_i32(), (p.y / grid.cell_size).floor().to_i32(), (p.z / grid.cell_size).floor().to_i32()]
+        let found = find_near(grid, source, p, cell, tolerance)
+        if found != NONE {
+            places.push(places[found.to_u64()])
+            continue
+        }
+        places.push(kept.len().to_u32())
+        kept.push(p)
+        let key = cell_key(cell[0], cell[1], cell[2])
+        grid.next.push(grid.heads.get_cloned(key) ?? NONE)
+        let _ = grid.heads.insert(key, grid.vertices.len().to_i32())
+        grid.vertices.push(i.to_u32())
+    }
+}
