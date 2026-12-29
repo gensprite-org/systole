@@ -365,8 +365,14 @@ async function main() {
     check('nothing went wrong', again.said.length === 0 && await trouble(again) === '', [again.said, await trouble(again)])
   }
 
-  // Two pages in a room. Its session tells what is going on there. Here time passes as it does.
+  // Two pages in a room. Its session tells what is going on there. Here time passes as it does, so these pages have a browser of their
+  // own: without a graphics card, all pages of a browser wait while a large picture is drawn in one of them, which can take 15 seconds.
   async function rooms() {
+    const own = await launch()
+    try { await inRooms(own) } finally { await own.close() }
+  }
+
+  async function inRooms(browser) {
     const url = await exported('tests/players')
     const env = { ...process.env, TMPDIR: temporary }; delete env.XDG_RUNTIME_DIR
     const run = (...args) => new Promise(done => {
@@ -387,11 +393,12 @@ async function main() {
     const one = await visit(`ws://localhost:${free}`)
     await soon('a page asks for a room that isn\'t there yet', async () => ({ good: one.said.some(t => t.includes('WebSocket')), seen: one.said }))
     check('and goes on asking', await trouble(one) === '', await trouble(one))
-    one.said = []
     const opened = await run('host', path.join(home, 'tests/players'), '--port', `${free}`)
     check('a room opens', opened.room?.state === 'empty', opened)
     try {
       await soon('the page comes in', async () => { const seen = await status(); return { good: seen.players === 1, seen } })
+      // It went on asking until the room was open, and that can take a while.
+      one.said = []
       const two = await visit(`ws://localhost:${free}`)
       await soon('another page is another player', async () => { const seen = await xs(); return { good: Object.keys(seen).join() === '1,2', seen } })
       // Both walk into each other.
@@ -406,10 +413,10 @@ async function main() {
       const key = two.heard[0].key
       two.heard = []; await two.reload()
       await soon('a page that is loaded again gets its seat back', async () => ({ good: two.heard.length > 0, seen: two.heard }))
-      check('it is the same one', two.heard[0]?.player === 2 && two.heard[0].key === key, two.heard[0]?.player)
+      check('it is the same one', two.heard[0]?.player === 2 && two.heard[0].key === key, two.heard.map(h => [h.say, h.player]))
       await two.close()
       await soon('a page that is closed leaves the room after a while', async () => { const seen = await xs(); return { good: Object.keys(seen).join() === '1', seen } })
-      check('nothing went wrong', one.said.length === 0 && await trouble(one) === '' && one.heard.length === 1, [one.said, await trouble(one), one.heard.length])
+      check('nothing went wrong', one.said.length === 0 && await trouble(one) === '' && one.heard.length === 1, [one.said, await trouble(one), one.heard.map(h => [h.say, h.tick])])
       const lost = await visit('http://example.com')
       await soon('an address that is none is refused with words', async () => { const seen = await trouble(lost); return { good: seen.includes('begin with ws://'), seen } })
       await lost.close()
