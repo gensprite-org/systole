@@ -1,0 +1,68 @@
+/// Leaving out what can't be seen: where the view of a camera or a light ends, and which of many copies are inside of it.
+namespace systole_view
+
+/// One of the flat sides that a view ends at. `way` points inside and is `long` long.
+@derive(Copy) struct Side { way: systole.Vec3, more: f64, long: f64 }
+
+/// The six sides of what a camera or a light sees.
+struct Edges { sides: Vec<Side> }
+
+/// How many dots farther out than its edge a view is taken to end, for copies. Pictures with smooth edges are shifted by up to half a dot, and
+/// the GPU rounds other numbers than we do.
+const SPARE_DOTS: f64 = 2.0
+
+/// The view of these rows, which are those of a camera or a light. `spare` makes it larger: with 1 it would be twice as wide and high.
+fn Edges.of(rows: Vec<f32>, spare: f64 = 0.0) -> Edges {
+    let last = row_of(rows, 3)
+    let sides: Vec<Side> = Vec.with_capacity(6)
+    for (i, by) in [(0u64, 1.0f64), (0, -1.0), (1, 1.0), (1, -1.0), (2, 1.0), (2, -1.0)] {
+        let r = row_of(rows, i)
+        // Depths begin at 0, everything else at -1.
+        let edge = if i < 2 { 1.0 + spare } else if by > 0.0 { 0.0 } else { 1.0 }
+        let way = systole.vec3(last[0] * edge + r[0] * by, last[1] * edge + r[1] * by, last[2] * edge + r[2] * by)
+        sides.push(Side { way, more: last[3] * edge + r[3] * by, long: way.length() })
+    }
+    Edges { sides }
+}
+
+/// Whether some of a ball may be in the view.
+fn Edges.sees(e: Edges, b: Ball) -> bool {
+    for s in e.sides { if s.way.dot(b.at) + s.more < 0.0 - s.long * b.radius { return false } }
+    true
+}
+
+/// Beginning to draw again takes about as long as so many triangles more.
+const BEGIN_WORK: u64 = 100
+
+/// How many copies that nobody sees may be drawn between two that somebody does, if each has so many triangles.
+fn gap_for(triangles: u64) -> u64 { BEGIN_WORK / std.num.max(triangles, 1) }
+
+/// Which of the balls from `first` up to `end` are in the view: ranges of neighbors, each with its first one and the one after its last.
+/// Up to `gap` others between two that can be seen are taken along.
+fn Edges.ranges(e: Edges, balls: Vec<Ball>, first: u64, end: u64, gap: u64 = 0) -> Vec<(u64, u64)> {
+    let out: Vec<(u64, u64)> = []
+    for i in first..end {
+        if !e.sees(balls[i]) { continue }
+        let n = out.len()
+        if n > 0 && i <= out[n - 1].1 + gap { out[n - 1] = (out[n - 1].0, i + 1) } else { out.push((i, i + 1)) }
+    }
+    out
+}
+
+/// A ball that is in every view, for things whose size isn't known.
+const EVERYWHERE: Ball = Ball { at: systole.Vec3 {}, radius: 1000000000000.0 }
+
+/// How many copies were drawn, and how many triangles they have together.
+@derive(Copy, Eq) pub struct Drawn { copies: u64 = 0, triangles: u64 = 0 }
+
+/// What the GPU got to draw for one picture: for the picture itself, for the depth that some effects want before it, and for this many
+/// maps of shadows.
+@derive(Copy, Eq) pub struct Work { picture: Drawn = Drawn {}, depth: Drawn = Drawn {}, maps: Drawn = Drawn {}, map_count: u64 = 0 }
+
+fn Work.add(mut w: Work, for_: For, copies: u64, triangles: u64) {
+    match for_ {
+        .Picture => { w.picture.copies += copies; w.picture.triangles += triangles }
+        .Ahead => { w.depth.copies += copies; w.depth.triangles += triangles }
+        _ => { w.maps.copies += copies; w.maps.triangles += triangles }
+    }
+}

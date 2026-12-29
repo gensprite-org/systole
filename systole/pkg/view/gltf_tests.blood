@@ -139,11 +139,11 @@ test "a triangle stays in its box, and none gets lost" {
 
 test "what a map or a camera sees is told from what it doesn't" {
     let (rows, _) = spot_map([0.0, 5.0, 0.0, 2.0, 1.0, 1.0, 1.0, 10.0, 0.0, -1.0, 0.0, 0.70710678, 1.0, 0.2, 1.0, 0.0], 0.0)
-    assert is_in_sight(rows, Ball { at: systole.Vec3 {}, radius: 0.1 })
-    assert is_in_sight(rows, Ball { at: systole.vec3(5.5, 0.0, 0.0), radius: 1.0 })
-    assert !is_in_sight(rows, Ball { at: systole.vec3(9.0, 0.0, 0.0), radius: 1.0 })
-    assert !is_in_sight(rows, Ball { at: systole.vec3(0.0, 8.0, 0.0), radius: 1.0 })
-    assert !is_in_sight(rows, Ball { at: systole.vec3(0.0, -8.0, 0.0), radius: 1.0 })
+    assert Edges.of(rows).sees(Ball { at: systole.Vec3 {}, radius: 0.1 })
+    assert Edges.of(rows).sees(Ball { at: systole.vec3(5.5, 0.0, 0.0), radius: 1.0 })
+    assert !Edges.of(rows).sees(Ball { at: systole.vec3(9.0, 0.0, 0.0), radius: 1.0 })
+    assert !Edges.of(rows).sees(Ball { at: systole.vec3(0.0, 8.0, 0.0), radius: 1.0 })
+    assert !Edges.of(rows).sees(Ball { at: systole.vec3(0.0, -8.0, 0.0), radius: 1.0 })
 }
 
 test "the maps of the sky look from all sides and see everything" {
@@ -159,7 +159,7 @@ test "the maps of the sky look from all sides and see everything" {
         // What is closer to the sky is closer to the map.
         assert seen_by(rows, ball.at.add(way.times(3.9))).z >= 0.0 && seen_by(rows, ball.at.add(way.times(-3.9))).z <= 1.0
         assert seen_by(rows, ball.at.add(way)).z < middle.z
-        assert is_in_sight([rows[k] for k in 0..12u64], ball)
+        assert Edges.of([rows[k] for k in 0..12u64]).sees(ball)
     }
     // They are spread evenly, so together they point straight up.
     assert std.f64.abs(sum.x) < 1.0 && std.f64.abs(sum.z) < 1.0 && sum.y > 11.0
