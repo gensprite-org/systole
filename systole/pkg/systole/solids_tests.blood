@@ -107,3 +107,22 @@ test "what a mesh can't be" {
     assert codes(scene("{\"id\":\"a\",\"collider\":{\"shape\":\"box\",\"file\":\"floor.glb\"}}")) == ["conflict a.collider.file"]
     assert codes(scene("{\"id\":\"a\",\"collider\":{\"shape\":\"mesh\",\"file\":\"floor.glb\",\"points\":[{\"x\":1}]}}")) == ["conflict a.collider.points"]
 }
+
+test "characters walk on a mesh, but aren't one" {
+    let w = load<TParts>(scene("{\"id\":\"hero\",\"transform\":{\"pos\":{\"y\":3}},$HERO,\"character\":{}},$SHEET"))?
+    pass(mut w, 60)?
+    assert w.entities[0].is_on_floor() && about(w.entities[0].pos().y, 1.902, 0.0001) && w.entities[0].character is .Some(c) && c.floor == "floor"
+    // It ends after 5 meters.
+    for i in 0..60 {
+        w.entities[0].set_vel(vec3(6.0, w.entities[0].vel().y, 0.0))
+        let _hits = physics(mut w)
+        if i < 45 { assert w.entities[0].is_on_floor() && about(w.entities[0].pos().y, 1.902, 0.0001) }
+    }
+    pass(mut w, 20)?
+    assert !w.entities[0].is_on_floor() && w.entities[0].pos().y < 1.5
+
+    assert codes(scene("{\"id\":\"a\",\"collider\":{\"shape\":\"mesh\",\"file\":\"floor.glb\"},\"character\":{}}")) == ["conflict a.collider.shape"]
+    let w = load<TParts>(scene("$SHEET"))?
+    w.entities[0].character = .Some(Character {})
+    assert refusal_of(mut w).starts_with("conflict floor.collider the game gave `floor` a `mesh` collider and a `character`")
+}

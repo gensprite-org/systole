@@ -51,14 +51,9 @@ fn World.cast<G>(w: World<G>, ray: Ray, far: f64, mask: Vec<str>, triggers: bool
         // Most are too far away from the ray, which a ball around the whole collider tells quickly.
         let to = p.at.sub(ray.from_)
         if flat { to.z = 0.0 }
-        let radius = c.reach(p)
         let mesh: Option<u64> = if c.shape is .Mesh { w.solids.find(w.entities[i].solid_file()) } else { .None }
-        if c.shape is .Mesh {
-            let .Some((middle, size)) = w.solid_room(i) else { continue }
-            let far = vec3(std.f64.abs(middle.x), std.f64.abs(middle.y), std.f64.abs(middle.z)).add(size.times(0.5))
-            // With a parent that is stretched its axes may not be square to each other.
-            radius = vec3(far.x * p.x.length(), far.y * p.y.length(), far.z * p.z.length()).length() * 1.7321 + 0.02
-        }
+        if c.shape is .Mesh && mesh is .None { continue }
+        let radius = w.reach_of(i, c, p)
         let beside = to.dot(way)
         if !(beside + radius >= 0.0 && beside - radius <= nearest && to.dot(to) - beside * beside <= radius * radius * 1.0001) { continue }
         // Small numbers are exact, so the ray begins again just before the collider.
@@ -76,6 +71,15 @@ fn World.cast<G>(w: World<G>, ray: Ray, far: f64, mask: Vec<str>, triggers: bool
         first = .Some(RayHit { index: i, id: w.entities[i].id.clone(), point: ray.from_.add(way.times(distance)), normal: vec3(tidy(hit.normal[0]), tidy(hit.normal[1]), tidy(hit.normal[2])), distance })
     }
     first
+}
+
+/// The radius of a ball around the place of an entity that all of its collider is in, also if its size comes from a file.
+fn World.reach_of<G>(w: World<G>, i: u64, c: Collider, p: Place) -> f64 {
+    let room = match c.shape { .Mesh => w.solid_room(i), .Tiles => w.tile_room(i), _ => return c.reach(p) }
+    let .Some((middle, size)) = room else { return c.reach(p) }
+    let far = vec3(std.f64.abs(middle.x), std.f64.abs(middle.y), std.f64.abs(middle.z)).add(size.times(0.5))
+    // With a parent that is stretched its axes may not be square to each other.
+    vec3(far.x * p.x.length(), far.y * p.y.length(), far.z * p.z.length()).length() * 1.7321 + 0.02
 }
 
 /// The radius of a ball around its place that all of it is in.

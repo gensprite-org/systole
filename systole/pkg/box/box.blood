@@ -1,4 +1,4 @@
-/// One tick of physics for boxes, balls, capsules, convex shapes and meshes, and rays against them. Nothing is kept in between, so what a game saves is all there is.
+/// One tick of physics for boxes, balls, capsules, convex shapes and meshes, characters that walk among them, and rays against them. Nothing is kept in between, so what a game saves is all there is.
 namespace systole_box
 
 pub const BODY: u32 = 1
@@ -42,6 +42,8 @@ pub struct Thing {
     /// A bit for each layer that it is on, and for each that it touches. Two things meet if each of them touches a layer of the other.
     layers: u64 = 1
     mask: u64 = std.u64.MAX
+    /// How far it has come in this tick before the step. Characters walk first, and are as fast for triggers as bodies are.
+    came: [f32; 3] = [0.0, 0.0, 0.0]
 }
 
 /// Two things that touch, with `a < b`. `normal` points from `a` to `b`. A trigger has no forces, and `count` 0.
@@ -62,6 +64,13 @@ pub struct Touch {
     /// triangles its points are.
     part: u32 = 0
     triangle: [i32; 4] = [-1, -1, -1, -1]
+}
+
+/// All things where they began the tick.
+fn at_first(things: Vec<Thing>) -> Vec<Thing> {
+    let all = things.clone()
+    for i in 0..all.len() { for k in 0..3u64 { all[i].pos[k] -= all[i].came[k] } }
+    all
 }
 
 fn Thing.is(t: Thing, flag: u32) -> bool { t.flags & flag != 0 }

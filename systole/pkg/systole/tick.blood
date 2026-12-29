@@ -193,18 +193,22 @@ fn check_places<G>(w: World<G>) fails { Refusal } {
         if !e.scale().is_finite() { bad = "$kind.scale" }
         if e.collider is .Some(c) {
             if !c.points_are_finite() { bad = "collider.points" }
-            if c.shape is .Mesh && (e.body is .Some(_) || c.trigger || e.is_flat()) {
-                fail Refusal { code: "conflict", at: "${e.id}.collider", message: "the game gave `${e.id}` a `mesh` collider and ${if c.trigger { "made it a trigger" } else if e.is_flat() { "a `transform_2d`" } else { "a `body`" }}, at tick ${w.tick}", hint: MESH_INSTEAD }
+            if c.shape is .Mesh && (e.body is .Some(_) || e.character is .Some(_) || c.trigger || e.is_flat()) {
+                fail Refusal { code: "conflict", at: "${e.id}.collider", message: "the game gave `${e.id}` a `mesh` collider and ${if c.trigger { "made it a trigger" } else if e.is_flat() { "a `transform_2d`" } else if e.body is .Some(_) { "a `body`" } else { "a `character`" }}, at tick ${w.tick}", hint: MESH_INSTEAD }
             }
-            if c.shape is .Tiles && (e.body is .Some(_) || !e.is_flat() || e.tiles is .None) {
-                fail Refusal { code: "conflict", at: "${e.id}.collider", message: "the game gave `${e.id}` a `tiles` collider and ${if e.body is .Some(_) { "a `body`" } else if e.tiles is .None { "no `tiles`" } else { "no `transform_2d`" }}, at tick ${w.tick}", hint: "it is for the ground of a flat game, which never moves by itself" }
+            if c.shape is .Tiles && (e.body is .Some(_) || e.character is .Some(_) || !e.is_flat() || e.tiles is .None) {
+                fail Refusal { code: "conflict", at: "${e.id}.collider", message: "the game gave `${e.id}` a `tiles` collider and ${if e.body is .Some(_) { "a `body`" } else if e.character is .Some(_) { "a `character`" } else if e.tiles is .None { "no `tiles`" } else { "no `transform_2d`" }}, at tick ${w.tick}", hint: "it is for the ground of a flat game, which never moves by itself" }
             }
             if c.shape is .Convex { if wrong_count(c.points.len(), e.is_flat()) is .Some(right) {
                 fail Refusal { code: "wrong_value", at: "${e.id}.collider.points", message: "the game gave `${e.id}` a `convex` collider with ${c.points.len()} points, at tick ${w.tick}", hint: "it needs $right" }
             } }
         }
         if e.sound is .Some(s) { if !std.f64.is_finite(s.volume + s.pitch + s.time + s.low_pass + (s.range ?? 0.0)) { bad = "sound" } }
-        if e.body is .Some(b) { if !b.vel.is_finite() { bad = "body.vel" } else if !b.spin.is_finite() { bad = "body.spin" } }
+        if e.body is .Some(b) {
+            if !b.vel.is_finite() { bad = "body.vel" } else if !b.spin.is_finite() { bad = "body.spin" }
+            if e.character is .Some(_) { fail Refusal { code: "conflict", at: e.id.clone(), message: "the game gave `${e.id}` both a `body` and a `character`, at tick ${w.tick}", hint: "take one away: `body = .None`" } }
+        }
+        if e.character is .Some(c) { if !c.vel.is_finite() { bad = "character.vel" } }
         if bad != "" {
             fail Refusal { code: "broken_number", at: "${e.id}.$bad", message: "the game set `${e.id}.$bad` to something that isn't a normal number, at tick ${w.tick}", hint: "look for a division by zero in `tick`" }
         }
@@ -274,7 +278,7 @@ pub fn check_entity_links<G>(w: World<G>, e: Entity<G>) fails { Refusal } {
     let ids = [o.id.clone() for o in w.entities]
     if e.parent != "" {
         if !ids.contains(e.parent) && e.parent != e.id { fail Refusal { code: "unknown_entity", at: "${e.id}.parent", message: "there is no entity `${e.parent}`", hint: hint_for(e.parent, ids) } }
-        if e.body is .Some(_) { fail Refusal { code: "conflict", at: e.id.clone(), message: "an entity with a `body` can't have a `parent`", hint: "remove one of them" } }
+        for (part, there) in [("body", e.body is .Some(_)), ("character", e.character is .Some(_))] { if there { fail Refusal { code: "conflict", at: e.id.clone(), message: "an entity with a `$part` can't have a `parent`", hint: "remove one of them" } } }
         let up = e.parent.clone()
         for step in 0..ids.len() + 1 {
             if up == e.id { fail Refusal { code: "parent_loop", at: "${e.id}.parent", message: "`${e.id}` would end up being its own parent" } }

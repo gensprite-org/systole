@@ -1,0 +1,500 @@
+/// Characters. A body is pushed around by forces, but a character goes where the game wants: it stops at what is in the way, slides
+/// along it, walks up slopes and steps, and stays on the floor on its way down.
+///
+/// Everything is made of one question: how far can it go in this direction, and what does it get to? The answers are the same in 2D
+/// and in 3D, where only the distance between two shapes is found in different ways. All numbers are as seen from where the
+/// character begins its tick, so they are exact however far that is from the middle of the world.
+namespace systole_box
+
+/// How far a character stays away from everything, in meters.
+const APART: f32 = 0.002
+/// How near it may come before it has got to something. This is less than `APART`, so that it never catches on the edges between the
+/// tiles of a floor or the blocks of a wall that it moves along.
+const NEAR: f32 = 0.001
+const NEARLY: f32 = 0.0001
+/// How far something with a body may get into a character before that makes way. Bodies always sink into each other a little.
+const SUNK: f32 = 0.01
+const UP: bbox3d.Vec3 = bbox3d.Vec3 { x: 0.0, y: 1.0, z: 0.0 }
+const NO_WAY: bbox3d.Vec3 = bbox3d.Vec3 { x: 0.0, y: 0.0, z: 0.0 }
+/// Stands for none of the things around.
+const NOBODY: u64 = std.u64.MAX
+
+/// What a character wants to do in a tick. `vel` is in meters per second, `carried` is how far its floor has moved since the last
+/// tick, and `gravity` is how many times as strong it is as usual. Without any, or with less than none, nothing is a floor. It can
+/// stand on what faces up at least as much as `flattest`, the cosine of an angle, and walk up steps that are `step` meters high. If it
+/// was sliding down something that is too steep for that, `slides_on` is which way that faces.
+@derive(Copy)
+pub struct Walk { vel: [f32; 3], carried: [f32; 3] = [0.0, 0.0, 0.0], gravity: f32 = 1.0, flattest: f32 = 0.70710677, step: f32 = 0.3, on_floor: bool = false, floor: Option<u64> = .None, slides_on: [f32; 3] = [0.0, 0.0, 0.0] }
+
+/// Something that the character ran into or stands on: which one, and which way it faces there. The character went into it with
+/// `speed`, in the direction `into`: who walks pushes along the ground, even if what is there leans over.
+@derive(Copy)
+pub struct Met { index: u64, normal: [f32; 3], into: [f32; 3], speed: f32, is_floor: bool }
+
+/// What became of it: how far it got, how fast it is now, and how far its feet are below its place. If there is a `floor` and it isn't
+/// `on_floor`, it slides down that.
+pub struct Walked { by: [f32; 3], vel: [f32; 3], feet: f32, on_floor: bool = false, on_wall: bool = false, on_ceiling: bool = false, floor: Option<u64> = .None, normal: [f32; 3] = [0.0, 0.0, 0.0], met: Vec<Met> = [] }
+
+/// A shape as corners, all around which it is `radius` thick, turned as it is in the world. `whose` tells which of the things it is of. A
+/// triangle of a mesh is `thin`: only what is in front of its one side can get to it.
+struct Figure { points: Vec<bbox3d.Vec3>, radius: f32, sides: Vec<Side>, low: bbox3d.Vec3, high: bbox3d.Vec3, shape: Shape, is_body: bool, whose: u64 = 0, thin: bool = false }
+
+/// The triangles of a mesh between `low` and `high`, each as a figure of its own.
+fn triangles(t: Thing, m: SolidMesh, low: bbox3d.Vec3, high: bbox3d.Vec3, whose: u64, mut out: Vec<Figure>) {
+    let (q, at) = (quat_of(t.rot), vec_of(t.pos))
+    // The same box as the mesh sees it.
+    let (first, last) = (bbox3d.Vec3 { x: std.f32.MAX, y: std.f32.MAX, z: std.f32.MAX }, bbox3d.Vec3 { x: std.f32.MIN, y: std.f32.MIN, z: std.f32.MIN })
+    for i in 0..8u64 {
+        let c = q.inv_rotate(bbox3d.Vec3 { x: if i & 1 != 0 { high.x } else { low.x }, y: if i & 2 != 0 { high.y } else { low.y }, z: if i & 4 != 0 { high.z } else { low.z } }.sub(at))
+        first = bbox3d.Vec3 { x: least(first.x, c.x), y: least(first.y, c.y), z: least(first.z, c.z) }
+        last = bbox3d.Vec3 { x: most(last.x, c.x), y: most(last.y, c.y), z: most(last.z, c.z) }
+    }
+    let found: Vec<[bbox3d.Vec3; 3]> = []
+    m.mesh.query(vec_of(t.half), bbox3d.AABB { lower_bound: first, upper_bound: last }) { a, b, c, _n =>
+        found.push([a, b, c])
+        true
+    }
+    for f in found {
+        let points: Vec<bbox3d.Vec3> = [q.rotate(p).add(at) for p in f]
+        let facing = points[1].sub(points[0]).cross(points[2].sub(points[0]))
+        if !(facing.length_squared() > 0.0) { continue }
+        facing = facing.normalize()
+        let (a, b, c) = (points[0], points[1], points[2])
+        out.push(Figure {
+            points, radius: 0.0, sides: [Side { facing, far: facing.dot(a) }], shape: circle(ZERO, 0.0), is_body: false, whose, thin: true
+            low: bbox3d.Vec3 { x: least(a.x, least(b.x, c.x)), y: least(a.y, least(b.y, c.y)), z: least(a.z, least(b.z, c.z)) }
+            high: bbox3d.Vec3 { x: most(a.x, most(b.x, c.x)), y: most(a.y, most(b.y, c.y)), z: most(a.z, most(b.z, c.z)) }
+        })
+    }
+}
+
+fn figure(t: Thing, corners: Vec<[f32; 3]>, flat: bool) -> Figure {
+    let at = vec_of(t.pos)
+    let points: Vec<bbox3d.Vec3> = []
+    let shape = circle(ZERO, 0.0)
+    if flat {
+        at.z = 0.0
+        shape = t.shape(corners)
+        for i in 0..shape.count {
+            let c = t.turn().turn(shape.corner[i])
+            points.push(bbox3d.Vec3 { x: c.x, y: c.y, z: 0.0 }.add(at))
+            shape.corner[i] = vec2(c.x + at.x, c.y + at.y)
+        }
+    } else {
+        let q = quat_of(t.rot)
+        for c in solid_corners(t, corners) { points.push(q.rotate(c).add(at)) }
+    }
+    let radius = if flat { shape.radius } else { t.thickness() }
+    let (low, high) = (points[0], points[0])
+    for p in points {
+        low = bbox3d.Vec3 { x: least(low.x, p.x), y: least(low.y, p.y), z: least(low.z, p.z) }
+        high = bbox3d.Vec3 { x: most(high.x, p.x), y: most(high.y, p.y), z: most(high.z, p.z) }
+    }
+    let thick = bbox3d.Vec3 { x: radius, y: radius, z: radius }
+    Figure {
+        points, radius, low: low.sub(thick), high: high.add(thick), shape, is_body: t.is(BODY)
+        sides: [Side { facing: s.facing, far: s.far + s.facing.dot(at) } for s in t.sides(corners, flat)]
+    }
+}
+
+/// How far the nearest of its corners is in front of a side.
+fn Side.before(s: Side, points: Vec<bbox3d.Vec3>, by: bbox3d.Vec3) -> f32 {
+    let nearest = std.f32.MAX
+    for p in points { nearest = least(nearest, s.facing.dot(p.add(by))) }
+    nearest - s.far
+}
+
+/// How far something is, and which way it faces there. Less than 0 is how deep one is in the other, and then the direction is the
+/// shortest way out. It can be nearest with an `edge` or a corner, which faces many ways.
+@derive(Copy)
+struct Gap { far: f32, normal: bbox3d.Vec3, edge: bool = false }
+
+/// How far the figure `m` is from `o` after it has moved `by`.
+fn Figure.gap(o: Figure, m: Figure, by: bbox3d.Vec3, flat: bool) -> Gap {
+    // What has its middle behind a triangle goes through it from there, as bodies do.
+    if o.thin && o.sides[0].facing.dot(m.low.add(m.high).scale(0.5).add(by)) < o.sides[0].far { return Gap { far: std.f32.MAX, normal: o.sides[0].facing } }
+    let (d, n) = (0.0f32, NO_WAY)
+    if flat {
+        let near = Nearest {}
+        let (far, way) = distance(o.shape, m.shape, Place { p: vec2(by.x, by.y), q: UNTURNED }, mut near)
+        d = far
+        n = bbox3d.Vec3 { x: way.x, y: way.y, z: 0.0 }
+    } else {
+        let cache = bbox3d.SimplexCache {}
+        let far = bbox3d.shape_distance(bbox3d.ShapeProxy.new(o.points[..], 0.0), bbox3d.ShapeProxy.new(m.points[..], 0.0), bbox3d.Transform { p: by, q: bbox3d.Quat.IDENTITY }, false, mut cache)
+        d = far.distance
+        n = far.normal
+    }
+    let thick = o.radius + m.radius
+    if d > 0.0 && n.length_squared() > 0.5 {
+        // On a side it is more exact to measure from that side, above all if it is a large one.
+        let wide = o.high.sub(o.low)
+        let same = 0.0005 + 0.000002 * most(wide.x, most(wide.y, wide.z))
+        for s in o.sides { if s.facing.dot(n) > 0.99 {
+            let far = s.before(m.points, by)
+            if size(far - d) < same { return Gap { far: far - m.radius, normal: s.facing } }
+        } }
+        for s in m.sides { if s.facing.dot(n) < -0.99 {
+            let far = s.before(o.points, by.neg())
+            if size(far - d) < same { return Gap { far: far - o.radius, normal: s.facing.neg() } }
+        } }
+        return Gap { far: d - thick, normal: n, edge: o.sides.len() > 0 }
+    }
+    // They are in each other, so the side that is the least deep inside is the way out.
+    let (best, out) = (std.f32.MIN, NO_WAY)
+    for s in o.sides { let far = s.before(m.points, by) - m.radius; if far > best { best = far; out = s.facing } }
+    for s in m.sides { let far = s.before(o.points, by.neg()) - o.radius; if far > best { best = far; out = s.facing.neg() } }
+    if o.sides.len() > 0 || m.sides.len() > 0 { return Gap { far: best, normal: out } }
+    // Two round ones, whose middles are on each other.
+    let apart = m.low.add(m.high).sub(o.low).sub(o.high).scale(0.5).add(by)
+    if flat { apart.z = 0.0 }
+    Gap { far: -thick, normal: if apart.length_squared() > 0.000001 { apart.normalize() } else { UP } }
+}
+
+/// Where a way ends: at which of the things, after which part of the way, how far from it, and which way that faces.
+@derive(Copy)
+struct Stop { index: u64, part: f32, gap: f32, normal: bbox3d.Vec3, edge: bool }
+
+/// A character on its way, and what is around it. It has moved `by` until now, and `slides` down something steep.
+struct Mover { who: Figure, foot: Figure, all: Vec<Figure>, flat: bool, flattest: f32, step: f32, by: bbox3d.Vec3, met: Vec<Met>, on_wall: bool, on_ceiling: bool, slides: Option<Stop> }
+
+fn Mover.is_floor(m: Mover, normal: bbox3d.Vec3) -> bool { normal.y >= m.flattest - 0.0005 }
+
+/// The first thing that is in the way from a place, except for `skipped`. It goes on by steps that can't be too long, because nothing
+/// is nearer than the nearest point.
+fn Mover.look(m: Mover, from: bbox3d.Vec3, way: bbox3d.Vec3, skipped: u64 = NOBODY) -> Option<Stop> { m.look_with(m.who, from, way, skipped) }
+
+fn Mover.look_with(m: Mover, who: Figure, from: bbox3d.Vec3, way: bbox3d.Vec3, skipped: u64) -> Option<Stop> {
+    let long = way.length()
+    if !(long > 0.0) { return .None }
+    let first: Option<Stop> = .None
+    let end = from.add(way)
+    let room = 2.0 * APART
+    let low = who.low.add(bbox3d.Vec3 { x: least(from.x, end.x) - room, y: least(from.y, end.y) - room, z: least(from.z, end.z) - room })
+    let high = who.high.add(bbox3d.Vec3 { x: most(from.x, end.x) + room, y: most(from.y, end.y) + room, z: most(from.z, end.z) + room })
+    let best: f32 = 1.0
+    for i in 0..m.all.len() {
+        if m.all[i].whose == skipped { continue }
+        let (a, b) = (m.all[i].low, m.all[i].high)
+        if a.x > high.x || b.x < low.x || a.y > high.y || b.y < low.y || a.z > high.z || b.z < low.z { continue }
+        let part: f32 = 0.0
+        for round in 0..32u64 {
+            let g = m.all[i].gap(who, from.mul_add(part, way), m.flat)
+            let closing = -way.dot(g.normal)
+            // It moves along it or away from it.
+            if closing <= long * 0.00001 { break }
+            if g.far <= NEAR + NEARLY || round == 31 {
+                best = part
+                first = .Some(Stop { index: m.all[i].whose, part, gap: g.far, normal: g.normal, edge: g.edge })
+                break
+            }
+            part += (g.far - NEAR) / closing
+            if part >= best { break }
+        }
+    }
+    first
+}
+
+/// Whether it can stand at a place, on what it has got to there. Something round often touches a step only with its side, where the
+/// edge is too steep to stand on. That is good enough if there is ground between its middle and the edge, no lower than a step. So it
+/// doesn't fall between two stairs, but off a ledge it does.
+fn Mover.stands(m: Mover, at: bbox3d.Vec3, s: Stop) -> bool {
+    if m.is_floor(s.normal) { return true }
+    if !s.edge || s.normal.y <= 0.0 { return false }
+    for part in [0.0f32, 0.5, 0.9] {
+        if m.look_with(m.foot, at.mul_add(-part * m.who.radius, level(s.normal)), UP.scale(-(m.step + 2.0 * APART)), NOBODY) is .Some(below) { if m.is_floor(below.normal) { return true } }
+        if m.who.radius == 0.0 { break }
+    }
+    false
+}
+
+/// How it keeps its distance from what it got to: directly `Away` from it, `Back` the way that it came, or without getting higher if
+/// it isn't a floor, so that nobody creeps up an edge by running against it.
+@derive(Copy)
+enum Keep { Away, Back, Level }
+
+/// Where a way ends from a place, with the right distance from what is there.
+fn Mover.reach(m: Mover, from: bbox3d.Vec3, way: bbox3d.Vec3, keep: Keep, skipped: u64 = NOBODY) -> (bbox3d.Vec3, Option<Stop>) {
+    let .Some(s) = m.look(from, way, skipped) else { return (from.add(way), .None) }
+    let at = from.mul_add(s.part, way)
+    let short = APART - s.gap
+    if short > 0.0 {
+        let side = level(s.normal)
+        let back = if keep is .Back { way.scale(-least(short / -way.dot(s.normal), s.part + APART / way.length())) }
+            else if keep is .Level && !m.is_floor(s.normal) && side.length() > 0.1 { side.scale(short / side.length_squared()) }
+            else { s.normal.scale(short) }
+        // In a narrow place something else is there.
+        at = at.mul_add(if m.look(at, back, skipped) is .Some(other) { other.part } else { 1.0 }, back)
+    }
+    (at, .Some(s))
+}
+
+/// Gets it out of things that it is in, such as a door that closed on it. The deepest comes first.
+fn Mover.get_out(mut m: Mover) {
+    for round in 0..8u64 {
+        let (worst, out) = (0.0f32, NO_WAY)
+        for o in m.all {
+            let (a, b) = (m.who.low.add(m.by), m.who.high.add(m.by))
+            if o.low.x > b.x || o.high.x < a.x || o.low.y > b.y || o.high.y < a.y || o.low.z > b.z || o.high.z < a.z { continue }
+            let g = o.gap(m.who, m.by, m.flat)
+            if g.far < (if o.is_body { -SUNK } else { 0.0 }) && g.far < worst { worst = g.far; out = g.normal }
+        }
+        if worst == 0.0 { return }
+        m.by = m.by.mul_add(APART - worst, out)
+    }
+}
+
+/// Remembers what it ran into, once for each thing.
+fn Mover.meet(mut m: Mover, s: Stop, into: bbox3d.Vec3, speed: f32, is_floor: bool) {
+    let new = Met { index: s.index, normal: list(s.normal), into: list(into), speed, is_floor }
+    for i in 0..m.met.len() { if m.met[i].index == s.index {
+        if speed > m.met[i].speed && !m.met[i].is_floor || is_floor { m.met[i] = new }
+        return
+    } }
+    m.met.push(new)
+}
+
+fn level(v: bbox3d.Vec3) -> bbox3d.Vec3 { bbox3d.Vec3 { x: v.x, y: 0.0, z: v.z } }
+
+/// A way over level ground as one along a slope. It stays as long as it is.
+fn laid(way: bbox3d.Vec3, slope: bbox3d.Vec3) -> bbox3d.Vec3 {
+    let long = way.length()
+    if !(long > 0.0) || slope.y < 0.01 { return way }
+    let along = bbox3d.Vec3 { x: way.x, y: -(way.x * slope.x + way.z * slope.z) / slope.y, z: way.z }
+    along.scale(long / along.length())
+}
+
+/// Whether a way goes into none of the things that face `along`, but for a `little`.
+fn fits(way: bbox3d.Vec3, along: Vec<bbox3d.Vec3>, little: f32) -> bool {
+    for n in along { if way.dot(n) < little { return false } }
+    true
+}
+
+/// What is left of a way along everything that it ran into: along one of them, along the edge between two, or nothing.
+fn slid(way: bbox3d.Vec3, along: Vec<bbox3d.Vec3>, flat: bool) -> bbox3d.Vec3 {
+    let little = -0.00001 * way.length()
+    if fits(way, along, little) { return way }
+    for n in along {
+        let into = way.dot(n)
+        if into >= 0.0 { continue }
+        let v = way.mul_add(-into, n)
+        if fits(v, along, little) { return v }
+    }
+    if !flat { for i in 0..along.len() { for k in i + 1..along.len() {
+        let edge = along[i].cross(along[k])
+        if edge.length_squared() < 0.0001 { continue }
+        edge = edge.normalize()
+        let v = edge.scale(edge.dot(way))
+        if fits(v, along, little) { return v }
+    } } }
+    NO_WAY
+}
+
+/// Flies, falls or slides: goes a way, and along what is there. Answers what it got to and could stand on, and what was left of the
+/// way by then. With `falls`, it isn't carried up a steep slope by running against it.
+fn Mover.fly(mut m: Mover, way: bbox3d.Vec3, mut vel: bbox3d.Vec3, falls: bool) -> Option<(Stop, bbox3d.Vec3)> {
+    let left = way
+    let along: Vec<bbox3d.Vec3> = []
+    let begin = m.by
+    let holds: Option<Stop> = .None
+    for round in 0..6u64 {
+        if left.length() < 0.000001 { break }
+        let (at, end) = m.reach(m.by, left, .Away)
+        m.by = at
+        let .Some(s) = end else { break }
+        let rest = left.scale(1.0 - s.part)
+        let n = s.normal
+        // What still rises doesn't land.
+        let lands = falls && vel.y <= 0.0 && m.stands(m.by, s)
+        m.meet(s, n.neg(), -vel.dot(n), lands)
+        if lands { return .Some((s, rest)) }
+        if falls && n.y <= -m.flattest { m.on_ceiling = true } else if !falls || !m.is_floor(n) { m.on_wall = true }
+        if falls && n.y > 0.0 && !m.is_floor(n) {
+            holds = .Some(s)
+            m.slides = .Some(s)
+            let side = level(n).normalize()
+            rest = rest.mul_add(-least(0.0, level(rest).dot(side)), side)
+            vel = vel.mul_add(-least(0.0, level(vel).dot(side)), side)
+        }
+        along.push(n)
+        left = slid(rest, along, m.flat)
+        vel = slid(vel, along, m.flat)
+    }
+    // Between two steep slopes it can't fall any farther, so that is as good as a floor.
+    if falls && way.y < 0.0 && m.by.y - begin.y > way.y * 0.1 { if holds is .Some(s) { return .Some((s, NO_WAY)) } }
+    .None
+}
+
+/// How much higher the place is where something round touches what it stands on than its lowest point.
+fn Mover.lift(m: Mover, normal: bbox3d.Vec3) -> f32 { m.who.radius * (1.0 - normal.y) }
+
+/// Tries to get onto a step that is in the way over level ground. It stands on something that faces `ground` now. Answers which part of
+/// the way that took, and which way the step faces.
+fn Mover.step_up(mut m: Mover, way: bbox3d.Vec3, ground: bbox3d.Vec3) -> Option<(f32, bbox3d.Vec3)> {
+    let long = way.length()
+    if !(m.step > APART) || !(long > 0.000001) { return .None }
+    let ahead = way.scale(1.0 / long)
+    let (top, _) = m.reach(m.by, UP.scale(m.step), .Back)
+    let rise = top.y - m.by.y
+    if rise < APART { return .None }
+    // Something round only gets to the top of a step after a while. So it looks up to half its width ahead for a place where it could
+    // stand. Nearer ones are for narrow stairs, where the next step is in the way of that.
+    let half = 0.5 * (size(ahead.x) * (m.who.high.x - m.who.low.x) + size(ahead.z) * (m.who.high.z - m.who.low.z))
+    let down = UP.scale(-(rise + 2.0 * APART))
+    let found = for far in [half, half * 0.5, long] {
+        let (over, _) = m.reach(top, ahead.scale(most(long, far)), .Level)
+        let (there, floor) = m.reach(over, down, .Back)
+        let .Some(f) = floor else { continue }
+        let higher = there.y + m.lift(f.normal) - m.by.y - m.lift(ground)
+        if there.y - m.by.y > 0.0005 && higher < m.step + APART && m.stands(there, f) { break true }
+    } else { false }
+    if !found { return .None }
+    let (over, _) = m.reach(top, way, .Level)
+    let gone = over.sub(top).dot(ahead)
+    if gone < 0.00001 { return .None }
+    let (at, floor) = m.reach(over, down, .Back)
+    let .Some(f) = floor else { return .None }
+    if !m.stands(at, f) { return .None }
+    m.by = at
+    .Some((least(gone / long, 1.0), f.normal))
+}
+
+/// Moves a character by one tick. The places of `around`, which is everything that could be in its way, are as seen from its own.
+/// Triggers and what it doesn't touch shouldn't be among them. `meshes` are those that some of them have the shape of.
+pub fn Thing.walk(t: Thing, around: Vec<Thing>, corners: Vec<[f32; 3]>, flat: bool, w: Walk, dt: f32, gravity: f32, meshes: Vec<SolidMesh> = []) -> Walked {
+    let here = t
+    here.pos = [0.0, 0.0, 0.0]
+    let who = figure(here, corners, flat)
+    // A point below its middle, as low as it reaches, to look at the ground there.
+    let below = bbox3d.Vec3 { x: 0.5 * (who.low.x + who.high.x), y: who.low.y, z: 0.5 * (who.low.z + who.high.z) }
+    let foot = Figure { points: [below], radius: 0.0, sides: [], low: below, high: below, shape: circle(vec2(below.x, below.y), 0.0), is_body: false }
+    // It can't get farther than this in a tick, with what it looks for ahead and below.
+    let room = 2.0 * (least(vec_of(w.vel).length(), FASTEST) + gravity * size(w.gravity) * dt) * dt + 2.0 * vec_of(w.carried).length() + w.step + 1.0
+    let more = bbox3d.Vec3 { x: room, y: room, z: room }
+    let all: Vec<Figure> = []
+    for i in 0..around.len() {
+        if around[i].is(MESH) { triangles(around[i], meshes[around[i].mesh.to_u64()], who.low.sub(more), who.high.add(more), i, mut all); continue }
+        let f = figure(around[i], corners, flat)
+        f.whose = i
+        all.push(f)
+    }
+    let m = Mover { who, foot, all, flat, flattest: w.flattest, step: w.step, by: NO_WAY, met: [], on_wall: false, on_ceiling: false, slides: .None }
+    let vel = vec_of(w.vel)
+    if vel.length() > FASTEST { vel = vel.scale(FASTEST / vel.length()) }
+    let falls = w.gravity > 0.0
+    let carried = vec_of(w.carried)
+    if flat { vel.z = 0.0; carried.z = 0.0 }
+    let is_carried = carried.length_squared() > 0.0
+    let lost = false
+
+    let standing = falls && w.on_floor && vel.y <= 0.0
+    if is_carried {
+        // What jumps off a moving floor keeps its speed.
+        if standing { m.by = m.reach(NO_WAY, carried, .Away, w.floor ?? NOBODY).0 } else if falls && w.on_floor { vel = vel.mul_add(1.0 / dt, carried) }
+    }
+    m.get_out()
+
+    // Which way the ground faces that it walks along, and what it touches of that.
+    let slope = UP
+    let ground = UP
+    let low = most(w.step, 0.05) + 2.0 * APART
+    if standing {
+        match m.look(m.by, UP.scale(-low)) {
+            .Some(s) => { ground = s.normal; if m.is_floor(s.normal) { slope = s.normal } }
+            .None => { standing = false; lost = true }
+        }
+    }
+
+    // How far it still wants to go over the ground, as if that were level.
+    let left = NO_WAY
+    let floor: Option<Stop> = .None
+    if standing {
+        vel.y = 0.0
+        left = vel.scale(dt)
+    } else {
+        // Games set its speed over the ground anew in every tick. What it has gained by sliding down a slope isn't lost by that.
+        let side = level(vec_of(w.slides_on))
+        if falls && !w.on_floor && vel.y < 0.0 && side.length() > 0.01 {
+            let outward = -vel.y * w.slides_on[1] / side.length()
+            side = side.normalize()
+            vel = vel.mul_add(most(0.0, outward - vel.dot(side)), side)
+        }
+        vel.y -= gravity * w.gravity * dt
+        if m.fly(vel.scale(dt), mut vel, falls) is .Some((s, rest)) {
+            standing = true
+            floor = .Some(s)
+            vel.y = 0.0
+            ground = s.normal
+            if m.is_floor(s.normal) { slope = s.normal }
+            left = level(rest)
+        }
+    }
+
+    let along: Vec<bbox3d.Vec3> = []
+    let goes = left.length()
+    if standing { for round in 0..8u64 {
+        if left.length() < 0.000001 { break }
+        let (at, end) = m.reach(m.by, laid(left, slope), .Level)
+        let .Some(s) = end else { m.by = at; break }
+        m.by = at
+        left = left.scale(1.0 - s.part)
+        if m.is_floor(s.normal) {
+            slope = s.normal
+            ground = s.normal
+            continue
+        }
+        if m.step_up(left, ground) is .Some((part, normal)) {
+            slope = UP
+            ground = normal
+            left = left.scale(1.0 - part)
+            continue
+        }
+        let side = level(s.normal)
+        if s.normal.y <= -m.flattest { m.on_ceiling = true } else { m.on_wall = true }
+        if side.length() < 0.001 { m.meet(s, s.normal.neg(), 0.0, false); break }
+        side = side.normalize()
+        m.meet(s, side.neg(), -vel.dot(side), false)
+        along.push(side)
+        left = slid(left, along, flat)
+        vel = slid(vel, along, flat)
+    } }
+
+    if standing {
+        // On the way down a slope or steps it stays on the floor, instead of falling a little again and again.
+        let steep = std.f32.sqrt(most(0.0, 1.0 - w.flattest * w.flattest)) / most(w.flattest, 0.01)
+        let (at, end) = m.reach(m.by, UP.scale(-(most(low, least(goes * steep, 0.5)) + 2.0 * APART)), .Back)
+        standing = false
+        if end is .Some(s) {
+            if m.stands(at, s) {
+                m.by = at
+                floor = .Some(s)
+                standing = true
+                m.meet(s, s.normal.neg(), 0.0, true)
+            } else {
+                // The ground is too steep here, so it begins to slide.
+                let slides = bbox3d.Vec3 { x: 0.0, y: -gravity * w.gravity * dt, z: 0.0 }
+                floor = .None
+                if m.fly(slides.scale(dt), mut slides, true) is .Some((s, _)) { floor = .Some(s); standing = true } else { vel = vel.add(slides) }
+            }
+        }
+        lost = !standing
+    }
+    if lost && is_carried { vel = vel.mul_add(1.0 / dt, carried) }
+
+    // What stands still doesn't creep because of how numbers are rounded.
+    let by = list(m.by)
+    for k in 0..3u64 { if size(by[k]) < 0.000005 { by[k] = 0.0 } }
+    if !standing { floor = m.slides }
+    let done = Walked { by, vel: list(vel), feet: -m.who.low.y, on_floor: standing, on_wall: m.on_wall, on_ceiling: m.on_ceiling, met: m.met.clone() }
+    if floor is .Some(f) { done.floor = .Some(f.index); done.normal = list(f.normal) }
+    done
+}
+
+/// How heavy it is.
+pub fn Thing.weight(t: Thing, corners: Vec<[f32; 3]>, flat: bool) -> f32 {
+    if flat { return t.shape(corners).mass(t.density).mass }
+    if t.is(ROUND) { return bbox3d.Sphere { center: bbox3d.Vec3 {}, radius: t.half[0] }.mass(t.density).mass }
+    if t.is(CAPSULE) { let h = t.straight(); return bbox3d.Capsule { center1: UP.scale(-h), center2: UP.scale(h), radius: t.half[0] }.mass(t.density).mass }
+    if t.is(CONVEX) { return hull_of(t, corners).mass(t.density).mass }
+    8.0 * t.half[0] * t.half[1] * t.half[2] * t.density
+}

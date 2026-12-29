@@ -200,3 +200,56 @@ test "with a material, each tile has its own corners, from the same place" {
     // The second block begins where the first one ends, 32 tiles of half a meter from the corner of the map.
     assert one.corners[0][0] == 16.0 && many.corners[0][0] == 16.0 && many.corners[4][0] == 16.5 && one.corners[1][0] == 32.0
 }
+
+/// A character on the long level, who wants to go somewhere in every tick.
+fn strolls(mut w: World<TParts>, x: f64, ticks: u64) -> u64 {
+    let on_floor: u64 = 0
+    for _ in 0..ticks {
+        let v = w.entities[0].vel()
+        w.entities[0].set_vel(vec3(x, v.y, 0.0))
+        let _hits = physics_2d(mut w)
+        if w.entities[0].is_on_floor() { on_floor += 1 }
+    }
+    on_floor
+}
+fn stroller(x: f64) -> World<TParts> fails { Refusal } {
+    let w = load<TParts>(scene("{\"id\":\"hero\",\"transform_2d\":{\"pos\":{\"x\":$x,\"y\":1.902}},$HERO,\"character\":{}},$LEVEL"))?
+    goes(mut w, 1)?
+    w
+}
+
+test "characters walk on tiles, stop at them, and fall through gaps" {
+    let w = stroller(10.0)?
+    // Over the border between two blocks of tiles at 32, without leaving the ground or getting slower.
+    assert strolls(mut w, 6.0, 280) == 280
+    let e = w.entities[0]
+    assert about(e.pos().x, 38.0, 0.0001) && about(e.pos().y, 1.902, 0.0001) && !e.is_on_wall() && e.character is .Some(c) && c.floor == "level"
+    // Then comes the gap from 40 to 41.
+    strolls(mut w, 6.0, 25)
+    strolls(mut w, 0.0, 60)
+    assert w.entities[0].pos().y < -1.0
+    // The other way there is a wall.
+    let w = stroller(10.0)?
+    strolls(mut w, -6.0, 120)
+    assert w.entities[0].is_on_wall() && w.entities[0].is_on_floor() && about(w.entities[0].pos().x, 6.302, 0.0001)
+}
+
+test "a map of tiles that moves takes a character along" {
+    let w = stroller(10.0)?
+    strolls(mut w, 0.0, 5)
+    for _ in 0..60 {
+        w.entities[1].set_pos(w.entities[1].pos().add(vec3(0.03, 0.02, 0.0)))
+        assert strolls(mut w, 0.0, 1) == 1
+    }
+    assert about(w.entities[0].pos().x, 11.8, 0.001) && about(w.entities[0].pos().y, 3.102, 0.001)
+}
+
+test "a map that is a trigger sees characters" {
+    let w = stroller(10.0)?
+    change(mut w.entities[1].collider) { c => c.trigger = true }
+    let seen = false
+    for h in physics_2d(mut w) { if h.is_between("hero", "level") && h.trigger { seen = true } }
+    // It doesn't hold them, but it knows of them as soon as they are in it.
+    for _ in 0..30 { for h in physics_2d(mut w) { if h.is_between("hero", "level") && h.trigger { seen = true } } }
+    assert seen && w.entities[0].pos().y < 1.5
+}

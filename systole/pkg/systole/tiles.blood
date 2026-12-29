@@ -248,7 +248,7 @@ fn World.tile_room<G>(w: World<G>, i: u64) -> Option<(Vec3, Vec3)> {
 /// `w.entities`. Without tiles, all places are in the cell 0, 0.
 pub fn World.cell_at<G>(w: World<G>, i: u64, pos: Vec3) -> Cell {
     let .Some((k, _m)) = w.tiles_of(i) else { return Cell { x: 0, y: 0 } }
-    let (x, y) = w.place(i).seen(pos)
+    let (x, y) = w.place(i).on_map(pos)
     let size = w.solids.tiles[k].size
     Cell { x: whole(x / size), y: whole(y / size) }
 }
@@ -257,8 +257,8 @@ pub fn World.cell_at<G>(w: World<G>, i: u64, pos: Vec3) -> Cell {
 fn whole(x: f64) -> i64 { if x > -1e15 && x < 1e15 { std.f64.floor(x).to_i64() } else if x > 0.0 { 1000000000000000 } else { -1000000000000000 } }
 
 /// Where something in the world is, seen from a place, along its x and y.
-fn Place.seen(p: Place, pos: Vec3) -> (f64, f64) { p.seen_way(pos.sub(p.at)) }
-fn Place.seen_way(p: Place, d: Vec3) -> (f64, f64) {
+fn Place.on_map(p: Place, pos: Vec3) -> (f64, f64) { p.on_map_way(pos.sub(p.at)) }
+fn Place.on_map_way(p: Place, d: Vec3) -> (f64, f64) {
     // The axes may be stretched, and not square to each other.
     let (xx, xy, yy, dx, dy) = (p.x.dot(p.x), p.x.dot(p.y), p.y.dot(p.y), d.dot(p.x), d.dot(p.y))
     let by = xx * yy - xy * xy
@@ -337,7 +337,7 @@ fn World.near_tiles<G>(w: World<G>) -> Vec<NearTiles> {
         let p = w.place(i)
         let moves = w.entities[i].body is .Some(_)
         // Physics looks as far ahead. Things that hit each other can become as fast as the fastest.
-        let reach = c.reach(p) + 0.5 + if moves { 2.0 * std.f64.min(fastest, 600.0) * TICK } else { 0.0 }
+        let reach = c.reach(p) + 0.5 + if moves { 2.0 * std.f64.min(fastest, 600.0) * TICK } else if w.entities[i].character is .Some(_) { 600.0 * TICK } else { 0.0 }
         if p.at.is_finite() && std.f64.is_finite(reach) { out.push(NearTiles { at: p.at, reach, moves: moves || c.trigger }) }
     }
     out
@@ -365,8 +365,9 @@ fn solid_boxes(cells: Vec<u8>, kinds: Vec<TileKind>) -> Vec<[u64; 4]> {
     out
 }
 
-/// The boxes for physics from the tiles of an entity that are near something, and for each the number that a [[Contact]] knows it by.
-fn World.solid_tiles<G>(w: World<G>, i: u64, c: Collider, near: Vec<NearTiles>) -> Vec<(u32, systole_box.Thing)> {
+/// The boxes for physics from the tiles of an entity that are near something, as seen from `origin`, and for each the number that a
+/// [[Contact]] knows it by.
+fn World.solid_tiles<G>(w: World<G>, i: u64, c: Collider, near: Vec<NearTiles>, origin: Vec3) -> Vec<(u32, systole_box.Thing)> {
     let out: Vec<(u32, systole_box.Thing)> = []
     let .Some((k, m)) = w.tiles_of(i) else { return out }
     let .Some(t) = w.entities[i].tiles else { return out }
@@ -382,7 +383,7 @@ fn World.solid_tiles<G>(w: World<G>, i: u64, c: Collider, near: Vec<NearTiles>) 
     for n in near {
         // A map that is a trigger is touched by everything.
         if !n.moves && !c.trigger { continue }
-        let (x, y) = p.seen(vec3(n.at.x, n.at.y, p.at.z))
+        let (x, y) = p.on_map(vec3(n.at.x, n.at.y, p.at.z))
         let (left, right, low, top) = (whole(x / size - n.reach * by_x), whole(x / size + n.reach * by_x), whole(y / size - n.reach * by_y), whole(y / size + n.reach * by_y))
         if right < 0 || top < 0 || left >= wide.to_i64() || low >= high.to_i64() { continue }
         let r = [std.num.max(left, 0).to_u64(), std.num.max(low, 0).to_u64(), std.num.min(right.to_u64(), wide - 1), std.num.min(top.to_u64(), high - 1)]
@@ -401,7 +402,7 @@ fn World.solid_tiles<G>(w: World<G>, i: u64, c: Collider, near: Vec<NearTiles>) 
             own.shape = .Box
             own.size = vec3(b[2].to_f64() * size, b[3].to_f64() * size, 1.0)
             let box = w.thing(i, own, true, mut none)
-            let middle = p.point(vec3((x.to_f64() + b[2].to_f64() * 0.5) * size, (y.to_f64() + b[3].to_f64() * 0.5) * size, 0.0))
+            let middle = p.point(vec3((x.to_f64() + b[2].to_f64() * 0.5) * size, (y.to_f64() + b[3].to_f64() * 0.5) * size, 0.0)).sub(origin)
             box.pos = [narrow(middle.x), narrow(middle.y), 0.0]
             out.push(((y * MOST_WIDE + x).to_u32(), box))
         }
@@ -416,8 +417,8 @@ fn World.ray_to_tiles<G>(w: World<G>, i: u64, p: Place, from_: Vec3, way: Vec3, 
     let .Some(t) = w.entities[i].tiles else { return .None }
     let size = w.solids.tiles[k].size
     let (wide, high) = (w.solids.tiles[k].maps[m].wide.to_f64(), w.solids.tiles[k].maps[m].high.to_f64())
-    let (start_x, start_y) = p.seen(vec3(from_.x, from_.y, p.at.z))
-    let (go_x, go_y) = p.seen_way(way)
+    let (start_x, start_y) = p.on_map(vec3(from_.x, from_.y, p.at.z))
+    let (go_x, go_y) = p.on_map_way(way)
     let (at, go) = ([start_x / size, start_y / size], [go_x / size, go_y / size])
     // From where it gets to the map to where it leaves it. `through` is the axis of the side that it went through last.
     let (enters, leaves): (f64, f64) = (0.0, far)

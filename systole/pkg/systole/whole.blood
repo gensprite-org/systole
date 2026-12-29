@@ -34,6 +34,7 @@ struct Core {
     @std.Json(omit_empty) sound: Option<Sound> = .None
     @std.Json(omit_empty) collider: Option<Collider> = .None
     @std.Json(omit_empty) body: Option<Body> = .None
+    @std.Json(omit_empty) character: Option<Character> = .None
 }
 
 /// A world without its prefabs and entities.
@@ -69,7 +70,7 @@ pub fn Entity.text_of<G: std.Json>(e: Entity<G>) -> str {
     let core = Core {
         id: e.id.clone(), parent: e.parent.clone(), tags: e.tags.clone(), visible: e.visible, keep: if e.keep { .Some(true) } else { .None }
         transform: e.transform, transform_2d: e.transform_2d, mesh: e.mesh.clone(), model: e.model.clone(), copies: e.copies.clone(), animation: e.animation.clone(), sprite: e.sprite.clone(), tiles: e.tiles.clone(), particles: e.particles.clone(), text: e.text.clone()
-        camera: e.camera.clone(), effects: e.effects.clone(), ui: e.ui.clone(), light: e.light.clone(), surroundings: e.surroundings.clone(), sky: e.sky.clone(), corners: e.corners.clone(), tones: e.tones.clone(), fog: e.fog.clone(), haze: e.haze.clone(), bounced: e.bounced.clone(), sound: e.sound.clone(), collider: e.collider.clone(), body: e.body
+        camera: e.camera.clone(), effects: e.effects.clone(), ui: e.ui.clone(), light: e.light.clone(), surroundings: e.surroundings.clone(), sky: e.sky.clone(), corners: e.corners.clone(), tones: e.tones.clone(), fog: e.fog.clone(), haze: e.haze.clone(), bounced: e.bounced.clone(), sound: e.sound.clone(), collider: e.collider.clone(), body: e.body, character: e.character.clone()
     }
     joined(std.json.encode(core), std.json.encode(e.game))
 }
@@ -90,7 +91,7 @@ fn entity_of<G: std.Json>(v: std.json.Value) -> Entity<G> fails { std.json.Bad }
     Entity {
         id: c.id.clone(), parent: c.parent.clone(), tags: c.tags.clone(), visible: c.visible, keep: c.keep ?? false
         transform: c.transform, transform_2d: c.transform_2d, mesh: c.mesh.clone(), model: c.model.clone(), copies: c.copies.clone(), animation: c.animation.clone(), sprite: c.sprite.clone(), tiles: c.tiles.clone(), particles: c.particles.clone(), text: c.text.clone()
-        camera: c.camera.clone(), effects: c.effects.clone(), ui: c.ui.clone(), light: c.light.clone(), surroundings: c.surroundings.clone(), sky: c.sky.clone(), corners: c.corners.clone(), tones: c.tones.clone(), fog: c.fog.clone(), haze: c.haze.clone(), bounced: c.bounced.clone(), sound: c.sound.clone(), collider: c.collider.clone(), body: c.body, game: g
+        camera: c.camera.clone(), effects: c.effects.clone(), ui: c.ui.clone(), light: c.light.clone(), surroundings: c.surroundings.clone(), sky: c.sky.clone(), corners: c.corners.clone(), tones: c.tones.clone(), fog: c.fog.clone(), haze: c.haze.clone(), bounced: c.bounced.clone(), sound: c.sound.clone(), collider: c.collider.clone(), body: c.body, character: c.character.clone(), game: g
     }
 }
 
@@ -163,7 +164,7 @@ fn without_moved(shape: Outline, own: std.json.Value, at: str, mut out: Vec<Prob
 }
 
 /// Components that have to be somewhere. An entity with one of them gets a `transform` if it has neither kind.
-const PLACED: [str; 10] = ["mesh", "model", "copies", "sprite", "particles", "text", "camera", "light", "collider", "body"]
+const PLACED: [str; 11] = ["mesh", "model", "copies", "sprite", "particles", "text", "camera", "light", "collider", "body", "character"]
 
 fn is_flat_value(v: std.json.Value) -> bool { if field(v, "transform_2d") is .Some(t) { !(t is .Null) } else { false } }
 fn has_place(v: std.json.Value) -> bool { if is_flat_value(v) { return true }; if field(v, "transform") is .Some(t) { !(t is .Null) } else { false } }

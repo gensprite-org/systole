@@ -26,11 +26,12 @@ pub fn Hit.is_between(h: Hit, a: str, b: str) -> bool {
 /// Whether `id` stands on `other`.
 pub fn Hit.is_ground(h: Hit) -> bool { !h.trigger && h.normal.y > 0.5 }
 
-/// Its speed in meters per second, or zero without a `body`.
-pub fn Entity.vel<G>(e: Entity<G>) -> Vec3 { if e.body is .Some(b) { b.vel } else { Vec3 {} } }
+/// Its speed in meters per second, or zero without a `body` or a `character`.
+pub fn Entity.vel<G>(e: Entity<G>) -> Vec3 { if e.body is .Some(b) { b.vel } else if e.character is .Some(c) { c.vel } else { Vec3 {} } }
 
-/// Changes its speed. Does nothing without a `body`.
+/// Changes its speed. Does nothing without a `body` or a `character`.
 pub fn Entity.set_vel<G>(mut e: Entity<G>, vel: Vec3) {
+    change(mut e.character) { c => c.vel = vel }
     if e.body is .Some(b) {
         let changed = b
         changed.vel = vel
@@ -38,8 +39,8 @@ pub fn Entity.set_vel<G>(mut e: Entity<G>, vel: Vec3) {
     }
 }
 
-/// Moves everything in 3D that has a `body` by one tick, and answers what touched. Things without a body stay where they
-/// are, but touches between a trigger and something solid are reported even if neither has one. Things with a `transform_2d`
+/// Moves everything in 3D that has a `character` or a `body` by one tick, and answers what touched. Characters go first, in the
+/// order of the scene, and then bodies fall and are pushed around. Things with neither stay where they are, but touches between a trigger and something solid are reported even if neither has one. Things with a `transform_2d`
 /// are left alone: [[physics_2d]] moves those.
 pub fn physics<G: Part>(mut w: World<G>) -> Vec<Hit> { w.simulate(false) }
 
@@ -59,6 +60,8 @@ fn World.simulate<G: Part>(mut w: World<G>, flat: bool) -> Vec<Hit> {
     let corners: Vec<[f32; 3]> = []
     let names = w.masked(flat)
     if names.len() > 63 { stop_tick<G>("the masks of all colliders name ${names.len()} layers; there can be 63") }
+    let walked: Vec<Hit> = []
+    let moved = w.walk(flat, names, mut walked)
     for i in 0..w.entities.len() {
         if w.entities[i].is_flat() != flat { others = true; continue }
         if w.entities[i].collider is .Some(c) {
@@ -67,7 +70,7 @@ fn World.simulate<G: Part>(mut w: World<G>, flat: bool) -> Vec<Hit> {
                 let around = near.clone() ?? w.near_tiles()
                 near = .Some(around.clone())
                 let (layers, mask) = c.bits(names)
-                for (part, t) in w.solid_tiles(i, c, around) {
+                for (part, t) in w.solid_tiles(i, c, around, Vec3 {}) {
                     if !t.is_finite() { continue }
                     let own = t
                     own.layers = layers
@@ -87,6 +90,7 @@ fn World.simulate<G: Part>(mut w: World<G>, flat: bool) -> Vec<Hit> {
             let (layers, mask) = c.bits(names)
             t.layers = layers
             t.mask = mask
+            for m in moved { if m.index == i { let by = w.entities[i].pos().sub(m.from); t.came = [by.x.to_f32(), by.y.to_f32(), if flat { 0.0 } else { by.z.to_f32() }] } }
             things.push(t)
             who.push(i)
             parts.push(.None)
@@ -136,6 +140,13 @@ fn World.simulate<G: Part>(mut w: World<G>, flat: bool) -> Vec<Hit> {
             c.part = if parts[t.a.to_u64()] is .Some(n) { .Some(n) } else { parts[t.b.to_u64()] }
             w.contacts.push(c)
         }
+    }
+    // What a character met and what presses on it can be the same thing.
+    let found = hits.len()
+    for h in walked {
+        let is_known = false
+        for k in 0..found { if hits[k].id == h.id && hits[k].other == h.other { is_known = true } }
+        if !is_known { hits.push(h.clone()) }
     }
     hits
 }

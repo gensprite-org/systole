@@ -1,0 +1,155 @@
+namespace systole_box
+
+/// A shape of any kind and size, turned any way in 3D and around z in 2D.
+fn any_thing(mut s: u32, flat: bool, room: f32, upright: bool) -> Thing {
+    let t = thing((chance(mut s) - 0.5) * room, (chance(mut s) - 0.5) * room, if flat { 0.0 } else { (chance(mut s) - 0.5) * room }, 0.1 + chance(mut s) * 1.5, 0.1 + chance(mut s) * 1.5, 0.1 + chance(mut s) * 1.5, 0)
+    let kind = chance(mut s)
+    if kind < 0.2 { t.flags = ROUND } else if kind < 0.4 { t.flags = CAPSULE }
+    if flat { t.half[2] = t.half[0] }
+    if upright { return t }
+    if flat {
+        let q = turned(mut s)
+        t.rot = [0.0, 0.0, q.s, q.c]
+    } else if chance(mut s) > 0.3 { spun(mut t, mut s) }
+    t
+}
+
+fn deepest(who: Thing, around: Vec<Thing>, by: bbox3d.Vec3, flat: bool) -> f32 {
+    let me = figure(who, [], flat)
+    let worst = std.f32.MAX
+    for o in around { worst = least(worst, figure(o, [], flat).gap(me, by, flat).far) }
+    worst
+}
+
+test "however it runs around among all kinds of things, it is never in one of them" {
+    for flat in [false, true] {
+        let s: u32 = if flat { 77 } else { 78 }
+        let (stood, met, moved) = (0u64, 0u64, 0.0f32)
+        for scene in 0..60u64 {
+            let around: Vec<Thing> = [if flat { flat_thing(0.0, -8.0, 40.0, 1.0, 0) } else { thing(0.0, -8.0, 0.0, 40.0, 1.0, 40.0, 0) }]
+            for i in 0..25 { around.push(any_thing(mut s, flat, 14.0, false)) }
+            let who = any_thing(mut s, flat, 0.0, true)
+            for k in 0..3u64 { who.half[k] = most(0.15, who.half[k] * 0.5) }
+            // It begins somewhere free.
+            let at = NO_WAY
+            for tries in 0..200u64 {
+                at = bbox3d.Vec3 { x: (chance(mut s) - 0.5) * 14.0, y: chance(mut s) * 12.0 - 5.0, z: if flat { 0.0 } else { (chance(mut s) - 0.5) * 14.0 } }
+                if deepest(who, around, at, flat) > APART { break }
+            }
+            if deepest(who, around, at, flat) <= APART { continue }
+            let w = Walk { vel: [0.0, 0.0, 0.0], gravity: if chance(mut s) < 0.15 { 0.0 } else { 1.0 }, step: chance(mut s) * 0.5 }
+            let (x, z) = (0.0f32, 0.0f32)
+            for tick in 0..120u64 {
+                if tick % 20 == 0 {
+                    let fast: f32 = if chance(mut s) < 0.2 { 60.0 } else { 8.0 }
+                    x = (chance(mut s) - 0.5) * fast
+                    z = if flat { 0.0 } else { (chance(mut s) - 0.5) * fast }
+                    if w.on_floor && chance(mut s) < 0.5 { w.vel[1] = 5.0 }
+                    if w.gravity == 0.0 { w.vel[1] = (chance(mut s) - 0.5) * fast }
+                }
+                w.vel[0] = x
+                w.vel[2] = z
+                // All places are as seen from it.
+                let near = around.clone()
+                for i in 0..near.len() { near[i].pos = list(vec_of(near[i].pos).sub(at)) }
+                let r = who.walk(near, [], flat, w, DT, 9.81)
+                let by = vec_of(r.by)
+                let far = vec_of(w.vel).length() * DT + 9.81 * DT * DT + 1.5 * w.step + 0.05 + 0.6
+                let deep = deepest(who, near, by, flat)
+                if !(deep > -0.0005) || !(by.length() < far) || !r.vel[1].is_finite() { dbg("$flat $scene $tick deep $deep went ${by.length()} of $far, ${who.flags} ${w.on_floor} -> ${r.on_floor}, ${w.vel[0]} ${w.vel[1]} ${w.vel[2]}") }
+                assert deep > -0.0005 && by.length() < far && r.vel[0].is_finite() && r.vel[1].is_finite() && r.vel[2].is_finite()
+                assert w.gravity > 0.0 || !r.on_floor
+                at = at.add(by)
+                moved += by.length()
+                if r.on_floor { stood += 1 }
+                met += r.met.len()
+                w.vel = r.vel
+                w.on_floor = r.on_floor
+                w.floor = r.floor
+            }
+        }
+        // It did get around.
+        if !(stood > 1000 && met > 1000 && moved > 100.0) { dbg("$flat $stood $met $moved") }
+        assert stood > 1000 && met > 1000 && moved > 100.0
+    }
+}
+
+/// The same boxes as triangles whose fronts are outside.
+fn as_mesh(boxes: Vec<Thing>) -> SolidMesh {
+    let (corners, order): (Vec<[f32; 3]>, Vec<u32>) = ([], [])
+    for b in boxes {
+        let first = corners.len().to_u32()
+        for c in solid_corners(b, []) { corners.push(list(quat_of(b.rot).rotate(c).add(vec_of(b.pos)))) }
+        // Two for each side: left, right, bottom, top, back and front. A corner has a bit for each axis.
+        for n in [0u32, 4, 6, 0, 6, 2, 1, 3, 7, 1, 7, 5, 0, 1, 5, 0, 5, 4, 2, 6, 7, 2, 7, 3, 0, 2, 3, 0, 3, 1, 4, 5, 7, 4, 7, 6] { order.push(first + n) }
+    }
+    SolidMesh.of(corners, order) ?? SolidMesh {}
+}
+
+/// A mesh as a thing in the middle of the world.
+fn meshed(m: SolidMesh) -> (Thing, Vec<[f32; 3]>) {
+    let t = thing(0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 0)
+    t.flags = MESH
+    t.half = [1.0, 1.0, 1.0]
+    t.count = 2
+    let (low, high) = m.ends()
+    (t, [low, high])
+}
+
+test "among the triangles of a mesh it is never in what they stand for, and goes the same way as among boxes" {
+    let s: u32 = 79
+    let (stood, met, same, moved) = (0u64, 0u64, 0u64, 0u64)
+    for scene in 0..40u64 {
+        let boxes: Vec<Thing> = [thing(0.0, -8.0, 0.0, 40.0, 1.0, 40.0, 0)]
+        for i in 0..18 { let t = any_thing(mut s, false, 14.0, false); t.flags = 0; boxes.push(t) }
+        let mesh = as_mesh(boxes)
+        let (land, ends) = meshed(mesh)
+        let meshes: Vec<SolidMesh> = [move mesh]
+        let who = any_thing(mut s, false, 0.0, true)
+        for k in 0..3u64 { who.half[k] = most(0.15, who.half[k] * 0.5) }
+        let at = NO_WAY
+        for tries in 0..200u64 {
+            at = bbox3d.Vec3 { x: (chance(mut s) - 0.5) * 14.0, y: chance(mut s) * 12.0 - 5.0, z: (chance(mut s) - 0.5) * 14.0 }
+            if deepest(who, boxes, at, false) > APART { break }
+        }
+        if deepest(who, boxes, at, false) <= APART { continue }
+        let w = Walk { vel: [0.0, 0.0, 0.0], step: chance(mut s) * 0.5 }
+        let way = [(chance(mut s) - 0.5) * 10.0, 0.0, (chance(mut s) - 0.5) * 10.0]
+        for tick in 0..180u64 {
+            w.vel = [way[0], w.vel[1], way[2]]
+            // Everything as seen from the character.
+            let here = land
+            here.pos = list(at.neg())
+            let near = boxes.clone()
+            for i in 0..near.len() { near[i].pos = list(vec_of(near[i].pos).sub(at)) }
+            let a = who.walk([here], ends, false, w, 0.016666668, 9.81, meshes)
+            let b = who.walk(near, [], false, w, 0.016666668, 9.81)
+            moved += 1
+            if vec_of(a.by).sub(vec_of(b.by)).length() < 0.002 { same += 1 }
+            at = at.add(vec_of(a.by))
+            let deep = deepest(who, boxes, at, false)
+            if !(deep > -0.002) { dbg("$scene $tick deep $deep went ${a.by[0]} ${a.by[1]} ${a.by[2]}, the boxes say ${b.by[0]} ${b.by[1]} ${b.by[2]}, ${who.flags}") }
+            assert deep > -0.002
+            w.vel = a.vel
+            w.on_floor = a.on_floor
+            w.floor = a.floor
+            w.slides_on = if a.on_floor { [0.0, 0.0, 0.0] } else { a.normal }
+            if a.on_floor { stood += 1; assert a.floor == .Some(0) }
+            if a.met.len() > 0 { met += 1 }
+        }
+    }
+    if same * 100 < moved * 97 { dbg("$same of $moved") }
+    assert stood > 1000 && met > 1000 && same * 100 >= moved * 97
+}
+
+test "a triangle is only in the way from its front" {
+    // One that faces up, and one that faces down. They are 20 meters wide.
+    for (order, falls) in [([0u32, 1, 2], false), ([0, 2, 1], true)] {
+        let mesh = SolidMesh.of([[-10.0, 0.0, 10.0], [10.0, 0.0, 10.0], [0.0, 0.0, -20.0]], [n for n in order]) ?? SolidMesh {}
+        let (land, ends) = meshed(mesh)
+        let who = thing(0.0, 0.0, 0.0, 0.3, 0.9, 0.3, CAPSULE)
+        land.pos = [0.0, -0.95, 0.0]
+        let r = who.walk([land], ends, false, Walk { vel: [0.0, -30.0, 0.0] }, 0.016666668, 9.81, [mesh])
+        assert r.on_floor != falls && (r.by[1] < -0.4) == falls
+    }
+}
