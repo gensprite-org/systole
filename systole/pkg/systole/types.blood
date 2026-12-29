@@ -395,7 +395,7 @@ pub fn World.only<G: Part>(w: World<G>, component: str) -> u64 {
     match try w.find_only(component) {
         .Ok(i) => i
         .Err(why) => {
-            stop_tick<G>("${why.message}; ${why.hint}")
+            stop_tick("${why.message}; ${why.hint}")
             0
         }
     }
@@ -404,13 +404,15 @@ pub fn World.only<G: Part>(w: World<G>, component: str) -> u64 {
 /// What the `systole` program looks for in the last words of a game that stopped on purpose.
 pub const STOPPED: str = "systole stopped the tick: "
 
-/// Stops the tick, and the game with it, because of something that the game's code has to put right. In a browser nobody hears what a
-/// program prints. There the page looks for these words in its memory, so they are kept for it, and the line ends with them.
-fn stop_tick<G: Part>(why: str) {
-    let words = "$STOPPED$why\n"
-    let _said = G.say(words)
-    let _kept = std.hot.box_new<str>(words)
-    assert false
+/// Stops the tick, and the game with it, because of something that the game's code has to put right. Blood doesn't let code from
+/// another repository print, but a check that fails may say why, and ends the program. In a browser nobody hears what a program
+/// prints. There the page looks for these words in its memory, so they are kept for it, and the line ends with them.
+fn stop_tick(why: str) {
+    if std.os.target() is std.os.Os.Wasm {
+        let _kept = std.hot.box_new<str>("$STOPPED$why\n")
+        assert false
+    }
+    provide { std.test.RecordAsserts } { std.test.fail_msg("$STOPPED$why") }
 }
 
 /// The same, with a refusal instead of stopping.

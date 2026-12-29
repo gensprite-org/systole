@@ -278,7 +278,6 @@ fn Running.take_back<G>(mut r: Running<G>, mut w: World<G>) {
 
 /// What the camera of a player sees, for a viewer in the same program. [[Request.Picture]] is the same for one in another program.
 pub fn Running.picture<G: std.Json + Part + std.Clone + std.Storable>(mut r: Running<G>, known: Vec<str>, draw: (World<G>, mut Draw) -> (), player: u64 = 1) -> Scenery fails { Refusal } {
-    if r.world is .Some(w) { w.check_player(player)? }
     // The world is only taken out for a moment, because it can be large. `draw` may want to know where the copies are.
     let .Some(w) = std.mem.replace(mut r.world, .None) else { fail nothing_loaded() }
     r.lend(mut w)
@@ -289,6 +288,7 @@ pub fn Running.picture<G: std.Json + Part + std.Clone + std.Storable>(mut r: Run
 }
 
 fn Running.seen<G: std.Json + Part + std.Clone + std.Storable>(r: Running<G>, w: World<G>, known: Vec<str>, draw: (World<G>, mut Draw) -> (), player: u64) -> Scenery fails { Refusal } {
+    w.check_player(player)?
     let on = w.players[player - 1].canvas ?? r.canvas
     let s = w.scenery(on.width, on.height, known, draw, player)?
     if !r.stretch.is_usual() { s.stretch = .Some(r.stretch) }

@@ -80,7 +80,7 @@ A game can be in a repository of its own. Its `package.blood` then names the eng
 deps: [Dep { name: "systole", source: .Git { url: "https://github.com/gensprite-org/systole.git", rev: "<commit>", path: "systole/pkg/systole" }, caps: [.Stdio] }]
 ```
 
-For that to work, `workspace.blood` is at the top of the engine's repository. Blood also doesn't let code from another repository print anything. So what the engine has to say before it stops a tick is printed by code that `@derive(systole.Part)` makes in the game, for the struct in which all components are optional.
+For that to work, `workspace.blood` is at the top of the engine's repository. Blood also doesn't let code from another repository print anything, except in a check that fails. So the engine stops a tick with such a check, whose text says why.
 
 ## 4. Scene format
 
@@ -1068,7 +1068,7 @@ systole join ws://192.168.1.20:4000 my-game --window
 
 What lost packets do cost is more guessing, so others jump a little more often. That was a model, not a real network with losses.
 
-On the other side, Blood 0.0.23 has QUIC only through a piece of C code with ngtcp2 1.16 and OpenSSL 3.5 or newer. It doesn't support Windows, and Ubuntu 24.04 comes with ngtcp2 0.12 and OpenSSL 3.0. So it isn't built. Only `pkg/cli/line.blood` and the class `Line` in `web/page/page.js` know what the messages travel on, so it can be added there. Messages that may get lost would have to be sent more than once then.
+On the other side, Blood 0.0.26 has QUIC only through a piece of C code with ngtcp2 1.16 and OpenSSL 3.5 or newer. It doesn't support Windows, and Ubuntu 24.04 comes with ngtcp2 0.12 and OpenSSL 3.0. So it isn't built. Only `pkg/cli/line.blood` and the class `Line` in `web/page/page.js` know what the messages travel on, so it can be added there. Messages that may get lost would have to be sent more than once then.
 
 How it all works is in three files: `rollback.blood` guesses and goes back, `room.blood` is what a room and a guest say to each other, and `pkg/cli/together.blood` connects them with a session.
 
@@ -1079,7 +1079,7 @@ How it all works is in three files: `rollback.blood` guesses and goes back, `roo
 - Everything that affects the future is in the world, so a snapshot is complete.
 - `systole hash` gives a short fingerprint of the world for comparing runs.
 
-This holds for the same build on the same kind of computer. Different processors can round decimals differently, so matching results between a Mac and a PC are not promised.
+This holds for the same build on the same kind of computer. Different processors can round decimals differently, so matching results between a Mac and a PC are not promised. A new version of Blood can change the last digits too: since 0.0.26 its sines, cosines, `exp` and `atan2` are more exact. So a recording made with Systole 0.3.0 may have other fingerprints in 0.4.0, and has to be made again.
 
 They have matched so far, though, which is what [rooms](#rooms) rely on. If they ever don't, the room notices and puts it right. The tests compare the same numbers and recordings on macOS, Linux, Windows and in Chromium, and the sine and the other functions of Blood's library are written in Blood instead of coming with the system. 600 ticks with 108 bodies that tumble, pushed by sines, powers and luck, had the same fingerprint on Linux as in Chromium.
 
@@ -1501,7 +1501,7 @@ Animation and generated shapes used to be a step here. They were taken out on 24
 
 | Risk | What we do |
 |---|---|
-| Blood is pre-alpha, and new versions break code | Use exactly 0.0.23 and upgrade on purpose |
+| Blood is pre-alpha, and new versions break code | Use exactly 0.0.26 and upgrade on purpose |
 | bgpu is new, and its API may change | Keep a fixed copy, and use it only inside the viewer part of `systole` |
 | JSON is too slow for frames in big scenes | 5,000 coins run at about 52 frames per second. Switch that one link to binary if a real game needs more. |
 | Bounced light is hard to get both fast and free of flicker | It comes last, stays optional, and is dropped if it can't meet its test |
@@ -1528,7 +1528,7 @@ With Blood 0.0.22 on an M2 Pro:
 - `systole/tests/playing.py` makes 39 checks of playing in real time, some of them in windows of other shapes.
 - `systole/tests/rooms.py` plays in rooms, in 58 checks: near and far guests, with a network that is slow, uneven and sometimes cut, many quick presses, commands, recordings, strangers who send nonsense, new code, ticks that fail, and a crash. In the tests of the library, rooms are played with made-up networks, among them computers that draw slowly, clocks that go wrong, and a world that somebody has changed.
 - `systole/tests/api.py` compares every signature in `API.md`, and the game in `README.md`, with the engine's code.
-- `systole/tests/installing.sh` makes a release of a copy of this repository, installs it into an empty home folder and plays a new game with it, in 37 checks. Damaged downloads, installing twice, and an update while a game is running are among them. `installing.ps1` does the same on Windows, in 12 checks.
+- `systole/tests/installing.sh` makes a release of a copy of this repository, installs it into an empty home folder and plays a new game with it, in 42 checks. Damaged downloads, installing twice, an update while a game is running, and what the engine says before it stops a tick are among them. `installing.ps1` does the same on Windows, in 12 checks.
 - `systole/tests/window.ps1` opens a window on Windows, presses keys in it, and fills the screen and goes back with F11.
 - `systole/tests/exporting.py` exports a game, moves it to another folder and plays it there with an empty home folder and without Blood, in 30 checks, some of them as a room and as a guest: that it has all files and licenses, also the models that only a file with copies names, goes to another scene, remembers something for the next run, closes itself, and leaves a reason when it crashes.
 - `systole/tests/pages.py` exports a game as a page, in 40 checks: that it has all files and licenses, and the code of other packages that the game uses, and that `--serve` gives a browser those files and no others.
