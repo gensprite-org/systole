@@ -152,19 +152,24 @@ fn Shape.sealed(s: Shape, key: str) -> ModelData {
 /// What the names of shapes that a game has made start with, so that they can't be mistaken for built-in ones.
 pub const MADE: str = "made|"
 
+/// Has a shape made if the viewer doesn't have it, and answers what it is called in a [[Look]].
+fn Draw.make_once(mut d: Draw, name: str, make: (mut Shape) -> ()) -> str {
+    let key = "$MADE$name"
+    if d.there.contains(key) { return key }
+    d.there.insert(key.clone())
+    let s = Shape {}
+    make(mut s)
+    s.round_off()
+    if s.trouble != "" && d.trouble is .None { d.trouble = .Some(Refusal { code: "bad_mesh", at: name.clone(), message: "the game can't make the mesh `$name`: ${s.trouble}", hint: "look for it in `draw`" }) }
+    d.models.push(s.sealed(key))
+    key
+}
+
 /// Draws a mesh that `make` makes. That happens only if the viewer doesn't have one of this `name` yet: it keeps those that were in one
 /// of the last pictures. So a mesh that has changed needs another name, for example with a number in it that counts the changes, and
 /// whatever `make` uses has to follow from the name. The same name can be drawn in many places.
 pub fn Draw.made(mut d: Draw, name: str, at: Place, look: Finish = Finish {}, make: (mut Shape) -> ()) {
-    let key = "$MADE$name"
-    if !d.there.contains(key) {
-        d.there.insert(key.clone())
-        let s = Shape {}
-        make(mut s)
-        s.round_off()
-        if s.trouble != "" && d.trouble is .None { d.trouble = .Some(Refusal { code: "bad_mesh", at: name.clone(), message: "the game can't make the mesh `$name`: ${s.trouble}", hint: "look for it in `draw`" }) }
-        d.models.push(s.sealed(key))
-    }
+    let key = d.make_once(name, make)
     let own = Look { shape: key, picture: look.texture.clone(), repeats: true, lit: !look.unlit && !look.glow, glows: look.glow, fogless: look.fogless, shadows: if look.glow { .Off } else { look.shadows }, surface: look.surface }
     let see_through = d.dress(mut own, d.checked(look.material, "the mesh `$name`"))
     d.put(own, at, color_of(look.color), WHOLE, look.glow || look.clear || see_through)

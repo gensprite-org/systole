@@ -189,3 +189,14 @@ test "neighbors become one box" {
     cells[2 * BLOCK + 9] = 2
     assert solid_boxes(cells, kinds) == [[0, 0, 32, 2], [7, 2, 1, 4]]
 }
+
+test "with a material, each tile has its own corners, from the same place" {
+    let frames: Vec<u32> = Vec.filled(BLOCK * BLOCK, 0u32)
+    for x in 0..BLOCK { frames[x] = 1 }
+    let (one, many) = (Shape {}, Shape {})
+    fill_block(mut one, frames, 4, 2, 32.0, 0.0, 0.5, false)
+    fill_block(mut many, frames, 4, 2, 32.0, 0.0, 0.5, true)
+    assert one.corners.len() == 4 && many.corners.len() == 4 * BLOCK && one.trouble == "" && many.trouble == ""
+    // The second block begins where the first one ends, 32 tiles of half a meter from the corner of the map.
+    assert one.corners[0][0] == 16.0 && many.corners[0][0] == 16.0 && many.corners[4][0] == 16.5 && one.corners[1][0] == 32.0
+}

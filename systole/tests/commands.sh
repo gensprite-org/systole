@@ -1274,6 +1274,15 @@ want 0 '"met":true' expect 'player.transform_2d.pos.x < 19.61'
 want 0 '"met":true' expect 'player.hero.stuck > 50'
 MOST=1; want 0 '"met":true' shot tests/tiles/checks/wall.png --compare; MOST=0
 want 0 '' snapshot wall
+# A material goes on from one block of tiles to the next.
+want 0 '' patch player '{"transform_2d":{"pos":{"x":31,"y":3.8}}}'
+want 0 '' input left
+want 0 '' step
+want 0 '' patch level '{"tiles":{"material":{"shader":"materials/hills.wgsl"}}}'
+MOST=1; want 0 '"met":true' shot tests/tiles/checks/hills.png --compare; MOST=0
+want 2 'did you mean `materials/hills.wgsl`' patch level '{"tiles":{"material":{"shader":"materials/hill.wgsl"}}}'
+want 2 'did you mean `high`' patch level '{"tiles":{"material":{"uniforms":{"hihg":1}}}}'
+want 0 '' restore wall
 # Over the wall, from the first block of tiles into the second, and into the pit.
 want 0 '' input jump
 want 0 '' step 200

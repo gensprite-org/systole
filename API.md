@@ -472,7 +472,7 @@ fn light() {
 }
 ```
 
-**There is one kind of material for everything that is drawn in the world.** In a scene, a `mesh`, `model`, `sprite`, `particles` and `text` all get it with `material`, and one file can be used for all of them. Only [`copies`](#copies) can't have one yet.
+**There is one kind of material for everything that is drawn in the world.** In a scene, a `mesh`, `model`, `sprite`, `tiles`, `particles` and `text` all get it with `material`, and one file can be used for all of them. Only [`copies`](#copies) can't have one yet.
 
 ```json
 { "id": "flag", "transform": {}, "mesh": { "shape": "cube", "material": { "shader": "materials/flag.wgsl", "uniforms": { "strength": 2, "tint": "gold", "gusts": "gusts.png" } } } }
@@ -536,7 +536,7 @@ What differs from Godot:
 - The language is WGSL: `let` can't be changed later, `var` can, and types come after names. `VERTEX.xz += ...` doesn't exist, only `VERTEX.x += ...` or a whole new `VERTEX`.
 - `fragment` and `light` work in the space of the world, not in that of the camera.
 - There is no `render_mode`. `unlit`, `glow`, `shadows` and `surface` are fields in the scene. On something `unlit` or with `glow`, `light()` isn't used.
-- Light doesn't fall on sprites, particles and words, unless their material has a `light()`. Then they also get shadows, but throw none.
+- Light doesn't fall on sprites, tiles, particles and words, unless their material has a `light()`. Then they also get shadows, but throw none.
 
 A file can have 3 textures, 61 other uniforms and 8 `varying`. `systole check` reports a mistake with its file and line, and `systole reload` reads the files again while the game goes on. If one of them has a mistake, everything keeps running as before. `systole shot` reads the files each time, and draws in pink what has a shader that can't be used.
 

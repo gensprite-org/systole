@@ -60,11 +60,17 @@ fn shown_material(w: World<TParts>) -> str fails { Refusal } {
 
 /// One of everything that can have a material, each with a file of its own.
 fn dressed() -> str {
-    scene("{\"id\":\"all\",\"transform\":{},\"mesh\":{\"shape\":\"cube\",\"material\":{\"shader\":\"mesh.wgsl\"}},\"sprite\":{\"image\":\"a.png\",\"material\":{\"shader\":\"sprite.wgsl\"}},\"model\":{\"file\":\"a.glb\",\"material\":{\"shader\":\"model.wgsl\"},\"materials\":[{\"of\":\"a\",\"shader\":\"part.wgsl\"}]},\"particles\":{\"rate\":60,\"material\":{\"shader\":\"particles.wgsl\"}},\"text\":{\"value\":\"A\",\"material\":{\"shader\":\"text.wgsl\"}}},$EYE")
+    scene("{\"id\":\"all\",\"transform\":{},\"mesh\":{\"shape\":\"cube\",\"material\":{\"shader\":\"mesh.wgsl\"}},\"sprite\":{\"image\":\"a.png\",\"material\":{\"shader\":\"sprite.wgsl\"}},\"tiles\":{\"file\":\"level.json\",\"material\":{\"shader\":\"tiles.wgsl\"}},\"model\":{\"file\":\"a.glb\",\"material\":{\"shader\":\"model.wgsl\"},\"materials\":[{\"of\":\"a\",\"shader\":\"part.wgsl\"}]},\"particles\":{\"rate\":60,\"material\":{\"shader\":\"particles.wgsl\"}},\"text\":{\"value\":\"A\",\"material\":{\"shader\":\"text.wgsl\"}}},$EYE")
 }
 
 fn inside_of(o: Outline) -> Vec<OutlineField> {
     match o { .Maybe { inner } => inside_of(inner[0]), .Object { name: _, fields } => [f.clone() for f in fields], _ => [] }
+}
+
+fn one_tile() -> TileFile fails { Refusal } {
+    let f = read_tiles("{\"image\":\"tiles.png\",\"kinds\":{\"#\":{\"frame\":0}},\"maps\":{\"main\":[\"##\"]}}")?
+    f.file = "level.json"
+    f
 }
 
 test "everything that is drawn can have a material" {
@@ -79,7 +85,7 @@ test "everything that is drawn can have a material" {
     assert std.text.join(takes, " ") == std.text.join(known, " ")
 
     let w = load<TParts>(dressed())?
-    let files: Vec<str> = ["mesh.wgsl", "sprite.wgsl", "model.wgsl", "part.wgsl", "particles.wgsl", "text.wgsl"]
+    let files: Vec<str> = ["mesh.wgsl", "sprite.wgsl", "tiles.wgsl", "model.wgsl", "part.wgsl", "particles.wgsl", "text.wgsl"]
     assert [m.shader.clone() for (_, m) in w.entities[0].materials()] == files
     let .Some(.List { items }) = field(std.json.decode<std.json.Value>(dressed())?, "entities") else { assert false
         return }
@@ -88,26 +94,28 @@ test "everything that is drawn can have a material" {
     w.set_uniform(0, "strength", 2.0f64)
     for (_, m) in w.entities[0].materials() { assert std.json.encode(m.uniforms) == "{\"strength\":2.0}" }
     w.sprinkle()
+    w.solids.tiles = [one_tile()?]
     let s = w.scenery(100, 100, [], { _w, mut _d => {} })?
     let seen: Vec<str> = []
     for g in s.groups { if g.look.material is .Some(m) { seen.push(m.shader.clone()) } }
     for m in s.shown { seen.push(m.shader()) }
     seen.sort()
-    assert seen == ["mesh.wgsl", "model.wgsl part.wgsl", "particles.wgsl", "sprite.wgsl", "text.wgsl"] && s.time is .Some(_)
+    assert seen == ["mesh.wgsl", "model.wgsl part.wgsl", "particles.wgsl", "sprite.wgsl", "text.wgsl", "tiles.wgsl"] && s.time is .Some(_)
 }
 
 fn ModelShown.shader(m: ModelShown) -> str { if m.material is .Some(x) { "${x.shader} ${m.materials[0].shader}" } else { "" } }
 
-test "light falls on pictures, particles and words only if the material says how" {
+test "light falls on pictures, tiles, particles and words only if the material says how" {
     let w = load<TParts>(dressed())?
     w.sprinkle()
+    w.solids.tiles = [one_tile()?]
     let lit: fn(Scenery) -> u64 = { s => let n: u64 = 0
         for g in s.groups { if g.look.lit { n += 1 } }
         n }
     // Only on the mesh.
     assert lit(w.scenery(100, 100, [], { _w, mut _d => {} })?) == 1
-    w.materials = [MaterialInfo { file: f.clone(), lit: true } for f in ["mesh.wgsl", "sprite.wgsl", "particles.wgsl", "text.wgsl"]]
-    assert lit(w.scenery(100, 100, [], { _w, mut _d => {} })?) == 4
+    w.materials = [MaterialInfo { file: f.clone(), lit: true } for f in ["mesh.wgsl", "sprite.wgsl", "tiles.wgsl", "particles.wgsl", "text.wgsl"]]
+    assert lit(w.scenery(100, 100, [], { _w, mut _d => {} })?) == 5
 }
 
 test "what is drawn in code has the same materials" {
