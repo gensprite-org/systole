@@ -190,7 +190,11 @@ fn check_places<G>(w: World<G>) fails { Refusal } {
                 fail Refusal { code: "wrong_value", at: "${e.id}.collider.points", message: "the game gave `${e.id}` a `convex` collider with ${c.points.len()} points, at tick ${w.tick}", hint: "it needs $right" }
             } }
         }
-        if e.body is .Some(b) { if !b.vel.is_finite() { bad = "body.vel" } else if !b.spin.is_finite() { bad = "body.spin" } }
+        if e.body is .Some(b) {
+            if !b.vel.is_finite() { bad = "body.vel" } else if !b.spin.is_finite() { bad = "body.spin" }
+            if e.character is .Some(_) { fail Refusal { code: "conflict", at: e.id.clone(), message: "the game gave `${e.id}` both a `body` and a `character`, at tick ${w.tick}", hint: "take one away: `body = .None`" } }
+        }
+        if e.character is .Some(c) { if !c.vel.is_finite() { bad = "character.vel" } }
         if bad != "" {
             fail Refusal { code: "broken_number", at: "${e.id}.$bad", message: "the game set `${e.id}.$bad` to something that isn't a normal number, at tick ${w.tick}", hint: "look for a division by zero in `tick`" }
         }
@@ -260,7 +264,7 @@ pub fn check_entity_links<G>(w: World<G>, e: Entity<G>) fails { Refusal } {
     let ids = [o.id.clone() for o in w.entities]
     if e.parent != "" {
         if !ids.contains(e.parent) && e.parent != e.id { fail Refusal { code: "unknown_entity", at: "${e.id}.parent", message: "there is no entity `${e.parent}`", hint: hint_for(e.parent, ids) } }
-        if e.body is .Some(_) { fail Refusal { code: "conflict", at: e.id.clone(), message: "an entity with a `body` can't have a `parent`", hint: "remove one of them" } }
+        for (part, there) in [("body", e.body is .Some(_)), ("character", e.character is .Some(_))] { if there { fail Refusal { code: "conflict", at: e.id.clone(), message: "an entity with a `$part` can't have a `parent`", hint: "remove one of them" } } }
         let up = e.parent.clone()
         for step in 0..ids.len() + 1 {
             if up == e.id { fail Refusal { code: "parent_loop", at: "${e.id}.parent", message: "`${e.id}` would end up being its own parent" } }

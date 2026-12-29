@@ -6,7 +6,7 @@ cd "$(dirname "$0")/.." || exit 1
 S="${SYSTOLE_UNDER_TEST:-$PWD/bin/systole}"; HOME_DIR="$PWD"
 if [ -z "$1" ]; then
   mkdir -p bin && blood build systole_cli.main -o bin/systole || exit 1
-  pids=""; for part in coins meteors particles pictures made blocks models copies materials trouble files reload parts menu keys graphite words sounds prefabs editor busy; do "$0" $part & pids="$pids $!"; done
+  pids=""; for part in coins meteors climb particles pictures made blocks models copies materials trouble files reload parts menu keys graphite words sounds prefabs editor busy; do "$0" $part & pids="$pids $!"; done
   wrong=0; for p in $pids; do wait $p || wrong=1; done
   exit $wrong
 fi
@@ -14,7 +14,7 @@ fi
 T=$(mktemp -d); export TMPDIR="$T"; unset XDG_RUNTIME_DIR; bad=0; n=0
 # Without this, `ln -s` makes copies on Windows.
 export MSYS=winsymlinks:nativestrict
-trap 'for s in coins meteors particles trouble models materials looks beams forest grove made blocks menu keys graphite mouse words sounds prefabs places; do "$S" stop --session $s >/dev/null 2>&1; done; rm -rf "$T"' EXIT
+trap 'for s in coins meteors climb particles trouble models materials looks beams forest grove made blocks menu keys graphite mouse words sounds prefabs places; do "$S" stop --session $s >/dev/null 2>&1; done; rm -rf "$T"' EXIT
 # The saved pictures were made on a Mac. Drivers on Linux smooth textures a little differently, so there 1 pixel in 100 may
 # differ, instead of 1 in 1000. MOST says how many in 100 may differ on every system: 1 for pictures that were made on Linux, because
 # another version of the same driver draws edges differently too, and more for one that is harder than others.
@@ -607,6 +607,67 @@ want 0 '' stop
 # The example of its help works in the coin game.
 want 0 '"warnings":[]' start demos/coins
 want 0 '"transform.pos":{"x":4.0' list --tag coin --where 'transform.pos.x > 3' --fields transform.pos,spin
+want 0 '' stop
+}
+
+climb() {
+# Characters: up the stairs, onto the lift, over to the ferry and to the ball, without a jump. Then what stops them.
+go() { want 0 '' input $1 --ticks $2; want 0 '' step $2; }
+on() { want 0 '"met":true' expect "player.character.on_floor == true"; want 0 '"met":true' expect "player.character.floor == $1"; }
+want 0 '"warnings":[]' start demos/climb
+want 0 '"tick":5' step 5
+want 0 '"stood":{"at":{"x":0.0,"y":0.002,"z":4.0}' get player.character
+go left 48
+on ground
+want 0 '' input up --ticks 200
+want 0 '"met":true' until 'player.character.floor == stair-4' --max 200
+want 0 '"met":true' expect 'player.transform.pos.y > 1.8'
+MOST=1
+want 0 '"met":true' shot demos/climb/checks/stairs.png --compare
+MOST=0
+want 0 '"met":true' until 'player.transform.pos.z < -12' --max 200
+want 0 '' input up --ticks 0
+on deck
+want 0 '"met":true' until 'lift.transform.pos.y < 1.853' --max 500
+go up 18
+on lift
+want 0 '' snapshot lift
+want 0 '"met":true' until 'lift.transform.pos.y > 4.849' --max 500
+want 0 '"met":true' expect 'player.transform.pos.y > 5.9'
+HASH=$("$S" hash)
+want 0 '' restore lift
+want 0 '"met":true' until 'lift.transform.pos.y > 4.849' --max 500
+want 0 "$HASH" hash
+go up 36
+go right 46
+want 0 '"met":true' until 'ferry.transform.pos.x < 1.302' --max 600
+go right 20
+on ferry
+want 0 '"met":true' until 'ferry.transform.pos.x > 7.999' --max 600
+want 0 '"met":true' expect 'player.transform.pos.x > 7'
+want 0 '' input right --ticks 60
+want 0 '"met":true' until 'missing ball' --max 60
+want 0 'reached the ball after' log
+want 0 '"falls":0' get course
+want 0 '' record "$T/climb.json"
+want 0 '"same":true' replay "$T/climb.json"
+# The red slope is too steep, and the two crates in front of it are light.
+want 0 '' load scenes/main.json
+go right 48
+want 0 '' input up --ticks 200
+want 0 '"met":true' until 'crate-3.transform.pos.z < -2.5' --max 100
+for i in 1 2 3; do want 0 '' delete crate-$i; done
+want 0 '' step 80
+want 0 '"met":true' expect 'player.character.on_wall == true'
+want 0 '"met":true' expect 'player.transform.pos.y < 1'
+want 2 '"conflict"' patch player '{"body":{}}'
+want 2 '"conflict"' patch player '{"parent":"lift"}'
+want 2 'needs a `collider`' patch player '{"collider":null}'
+want 0 '"slope"' schema
+# With a `slope` that is large enough it can go there after all.
+want 0 '' patch player '{"character":{"slope":60}}'
+want 0 '' input up --ticks 60
+want 0 '"met":true' until 'player.character.floor == deck' --max 60
 want 0 '' stop
 }
 
@@ -1289,6 +1350,6 @@ want 0 '"same":true' replay "$T/places.json" --session places
 want 0 '' stop --session places
 }
 
-case "$1" in coins|meteors|particles|pictures|made|blocks|models|copies|materials|trouble|files|reload|parts|menu|keys|graphite|words|sounds|prefabs|editor) "$1";; busy) exec tests/busy.sh;; *) echo "parts: coins, meteors, particles, pictures, made, blocks, models, copies, materials, trouble, files, reload, parts, menu, keys, graphite, words, sounds, prefabs, editor, busy"; exit 2;; esac
+case "$1" in coins|meteors|climb|particles|pictures|made|blocks|models|copies|materials|trouble|files|reload|parts|menu|keys|graphite|words|sounds|prefabs|editor) "$1";; busy) exec tests/busy.sh;; *) echo "parts: coins, meteors, climb, particles, pictures, made, blocks, models, copies, materials, trouble, files, reload, parts, menu, keys, graphite, words, sounds, prefabs, editor, busy"; exit 2;; esac
 echo "$1: $n commands, $bad wrong"
 [ $bad = 0 ]
