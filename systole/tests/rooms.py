@@ -154,7 +154,7 @@ try:
     # Commands.
     at("far", "act", "wave"); wait("an act reaches the room", lambda: "Player 2 waves" in str(at("room", "log")[1]))
     check("a wrong action is refused right here", at("near", "input", "fly")[1]["code"] == "unknown_action")
-    for args in (["step"], ["patch", "ball-1", '{"visible":false}'], ["input", "left", "--player", "2"], ["load", "scenes/main.json"], ["pause"]): check(f"a guest can't {args[0]}", at("near", *args)[1]["code"] == "in_room", args)
+    for args in (["step"], ["step", "--to", "100000"], ["patch", "ball-1", '{"visible":false}'], ["input", "left", "--player", "2"], ["load", "scenes/main.json"], ["pause"]): check(f"a guest can't {args[0]}", at("near", *args)[1]["code"] == "in_room", args)
     check("nobody plays for whoever isn't there", at("room", "input", "left", "--player", "3")[1]["code"] == "unknown_player")
     at("room", "patch", "ball-1", '{"mesh":{"color":"red"}}'); wait("the room changes the world of everybody", lambda: at("far", "get", "ball-1.mesh.color")[1] == "red" and at("near", "get", "ball-1.mesh.color")[1] == "red")
     at("room", "pause"); tick = room("room")["tick"]; time.sleep(0.3)

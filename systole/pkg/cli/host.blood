@@ -5,6 +5,8 @@ namespace systole_cli
 @derive(std.Json) @std.Json(tag: "ask", rename_all: "snake_case")
 pub enum Ask {
     Game { request: systole.Request }
+    /// Runs the ticks that are left until this one.
+    StepTo { tick: u64 }
     Load { path: str }
     Snapshot { name: str }
     Restore { name: str }
@@ -414,6 +416,18 @@ fn Host.play(mut h: Host, request: systole.Request) -> str needs { Hosting } fai
     }
 }
 
+/// Runs the ticks that are left until the one with the number `to`. It is remembered as a step of so many ticks.
+fn Host.step_to(mut h: Host, to: u64) -> str needs { Hosting } fails { systole.Refusal } {
+    if h.with.len() > 0 { return h.play_in_room(.Step { ticks: 1 })? }
+    // A crash while playing puts the world back a little, so the game has to say where it is.
+    h.data(.Status)?
+    let now = h.tick
+    if to < now { fail refuse("bad_request", "$to", "tick $to is over: the game is at tick $now", "go back with `systole restore NAME`, or start again with `systole load SCENE`") }
+    if to == now { return "{\"steps\":0,\"logs\":0}" }
+    if to - now > systole.MAX_TICKS { fail refuse("bad_request", "$to", "tick $to is ${to - now} ticks away, and one command runs at most ${systole.MAX_TICKS}", "go there in several steps") }
+    h.play(.Step { ticks: to - now })?
+}
+
 @derive(std.Json) struct SnapshotData { name: str, commands: u64 }
 @derive(std.Json) struct RecordData { file: str, commands: u64, hash: str }
 @derive(std.Json) struct Difference { command: u64, request: systole.Request, message: str }
@@ -506,6 +520,7 @@ fn Host.answer(mut h: Host, ask: Ask) -> str needs { Hosting } fails { systole.R
             if h.with.len() > 0 { fail refuse("in_room", "", "only the room can stand still", "pause the session of the room") }
             h.pause()?; "{\"state\":\"paused\"}" }
         .Game { request } => if h.with.len() > 0 { h.play_in_room(request)? } else { h.play(request)? }
+        .StepTo { tick } => h.step_to(tick)?
         .Load { path } => {
             h.check_not_guest()?
             let data = h.load(path)?

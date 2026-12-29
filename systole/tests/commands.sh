@@ -58,6 +58,15 @@ want 0 '"commands":6' record "$T/run.json"
 want 0 '"same":true' replay "$T/run.json"
 want 0 '"tick":73' restore one-coin
 want 1 '"actual":1' expect 'match.score.points == 3'
+# To a tick with a certain number. It ends in the same world, and is recorded like any other step.
+want 0 '"tick":113,"data":{"steps":40,' step --to 113
+want 0 "$HASH" hash
+want 0 '"tick":113,"data":{"steps":0,' step --to 113
+want 2 '"tick":113,"error":{"code":"bad_request","at":"112","message":"tick 112 is over: the game is at tick 113"' step --to 112
+want 2 'tick 1000114 is 1000001 ticks away, and one command runs at most 1000000' step --to 1000114
+want 0 '"commands":7' record "$T/to.json"
+want 0 '"same":true' replay "$T/to.json"
+want 0 '"tick":73' restore one-coin
 want 0 '"tick":113' until 'match.score.points >= 3' --max 200
 want 0 "$HASH" hash
 want 0 '"same":true' replay demos/coins/checks/three-coins.json
@@ -88,6 +97,8 @@ want 2 "isn't a PNG" shot tests/commands.sh --compare
 want 2 'usage: systole step' step ten
 want 2 'usage: systole step' step 1 2
 want 2 'must be from 1' step 0
+want 2 'usage: systole step' step --to ten
+want 2 'not both' step 1 --to 200
 want 2 '`--max` is needed' until 'match.score.points > 1'
 want 2 'needs a value' until 'match.score.points > 1' --max
 want 2 'no option `--maks`' until 'match.score.points > 1' --maks 3
