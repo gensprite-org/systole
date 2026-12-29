@@ -6,6 +6,7 @@ One tick of physics in 2D and in 3D, all in Blood.
 |---|---|
 | `box.blood` | What both have in common: things, touches and `step` |
 | `ray.blood` | Where a ray gets to a thing, in 2D and 3D |
+| `walk.blood` | Characters: how far they get, what they slide along, and what they stand on, in 2D and 3D |
 | `edge.blood` | Lets balls and capsules go over tiles without catching on their edges |
 | `solid.blood` | 3D: makes a world of bbox3d (`pkg/bbox3d`), lets it take one step and reads the answer |
 | `flat/` | 2D: the parts of [Box2D](https://box2d.org) v3.2.0 by Erin Catto that Systole uses, rewritten from C. Its MIT licence is in `LICENSE-Box2D` |

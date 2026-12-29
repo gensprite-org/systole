@@ -1,4 +1,4 @@
-/// How long one tick of physics takes with 1,000 bodies.
+/// How long one tick of physics takes with 1,000 bodies, and with 100 characters.
 namespace speed
 
 fn thing(at: [f32; 3], half: [f32; 3], flags: u32) -> systole_box.Thing {
@@ -81,7 +81,40 @@ fn measure(name: str, start: Vec<systole_box.Thing>, is_flat: bool, ticks: u64, 
     std.sys.Stdio.eprintln("$name, ${touches.len()} touches: usually ${times[ticks / 2] / 1000} microseconds, slowest hundredth ${times[ticks * 99 / 100] / 1000}")
 }
 
+/// 100 characters that walk over 1,000 tiles which aren't all equally high. Each is told only of the tiles near it, as the engine does it.
+fn walking(is_flat: bool, ticks: u64) needs { std.sys.Stdio } {
+    let wide: u64 = if is_flat { 1000 } else { 32 }
+    let tiles = [ thing([(i % wide).to_f32() * 3.0, (i % 3).to_f32() * 0.2 - 0.5, (i / wide).to_f32() * 3.0], [1.5, 0.5, 1.5], 0) for i in 0..1000u64 ]
+    let who = [ thing([(i % wide).to_f32() * 3.0, 1.6, (i / wide).to_f32() * 3.0], [0.3, 0.9, 0.3], systole_box.CAPSULE) for i in 0..100u64 ]
+    let goes = [ systole_box.Walk { vel: [4.0, 0.0, 0.0] } for _ in who ]
+    let times: Vec<u64> = []
+    for tick in 0..ticks {
+        let begin = std.perf.now_ns()
+        for k in 0..who.len() {
+            let around: Vec<systole_box.Thing> = []
+            for t in tiles {
+                let by: [f32; 3] = [t.pos[0] - who[k].pos[0], t.pos[1] - who[k].pos[1], if is_flat { 0.0 } else { t.pos[2] - who[k].pos[2] }]
+                if by[0] * by[0] + by[1] * by[1] + by[2] * by[2] > 25.0 { continue }
+                let near = t
+                near.pos = by
+                around.push(near)
+            }
+            goes[k].vel[0] = if tick % 120 < 60 { 4.0 } else { -4.0 }
+            let r = who[k].walk(around, [], is_flat, goes[k], 0.016_666_668, 9.81)
+            for i in 0..3u64 { who[k].pos[i] += r.by[i] }
+            goes[k].vel = r.vel
+            goes[k].on_floor = r.on_floor
+            goes[k].floor = r.floor
+        }
+        times.push(std.perf.now_ns() - begin)
+    }
+    times.sort()
+    std.sys.Stdio.eprintln("${if is_flat { "flat" } else { "3D" }}, 100 characters on tiles: usually ${times[ticks / 2] / 1000} microseconds, slowest hundredth ${times[ticks * 99 / 100] / 1000}")
+}
+
 pub fn main() -> u8 needs { std.sys.Stdio } {
+    walking(true, 300)
+    walking(false, 300)
     measure("flat, one row on the ground", flat(1000, 1.2), true, 600)
     measure("flat, a heap, 40 wide", flat(40, 1.1), true, 600)
     measure("flat, a deep heap, 15 wide", flat(15, 1.1), true, 600)

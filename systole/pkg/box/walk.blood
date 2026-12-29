@@ -333,9 +333,9 @@ pub fn Thing.walk(t: Thing, around: Vec<Thing>, corners: Vec<[f32; 3]>, flat: bo
     let here = t
     here.pos = [0.0, 0.0, 0.0]
     let who = figure(here, corners, flat)
-    // The lowest point of its middle, to look at the ground below.
-    let feet = vec2(0.0, who.low.y)
-    let foot = Figure { points: [UP.scale(feet.y)], radius: 0.0, sides: [], low: UP.scale(feet.y), high: UP.scale(feet.y), shape: circle(feet, 0.0), is_body: false }
+    // A point below its middle, as low as it reaches, to look at the ground there.
+    let below = bbox3d.Vec3 { x: 0.5 * (who.low.x + who.high.x), y: who.low.y, z: 0.5 * (who.low.z + who.high.z) }
+    let foot = Figure { points: [below], radius: 0.0, sides: [], low: below, high: below, shape: circle(vec2(below.x, below.y), 0.0), is_body: false }
     let m = Mover { who, foot, all: [figure(o, corners, flat) for o in around], flat, flattest: w.flattest, step: w.step, by: NO_WAY, met: [], on_wall: false, on_ceiling: false, slides: .None }
     let vel = vec_of(w.vel)
     if vel.length() > FASTEST { vel = vel.scale(FASTEST / vel.length()) }
