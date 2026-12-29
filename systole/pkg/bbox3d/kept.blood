@@ -2,7 +2,7 @@
 /// one world and put into the next.
 namespace bbox3d
 
-/// How two bodies touch. `a` and `b` are the `user_data` of the bodies.
+/// One side on which two bodies touch. `a` and `b` are the `user_data` of the bodies. With a mesh they can touch on several.
 @derive(Copy)
 pub struct Kept { pub contact: i32, pub a: u64, pub b: u64, pub manifold: Manifold }
 
@@ -12,27 +12,51 @@ pub fn World.find_pairs<H: StepHooks>(mut w: World, mut hooks: H) -> Vec<Kept> {
     w.kept(0)
 }
 
-/// Lets a contact without points start from these, as if they had been there in the last step.
-pub fn World.start_from(mut w: World, contact: i32, m: Manifold) {
+/// Lets a contact without points start from these sides, as if they had been there in the last step. Only one with a mesh can have
+/// several, and no more than eight.
+pub fn World.start_from(mut w: World, contact: i32, sides: Vec<Manifold>) {
     let at = contact.to_u64()
-    if w.contact_surfaces[at].manifold_count != 0 { return }
-    let start = w.manifolds.alloc(1)
-    w.manifolds.all[start.to_u64()] = m
+    let count = std.num.min(sides.len(), 8)
+    if w.contact_surfaces[at].manifold_count != 0 || count == 0 { return }
+    let start = w.manifolds.alloc(count.to_i32())
+    for i in 0..count { w.manifolds.all[start.to_u64() + i] = sides[i] }
     w.contact_surfaces[at].manifold_start = start
-    w.contact_surfaces[at].manifold_count = 1
+    w.contact_surfaces[at].manifold_count = count.to_i32()
 }
 
-/// The contacts that have points.
+/// Gives a new world a mesh for the one step that it takes, because copying a large one in every tick would take longer than the step.
+/// Answers its number, for [[World.create_lent_mesh]] and [[World.take_back]].
+pub fn World.lend_mesh(mut w: World, move mesh: Mesh) -> i32 {
+    let id = w.solids.meshes.ids.alloc()
+    w.solids.meshes.items.push(move mesh)
+    w.solids.meshes.uses.push(1)
+    id
+}
+
+/// Puts a mesh that was lent on a body that never moves.
+pub fn World.create_lent_mesh(mut w: World, body: BodyId, def: ShapeDef, mesh: i32, scale: Vec3) -> ShapeId fails { WorldError } {
+    if !scale.is_valid() { fail .InvalidInput }
+    w.solids.meshes.add_use(mesh)
+    w.create_shape(body, def, .Mesh { mesh, scale: scale.safe_scale() })?
+}
+
+/// Gives the mesh back. The world can't be used after that.
+pub fn World.take_back(mut w: World, mesh: i32) -> Mesh { std.mem.replace(mut w.solids.meshes.items[mesh.to_u64()], Mesh {}) }
+
+/// All sides on which something touches.
 pub fn World.touching(w: World) -> Vec<Kept> { w.kept(1) }
 
-priv fn World.kept(w: World, count: i32) -> Vec<Kept> {
+/// The contacts without points if `least` is 0, and otherwise the sides of those that have some.
+priv fn World.kept(w: World, least: i32) -> Vec<Kept> {
     let all: Vec<Kept> = []
     for c in 0..w.contacts.len() {
         let contact = w.contacts[c]
         // A free place has no id.
-        if contact.id != c.to_i32() || w.contact_surfaces[c].manifold_count != count { continue }
-        let m = if count == 0 { Manifold {} } else { w.manifolds.all[w.contact_surfaces[c].manifold_start.to_u64()] }
-        all.push(Kept { contact: contact.id, a: w.bodies[contact.edges[0].body.to_u64()].user_data, b: w.bodies[contact.edges[1].body.to_u64()].user_data, manifold: m })
+        let count = w.contact_surfaces[c].manifold_count
+        if contact.id != c.to_i32() || (count > 0) != (least > 0) { continue }
+        let k = Kept { contact: contact.id, a: w.bodies[contact.edges[0].body.to_u64()].user_data, b: w.bodies[contact.edges[1].body.to_u64()].user_data, manifold: Manifold {} }
+        if count == 0 { all.push(k) }
+        for i in 0..count { k.manifold = w.manifolds.all[(w.contact_surfaces[c].manifold_start + i).to_u64()]; all.push(k) }
     }
     all
 }

@@ -48,6 +48,7 @@ fn FileSeen.answer(f: FileSeen) -> systole.Fetched { systole.Fetched { scene: f.
 /// Answers a game's question about a file.
 fn Game.fetch(mut g: Game, mut tab: Vec<Tab>, w: systole.Wanted, project: Project) -> systole.Fetched needs { Hosting } {
     if w.want == "window" { g.wish = w.file.clone(); return systole.Fetched { scene: .Some("") } }
+    if w.want == "solid" { return match try project.solid(w.file) { .Ok(text) => systole.Fetched { scene: .Some(text) }, .Err(why) => systole.Fetched { error: .Some(why.failure()) } } }
     let about_files = w.want is "open" | "save" | "remember" | "recall"
     if !about_files {
         return match try project.scene_text(w.want) { .Ok(text) => systole.Fetched { scene: .Some(text) }, .Err(why) => systole.Fetched { error: .Some(why.failure()) } }

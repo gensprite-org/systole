@@ -31,7 +31,7 @@ pub fn Vec3.unit(a: Vec3) -> Vec3 {
 pub fn Vec3.is_finite(a: Vec3) -> bool { std.f64.is_finite(a.x) && std.f64.is_finite(a.y) && std.f64.is_finite(a.z) }
 
 @derive(Copy, Eq, std.Json, Part) @std.Json(rename_all: "snake_case") pub enum MeshShape { Cube, Sphere, Plane, Cylinder }
-@derive(Copy, Eq, std.Json, Part) @std.Json(rename_all: "snake_case") pub enum ColliderShape { Box, Sphere, Capsule, Convex }
+@derive(Copy, Eq, std.Json, Part) @std.Json(rename_all: "snake_case") pub enum ColliderShape { Box, Sphere, Capsule, Convex, Mesh }
 @derive(Copy, Eq, std.Json, Part) @std.Json(rename_all: "snake_case") pub enum CameraKind { Perspective, Orthographic }
 @derive(Copy, Eq, std.Json, Part) @std.Json(rename_all: "snake_case") pub enum LightKind { Sun, Point, Spot }
 /// What is used of a material: only its colors (`simple`), or its bumps, roughness, metal and glass too (`full`).
@@ -195,11 +195,12 @@ pub struct Bounced { file: str, size: Vec3 = Vec3 { x: 40.0, y: 16.0, z: 40.0 },
 @derive(std.Json, Part) @std.Json(deny_unknown_fields)
 pub struct Sound { file: str, volume: f64 = 1.0, pitch: f64 = 1.0, loops: bool = false, playing: bool = true, time: f64 = 0.0, low_pass: f64 = 0.0, once: bool = false, @std.Json(omit_empty) range: Option<f64> = .None }
 /// Takes up space. A `capsule` stands along y: `size.x` is how wide it is, and `size.y` how high with its round ends. A `convex` one
-/// is wrapped tightly around `points`, which are multiplied with `size`: 4 to 32 of them, or 3 to 8 in a flat game. It is on all of
+/// is wrapped tightly around `points`, which are multiplied with `size`: 4 to 32 of them, or 3 to 8 in a flat game. A `mesh` has the
+/// triangles of the entity's `model`, or of another model `file`, also multiplied with `size`. It never moves by itself. It is on all of
 /// its `layers`, or on `default` if it has none, and touches only what is on a layer in its `mask`, or everything without one. Two
 /// things touch if the masks of both allow it.
 @derive(std.Json, Part) @std.Json(deny_unknown_fields)
-pub struct Collider { shape: ColliderShape = .Box, size: Vec3 = ONE, trigger: bool = false, @std.Json(omit_empty) points: Vec<Vec3> = [], @std.Json(omit_empty) layers: Vec<str> = [], @std.Json(omit_empty) mask: Vec<str> = [] }
+pub struct Collider { shape: ColliderShape = .Box, size: Vec3 = ONE, trigger: bool = false, @std.Json(omit_empty) points: Vec<Vec3> = [], @std.Json(omit_empty) file: str = "", @std.Json(omit_empty) layers: Vec<str> = [], @std.Json(omit_empty) mask: Vec<str> = [] }
 /// Moves under physics. `vel` is in meters per second and `spin` in degrees per second. With `turns` off it can't tip over,
 /// which is what characters need. How heavy it is comes from its size and `density`.
 @derive(Copy, std.Json, Part) @std.Json(deny_unknown_fields)
@@ -251,9 +252,10 @@ pub struct Hold { action: str, ticks: u64, fresh: bool = false }
 pub struct Pointer { x: f64 = 0.0, y: f64 = 0.0, down: bool = false, pressed: bool = false, released: bool = false, right: bool = false, scroll: f64 = 0.0, @std.Json(omit_empty) held: Option<Vec2> = .None }
 
 /// How two things press on each other, which the next tick's physics starts from. Physics writes these; without them piles
-/// would wobble after loading.
+/// would wobble after loading. Something can press on a mesh on several sides. Each is a contact of its own, which says which way it faces
+/// and of which triangles its points are.
 @derive(std.Json, Part) @std.Json(deny_unknown_fields)
-pub struct Contact { a: str, b: str, points: Vec<u32>, push: Vec<f64>, rub: Vec3 = Vec3 {}, twist: f64 = 0.0 }
+pub struct Contact { a: str, b: str, points: Vec<u32>, push: Vec<f64>, rub: Vec3 = Vec3 {}, twist: f64 = 0.0, @std.Json(omit_empty) normal: Option<Vec3> = .None, @std.Json(omit_empty) triangles: Vec<u32> = [] }
 
 /// A sound file, and how many seconds it lasts.
 @derive(std.Json) pub struct SoundInfo { file: str, seconds: f64 }
@@ -299,6 +301,8 @@ pub struct World<G> {
     sounds: Vec<SoundInfo> = []
     /// And for the materials that the game wrote.
     materials: Vec<MaterialInfo> = []
+    /// The meshes that colliders have, as they are needed.
+    solids: Solids = Solids {}
     /// How large the picture is until a window says so, if that isn't the size in project.json. It isn't saved.
     usual: Option<Canvas> = .None
 }

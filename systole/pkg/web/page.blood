@@ -36,12 +36,22 @@ pub fn Page.start<G: std.Json + systole.Part + std.Clone + std.Storable>(mut p: 
     let _ = p.ask(.Load { scene }, tick, draw)?
 }
 
-/// The text that the page has just found.
-fn taken(length: i32) -> Option<str> needs { Keeper } {
+/// What the page has just found.
+fn taken_bytes(length: i32) -> Option<Vec<u8>> needs { Keeper } {
     if length < 0 { return .None }
     let data: Vec<u8> = Vec.filled(length.to_u64(), 0u8)
     Keeper.take(mut data)
-    .Some(std.text.from_utf8_lossy(data))
+    .Some(data)
+}
+fn taken(length: i32) -> Option<str> needs { Keeper } { if taken_bytes(length) is .Some(data) { .Some(std.text.from_utf8_lossy(data)) } else { .None } }
+
+/// The triangles of a model that came with the page, as [[systole_cli.Project.solid]] has them.
+fn solid(model: str) -> str needs { Keeper } fails { systole.Refusal } {
+    let data = taken_bytes(Keeper.find(std.bytes.of_str("files/assets/$model"))) ?? fail systole.Refusal { code: "no_model", at: model.clone(), message: "there is no model `assets/$model`" }
+    let files: Vec<(str, Vec<u8>)> = [(model.clone(), data.clone())]
+    for file in systole_view.files_beside(model, data) { files.push((file.clone(), taken_bytes(Keeper.find(std.bytes.of_str("files/assets/$file"))) ?? [])) }
+    let read = provide { std.sys.MemFs() } { on_disk(files); try systole_view.read_model("assets/$model", false) }
+    match read { .Ok(m) => std.json.encode(m.solid()), .Err(why) => fail systole.Refusal { code: "bad_model", at: model.clone(), message: "can't use the model `assets/$model`: ${why.message}" } }
 }
 
 /// The text of a scene or a data file, by its path from the game's folder.
@@ -60,6 +70,7 @@ pub fn checked<G: std.Json + systole.Part + std.Clone + std.Storable>(scene: str
 layer Outside.InPage: systole.Outside needs { Keeper } {
     fn reached(_tick: u64) {}
     fn read(path: str) -> str fails { systole.Refusal } { match try file(path) { .Ok(text) => text, .Err(why) => fail systole.no_scene(path, why) } }
+    fn solid(file: str) -> str fails { systole.Refusal } { solid(file)? }
     fn open(path: str) -> str fails { systole.Refusal } {
         systole.check_data_path(path)?
         let text = file(path)?

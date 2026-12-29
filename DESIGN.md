@@ -197,6 +197,7 @@ In a scene this is written like any text: `"bell": { "lifts": "lamp" }`. If ther
 - duplicate IDs, unknown prefabs, `parent` or `look_at` that points nowhere, parent loops
 - prefabs whose scene isn't there, has several roots, or is inside of itself
 - picture files that don't exist
+- models that don't exist or can't be read, for drawing and for `mesh` colliders
 - shaders that don't exist or have a mistake, with its line, and values that don't fit their uniforms
 - in interfaces: unknown Tailwind classes, conditions and paths that lead nowhere, and controls without a name
 - no camera (a warning, because a game can run without one). A scene with only an interface needs none.
@@ -495,10 +496,11 @@ For `motion_blur`, `strength` is the part of the time between two pictures for w
 
 | Field | Default | Meaning |
 |---|---|---|
-| `shape` | `box` | Or `sphere`, `capsule` or `convex` |
+| `shape` | `box` | Or `sphere`, `capsule`, `convex` or `mesh` |
 | `size` | 1, 1, 1 | Matches `mesh.size`, so a default cube fits a default box. Multiplied by `scale`. |
 | `trigger` | false | Reports touches without blocking |
 | `points` | none | The corners of a `convex` one, around the entity |
+| `file` | none | The model with the triangles of a `mesh` one. Without it, they are those of the entity's own `model`. |
 | `layers` | none | The names of the layers that it is on. Without one it is on `default`. |
 | `mask` | none | The names of the layers that it touches. Without one it touches all. |
 
@@ -513,7 +515,21 @@ For `motion_blur`, `strength` is the part of the time between two pictures for w
 { "id": "ramp", "transform": {}, "collider": { "shape": "convex", "points": [{ "z": -1 }, { "x": 4, "z": -1 }, { "x": 4, "y": 2, "z": -1 }, { "z": 1 }, { "x": 4, "z": 1 }, { "x": 4, "y": 2, "z": 1 }] } }
 ```
 
-Something with dents takes several entities, each with a convex part of it. If it has to move as one, that isn't possible yet, because a body can't have a parent.
+Something with dents that moves takes several entities, each with a convex part of it. If it has to move as one, that isn't possible yet, because a body can't have a parent.
+
+- A `mesh` has the triangles of a model, whatever their shape: hills, caves, a whole level. It takes nothing but this:
+
+```json
+{ "id": "land", "transform": {}, "model": { "file": "land.glb" }, "collider": { "shape": "mesh" } }
+```
+
+- **It never moves by itself.** So it can't have a `body`, and it is only for 3D. Game code can move it, but it doesn't push things then.
+- **Only the front of a triangle stops something,** which is the side that glTF calls so. What comes from behind goes through. There is nothing between the triangles, so a mesh can't be a trigger, and what is inside of one is free.
+- **A simpler model is better.** What nobody can touch needn't be there. With a `file` such as `"land-solid.glb"` the collider has other triangles than the `model` that is drawn. A model that can move is taken as it is at rest.
+- **Nothing catches on the edges between its triangles,** neither balls nor boxes, because neighbors know each other. For that, their corners have to be in the same places.
+- **It costs little.** In a game built as usual, a tick with a mesh of 1,154 triangles took 0.15 milliseconds, and one with 100,352 took 0.6. Reading that large one took a third of a second, once.
+
+The world only has the name of the file. `systole` reads it, and the game makes a tree of the triangles that finds those near something. Neither is in a snapshot or a recording, so after a change of the file an old recording may go another way. The game reads the file again after `systole reload` or `load`.
 
 A `convex` body turns around the middle of its weight, wherever its points are. Its `vel` is the speed of that middle.
 
@@ -749,7 +765,7 @@ d.made("rock ${r.seed}", w.place(i), texture: "stone.png") { s => fill(r, mut s)
 
 A mesh may use one tile of a picture for each corner. The shader keeps to that tile, whatever the distance and the angle, so tiles need no edges between them.
 
-Not built: colliders in the shape of a mesh. bbox3d has none, and all colliders are handed to it anew in every tick, which would be slow for thousands of triangles.
+Not built: colliders in the shape of a mesh that a game has made. A [`mesh` collider](#what-colliders-can-be) needs a model in a file. `demos/blocks` works out by itself what somebody walks into.
 
 ### Windows of other shapes
 

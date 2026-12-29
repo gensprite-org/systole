@@ -7,6 +7,8 @@ pub service Outside {
     fn reached(tick: u64);
     /// Reads one of the project's scene files.
     fn read(path: str) -> str fails { Refusal };
+    /// Brings the triangles of a model in `assets/`, as a [[SolidText]].
+    fn solid(file: str) -> str fails { Refusal };
     /// Reads a data file of the game that is being edited, which is this game unless it was started with --edit.
     fn open(path: str) -> str fails { Refusal };
     /// Checks a data file of that game and saves it.
@@ -24,6 +26,7 @@ pub struct LogLine { tick: u64, text: str }
 /// Runs one tick: what was done to the interface, your function, then what it asked for, then the clock.
 pub fn advance<G: std.Json + Part + std.Clone + std.Storable>(mut w: World<G>, mut log: Vec<LogLine>, width: u64, height: u64, tick: (mut World<G>, Input, mut Commands) -> ()) needs { Outside } fails { Refusal } {
     w.hear_key()
+    w.bring_solids()?
     let used = w.use_interface(width.to_f64(), height.to_f64())
     let pointer = w.pointer ?? Pointer {}
     if used.on_ui { pointer.pressed = false; pointer.scroll = 0.0; w.drop_clicks() }
@@ -122,6 +125,9 @@ fn carry_out<G: std.Json + Part + std.Clone>(mut w: World<G>, mut log: Vec<LogLi
             next.materials = w.materials.clone()
             next.canvas = w.canvas
             next.usual = w.usual
+            // Those that the next scene needs too stay.
+            next.solids.files = std.mem.replace(mut w.solids.files, [])
+            next.solids.meshes = std.mem.replace(mut w.solids.meshes, [])
             w = next
         }
     }
@@ -185,6 +191,9 @@ fn check_places<G>(w: World<G>) fails { Refusal } {
         if !e.scale().is_finite() { bad = "$kind.scale" }
         if e.collider is .Some(c) {
             if !c.points_are_finite() { bad = "collider.points" }
+            if c.shape is .Mesh && (e.body is .Some(_) || c.trigger || e.is_flat()) {
+                fail Refusal { code: "conflict", at: "${e.id}.collider", message: "the game gave `${e.id}` a `mesh` collider and ${if c.trigger { "made it a trigger" } else if e.is_flat() { "a `transform_2d`" } else { "a `body`" }}, at tick ${w.tick}", hint: MESH_INSTEAD }
+            }
             if c.shape is .Convex { if wrong_count(c.points.len(), e.is_flat()) is .Some(right) {
                 fail Refusal { code: "wrong_value", at: "${e.id}.collider.points", message: "the game gave `${e.id}` a `convex` collider with ${c.points.len()} points, at tick ${w.tick}", hint: "it needs $right" }
             } }

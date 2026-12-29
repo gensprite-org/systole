@@ -33,6 +33,7 @@ fn World.box_of<G>(w: World<G>, i: u64) -> Option<(Place, Vec3)> {
         if w.model_info(m.file) is .Some(info) { p.at = p.point(info.low.add(info.high).times(0.5)); return .Some((p, info.high.sub(info.low))) }
     }
     if w.entities[i].mesh is .None && w.entities[i].sprite is .None && w.entities[i].text is .None {
+        if w.solid_room(i) is .Some((middle, size)) { p.at = p.point(middle); return .Some((p, size)) }
         if w.entities[i].collider is .Some(c) { p.at = p.point(c.room().0) }
     }
     if w.entities[i].size(w.fonts) is .Some(size) { .Some((p, size)) } else { .None }

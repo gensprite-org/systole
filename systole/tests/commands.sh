@@ -6,7 +6,7 @@ cd "$(dirname "$0")/.." || exit 1
 S="${SYSTOLE_UNDER_TEST:-$PWD/bin/systole}"; HOME_DIR="$PWD"
 if [ -z "$1" ]; then
   mkdir -p bin && blood build systole_cli.main -o bin/systole || exit 1
-  pids=""; for part in coins meteors particles pictures made blocks models materials trouble files reload parts menu keys graphite words sounds prefabs editor busy; do "$0" $part & pids="$pids $!"; done
+  pids=""; for part in coins meteors particles pictures made blocks solid models materials trouble files reload parts menu keys graphite words sounds prefabs editor busy; do "$0" $part & pids="$pids $!"; done
   wrong=0; for p in $pids; do wait $p || wrong=1; done
   exit $wrong
 fi
@@ -14,7 +14,7 @@ fi
 T=$(mktemp -d); export TMPDIR="$T"; unset XDG_RUNTIME_DIR; bad=0; n=0
 # Without this, `ln -s` makes copies on Windows.
 export MSYS=winsymlinks:nativestrict
-trap 'for s in coins meteors particles trouble models materials looks beams grove made blocks menu keys graphite mouse words sounds prefabs places; do "$S" stop --session $s >/dev/null 2>&1; done; rm -rf "$T"' EXIT
+trap 'for s in solid coins meteors particles trouble models materials looks beams grove made blocks menu keys graphite mouse words sounds prefabs places; do "$S" stop --session $s >/dev/null 2>&1; done; rm -rf "$T"' EXIT
 # The saved pictures were made on a Mac. Drivers on Linux smooth textures a little differently, so there 1 pixel in 100 may
 # differ, instead of 1 in 1000. MOST says how many in 100 may differ on every system: 1 for pictures that were made on Linux, because
 # another version of the same driver draws edges differently too, and more for one that is harder than others.
@@ -1065,6 +1065,52 @@ want 2 'did you mean `beep.wav`' step
 want 0 '' stop
 }
 
+solid() {
+# Colliders with the triangles of a model: a hill to walk over, a wall, and bowls that come while the game runs.
+want 0 '"warnings":[]' check tests/solid/scenes/main.json
+want 0 '"entities":6' start tests/solid
+WRONG=tests/solid/.systole/wrong.json
+echo '{"version":1,"entities":[{"id":"a","collider":{"shape":"mesh","file":"lnd.glb"},"body":{}},{"id":"b","collider":{"shape":"mesh"}}]}' > $WRONG
+want 2 '"code":"missing_field","at":"b.collider.file"' check $WRONG
+want 2 'never moves by itself' check $WRONG
+rm -f $WRONG
+want 0 '"tick":60' step 60
+want 0 '"met":true' expect 'player.walker.on_ground == true'
+MOST=1; want 0 '"met":true' shot tests/solid/checks/start.png --compare; MOST=0
+want 0 '"met":true' expect 'crate.transform.pos.y > 0.49'
+want 0 '' input right --ticks 160
+want 0 '' step 160
+want 0 '"met":true' expect 'player.walker.ground > 1.9'
+want 0 '"met":true' expect 'player.transform.pos.y > 2.8'
+MOST=1; want 0 '"met":true' shot tests/solid/checks/hill.png --compare; MOST=0
+want 0 '' snapshot hill
+want 0 '' input back --ticks 400
+want 0 '' step 400
+want 0 '"met":true' expect 'player.walker.walls > 100'
+want 0 '"met":true' expect 'player.transform.pos.z > -8.71'
+want 0 '"met":true' expect 'player.transform.pos.y > 0.88'
+want 0 '' input drop
+want 0 '' step 200
+want 0 '"met":true' expect 'marble-2.transform.pos.y > 1.14'
+HASH=$("$S" hash)
+want 0 '' record "$T/solid.json"
+want 0 '"same":true' replay "$T/solid.json"
+want 0 '"hash"' reload
+[ "$HASH" = "$("$S" hash)" ] || { bad=$((bad+1)); echo "WRONG: reloading changed the world"; }
+want 0 '' step 30
+want 0 '"met":true' expect 'marble-2.transform.pos.y > 1.14'
+want 0 '' restore hill
+want 0 '' input wrong
+want 2 'the game gave `player` a `mesh` collider and a `body`' step
+want 0 '' restore hill
+want 0 '' patch land '{"collider":{"file":"lnd.glb"}}'
+want 2 'did you mean `land.glb`' step
+want 0 '' patch land '{"collider":null}'
+want 0 '' step 60
+want 0 '"met":true' expect 'crate.transform.pos.y < -3'
+want 0 '' stop
+}
+
 prefabs() {
 # Scenes that are used as prefabs. The guards of this game have an arm with a lamp, which is a scene again, and a bell.
 want 0 '"entities":17,"warnings":[]' check tests/prefabs/scenes/main.json
@@ -1177,6 +1223,6 @@ want 0 '"same":true' replay "$T/places.json" --session places
 want 0 '' stop --session places
 }
 
-case "$1" in coins|meteors|particles|pictures|made|blocks|models|materials|trouble|files|reload|parts|menu|keys|graphite|words|sounds|prefabs|editor) "$1";; busy) exec tests/busy.sh;; *) echo "parts: coins, meteors, particles, pictures, made, blocks, models, materials, trouble, files, reload, parts, menu, keys, graphite, words, sounds, prefabs, editor, busy"; exit 2;; esac
+case "$1" in coins|meteors|particles|pictures|made|blocks|solid|models|materials|trouble|files|reload|parts|menu|keys|graphite|words|sounds|prefabs|editor) "$1";; busy) exec tests/busy.sh;; *) echo "parts: coins, meteors, particles, pictures, made, blocks, solid, models, materials, trouble, files, reload, parts, menu, keys, graphite, words, sounds, prefabs, editor, busy"; exit 2;; esac
 echo "$1: $n commands, $bad wrong"
 [ $bad = 0 ]

@@ -6,7 +6,8 @@ licence in `LICENSE`, and `THIRD-PARTY-NOTICES.md` names what it includes. `bloo
 What differs from the original:
 
 - `kept.blood` was added. Systole makes a new world in every tick, so the forces that things pressed on each other with are taken out of one
-  world and put into the next.
+  world and put into the next. It also lends the world a mesh, instead of copying one in every tick. For that,
+  `World.create_shape` isn't `priv`.
 - `update_convex_contact` in `dynamics/contact_update.blood` asks whether a contact has points and not whether it touched, because one in a new
   world can have some from the tick before. Without this, towers fall over.
 - `StepHooks.pre_stop` was added, which `dynamics/continuous.blood` asks instead of `pre_solve`.

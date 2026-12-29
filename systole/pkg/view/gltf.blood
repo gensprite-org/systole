@@ -522,6 +522,17 @@ fn read_shapes(path: str) -> Bare needs { std.sys.Fs } fails { Trouble } {
     Bare { model, reading: r, jobs }
 }
 
+/// All triangles of a model, for a collider in its shape. A model that can move is taken as it is at rest.
+pub fn ModelFile.solid(m: ModelFile) -> systole.SolidText {
+    let (corners, order): (Vec<u8>, Vec<u8>) = ([], [])
+    for p in m.parts {
+        let first = (corners.len() / 12).to_u32()
+        for i in 0..p.corners.len() / CORNER_SIZE { for k in 0..12u64 { corners.push(p.corners[i * CORNER_SIZE + k]) } }
+        for i in 0..p.order.len() / 4 { order.push_u32_le(first + std.bytes.load_u32_le(p.order, i * 4)) }
+    }
+    systole.SolidText.of(corners, order)
+}
+
 /// What the engine has to know about a model.
 pub fn ModelFile.info(m: ModelFile, file: str) -> systole.ModelInfo { systole.ModelInfo { file: file.clone(), low: m.low, high: m.high, clips: [systole.ClipInfo { name: c.name.clone(), seconds: c.seconds } for c in m.clips], parts: m.parts_to_hide() } }
 

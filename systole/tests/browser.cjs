@@ -303,6 +303,18 @@ async function main() {
     await page.close()
   }
 
+  // A page has to read the triangles for its colliders out of the models by itself.
+  async function solid() {
+    const address = await exported('tests/solid')
+    const page = await open(address)
+    await pass(page, 60)
+    await looksLike(page, 'tests/solid/checks/start.png', [640, 360])
+    await page.keyboard.down('KeyD'); await pass(page, 160); await page.keyboard.up('KeyD')
+    await looksLike(page, 'tests/solid/checks/hill.png', [640, 360])
+    check('nothing went wrong', page.said.length === 0 && await trouble(page) === '', [page.said, await trouble(page)])
+    await page.close()
+  }
+
   // A player who chooses other keys. The page is 320 by 180, and the game 800 by 600 in its middle.
   async function keys() {
     const address = await exported('tests/keys')
@@ -358,7 +370,7 @@ async function main() {
     check('nothing went wrong', again.said.length === 0 && await trouble(again) === '', [again.said, await trouble(again)])
   }
 
-  const parts = { coins, trouble: troubled, exported: twice, stretched, courtyard, materials, keys }
+  const parts = { coins, trouble: troubled, exported: twice, stretched, courtyard, materials, solid, keys }
   const wanted = process.argv.length > 2 ? process.argv.slice(2) : Object.keys(parts)
   // In twos, because each one builds its game first.
   const next = async () => { for (let name; (name = wanted.shift());) await parts[name]().catch(e => { wrong++; console.log(`WRONG: ${name} stopped:`, e) }) }

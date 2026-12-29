@@ -3,7 +3,7 @@
 /// A ball that rolls over a floor of tiles would catch on the edge of every next tile, and hop or slow down, although all of them
 /// are equally high. The same goes for a capsule. So they don't touch an edge that is covered by something else that never moves.
 /// The ridge between two slopes isn't covered, although each of them ends at the other: there, neither reaches above the plane in
-/// which a ball touches the edge.
+/// which a ball touches the edge. The triangles of a mesh know their neighbors, so bbox3d does this for them.
 namespace systole_box
 
 /// One side of a thing: which way it faces, and how far it is from the thing's place in that direction.
@@ -13,7 +13,7 @@ struct Side { facing: bbox3d.Vec3, far: f32 }
 /// The sides of something that isn't round, turned as they are in the world.
 fn Thing.sides(t: Thing, corners: Vec<[f32; 3]>, flat: bool) -> Vec<Side> {
     let all: Vec<Side> = []
-    if t.is(ROUND | CAPSULE) { return all }
+    if t.is(ROUND | CAPSULE | MESH) { return all }
     if flat {
         let s = t.shape(corners)
         for i in 0..s.count {
@@ -60,6 +60,7 @@ fn Thing.beyond_edge(t: Thing, corners: Vec<[f32; 3]>, flat: bool, p: [f32; 3], 
 
 /// Whether the place is in the thing.
 fn Thing.holds(t: Thing, corners: Vec<[f32; 3]>, flat: bool, p: [f32; 3]) -> bool {
+    if t.is(MESH) { return false }
     let at = vec_of(p).sub(vec_of(t.pos))
     if flat { at.z = 0.0 }
     if t.is(ROUND | CAPSULE) {
@@ -100,7 +101,7 @@ fn covers(things: Vec<Thing>, corners: Vec<[f32; 3]>, flat: bool, near: Vec<bool
     if !needed { return still }
     for i in 0..things.len() {
         let t = things[i]
-        if !near[i] || t.is(BODY) || t.is(TRIGGER) { continue }
+        if !near[i] || t.is(BODY) || t.is(TRIGGER | MESH) { continue }
         if flat {
             let b = t.boxed(corners, i, ZERO, 0.0).box
             still.all.push(Around { low: [b.low.x, b.low.y, 0.0], high: [b.high.x, b.high.y, 0.0], index: i })

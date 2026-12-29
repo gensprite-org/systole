@@ -1,4 +1,4 @@
-/// One tick of physics for boxes, balls, capsules and convex shapes, and rays against them. Nothing is kept in between, so what a game saves is all there is.
+/// One tick of physics for boxes, balls, capsules, convex shapes and meshes, and rays against them. Nothing is kept in between, so what a game saves is all there is.
 namespace systole_box
 
 pub const BODY: u32 = 1
@@ -7,6 +7,8 @@ pub const TRIGGER: u32 = 4
 pub const UPRIGHT: u32 = 8
 pub const CAPSULE: u32 = 16
 pub const CONVEX: u32 = 32
+/// The shape of a [[SolidMesh]]. Only for things in 3D that never move.
+pub const MESH: u32 = 64
 
 /// How many small steps each tick has. More makes piles steadier and slower.
 const SMALL_STEPS: u64 = 6
@@ -24,16 +26,19 @@ pub struct Thing {
     /// In radians per second.
     spin: [f32; 3]
     /// Half its size. A round one has its radius in the first. A capsule stands along y, and half of its whole height is in the
-    /// second. A convex one doesn't use this.
+    /// second. A convex one doesn't use this, and for a mesh it is what its corners are multiplied with.
     half: [f32; 3]
     gravity: f32
     bounce: f32
     friction: f32
     density: f32
     flags: u32
-    /// Which of the corners are those of a convex one, as seen from `pos`.
+    /// Which of the corners are those of a convex one, as seen from `pos`. A mesh has two there: the lowest and the highest corner of
+    /// the box around it, before it is turned.
     first: u32 = 0
     count: u32 = 0
+    /// Which of the meshes it is.
+    mesh: u32 = 0
     /// A bit for each layer that it is on, and for each that it touches. Two things meet if each of them touches a layer of the other.
     layers: u64 = 1
     mask: u64 = std.u64.MAX
@@ -53,6 +58,10 @@ pub struct Touch {
     /// The points: which corners or edges they are of, and how hard they press.
     point: [u32; 4] = [0, 0, 0, 0]
     push: [f32; 4] = [0.0, 0.0, 0.0, 0.0]
+    /// Something can touch a mesh on several sides at once, as in a corner. Each is a touch of its own, counted by `part`, and says of which
+    /// triangles its points are.
+    part: u32 = 0
+    triangle: [i32; 4] = [-1, -1, -1, -1]
 }
 
 fn Thing.is(t: Thing, flag: u32) -> bool { t.flags & flag != 0 }
@@ -64,6 +73,12 @@ fn Thing.straight(t: Thing) -> f32 { most(0.0, t.half[1] - t.half[0]) }
 /// From where to where it reaches in a direction, as seen from `pos`. `row` is how far along that its own x, y and z go.
 fn Thing.span(t: Thing, corners: Vec<[f32; 3]>, row: [f32; 3]) -> (f32, f32) {
     if t.is(ROUND) { return (-t.half[0], t.half[0]) }
+    if t.is(MESH) {
+        let ends = t.corners(corners)
+        let (low, high) = (0.0f32, 0.0f32)
+        for i in 0..3u64 { let (a, b) = (row[i] * ends[0][i], row[i] * ends[1][i]); low += least(a, b); high += most(a, b) }
+        return (low, high)
+    }
     if t.is(CONVEX) {
         let (low, high) = (std.f32.MAX, std.f32.MIN)
         for c in t.corners(corners) {
@@ -111,6 +126,20 @@ fn find(old: Vec<Touch>, a: u32, b: u32, points: u32) -> Option<Touch> {
     if low < old.len() && old[low].a == a && old[low].b == b && old[low].count > 0 && old[low].count <= points { .Some(old[low]) } else { .None }
 }
 
+/// All sides on which `a` and `b` touched in the last tick and pressed on each other. Only a mesh has more than one.
+fn found_between(old: Vec<Touch>, a: u32, b: u32) -> Vec<Touch> {
+    let low: u64 = 0
+    let high = old.len()
+    while low < high {
+        let middle = (low + high) / 2
+        let t = old[middle]
+        if t.a < a || t.a == a && t.b < b { low = middle + 1 } else { high = middle }
+    }
+    let out: Vec<Touch> = []
+    while low < old.len() && old[low].a == a && old[low].b == b { if old[low].count > 0 && old[low].count <= 4 { out.push(old[low]) }; low += 1 }
+    out
+}
+
 /// There are more things than physics in 3D can take.
 pub struct TooMany {}
 
@@ -120,8 +149,32 @@ pub fn has_inside(points: Vec<[f32; 3]>, flat: bool) -> bool {
     polygon([vec2(p[0], p[1]) for p in points]) is .Some(_)
 }
 
+/// Triangles that things can stand on and run into, with a tree over them that finds those near something.
+pub struct SolidMesh { mesh: bbox3d.Mesh = bbox3d.Mesh {} }
+
+/// Corners that are this near to each other, in meters, are the same one. Programs that make models have several where colors or directions
+/// change, and only triangles that share corners are known to be neighbors.
+const SAME_CORNER: f32 = 0.0001
+
+/// Makes a mesh out of corners and triangles, three places in `corners` for each. They turn left seen from the side that things can touch.
+/// There is none if no triangle has an area. This takes a while: about 8 milliseconds for 20,000 triangles.
+pub fn SolidMesh.of(corners: Vec<[f32; 3]>, order: Vec<u32>) -> Option<SolidMesh> {
+    let points = [vec_of(c) for c in corners]
+    let .Some(mesh) = bbox3d.Mesh.from_triangles(points, order, bbox3d.MeshOptions { weld_tolerance: SAME_CORNER, identify_edges: true }) else { return .None }
+    .Some(SolidMesh { mesh })
+}
+
+/// The lowest and the highest corner of the box around it.
+pub fn SolidMesh.ends(m: SolidMesh) -> ([f32; 3], [f32; 3]) { (list(m.mesh.aabb.lower_bound), list(m.mesh.aabb.upper_bound)) }
+
 /// Moves `things` on by one tick and answers what touches. `corners` holds those of all convex things: at least one for each, and
 /// no more than eight in 2D. `old` is the last answer, sorted by `a` and then `b`. All numbers have to be finite.
 pub fn step(mut things: Vec<Thing>, corners: Vec<[f32; 3]>, old: Vec<Touch>, flat: bool, dt: f32, gravity: f32) -> Vec<Touch> fails { TooMany } {
-    if flat { flat_step(mut things, corners, old, dt, gravity) } else { solid_step(mut things, corners, old, dt, gravity)? }
+    let none: Vec<SolidMesh> = []
+    step_on(mut things, corners, mut none, old, flat, dt, gravity)?
+}
+
+/// The same with things that have the shape of one of these meshes. They are only used, not changed.
+pub fn step_on(mut things: Vec<Thing>, corners: Vec<[f32; 3]>, mut meshes: Vec<SolidMesh>, old: Vec<Touch>, flat: bool, dt: f32, gravity: f32) -> Vec<Touch> fails { TooMany } {
+    if flat { flat_step(mut things, corners, old, dt, gravity) } else { solid_step(mut things, corners, mut meshes, old, dt, gravity)? }
 }

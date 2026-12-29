@@ -330,6 +330,7 @@ fn height(w: systole.World<Parts>, i: u64) -> f64 {
 
 - With a `mask`, only colliders on one of these layers count. The `mask` of the collider itself doesn't matter to a ray.
 - Triggers only count if `triggers` is true.
+- A `mesh` collider only stops a ray that comes from the front of its triangles.
 - A collider that the ray begins in doesn't count, so a character can look out of itself.
 - `along` can have any length. For a line from `a` to `b`, take `b.sub(a)` as `along` and its length as `far`.
 - For what is under the mouse, use `s.ray(input.pointer.x, input.pointer.y)`. `pick` is something else: it goes by what is drawn, and needs no collider.
