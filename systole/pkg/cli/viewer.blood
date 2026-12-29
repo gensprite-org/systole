@@ -370,26 +370,43 @@ fn open_window(sessions: str, name: str, dir: str) needs { Hosting, std.sys.Stdi
     }
 }
 
-@derive(Copy, std.Json) struct ShotData { width: u64, height: u64 }
+@derive(Copy, std.Json) struct ShotData { width: u64, height: u64, @std.Json(omit_empty) pixels_per_meter: Option<f64> = .None }
 @derive(std.Json) struct CompareData { met: bool, different: u64, pixels: u64, @std.Json(omit_empty) new: str = "" }
 
+/// The sides that a shot is taken from instead of through the camera, and the entity that is in the middle, if not everything.
+struct Views { sides: Vec<systole.ViewSide>, around: str }
+
 /// Draws what the camera sees into a PNG file, or compares it with the file that is there. With a `window` it is what one of this size
-/// would show.
-fn shot(sessions: str, name: str, file: str, compare: bool, window: Option<(u64, u64)>) -> str needs { systole_view.Painting, Wire } fails { systole.Refusal } {
-    let status = read_reply(call(sessions, name, std.json.encode(Ask.Status))?)
-    let assets = picture_folders(std.json.decode<std.json.Value>(status.data) ?? .Null)
-    let canvas: Option<systole.Canvas> = if window is .Some(size) {
-        let p = Project.open(systole.text_field(std.json.decode<std.json.Value>(status.data) ?? .Null, "dir"))?
-        .Some(p.stretch.canvas(p.width, p.height, (size.0.to_f64(), size.1.to_f64())))
-    } else { .None }
-    let line = call(sessions, name, std.json.encode(Ask.Game { request: .Picture { known: [], canvas } }))?
-    let r = read_reply(line)
-    if !r.ok { return line }
-    let s = match try std.json.decode<systole.Scenery>(r.data) { .Ok(s) => s, .Err(b) => fail refuse("bad_reply", "", "the picture made no sense: ${b.format()}", "") }
-    let image = match try systole_view.draw_image(s, assets, window ?? s.size()) { .Ok(m) => m, .Err(e) => fail refuse("no_gpu", "", "can't draw: ${e.message}", "`systole frame` describes the picture without drawing it") }
+/// would show, and with `views` it is the world from its sides.
+fn shot(sessions: str, name: str, file: str, compare: bool, window: Option<(u64, u64)>, views: Option<Views>) -> str needs { systole_view.Painting, Wire } fails { systole.Refusal } {
+    let status = std.json.decode<std.json.Value>(read_reply(call(sessions, name, std.json.encode(Ask.Status))?).data) ?? .Null
+    let assets = picture_folders(status)
+    let (tick, image, scale): (u64, systole_view.Image, Option<f64>) = if views is .Some(v) {
+        let whole = window ?? { let p = Project.open(systole.text_field(status, "dir"))?; (p.width, p.height) }
+        let size = if v.sides.len() == 4 { systole_view.quarter(whole) } else { whole }
+        let line = call(sessions, name, std.json.encode(Ask.Game { request: .Views { sides: v.sides.clone(), around: v.around.clone(), width: size.0, height: size.1 } }))?
+        let r = read_reply(line)
+        // A game is built with the engine that its `package.blood` names, and that may be older than this program.
+        if !r.ok && r.data.contains("the game didn't understand") { fail refuse("old_engine", "package.blood", "this game uses an older version of the engine, which has no views", "change the engine's version there to the one that `systole --version` shows, run `blood pkg lock` in the game's folder, and then `systole reload`") }
+        if !r.ok { return line }
+        let seen = match try std.json.decode<systole.ViewsData>(r.data) { .Ok(x) => x, .Err(b) => fail refuse("bad_reply", "", "the pictures made no sense: ${b.format()}", "") }
+        let all = draw_all(seen.pictures, assets, size)?
+        (r.tick, if all.len() == 4 { systole_view.in_fours(all) } else { all[0].clone() }, .Some(seen.pixels_per_meter))
+    } else {
+        let canvas: Option<systole.Canvas> = if window is .Some(size) {
+            let p = Project.open(systole.text_field(status, "dir"))?
+            .Some(p.stretch.canvas(p.width, p.height, (size.0.to_f64(), size.1.to_f64())))
+        } else { .None }
+        let line = call(sessions, name, std.json.encode(Ask.Game { request: .Picture { known: [], canvas } }))?
+        let r = read_reply(line)
+        if !r.ok { return line }
+        let s = match try std.json.decode<systole.Scenery>(r.data) { .Ok(s) => s, .Err(b) => fail refuse("bad_reply", "", "the picture made no sense: ${b.format()}", "") }
+        let size = window ?? s.size()
+        (r.tick, draw_all([s], assets, size)?[0].clone(), .None)
+    }
     if !compare {
         write_png(file, image)?
-        return systole.good_reply(r.tick, std.json.encode(ShotData { width: image.width, height: image.height }))
+        return systole.good_reply(tick, std.json.encode(ShotData { width: image.width, height: image.height, pixels_per_meter: scale }))
     }
     let bytes: Vec<u8> = match try std.sys.Fs.read(file) { .Ok(b) => b, .Err(e) => fail refuse("no_file", file, "can't read `$file`: ${io_words(e)}", "make it first with `systole shot` without --compare") }
     let old = match try systole_view.read_png(bytes) { .Ok(m) => m, .Err(e) => fail refuse("bad_picture", file, "can't use `$file`: ${e.message}", "") }
@@ -397,7 +414,11 @@ fn shot(sessions: str, name: str, file: str, compare: bool, window: Option<(u64,
     let pixels = image.width * image.height
     let c = CompareData { met: different * 1000 <= pixels, different, pixels }
     if !c.met { c.new = "$file.new.png"; write_png(c.new, image)? }
-    systole.good_reply(r.tick, std.json.encode(c))
+    systole.good_reply(tick, std.json.encode(c))
+}
+
+fn draw_all(all: Vec<systole.Scenery>, assets: Vec<str>, size: (u64, u64)) -> Vec<systole_view.Image> needs { systole_view.Painting } fails { systole.Refusal } {
+    match try systole_view.draw_images(all, assets, size) { .Ok(m) => m.clone(), .Err(e) => fail refuse("no_gpu", "", "can't draw: ${e.message}", "`systole frame` describes the picture without drawing it") }
 }
 
 @derive(std.Json) struct BakeData { file: str, places: u64, megabytes: f64 }

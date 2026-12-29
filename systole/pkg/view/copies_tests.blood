@@ -86,6 +86,12 @@ fn has_dots(k: systole.CopyKind, away: f64) -> Vec<u64> {
     out
 }
 
+test "copies that are all taken to be as far away show one model, also if that is too far for any" {
+    let k = systole.CopyKind { models: [systole.CopyModel { file: "a", until: 20.0 }, systole.CopyModel { file: "b", until: 60.0 }] }
+    assert [shows_from(k, away) for away in [0.0f64, 19.9, 20.0, 60.0, 5000.0]] == [1, 1, 4, 4, 4]
+    for away in [0.0f64, 30.0, 5000.0] { assert !is_going_over(shows_from(k, away)) }
+}
+
 test "between two models each dot shows one of them, and at the end nothing is left" {
     let k = forest(0).kinds[0].clone()
     for away in [0.0f64, 23.9, 24.5, 26.0, 27.9, 28.0, 60.0, 86.0] { for n in has_dots(k, away) { assert n == 1 } }
