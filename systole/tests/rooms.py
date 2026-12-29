@@ -30,12 +30,12 @@ def check(what, good, got=""):
         wrong += 1
         print("WRONG:", what, str(got)[:600], flush=True)
 
-def wait(what, good, seconds=10):
-    """Looks again and again until `good` gives something."""
+def wait(what, good, seconds=10, seen=None):
+    """Looks again and again until `good` gives something. If it never does, `seen` tells what there was instead."""
     end = time.time() + seconds
     while True:
         got = good()
-        if got or time.time() > end: check(what, got, got); return got
+        if got or time.time() > end: check(what, got, seen() if seen else got); return got
         time.sleep(0.05)
 
 def room(session): return at(session, "status")[1]["room"]
@@ -49,7 +49,7 @@ def agree(what, least=2):
 class Slow:
     """Stands between a guest and a room, and lets everything take so many milliseconds each way, some of it longer."""
     def __init__(self, port, ms, uneven):
-        self.to, self.ms, self.uneven, self.pairs, self.closed = port, ms, uneven, [], False
+        self.to, self.ms, self.uneven, self.pairs, self.closed, self.took = port, ms, uneven, [], False, ([], [])
         self.door = socket.create_server(("127.0.0.1", 0)); self.port = self.door.getsockname()[1]
         threading.Thread(target=self.serve, daemon=True).start()
     def serve(self):
@@ -61,26 +61,29 @@ class Slow:
             except OSError: a.close(); continue
             for s in (a, b): s.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
             self.pairs.append((a, b))
-            for x, y in ((a, b), (b, a)): self.carry(x, y)
-    def carry(self, x, y):
+            for x, y, took in ((a, b, self.took[0]), (b, a, self.took[1])): self.carry(x, y, took)
+    def carry(self, x, y, took):
         late, more = [], threading.Condition()
         def hear():
             while True:
                 try: data = x.recv(65536)
                 except OSError: data = b""
-                with more: late.append((time.time() + (self.ms + random.random() * self.uneven) / 1000, data)); more.notify()
+                with more: late.append((time.time(), time.time() + (self.ms + random.random() * self.uneven) / 1000, data)); more.notify()
                 if not data: return
         def tell():
             while True:
                 with more:
                     while not late: more.wait()
-                    when, data = late.pop(0)
+                    came, when, data = late.pop(0)
                 time.sleep(max(when - time.time(), 0))
                 try:
-                    if data: y.sendall(data)
+                    if data: y.sendall(data); took.append((time.time(), time.time() - came))
                     else: y.shutdown(socket.SHUT_WR); return
                 except OSError: return
         for f in (hear, tell): threading.Thread(target=f, daemon=True).start()
+    def there_and_back(self, seconds=3):
+        """How many ticks that really took lately, at most. On a busy computer it is more than was asked for."""
+        return sum(max((t for at, t in list(took) if at > time.time() - seconds), default=0) for took in self.took) * 60
     def cut(self, for_good=False):
         self.closed = for_good
         for pair in self.pairs:
@@ -139,8 +142,13 @@ try:
     for t in both: t.start()
     for t in both: t.join()
     agree("everybody has the same world after all that")
-    far, near = at("far", "status")[1], at("near", "status")[1]
-    check("the far one is ahead by the way there and back, and the near one by less", 6 <= far["room"]["ahead"] <= 20 and near["room"]["ahead"] <= 6, (far["room"], near["room"]))
+    # After a moment in which something took longer, that takes a while to be so again.
+    leads = []
+    def lead():
+        leads.append((room("far")["ahead"], room("near")["ahead"], round(slow.there_and_back(), 1))); far, near, way = leads[-1]
+        return 6 <= far <= way + 6 and near <= 6
+    wait("the far one is ahead by the way there and back, and the near one by less", lead, seen=lambda: leads[-10:])
+    far = at("far", "status")[1]
     check("going back is never farther than that", 0 < far["guessed"]["most"] <= 40 and far["guessed"]["times"] > 20, far["guessed"])
 
     # Commands.
