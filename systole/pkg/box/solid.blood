@@ -254,12 +254,13 @@ fn solid_steps(mut things: Vec<Thing>, corners: Vec<[f32; 3]>, old: Vec<Touch>, 
     }
     let triggers: Vec<Around> = []
     let solids: Vec<Around> = []
+    let before = at_first(things)
     for i in 0..after.len() {
-        let by: [f32; 3] = [things[i].pos[0] - after[i].pos[0], things[i].pos[1] - after[i].pos[1], things[i].pos[2] - after[i].pos[2]]
+        let by: [f32; 3] = [before[i].pos[0] - after[i].pos[0], before[i].pos[1] - after[i].pos[1], before[i].pos[2] - after[i].pos[2]]
         if after[i].is(TRIGGER) { triggers.push(around(after[i], corners, i, by, 0.001)) } else { solids.push(around(after[i], corners, i, by, 0.001)) }
     }
     sort_around(mut solids)
-    for (trigger, solid) in meetings(triggers, solids) { if after[trigger].meets(after[solid]) { look_at_trigger(things, after, corners, trigger, solid, mut found) } }
+    for (trigger, solid) in meetings(triggers, solids) { if after[trigger].meets(after[solid]) { look_at_trigger(before, after, corners, trigger, solid, mut found) } }
     found.sort_unstable_by { a, b => if a.a != b.a { a.a.cmp(b.a) } else { a.b.cmp(b.b) } }
     things = after
     found

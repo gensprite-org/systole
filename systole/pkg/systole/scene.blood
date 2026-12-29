@@ -388,7 +388,7 @@ fn check_links(made: Vec<std.json.Value>, ids: Vec<str>, unsure: Vec<str>, mut o
         if parent != "" {
             up = (try seen.get(parent)).ok()
             if up is .None && !is_unsure(parent, unsure) { out.push(problem("unknown_entity", "${ids[i]}.parent", "there is no entity `$parent`", hint_for(parent, ids))) }
-            if field(made[i], "body") is .Some(_) { out.push(problem("conflict", ids[i], "an entity with a `body` can't have a `parent`", "remove one of them")) }
+            for part in ["body", "character"] { if has_part(made[i], part) { out.push(problem("conflict", ids[i], "an entity with a `$part` can't have a `parent`", "remove one of them")) } }
         }
         parents.push(up)
         if field(made[i], "camera") is .Some(camera) {

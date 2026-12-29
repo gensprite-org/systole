@@ -25,6 +25,15 @@ pub fn turned(rot: Vec3) -> Place {
 pub fn Place.point(p: Place, v: Vec3) -> Vec3 { p.at.add(p.direction(v)) }
 pub fn Place.direction(p: Place, v: Vec3) -> Vec3 { p.x.times(v.x).add(p.y.times(v.y)).add(p.z.times(v.z)) }
 
+/// The other way around: how this place sees a point. There is no answer if it is flat.
+fn Place.sees(p: Place, v: Vec3) -> Option<Vec3> {
+    let d = v.sub(p.at)
+    let (yz, zx, xy) = (p.y.cross(p.z), p.z.cross(p.x), p.x.cross(p.y))
+    let size = p.x.dot(yz)
+    if size == 0.0 { return .None }
+    .Some(vec3(d.dot(yz) / size, d.dot(zx) / size, d.dot(xy) / size))
+}
+
 /// `inner` seen from where `outer` is given.
 pub fn Place.around(outer: Place, inner: Place) -> Place {
     Place { at: outer.point(inner.at), x: outer.direction(inner.x), y: outer.direction(inner.y), z: outer.direction(inner.z) }
@@ -59,7 +68,7 @@ pub fn Entity.is_flat<G>(e: Entity<G>) -> bool { e.transform_2d is .Some(_) }
 fn World.settle<G>(mut w: World<G>) {
     for i in 0..w.entities.len() {
         if w.entities[i].is_somewhere() { continue }
-        let needs_one = w.entities[i].mesh is .Some(_) || w.entities[i].model is .Some(_) || w.entities[i].sprite is .Some(_) || w.entities[i].particles is .Some(_) || w.entities[i].text is .Some(_) || w.entities[i].camera is .Some(_) || w.entities[i].light is .Some(_) || w.entities[i].collider is .Some(_) || w.entities[i].body is .Some(_)
+        let needs_one = w.entities[i].mesh is .Some(_) || w.entities[i].model is .Some(_) || w.entities[i].sprite is .Some(_) || w.entities[i].particles is .Some(_) || w.entities[i].text is .Some(_) || w.entities[i].camera is .Some(_) || w.entities[i].light is .Some(_) || w.entities[i].collider is .Some(_) || w.entities[i].body is .Some(_) || w.entities[i].character is .Some(_)
         if needs_one { w.entities[i].transform = .Some(Transform {}) }
     }
 }
