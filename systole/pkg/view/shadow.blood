@@ -91,9 +91,9 @@ fn Caster.describe(c: Caster, mut out: Vec<u8>, s: systole.Scenery, data: [u8], 
     for b in std.bytes.of_str(name) { out.push(b) }
     if worn.all.len() == 0 { return }
     if c.group is .Some(i) { if worn.groups[i] is .Some(n) { for b in worn.all[n].key { out.push(b) } }; return }
-    let (all, single) = worn.shown[c.shown]
-    if all is .Some(n) { for b in worn.all[n].key { out.push(b) } }
-    for (of, n) in single { for b in std.bytes.of_str(of) { out.push(b) }; for b in worn.all[n].key { out.push(b) } }
+    let own = worn.shown[c.shown].clone()
+    if own.whole is .Some(n) { for b in worn.all[n].key { out.push(b) } }
+    for (of, n) in own.single { for b in std.bytes.of_str(of) { out.push(b) }; for b in worn.all[n].key { out.push(b) } }
 }
 
 /// Farther from the camera than this many meters it isn't checked how much of the sky can be seen.

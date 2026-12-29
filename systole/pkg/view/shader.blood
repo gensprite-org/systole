@@ -302,12 +302,14 @@ fn is_left_out(pixel: vec2<f32>, part: vec3<f32>) -> bool {
 }
 
 @vertex
-fn copy_in_world(c: CopyCorner) -> Point { return placed(of_copy(c)); }
+fn copy_in_world(c: CopyCorner) -> Point { return placed(moved(of_copy(c))); }
 
 @vertex
-fn copy_going_over(c: CopyCorner) -> Point {
+fn copy_going_over(c: CopyCorner) -> Point { return going_over(placed(moved(of_copy(c))), c); }
+
+fn going_over(p: Point, c: CopyCorner) -> Point {
     let part = coming(c);
-    var out = placed(of_copy(c));
+    var out = p;
     out.round_box = vec4<f32>(part, 0.0);
     if (is_gone(part)) { out.position = NOWHERE; }
     return out;
@@ -315,7 +317,7 @@ fn copy_going_over(c: CopyCorner) -> Point {
 
 @vertex
 fn copy_thrown(c: CopyCorner) -> @builtin(position) @invariant vec4<f32> {
-    let p = vec4<f32>(place(of_copy(c)), 1.0);
+    let p = vec4<f32>(place(moved(of_copy(c))), 1.0);
     return vec4<f32>(dot(looker[0], p), dot(looker[1], p), dot(looker[2], p), dot(looker[3], p));
 }
 
@@ -326,7 +328,7 @@ struct Thrown {
 
 @vertex
 fn copy_thrown_going_over(c: CopyCorner) -> Thrown {
-    let p = vec4<f32>(place(of_copy(c)), 1.0);
+    let p = vec4<f32>(place(moved(of_copy(c))), 1.0);
     var out: Thrown;
     out.part = coming(c);
     out.position = vec4<f32>(dot(looker[0], p), dot(looker[1], p), dot(looker[2], p), dot(looker[3], p));
@@ -518,10 +520,11 @@ fn fog_at(world: vec3<f32>) -> f32 {
 override GOES_OVER: bool = false;
 
 fn seen_dot(p: Point) -> vec4<f32> {
-    if (GOES_OVER && is_left_out(p.position.xy, p.round_box.xyz)) { discard; }
     var color = p.color;
     if (HAS_TILES) { color *= look_up_tile(p); } else { color *= look_up(p.uv); }
-    if (HAS_HOLES && color.a < select(stuff.glow.w, 0.5, HAS_TILES)) { discard; }
+    // Both in one place, because the compiler that Windows has gives up on some materials if there are two.
+    let is_hole = HAS_HOLES && color.a < select(stuff.glow.w, 0.5, HAS_TILES);
+    if (is_hole || (GOES_OVER && is_left_out(p.position.xy, p.round_box.xyz))) { discard; }
     return vec4<f32>(color.rgb, select(color.a, 1.0, IS_SOLID));
 }
 
