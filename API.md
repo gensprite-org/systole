@@ -184,7 +184,7 @@ pub fn Random.below(mut r: Random, n: u32) -> u32
 ## Input
 
 ```blood
-pub struct Input { held: Vec<str>, pressed: Vec<str>, released: Vec<str> = [], pointer: Pointer = Pointer {}, typed: Vec<str> = [], acts: Vec<Act> = [], on_ui: bool = false, partly: Vec<Lean> = [] }
+pub struct Input { held: Vec<str>, pressed: Vec<str>, released: Vec<str> = [], pointer: Pointer = Pointer {}, typed: Vec<str> = [], acts: Vec<Act> = [], on_ui: bool = false, partly: Vec<Lean> = [], joined: Vec<u64> = [], gone: Vec<u64> = [], others: Vec<Input> = [] }
 pub fn Input.is_held(i: Input, action: str) -> bool
 pub fn Input.was_pressed(i: Input, action: str) -> bool
 pub fn Input.was_released(i: Input, action: str) -> bool
@@ -193,6 +193,7 @@ pub fn Input.strength(i: Input, action: str) -> f64
 pub fn Input.vector(i: Input, left: str, right: str, down: str, up: str) -> Vec2
 pub fn Input.did(i: Input, id: str) -> bool
 pub fn Input.act(i: Input, id: str) -> Option<std.json.Value>
+pub fn Input.of(i: Input, player: u64) -> Input
 ```
 
 These take the names of actions from `project.json`. They are for those who know Godot:
@@ -220,18 +221,46 @@ The buttons of a gamepad are keys like any others, and so is each way that a sti
 
 `input.vector("left", "right", "down", "up")` then says how far the stick is pushed, and `input.strength("gas")` how far the trigger is pulled. `is_held` and `was_pressed` count from half of the way on. [DESIGN.md](DESIGN.md#gamepads) lists the names and says what works where.
 
+### Several players
+
+```blood
+pub struct Seat { number: u64 = 1 }
+pub fn World.player_of<G>(w: World<G>, index: u64) -> Option<u64>
+pub fn World.is_here<G>(w: World<G>, player: u64) -> bool
+pub const MOST_PLAYERS: u64
+```
+
+`input.of(2)` is the input of player 2, and has everything that `input` has. `input` itself is that of player 1, so a game for one needs none of this. For somebody who isn't there it is empty. `input.joined` has the numbers of those who are new in this tick, which is everybody in the first one, and `input.gone` those who have just left a [room](DESIGN.md#rooms). `w.players.len()` is how many seats there are, and `w.is_here(2)` says whether somebody has the second one.
+
+The component `seat` says whom an entity belongs to. So a game gives everybody who joins a hero, and steers each hero with the input of its player:
+
+```blood
+for player in input.joined {
+    if (try w.spawn("hero", .Some(start))) is .Ok(id) { if w.index_of(id) is .Some(i) { w.entities[i].seat = .Some(systole.Seat { number: player }) } }
+}
+for e in w.entities { if e.seat is .Some(s) && input.gone.contains(s.number) { cmd.delete(e.id) } }
+for i in 0..w.entities.len() {
+    let .Some(seat) = w.entities[i].seat else { continue }
+    let way = input.of(seat.number).vector("left", "right", "down", "up")
+}
+```
+
+A camera or an interface with a `seat`, or with a parent that has one, is only for that player. `player_of` finds whom something belongs to, by its own seat or that of its nearest parent with one. In `draw`, `d.player` is the player who gets to see the picture. `tick` can't ask who sits at this computer, because it has to do the same on all of them.
+
+What concerns the keys or the mouse of a player takes their number at the end, and is about player 1 without it: `cmd.hold_mouse(true, 2)`, `w.sight(1280, 720, 2)`. With `systole host` and `systole join`, the same game is played at several computers. The game in `systole/tests/players` is a small example, and [Several players](DESIGN.md#several-players) in the design says how it works.
+
 ### Keys that the player chooses
 
 `project.json` has the keys that a game starts with. A player can choose others while it runs:
 
 ```blood
-pub fn Commands.listen(mut c: Commands, action: str)
-pub fn Commands.bind(mut c: Commands, action: str, keys: Vec<str>)
-pub fn Commands.reset_keys(mut c: Commands, action: str = "")
-pub fn Commands.save_keys(mut c: Commands)
-pub fn Commands.load_keys(mut c: Commands)
-pub fn World.keys_of<G>(w: World<G>, action: str) -> Vec<str>
-pub fn World.actions_on<G>(w: World<G>, key: str) -> Vec<str>
+pub fn Commands.listen(mut c: Commands, action: str, player: u64 = 1)
+pub fn Commands.bind(mut c: Commands, action: str, keys: Vec<str>, player: u64 = 1)
+pub fn Commands.reset_keys(mut c: Commands, action: str = "", player: u64 = 1)
+pub fn Commands.save_keys(mut c: Commands, player: u64 = 1)
+pub fn Commands.load_keys(mut c: Commands, player: u64 = 1)
+pub fn World.keys_of<G>(w: World<G>, action: str, player: u64 = 1) -> Vec<str>
+pub fn World.actions_on<G>(w: World<G>, key: str, player: u64 = 1) -> Vec<str>
 pub fn key_label(key: str) -> str
 ```
 
@@ -272,7 +301,7 @@ pub struct Pointer { x: f64 = 0.0, y: f64 = 0.0, down: bool = false, pressed: bo
 While the mouse is over the interface, `input.on_ui` is true, and `pressed` and `scroll` stay empty, so a click on a button isn't also a click in the world. Actions with a mouse button or the wheel don't begin there either. `down`, `released` and `right` aren't changed, so check `on_ui` when you use them.
 
 ```blood
-pub fn Commands.hold_mouse(mut c: Commands, on: bool)
+pub fn Commands.hold_mouse(mut c: Commands, on: bool, player: u64 = 1)
 ```
 
 `cmd.hold_mouse(true)` is for games in the first person. The window hides the mouse and keeps it, so it can be moved without an end, and from the next tick on `held` says how far. `x` and `y` stand still, and the interface doesn't notice the mouse. While the game is paused or another window is in front, the person has their mouse back.
@@ -287,13 +316,13 @@ Let go of it with `cmd.hold_mouse(false)`, at the latest when somebody presses E
 ### From the mouse to the world
 
 ```blood
-pub fn World.sight<G>(w: World<G>, width: u64, height: u64) -> Sight fails { Refusal }
+pub fn World.sight<G>(w: World<G>, width: u64, height: u64, player: u64 = 1) -> Sight fails { Refusal }
 pub fn Sight.ray(s: Sight, x: f64, y: f64) -> Ray
 pub fn Sight.point(s: Sight, p: Vec3) -> Option<Vec3>
 pub fn World.pick<G>(w: World<G>, sight: Sight, x: f64, y: f64, tag: str) -> Option<u64>
 ```
 
-`sight` is the view through the camera. Give it the `width` and `height` of `project.json`, because the mouse is measured in those. If [`stretch`](DESIGN.md#windows-of-other-shapes) has made the picture larger, it takes that size by itself, and `width` and `height` of the answer say which. It fails only if there is no camera and no interface.
+`sight` is the view through the camera of a player. Give it the `width` and `height` of `project.json`, because the mouse is measured in those. If [`stretch`](DESIGN.md#windows-of-other-shapes) has made the picture larger, it takes that size by itself, and `width` and `height` of the answer say which. It fails only if there is no camera and no interface.
 
 A `Ray` starts at `from_` and goes along `along`. In a flat game, `from_` already has the right `x` and `y`:
 
@@ -679,8 +708,8 @@ pub fn World.clip_seconds<G>(w: World<G>, i: u64) -> f64
 ## Saving
 
 ```blood
-pub fn Commands.remember(mut c: Commands, name: str, value: std.json.Value)
-pub fn Commands.recall(mut c: Commands, name: str)
+pub fn Commands.remember(mut c: Commands, name: str, value: std.json.Value, player: u64 = 1)
+pub fn Commands.recall(mut c: Commands, name: str, player: u64 = 1)
 pub fn field(v: std.json.Value, name: str) -> Option<std.json.Value>
 ```
 
@@ -699,8 +728,8 @@ Names have letters, digits, `-` and `_`, 64 at most. Any other name undoes the w
 ## The window
 
 ```blood
-pub fn Commands.close_window(mut c: Commands)
-pub fn Commands.toggle_full_screen(mut c: Commands)
+pub fn Commands.close_window(mut c: Commands, player: u64 = 1)
+pub fn Commands.toggle_full_screen(mut c: Commands, player: u64 = 1)
 ```
 
 `cmd.hold_mouse` is described [above](#the-mouse). `cmd.close_window()` closes it and pauses the game, for a Quit button, for example. In an exported game, closing the window ends the game. `cmd.toggle_full_screen()` fills the screen or goes back, everywhere but in X11 windows on Linux. Without a window, both only leave a message in the log.

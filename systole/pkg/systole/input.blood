@@ -4,7 +4,17 @@ namespace systole
 /// `typed` has the letters typed since the last tick, and `enter`, `backspace`, `tab`, `escape`, `left`, `right`, `up` and
 /// `down` for those keys. `acts` is what was done to controls of the interface. While the mouse is over the interface, `on_ui` is
 /// true and `pointer` reports no presses; while something is being typed in, `typed` is empty.
-pub struct Input { held: Vec<str>, pressed: Vec<str>, released: Vec<str> = [], pointer: Pointer = Pointer {}, typed: Vec<str> = [], acts: Vec<Act> = [], on_ui: bool = false, partly: Vec<Lean> = [] }
+///
+/// If there are several players, all this is about player 1, and [[Input.of]] gives that of any player. `joined` has the numbers of
+/// those who are new in this tick, and `gone` of those who have just left. In the very first tick, everybody who is there is new.
+pub struct Input { held: Vec<str>, pressed: Vec<str>, released: Vec<str> = [], pointer: Pointer = Pointer {}, typed: Vec<str> = [], acts: Vec<Act> = [], on_ui: bool = false, partly: Vec<Lean> = [], joined: Vec<u64> = [], gone: Vec<u64> = [], others: Vec<Input> = [] }
+
+/// What a player does, by their number: 1 is the first. For somebody who isn't there it is nothing at all.
+pub fn Input.of(i: Input, player: u64) -> Input {
+    if player == 1 { return i.clone() }
+    if player >= 2 && player - 2 < i.others.len() { return i.others[player - 2].clone() }
+    Input { held: [], pressed: [] }
+}
 
 /// Whether the action is down during this tick.
 pub fn Input.is_held(i: Input, action: str) -> bool { i.held.contains(action) }
@@ -48,15 +58,15 @@ pub enum Order {
     PlaySound { file: str, volume: f64, pitch: f64, at: Option<Vec3>, range: Option<f64> }
     OpenFile { path: str }
     SaveFile { path: str, text: str }
-    Remember { name: str, text: str }
-    Recall { name: str }
-    Window { wish: str }
-    HoldMouse { on: bool }
-    Bind { action: str, keys: Vec<str> }
-    ResetKeys { action: str }
-    Listen { action: str }
-    SaveKeys
-    LoadKeys
+    Remember { name: str, text: str, player: u64 }
+    Recall { name: str, player: u64 }
+    Window { wish: str, player: u64 }
+    HoldMouse { on: bool, player: u64 }
+    Bind { action: str, keys: Vec<str>, player: u64 }
+    ResetKeys { action: str, player: u64 }
+    Listen { action: str, player: u64 }
+    SaveKeys { player: u64 }
+    LoadKeys { player: u64 }
 }
 
 pub struct Commands { orders: Vec<Order> }
@@ -72,27 +82,29 @@ pub fn Commands.load_scene(mut c: Commands, path: str) { c.orders.push(.LoadScen
 pub fn Commands.log(mut c: Commands, text: str) { c.orders.push(.Log { text: text.clone() }) }
 
 /// Keeps a value for the next time that the game is started, such as how far the player has come. `name` is made of letters,
-/// digits, `-` and `_`. Each session keeps its own, so that a test never touches what a player has reached.
-pub fn Commands.remember(mut c: Commands, name: str, value: std.json.Value) { c.orders.push(.Remember { name: name.clone(), text: std.json.encode(value) }) }
-/// Asks for such a value. The next tick gets it as the act `recalled`, with its `name` and its `value`, which is `null` if there is none.
-pub fn Commands.recall(mut c: Commands, name: str) { c.orders.push(.Recall { name: name.clone() }) }
-/// Closes the window that shows the game, if there is one. The game stands still from then on.
-pub fn Commands.close_window(mut c: Commands) { c.orders.push(.Window { wish: "close" }) }
+/// digits, `-` and `_`. Each session keeps its own, so that a test never touches what a player has reached. Each player has their own
+/// values, too.
+pub fn Commands.remember(mut c: Commands, name: str, value: std.json.Value, player: u64 = 1) { c.orders.push(.Remember { name: name.clone(), text: std.json.encode(value), player }) }
+/// Asks for such a value. The input of this player has it in the next tick as the act `recalled`, with its `name` and its `value`, which
+/// is `null` if there is none.
+pub fn Commands.recall(mut c: Commands, name: str, player: u64 = 1) { c.orders.push(.Recall { name: name.clone(), player }) }
+/// Closes the window that shows the game to this player, if there is one. The game stands still from then on.
+pub fn Commands.close_window(mut c: Commands, player: u64 = 1) { c.orders.push(.Window { wish: "close", player }) }
 /// Hides the mouse and keeps it in the window, for games that look around with it, or lets go of it again. From the next tick on
 /// `input.pointer.held` says how far it moves.
-pub fn Commands.hold_mouse(mut c: Commands, on: bool) { c.orders.push(.HoldMouse { on }) }
+pub fn Commands.hold_mouse(mut c: Commands, on: bool, player: u64 = 1) { c.orders.push(.HoldMouse { on, player }) }
 /// Lets the window fill the whole screen, or makes it a window again. In a window of X11 nothing happens yet.
-pub fn Commands.toggle_full_screen(mut c: Commands) { c.orders.push(.Window { wish: "full-screen" }) }
+pub fn Commands.toggle_full_screen(mut c: Commands, player: u64 = 1) { c.orders.push(.Window { wish: "full-screen", player }) }
 
-/// Gives an action other keys and mouse buttons than in project.json, from the next tick on. Without any, only `systole input` can
+/// Gives an action of a player other keys and mouse buttons than in project.json, from the next tick on. Without any, only `systole input` can
 /// use it. Two actions may share a key: [[World.actions_on]] finds out.
-pub fn Commands.bind(mut c: Commands, action: str, keys: Vec<str>) { c.orders.push(.Bind { action: action.clone(), keys: keys.clone() }) }
+pub fn Commands.bind(mut c: Commands, action: str, keys: Vec<str>, player: u64 = 1) { c.orders.push(.Bind { action: action.clone(), keys: keys.clone(), player }) }
 /// Gives an action the keys of project.json again, or all actions if none is named.
-pub fn Commands.reset_keys(mut c: Commands, action: str = "") { c.orders.push(.ResetKeys { action: action.clone() }) }
+pub fn Commands.reset_keys(mut c: Commands, action: str = "", player: u64 = 1) { c.orders.push(.ResetKeys { action: action.clone(), player }) }
 /// Makes the next key or button that the player presses the only one for this action. If the action also has buttons of a gamepad, a key
 /// leaves those alone, and a button of a gamepad leaves the keys alone. Until then no action and no control hears of keys. The game is told with the act `bound`, which has the `action` and the `key`. Escape changes nothing, and `key` is `null` then.
-pub fn Commands.listen(mut c: Commands, action: str) { c.orders.push(.Listen { action: action.clone() }) }
+pub fn Commands.listen(mut c: Commands, action: str, player: u64 = 1) { c.orders.push(.Listen { action: action.clone(), player }) }
 /// Keeps the keys that the player has chosen for the next time that the game is started.
-pub fn Commands.save_keys(mut c: Commands) { c.orders.push(.SaveKeys) }
+pub fn Commands.save_keys(mut c: Commands, player: u64 = 1) { c.orders.push(.SaveKeys { player }) }
 /// Brings back the keys that were kept, or those of project.json if there are none. Call it in the first tick.
-pub fn Commands.load_keys(mut c: Commands) { c.orders.push(.LoadKeys) }
+pub fn Commands.load_keys(mut c: Commands, player: u64 = 1) { c.orders.push(.LoadKeys { player }) }

@@ -183,7 +183,21 @@ try:
     # A world that is loaded while it plays has to hear of the window again.
     beat(**menu); run("play"); keep_going(0.1, **menu); run("load", "scenes/main.json"); beat(**menu); run("play"); keep_going(0.1, **menu)
     check("a new world has the size of the window", size(beat(**menu)) == (1800, 720))
+    run("stop")
+
+    # Two players at one keyboard, of whom the second is heard of 150 milliseconds late. That is 9 ticks.
+    pair = {"session": "players"}
+    check("a game with a lag starts", run("start", "tests/players", "--lag", "150")[0] == 0)
+    beat(**pair); run("play"); keep_going(0.5, **pair)
+    keep_going(0.4, pressed=["d", "left"], **pair)
+    late = run("status")[1]["guessed"]
+    keep_going(0.3, released=["d"], pressed=["space"], **pair); keep_going(0.3, released=["space", "left"], pressed=["enter"], **pair); keep_going(0.3, released=["enter"], **pair)
+    r = run("status")[1]
+    check("it goes back for what player 2 does", late["times"] >= 1 and r["guessed"]["times"] > late["times"] and r["guessed"]["most"] <= 9, r)
+    run("pause"); check("both have moved", run("expect", "hero-4.transform.pos.x < -4")[0] == 0 and run("expect", "hero-5.transform.pos.x > 0")[0] == 0, run("list", "--has", "hero"))
+    run("record", file); code, r = run("replay", file)
+    check("a game with a lag can be replayed exactly without one", code == 0 and r["same"], r)
 finally:
-    for name in ("trouble", "menu"): subprocess.run([S, "stop", "--session", name], capture_output=True)
+    for name in ("trouble", "menu", "players"): subprocess.run([S, "stop", "--session", name], capture_output=True)
 print(f"playing: {checks} checks, {wrong} wrong")
 sys.exit(1 if wrong else 0)

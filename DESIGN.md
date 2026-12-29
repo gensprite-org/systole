@@ -2,7 +2,7 @@
 
 Systole (SIS-tuh-lee) is a small 2D and 3D game engine in Blood, built so that coding agents can make, run and check games without a person at the screen.
 
-Status, 24 December 2026: steps 1 to 6 of section 12 are built and tested on a Mac: scenes, commands, code reloading, physics, pictures and a window, interfaces, parts for editors, and all data as components. It also runs on Linux and Windows. Since 26 December 2026 games also run in browsers. Next come better pictures (section 10).
+Status, 24 December 2026: steps 1 to 6 of section 12 are built and tested on a Mac: scenes, commands, code reloading, physics, pictures and a window, interfaces, parts for editors, and all data as components. It also runs on Linux and Windows. Since 26 December 2026 games also run in browsers, and since 29 December 2026 several people can play together. Next come better pictures (section 10).
 
 Systole is the part of a heartbeat that pushes blood forward. Here, every tick is one beat that moves the world on. The command is `systole`, always written in full, because a short form like `sys` could clash with other tools.
 
@@ -16,7 +16,7 @@ Systole is the part of a heartbeat that pushes blood forward. Here, every tick i
 
 ### Not in scope
 
-One big editor that does everything (section 11 describes parts for small ones instead), systems for one kind of game such as character animation or city generation (a game or a demo can build those from the parts), an ECS with queries and a scheduler, networking, and running untrusted game code. Game code is compiled and trusted like any other program.
+One big editor that does everything (section 11 describes parts for small ones instead), systems for one kind of game such as character animation or city generation (a game or a demo can build those from the parts), an ECS with queries and a scheduler, and running untrusted game code. Game code is compiled and trusted like any other program.
 
 ## 2. Main decisions
 
@@ -52,7 +52,7 @@ Splitting them has four benefits:
 1. **Fast edits.** On an M2 Pro, `systole start` or `reload` takes about 2 seconds after an edit to the coin game, building included. Building `systole` itself, with bgpu, takes about 20 to 35.
 2. **Safe crashes.** If game code crashes, `systole` keeps running, tells the agent, and starts the game again where it was.
 3. **No GPU for most work.** Rules, movement and scoring can be checked without drawing anything.
-4. **Safer game code.** Game code has no access to files, the network or the clock. It contains no C code, physics included.
+4. **Safer game code.** Game code has no access to files, the network or the clock. In a room, `systole` is the one that talks to others. It contains no C code, physics included.
 
 The cost is sending a description each frame. It is JSON, which is easy to inspect. With 5,000 moving coins it still manages about 52 frames per second, so there is no binary form yet.
 
@@ -62,7 +62,7 @@ In a browser, the game runs in a worker of the page and the page draws, so the t
 
 ```text
 my-game/
-  project.json      title, window size and how it stretches, first scene, input actions, fonts
+  project.json      title, window size and how it stretches, first scene, input actions, fonts, rooms
   package.blood
   AGENTS.md         what coding agents read first, with links to the documentation
   src/game.blood    your components and tick
@@ -700,6 +700,14 @@ Effects need no entity of their own: `cmd.play_sound("sfx/door.wav", 0.8)` plays
 
 The game only knows which sounds play and how far they are, so it stays repeatable, and `systole frame` lists them. The window mixes them and plays them. Set `SYSTOLE_SOUND` before `systole start` to `off` for silence, or to the name of a WAV file to write down what would be heard instead of playing it. With `--web` there is only `off`, and an exported page has no such setting.
 
+**`seat`: whom something belongs to**
+
+| Field | Default | Meaning |
+|---|---|---|
+| `number` | 1 | The number of the player, counted from 1 |
+
+Game code steers it with that player's input. A camera or an interface that belongs to a player, itself or by its parent, is only for that player: see [Several players](#several-players).
+
 **`ui`: an interface on the screen**, described in the next section.
 
 ### Interfaces
@@ -953,7 +961,7 @@ A gamepad needs no setup: it is there as soon as it is plugged in or connected, 
 
 **It is the same for agents:** `systole press pad_a`, and `systole press pad_left_stick_right --ticks 30 --strength 0.6`. Recordings have what a gamepad did as such presses.
 
-All gamepads count as one, so two players can't have one each yet. They don't rumble, and can't move from control to control in an interface.
+All gamepads of a computer count as one, so two players at one computer can't have one each yet. In a [room](#rooms) everybody uses their own, and how far a stick is pushed goes over the network like any key. They don't rumble, and can't move from control to control in an interface.
 
 | System | How | What works |
 |---|---|---|
@@ -964,6 +972,106 @@ All gamepads count as one, so two players can't have one each yet. They don't ru
 
 Nobody has tried any of them with a real gamepad yet. Tests cover how the numbers of each system are read, and pretend to be a gamepad in a window and in Chromium.
 
+### Several players
+
+One world can have up to 16 players. `more_players` in `project.json` has the keys of player 2 and of those after them, for playing at one keyboard. Player 1 has those of `actions`:
+
+```json
+"actions": { "left": ["left"], "right": ["right"], "jump": ["up"] },
+"more_players": [{ "left": ["a"], "right": ["d"], "jump": ["w"] }]
+```
+
+`systole start --players 3` starts it for another number of players. Those that `project.json` doesn't know have no keys, but commands can play for them.
+
+- **A game asks for the input of a player:** `input.of(2).is_held("left")`. The component `seat` says whose an entity is. [API.md](API.md#several-players) shows how both go together.
+- **What a player does is in the world,** as everything is that can change the future: the actions and keys that are down, the keys that they chose, their mouse, what they type, what the interface is in the middle of for them, and the size of their window. The world has a list of these, one for each player. In a snapshot of a game for one, all this is where it always was. So the same scenes and recordings still have the same fingerprints.
+- **Each has a view of their own.** A player looks through the first visible camera with their `seat`, or else through the first one that belongs to nobody. The same goes for interfaces, but those of nobody are there for all. A seat counts for everything below it, so a hero that is a prefab with a camera and a display needs only one.
+- **`tick` doesn't know who sits at this computer,** because it has to do the same everywhere. Only `draw` does: `d.player`.
+- **Commands take `--player N`:** `input`, `press`, `point`, `type`, `act`, `frame` and `shot`. Without it they are for player 1. Only `press` is then for everybody who has the key, as on a shared keyboard.
+- **The mouse and the letters of a shared computer belong to player 1.** If somebody is to choose a new key, the next one is for them alone.
+- **The window shows what player 1 sees.** There is no split screen yet, so several people at one computer share a camera that belongs to nobody.
+
+### Guessing and going back
+
+Over a network, everybody hears late of what the others do. A game that waits for them feels slow. So it goes on and takes them to do nothing new: a key that is down stays down. If it then hears that somebody did something in a tick that has run already, it goes back to the world before that tick and runs everything since again. This is called rollback, and it needs no code in the game, because a snapshot is complete and the same input gives the same result.
+
+`systole start --players 2 --lag 120` does this with everybody at one computer. Of player 2 and those after them, the game hears 120 milliseconds late. So one can see how a game feels over a network, and test it:
+
+- **In the end everything is as it is without a lag,** fingerprint included. `systole replay` runs a recording without one, so it shows that.
+- **Commands see what is certain.** A `step` ends only once the game has heard of everything. Only a window or a tab sees guesses.
+- **What a tick asks for outside of the world waits until it is certain:** messages, what is remembered, and what the window is to do. A sound that began by a wrong guess stops.
+- `systole status` says under `guessed` how often the game went back, how many ticks ran again, and the most at once.
+
+**What it costs.** Keeping a world takes a few microseconds, because it is copied within the program. Running ticks again takes as long as it took before. Measured on a rented Linux computer with 4 cores, for going back 8 ticks, which is 133 milliseconds:
+
+| Game | Time |
+|---|---|
+| `demos/coins` | 0.35 milliseconds |
+| `demos/meteors` | 0.6 |
+| `demos/blocks` | 0.9 |
+| 108 bodies that tumble in 3D | 20, or 11 with `--release` |
+
+A picture has 16.7 for everything. So this suits small worlds, and not those with a lot of physics.
+
+### Rooms
+
+`systole host` opens a room, and `systole join` goes there with the same game, from another computer or from a browser:
+
+```bash
+systole host my-game --lan
+systole join ws://192.168.1.20:4000 my-game --window
+```
+
+**Every computer runs the whole game, and only what players do goes over the network.** That is about 2.4 kilobytes a second to each guest and 0.3 back, however large the world is. Most of it says only that another tick is over. The game needs no code for it but what [several players](#several-players) need. The usual other way, a server that sends where everything is, needs such code in every game. It pays off for dozens of players, or if players must not know what the others see.
+
+- **The room decides which tick something counts for.** It takes what comes in time for its next tick, tells everybody, and goes on. What comes too late counts for the next one. So a slow connection only slows down the one who has it.
+- **A guest is a little ahead of the room,** by as much as its messages need to get there. It guesses what the others do and goes back if it was wrong, as described above. So what players do themselves is on their screen at once. The room says how early each message came, and by that a guest goes a little faster or slower, one tick in four at most. It is ahead by 40 ticks at most, and then waits.
+- **The room runs the game, too,** without a picture. So it can give the world to those who come later, and to those who were away for more than 300 ticks. Every 2 seconds, everybody compares the fingerprint of a tick that is certain. Whoever has another one gets the world of the room. `systole status` counts that as `repaired`, which should stay 0.
+- **Seats.** `input.joined` and `input.gone` say who comes and goes. The seats of a room that nobody has are `away`. If a connection is lost, everything that this player holds is let go of, and after 5 seconds the seat is empty. The guest calls again by itself every second, and gets the same seat. In an empty room, time stands still.
+- **What belongs to a player stays at their computer:** the size of their window, the keys that they save, and what `cmd.remember(name, value, player)` keeps for them. `cmd.recall` asks the computer of that player, and the answer comes over the network like everything else that they do.
+- **A room and a guest are sessions,** so `get`, `list`, `expect`, `log`, `shot`, `record` and the others work on both. `until` waits as time passes. A guest plays for its own player with `input`, `press` and the like. The world of everybody is changed in the session of the room: `patch`, `spawn`, `delete`, `load` and `restore`. There, `pause` and `play` stop and start its time. A recording of either can be repeated without a network.
+- **All need exactly the same game:** the same version of Systole, code, scenes and assets. While you work on it, `systole reload` gives new code to the room first and then to each guest.
+- **Trouble.** If a tick fails or crashes, the room goes on with the world from up to a second before, and gives it to everybody. If that happens twice within 5 seconds, it stands still until `play` or `reload`.
+
+`project.json` can say more:
+
+```json
+"room": { "players": 4, "guess": true, "delay": 0, "address": "wss://play.example.com" }
+```
+
+| Field | Default | Meaning |
+|---|---|---|
+| `players` | 4 | How many seats a room has, unless `--players` says so |
+| `guess` | true | Without it, guests don't go ahead. Nothing ever runs again, but players see what they do only when the room has answered. This is for worlds that are too slow to go back in. |
+| `delay` | 0 | After so many ticks something counts that a player does. 2 or 3 give the others less to guess. |
+| `address` | none | The room that an exported game joins by itself |
+
+**To let others play over the internet,** put a room on a server and the page that `systole export --web` made on any web server:
+
+- The room is `systole host my-game --lan --stay`, or the exported game itself with `--host --lan`, which needs neither Systole nor Blood. `--port` names another port than 4000.
+- A page with https may only talk to a room with `wss://`. The room itself doesn't encrypt, so a web server such as Caddy or nginx has to do that in front of it. Whoever opens the address in a browser reads which game it is, which also tells a server's watchdog that it is alive.
+- Programs on computers can only join with `ws://`. Nothing is encrypted then, because Blood's encryption hasn't been checked by experts yet. So don't let players type in secrets.
+- A page takes another room from its address: `?room=wss://other.example.com`. An exported game takes `--join ADDRESS`, or `--alone` to join none.
+
+**What it can't do.** Every computer knows the whole world, so somebody who changes their copy of the game can see what others hide, but not do anything that a player can't. One program is one room, and there is no list of rooms. A game can't join a room from its own menu yet.
+
+**Why WebSocket and not WebTransport.** With WebSocket, one lost packet holds up everything behind it until it was sent again. WebTransport doesn't have that, and all major browsers have had it since March 2026. But the game doesn't wait for packets, it guesses, so little of that can be seen. Measured with two guests on one computer, through a program that delays messages as TCP does when packets are lost, for 12 seconds each:
+
+| There and back | Lost packets | Ahead of the room, usually and at most | The game stood still for more than 0.1 seconds |
+|---|---|---|---|
+| 80 milliseconds | none | 8 and 8 ticks | never |
+| 80 | 1 in 100 | 8 and 25 | never |
+| 80 | 3 in 100 | 14 and 35 | never |
+| 80 | 5 in 100 | 16 and 40 | once |
+| 200 | none | 17 and 18 | never |
+| 200 | 3 in 100 | 24 and 40 | never |
+
+What lost packets do cost is more guessing, so others jump a little more often. That was a model, not a real network with losses.
+
+On the other side, Blood 0.0.23 has QUIC only through a piece of C code with ngtcp2 1.16 and OpenSSL 3.5 or newer. It doesn't support Windows, and Ubuntu 24.04 comes with ngtcp2 0.12 and OpenSSL 3.0. So it isn't built. Only `pkg/cli/line.blood` and the class `Line` in `web/page/page.js` know what the messages travel on, so it can be added there. Messages that may get lost would have to be sent more than once then.
+
+How it all works is in three files: `rollback.blood` guesses and goes back, `room.blood` is what a room and a guest say to each other, and `pkg/cli/together.blood` connects them with a session.
+
 ## 7. Same input, same result
 
 - Time moves in fixed steps, 60 per second. A slow computer runs slower; it doesn't take bigger steps.
@@ -973,11 +1081,13 @@ Nobody has tried any of them with a real gamepad yet. Tests cover how the number
 
 This holds for the same build on the same kind of computer. Different processors can round decimals differently, so matching results between a Mac and a PC are not promised.
 
+They have matched so far, though, which is what [rooms](#rooms) rely on. If they ever don't, the room notices and puts it right. The tests compare the same numbers and recordings on macOS, Linux, Windows and in Chromium, and the sine and the other functions of Blood's library are written in Blood instead of coming with the system. 600 ticks with 108 bodies that tumble, pushed by sines, powers and luck, had the same fingerprint on Linux as in Chromium.
+
 ## 8. Agent commands
 
 `systole new DIR` makes a small game to begin with, and `systole --version` prints which systole this is.
 
-`systole start` launches a game in the background and gives it a session name. Later commands talk to it through a local socket that only the same user can open. Nothing listens on the network. The session holds a file lock for as long as it lives, so a session that was killed is noticed and its name can be used again.
+`systole start` launches a game in the background and gives it a session name. Later commands talk to it through a local socket that only the same user can open. Nothing listens on the network but a [room](#rooms), and that only if it is told to with `--lan`. The session holds a file lock for as long as it lives, so a session that was killed is noticed and its name can be used again.
 
 The sockets and locks are in the folder that `XDG_RUNTIME_DIR` or else `TMPDIR` names, on Windows `TMPDIR` or else `LOCALAPPDATA`. Sessions in different folders know nothing of each other, so they can have the same name, even in the same game: the program that `start` builds in `.systole/` has a number in its name that stands for the folder. `stop` removes the program. If the session was killed, the next `start` with its name does, from the same folder or, once that is gone, from any other.
 
@@ -1010,7 +1120,9 @@ Use `--session NAME` when more than one game is running. `systole help COMMAND` 
 
 | Command | Does |
 |---|---|
-| `systole start [DIR]` | Builds and starts a game, paused at tick 0. `--window` shows it in a window. `--web` runs it in a tab of the browser, which is its window. `--edit GAME` lets an editor work on that game's files. |
+| `systole start [DIR]` | Builds and starts a game, paused at tick 0. `--window` shows it in a window. `--web` runs it in a tab of the browser, which is its window. `--players N` starts it for so many players, and `--lag MS` lets the game hear late of all but the first. `--edit GAME` lets an editor work on that game's files. |
+| `systole host [DIR]` | Opens a [room](#rooms) in which others play this game, too. `--port N` names its port, 4000 by default. `--lan` opens it for other computers, `--players N` says how many can play, and with `--stay` the command only ends with the room. |
+| `systole join ADDRESS [DIR]` | Joins a room. `--window` and `--web` show it, as for `start`. |
 | `systole window` | Shows the session in a window, or in its tab, still paused |
 | `systole status` | Scene, tick, entity count, and whether it is running |
 | `systole stop` | Ends the session |
@@ -1023,6 +1135,8 @@ Use `--session NAME` when more than one game is running. `systole help COMMAND` 
 | `systole act CONTROL [VALUE]` | Uses a control by name, as if by hand: `systole act volume 0.5` |
 | `systole point X,Y [--click]` | Moves the mouse. Also `--press`, `--release`, `--right` and `--scroll N`. |
 | `systole type TEXT [--key KEY]` | Types letters, or a key such as `enter` |
+
+`--player N` does all this for another player than the first: see [Several players](#several-players).
 
 ### Look
 
@@ -1174,6 +1288,7 @@ There are two ways into a browser. `systole start --web` is for whoever makes th
 
 - **One program.** The game and what draws it are one WebAssembly file, because a page can't start a second program and wait for it. Its world is a `systole.Running`, as in a session, but gets its requests as values and not as text. The page calls the program once for each picture that the browser shows, and in between the program keeps its state.
 - **The same painter.** `web/bgpu` is a package with the name of bgpu and the functions of it that `pkg/view` uses. The page carries them out with WebGPU, in `web/page/gpu.js`. What the GPU is to make goes there as JSON. What it is to draw goes there as one list of numbers for each command encoder, so a picture takes few calls.
+- **Slow pictures don't pile up.** The page measures how long a picture takes the graphics card. Above 17 milliseconds, no more than two wait for it, and above 50 only one. Pictures in between are left out, and the ticks go on. Browsers let up to five wait by themselves, so everything that a player did was seen late. On GitHub's Macs, which have no graphics card, other pages of the browser even waited for theirs as long as a game played: 7 of 55 new pages did, for more than 25 seconds.
 - **What a window does,** `pkg/web` does here. What passes on keys, and what decides which ticks are due, is the same code: `systole.Hands`. So here, too, a game catches up on four ticks at most, and a slow computer plays slower.
 - **All files come first.** `game.json` lists what belongs to the game: its size on the screen, its actions with their keys, and each file with its length. The page brings all of it before the game begins and shows how far it is, because a tick that opens a file can't wait for it. The program finds files by their names in the page.
 - **Mouse, sound and typing** go through the same scripts as in the tab of a session. The sounds are mixed by the game's own program there too, in a worker.
@@ -1377,7 +1492,8 @@ Each step ends with something an agent can check.
 14. **Browser. Built, but nobody has played in it.** `systole start --web` works on a game in a tab with every command, and `systole export --web` makes a page that plays it. Both have all that a game has on a computer. *Done when* `systole export --web` makes a page in which the coin game and the meteors play as in a window, and somebody has played them on a graphics card.
 15. **Particles. Built.** *Done when* sparks, smoke and a trail match saved pictures, and look the same after going back in time.
 16. **Characters. Built** on 29 December 2026. *Done when* every shape of collider goes up and down stairs and slopes without leaving the ground, stands still to the last bit, rides on what moves, and is never inside of anything in random scenes full of things.
-17. **The rest of the "later" list** in section 5, starting with whichever a real game needs first.
+17. **Several players. Built.** First in one world, then with a lag that is made up, and then in [rooms](#rooms). *Done when* a game with a lag ends with the fingerprint of one without, and guests on computers and in browsers have the world of their room, bit for bit, over a slow network that gets cut.
+18. **The rest of the "later" list** in section 5, starting with whichever a real game needs first.
 
 Animation and generated shapes used to be a step here. They were taken out on 24 December 2026, because they were only examples of what the editor parts are for. Since 28 December 2026 games can make meshes in code, which worlds of blocks need: see [section 6](#meshes-made-in-code).
 
@@ -1392,6 +1508,8 @@ Animation and generated shapes used to be a step here. They were taken out on 24
 | Large drawing features make the engine hard to follow | Each one is separate. A game without effects runs the same few steps as before there were any. |
 | bbox3d is at version 0.2.3 and young | Keep a fixed copy, with 352 of its tests. It gave the same results bit for bit as the Box3D version it was made from: see section 14. |
 | Every entity reserves room for every component | Fine for thousands. `copies`, `particles` and `tiles` are a single component each. |
+| Computers in a room calculate differently | They haven't so far, on any system: see section 7. They compare fingerprints, and whoever has another world gets that of the room. |
+| Strangers send something to a room that does harm | A guest can only say what a player does, for their own player, and only so much of it. A room is open for other computers only with `--lan`. Nobody has tried hard to break one yet. |
 | Rebuild time grows with the engine | About 2 seconds for the coin game today, also with `--opt 1`, up from 1 before physics and interfaces. Measure again after each step. |
 
 ## 14. What has been tested
@@ -1399,21 +1517,22 @@ Animation and generated shapes used to be a step here. They were taken out on 24
 With Blood 0.0.22 on an M2 Pro:
 
 - The player of the coin game falls, lands, walks and reaches a score of 3 at tick 113, using commands only. Replaying it, and going back to a snapshot and playing on, both give the same fingerprint. The recording is `systole/demos/coins/checks/three-coins.json`.
-- 363 tests of the libraries, without those of bbox3d, cover meshes made in code, copies, the world from its sides, fonts, also damaged ones, sound files, mixing, sounds in the world and from which side they come, gamepads, colliders in the shape of a model, levels made of tiles, glTF files, clips, shadow maps, surfaces, shaders of a game, what can be seen from where, which lamps show in haze, scenes, transforms in 2D and 3D, data that exists once and is kept, messages about the old form, checking, saving, random numbers, the camera math, physics, characters, pictures, Tailwind classes, layout, controls, particles, undo and editing scenes.
+- 399 tests of the libraries, without those of bbox3d, cover several players, guessing and going back, rooms, meshes made in code, copies, the world from its sides, fonts, also damaged ones, sound files, mixing, sounds in the world and from which side they come, gamepads, colliders in the shape of a model, levels made of tiles, glTF files, clips, shadow maps, surfaces, shaders of a game, what can be seen from where, which lamps show in haze, scenes, transforms in 2D and 3D, data that exists once and is kept, messages about the old form, checking, saving, random numbers, the camera math, physics, characters, pictures, Tailwind classes, layout, controls, particles, undo and editing scenes.
 - 38 physics scenes have to go exactly as recorded, to the last bit after every one of 600 to 900 ticks: 24 flat ones and 14 in 3D. They fall, tip, slide over tiles, roll, bounce, stand as a tower and a pyramid, pass triggers, hit thin walls with up to 3,000 meters per second, touch 70 to 80 others at once, and pile up in heaps of 150 mixed things. The flat ones gave the same numbers in the C code of Box2D before it was taken out. 16 of them have new numbers since then: things turned in 2D are now found where they really are, and balls no longer catch on the edges between tiles. For the same reason and because fast things in 3D are now stopped where they really are, 4 of those in 3D have new numbers too.
-- `systole/tests/commands.sh` runs 1,365 commands through the real program, in parts that run at the same time: playing in 3D and flat, a character who climbs a course from the floor to the ball, scenes as prefabs, digging and building in a world of blocks, walking over a hill and over tiles, comparing pictures with saved ones, looking at the world from its sides, meshes made in code and mistakes in them, misspellings, broken scenes, code that doesn't compile, crashes, endless loops, changing code while the game runs, an interface, a player who chooses other keys or takes a gamepad, models with their clips and shadows, copies, each effect alone and all together, lamps that shine through haze past a pillar, particles, shaders that a game wrote, also changed or broken while it runs, and the level editor.
+- `systole/tests/commands.sh` runs 1,477 commands through the real program, in parts that run at the same time: playing in 3D and flat, a character who climbs a course from the floor to the ball, two and three players, with and without a lag, scenes as prefabs, digging and building in a world of blocks, walking over a hill and over tiles, comparing pictures with saved ones, looking at the world from its sides, meshes made in code and mistakes in them, misspellings, broken scenes, code that doesn't compile, crashes, endless loops, changing code while the game runs, an interface, a player who chooses other keys or takes a gamepad, models with their clips and shadows, copies, each effect alone and all together, lamps that shine through haze past a pillar, particles, shaders that a game wrote, also changed or broken while it runs, and the level editor.
 - `systole/tests/forest` has what is tested about `copies`: plants that an entity moves, turns and colors look the same as entities whose parent does that; so do they in a scene that is used as a prefab, and in haze with a beam of light in front of them; plants in the middle of going over from one model to another match a saved picture, and the same ones leave out the same dots every time; shaders of the game do the same to copies as to entities, with wind, holes and shadows, also between two models; every mistake in a file is told with its row; a changed file counts after `systole reload`; light bounces off copies; and the game code finds them. 14 tests of the libraries check that the world and the description of a picture are as large with 5,000 copies as with three, that every copy is in one cell, that no dot is missing or drawn twice between two models, when a shadow map is still good, and how far out of the picture copies are drawn that a material moves.
 - Characters, as a box, a ball, a capsule and something convex, in 2D and in 3D: they walk exactly as fast as they should over tiles and up and down slopes and four kinds of stairs, stand still to the last bit, ride on floors that move and turn, jump as high as they should, are pushed by doors, and go the same way a million meters from the middle of the world. In 60 random scenes each for 2D and 3D, full of things that are turned any way, they are never inside of anything. While this was built, 1,400 such scenes each were tried.
 - In the level editor, a coin is moved once with the mouse and once with commands. Both save the same file, with one line changed. Undoing everything gives the first file again, letter for letter. Scenes with mistakes and files outside the game's folder are refused.
 - `systole/tests/busy.sh`, which `commands.sh` also runs, sends 40 commands at once, reloads twice at the same moment while more commands arrive, kills a caller in the middle of a request, starts one session twice at the same moment, stops a session while another folder has one with the same name, and kills sessions.
 - Two commands may build the same game at the same moment. The new program replaces the old one in a single step, so a game that starts just then always finds one.
-- `systole/tests/playing.py` makes 38 checks of playing in real time, some of them in windows of other shapes.
+- `systole/tests/playing.py` makes 39 checks of playing in real time, some of them in windows of other shapes.
+- `systole/tests/rooms.py` plays in rooms, in 58 checks: near and far guests, with a network that is slow, uneven and sometimes cut, many quick presses, commands, recordings, strangers who send nonsense, new code, ticks that fail, and a crash. In the tests of the library, rooms are played with made-up networks, among them computers that draw slowly, clocks that go wrong, and a world that somebody has changed.
 - `systole/tests/api.py` compares every signature in `API.md`, and the game in `README.md`, with the engine's code.
 - `systole/tests/installing.sh` makes a release of a copy of this repository, installs it into an empty home folder and plays a new game with it, in 37 checks. Damaged downloads, installing twice, and an update while a game is running are among them. `installing.ps1` does the same on Windows, in 12 checks.
 - `systole/tests/window.ps1` opens a window on Windows, presses keys in it, and fills the screen and goes back with F11.
-- `systole/tests/exporting.py` exports a game, moves it to another folder and plays it there with an empty home folder and without Blood, in 24 checks: that it has all files and licenses, also the models that only a file with copies names, goes to another scene, remembers something for the next run, closes itself, and leaves a reason when it crashes.
+- `systole/tests/exporting.py` exports a game, moves it to another folder and plays it there with an empty home folder and without Blood, in 30 checks, some of them as a room and as a guest: that it has all files and licenses, also the models that only a file with copies names, goes to another scene, remembers something for the next run, closes itself, and leaves a reason when it crashes.
 - `systole/tests/pages.py` exports a game as a page, in 40 checks: that it has all files and licenses, and the code of other packages that the game uses, and that `--serve` gives a browser those files and no others.
-- `systole/tests/browser.cjs` plays exported pages in Chromium, in 88 checks: files that get lost on their way, keys, choosing other keys, also ones that the browser has a use for, the mouse and holding it, typing, a page of another shape, sound, files that a game saves and opens, what it remembers for the next visit, full screen, models, 10,000 copies, colliders in the shape of a model, levels made of tiles, shaders of a game, a game that ends itself, and what the page says when something goes wrong.
+- `systole/tests/browser.cjs` plays exported pages in Chromium, in 105 checks: two pages in a room, a graphics card that is too slow, files that get lost on their way, keys, choosing other keys, also ones that the browser has a use for, the mouse and holding it, typing, a page of another shape, sound, files that a game saves and opens, what it remembers for the next visit, full screen, models, 10,000 copies, colliders in the shape of a model, levels made of tiles, shaders of a game, a game that ends itself, and what the page says when something goes wrong.
 - `systole/tests/tab.cjs` does in Chromium what a player does with the tab of `systole start --web`, in 83 checks: keys, typing, the mouse and holding it, a tab of another shape, a browser that fails to send, a game that hangs, loading the page again, and closing the tab while the game plays. It also compares pictures with models, particles, meshes made in code, baked light and shaders that are changed meanwhile with those of `systole shot`, and copies with entities, and listens to what the page plays.
 - `systole/tests/in-tabs.cjs` runs another test with its games in tabs. All parts of `tests/commands.sh` pass that way, and so does `tests/busy.sh`.
 - `systole/tests/blurring.py` turns a camera and compares pictures with and without motion blur, in 55 checks: the world and what the player carries get a trace, and a mesh, a model, glass, sprites, particles, words and things with shaders of a game get none if they are attached to the camera.
@@ -1555,7 +1674,7 @@ Typical time for one tick with 1,000 bodies, in milliseconds. At 60 ticks per se
 
 Not tested: how fast copies are drawn, browsers with a graphics card, Firefox and Safari, and Windows with a graphics card or speakers. The workflow `test` on GitHub runs all tests on macOS, Linux and Windows for every pull request. On Windows, `playing.py` hung once and `hearing.py` once got no recording from its window. Neither happened again in more than 100 repetitions each, and we don't know why they did. Both tests now say more if it happens again. The saved pictures of `models` were made on a Mac. On Linux, 1 pixel in 100 may differ from them instead of 1 in 1,000, because drivers there smooth textures a little differently. Those of `forest` were made on Linux, so for them the same holds on the other systems.
 
-To run the tests, with `blood` on the PATH and from the `systole/` folder: `tests/commands.sh`, then `blood test pkg/box pkg/bbox3d pkg/systole pkg/view pkg/type pkg/sound pkg/pad pkg/web pkg/printed`, `python3 tests/playing.py`, `python3 tests/hearing.py`, `python3 tests/blurring.py`, `python3 tests/exporting.py`, `python3 tests/pages.py`, `python3 tests/api.py` and `tests/installing.sh`. Together they take about two minutes, building included. `node tests/browser.cjs`, `node tests/tab.cjs` and `node tests/in-tabs.cjs tests/commands.sh coins` need Playwright with its Chromium.
+To run the tests, with `blood` on the PATH and from the `systole/` folder: `tests/commands.sh`, then `blood test pkg/box pkg/bbox3d pkg/systole pkg/view pkg/type pkg/sound pkg/pad pkg/web pkg/printed`, `python3 tests/playing.py`, `python3 tests/rooms.py`, `python3 tests/hearing.py`, `python3 tests/blurring.py`, `python3 tests/exporting.py`, `python3 tests/pages.py`, `python3 tests/api.py` and `tests/installing.sh`. Together they take about two minutes, building included. `node tests/browser.cjs`, `node tests/tab.cjs` and `node tests/in-tabs.cjs tests/commands.sh coins` need Playwright with its Chromium.
 
 **Making a release.** Set `VERSION` in `systole/pkg/cli/new.blood` and get that into `main`. Then start the workflow `release` on GitHub, under Actions. It runs `tools/release.sh` on macOS, Linux and Windows, which builds `systole` from that commit and packs it with all licenses and with the code that pages are built from. What comes out is collected in a draft under Releases, and nobody else sees it until you publish it there. `tools/release.sh` also works by hand, for the system that it runs on. The tag has to be `v` and the version, because `systole new` writes it into the `package.blood` of new games, and into the links to the documentation in their `AGENTS.md`. A new version of Blood has to be set in `workspace.blood`, `new.blood`, `install.sh` and `install.ps1`; the script refuses if they differ.
 

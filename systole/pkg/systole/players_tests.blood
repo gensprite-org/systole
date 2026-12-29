@@ -1,0 +1,145 @@
+/// Several players in one world.
+namespace systole
+
+/// Remembers what each player did, as words, in the tags of the entity with their number.
+fn hear_all(mut w: World<TParts>, input: Input, mut cmd: Commands) {
+    for i in 0..w.entities.len() {
+        let .Some(s) = w.entities[i].seat else { continue }
+        if w.entities[i].id != "ear-${s.number}" { continue }
+        let mine = input.of(s.number)
+        let said: Vec<str> = []
+        if input.joined.contains(s.number) { said.push("joined") }
+        for name in mine.held { said.push("$name held") }
+        for name in mine.pressed { said.push("$name pressed") }
+        for name in mine.released { said.push("$name released") }
+        for a in mine.acts { said.push("${a.id} ${std.json.encode(a.value)}") }
+        for t in mine.typed { said.push("typed $t") }
+        if mine.pointer.pressed { said.push("click at ${mine.pointer.x.to_i64()}") }
+        w.entities[i].tags = said
+    }
+}
+
+/// Two players with an ear each. Both jump, with keys of their own, and share the key for luck.
+fn pair_with(more: str = "") -> World<TParts> fails { Refusal } {
+    let w = load<TParts>(scene("{\"id\":\"ear-1\",\"seat\":{}},{\"id\":\"ear-2\",\"seat\":{\"number\":2}}$more"))?
+    w.actions = [Action { name: "jump", keys: ["space"] }, Action { name: "luck", keys: ["l"] }]
+    w.more_keys = [[Action { name: "jump", keys: ["w"] }, Action { name: "luck", keys: ["l"] }]]
+    w.players.push(Player {})
+    w
+}
+
+fn both_told(mut w: World<TParts>) -> (Vec<str>, Vec<str>) fails { Refusal } {
+    let log: Vec<LogLine> = []
+    provide { Outside.None } { advance(mut w, mut log, 1280, 720, hear_all)? }
+    (w.entities[0].tags.clone(), w.entities[1].tags.clone())
+}
+
+test "each player has their own keys, mouse and letters" {
+    let w = pair_with()?
+    assert both_told(mut w)? == (["joined"], ["joined"])
+    assert both_told(mut w)? == ([], [])
+    w.press_key("w", 1, 1)
+    w.press_key("w", 1, 2)
+    assert both_told(mut w)? == ([], ["jump held", "jump pressed"])
+    w.hold("jump", 1)
+    w.point(7.0, 5.0, true, false, false, 0.0, Vec2 { x: 0.0, y: 0.0 }, 2)
+    w.players[1].typed = ["x"]
+    assert both_told(mut w)? == (["jump held", "jump pressed"], ["jump released", "typed x", "click at 7"])
+    assert w.keys_of("jump") == ["space"] && w.keys_of("jump", 2) == ["w"] && w.keys_of("jump", 3).len() == 0 && w.keys_of("jump", 0).len() == 0
+    assert w.actions_on("l", 2) == ["luck"] && w.actions_on("space", 2).len() == 0
+}
+
+test "whoever isn't there does nothing" {
+    let i = Input { held: ["jump"], pressed: [], others: [Input { held: ["luck"], pressed: [] }] }
+    assert i.of(1).is_held("jump") && i.of(2).is_held("luck") && i.of(0).held.len() == 0 && i.of(3).held.len() == 0
+}
+
+test "choosing a key is for one player, and nobody else hears of that key" {
+    let w = pair_with()?
+    w.listen("jump", 2)?
+    assert w.players_on("space") == [2]
+    for who in w.players_on("space") { w.press_key("space", 1, who) }
+    assert both_told(mut w)? == (["joined"], ["joined", "bound {\"action\":\"jump\",\"key\":\"space\"}"])
+    assert w.keys_of("jump", 2) == ["space"] && w.players[0].rebound.len() == 0
+    // Now both have it.
+    assert w.players_on("space") == [1, 2]
+    for bad in [try w.listen("jump", 3), try w.bind("jump", [], 0), try w.reset_keys("", 3)] { if bad is .Err(why) { assert why.code == "unknown_player" } else { assert false } }
+}
+
+/// Keeps keys under the names that players 1 and 2 have.
+layer Outside.Two: Outside { fn solid(file: str) -> str fails { Refusal } { fail Refusal { code: "no_model", message: "no models here" } } fn open(path: str) -> str fails { Refusal } { "{}" } fn save(path: str, text: str) fails { Refusal } {} fn remember(name: str, text: str) fails { Refusal } { if name != "systole-keys-2" || !text.contains("\"q\"") { fail Refusal { code: "wrong", message: name.clone() } } } fn recall(name: str) -> str fails { Refusal } { if name == "systole-keys-2" { "[{\"name\":\"jump\",\"keys\":[\"q\"]}]" } else { "null" } } fn peek(name: str) -> str fails { Refusal } { if name == "systole-keys-2" { "[{\"name\":\"jump\",\"keys\":[\"q\"]}]" } else { "null" } } fn wish(what: str) {} fn reached(tick: u64) {} fn read(path: str) -> str fails { Refusal } { "{\"version\":1,\"entities\":[{\"id\":\"door\"}]}" } }
+
+test "each player's keys are kept apart, and go along into another scene" {
+    let w = pair_with()?
+    let log: Vec<LogLine> = []
+    provide { Outside.Two } {
+        advance(mut w, mut log, 1280, 720, { mut _w, _i, mut cmd => cmd.load_keys(2); cmd.save_keys(2); cmd.hold_mouse(true, 2); cmd.load_scene("scenes/two.json") })?
+        assert w.entities.len() == 1 && w.players.len() == 2 && w.keys_of("jump", 2) == ["q"] && w.keys_of("jump") == ["space"]
+        assert (w.players[1].pointer ?? Pointer {}).held is .Some(_) && w.players[0].pointer is .None
+        if (try advance(mut w, mut log, 1280, 720, { mut _w, _i, mut cmd => cmd.hold_mouse(true, 3) })) is .Err(why) { assert why.code == "unknown_player" } else { assert false }
+    }
+}
+
+test "a camera and an interface are for the player they belong to, also by their parent" {
+    let button = "\"ui\":{\"class\":\"absolute left-0 top-0\",\"items\":[{\"kind\":\"button\",\"id\":\"go\",\"text\":\"Go\",\"class\":\"w-32 h-8\"}]}"
+    let w = pair_with(",{\"id\":\"all\",\"camera\":{}},{\"id\":\"eye\",\"parent\":\"ear-2\",\"camera\":{}},{\"id\":\"menu\",\"parent\":\"ear-2\",$button}")?
+    assert w.sight(100, 100)?.camera == "all" && w.sight(100, 100, 2)?.camera == "eye"
+    assert w.player_of(4) == .Some(2) && w.player_of(2) is .None
+    assert w.frame(100, 100, 10)?.ui.len() == 0 && w.frame(100, 100, 10, 2)?.ui.len() == 1
+    // The same click is on a button for one, and in the world for the other.
+    for who in [1u64, 2] { w.point(10.0, 10.0, true, true, false, 0.0, Vec2 { x: 0.0, y: 0.0 }, who) }
+    assert both_told(mut w)? == (["joined", "click at 10"], ["joined", "go null"])
+    w.act("go", .Null, 100.0, 100.0, 2)?
+    if (try w.act("go", .Null, 100.0, 100.0)) is .Err(why) { assert why.code == "unknown_control" } else { assert false }
+    w.entities[2].visible = false
+    if (try w.sight(100, 100)) is .Err(why) { assert why.code == "no_camera" && why.message.contains("another player") } else { assert false }
+    if (try w.sight(100, 100, 3)) is .Err(why) { assert why.code == "unknown_player" } else { assert false }
+}
+
+fn shows(w: World<TParts>, mut d: Draw) { if d.player == 2 { d.box(0.0, 0.0, 10.0, 10.0, "red") } }
+
+test "what `draw` adds can differ for each player" {
+    let w = pair_with(",{\"id\":\"all\",\"camera\":{}}")?
+    assert w.scenery(100, 100, [], shows)?.groups.len() == 0 && w.scenery(100, 100, [], shows, 2)?.groups.len() == 1
+}
+
+test "a world for one is saved as ever, and one for two goes on where it was" {
+    let one = load<TParts>(scene("{\"id\":\"a\"}"))?
+    one.actions = moves()
+    one.press_key("d", 5)
+    assert one.text_of().contains("\"keys_down\":[{\"key\":\"d\"") && !one.text_of().contains("players") && !one.text_of().contains("seat")
+    let w = pair_with()?
+    w.press_key("w", 5, 2)
+    w.hold("luck", 3)
+    let _ = both_told(mut w)?
+    let again = load<TParts>(save(w)?)?
+    again.actions = w.actions.clone()
+    again.more_keys = w.more_keys.clone()
+    assert again.players.len() == 2 && fingerprint(again) == fingerprint(w)
+    for _ in 0..6u64 { assert both_told(mut w)? == both_told(mut again)? && fingerprint(again) == fingerprint(w) }
+}
+
+fn ask(mut r: Running<TParts>, line: str) -> str { provide { Outside.None } { r.answer_line(line, hear_all, shows) } }
+fn tags_of(r: Running<TParts>) -> Vec<Vec<str>> { if r.world is .Some(w) { [e.tags.clone() for e in w.entities] } else { [] } }
+
+test "requests name a player, and a key without one is for everybody" {
+    let r = Running.new<TParts>()
+    let _ = ask(mut r, "{\"do\":\"open\",\"actions\":[{\"name\":\"jump\",\"keys\":[\"space\"]}],\"width\":100,\"height\":100,\"more_keys\":[[{\"name\":\"jump\",\"keys\":[\"space\",\"w\"]}]]}")
+    let _ = ask(mut r, std.json.encode(Request.Load { scene: scene("{\"id\":\"ear-1\",\"seat\":{}},{\"id\":\"ear-2\",\"seat\":{\"number\":2}}") }))
+    assert ask(mut r, "{\"do\":\"key\",\"key\":\"space\"}").contains("[\"jump\"]")
+    let _ = ask(mut r, "{\"do\":\"step\"}")
+    assert tags_of(r) == [["joined", "jump held", "jump pressed"], ["joined", "jump held", "jump pressed"]]
+    assert ask(mut r, "{\"do\":\"key\",\"key\":\"w\",\"player\":1}").contains("\"actions\":[]")
+    let _ = ask(mut r, "{\"do\":\"input\",\"action\":\"jump\",\"player\":2}")
+    let _ = ask(mut r, "{\"do\":\"canvas\",\"width\":200,\"height\":100}")
+    let _ = ask(mut r, "{\"do\":\"canvas\",\"width\":300,\"height\":100,\"player\":2}")
+    let _ = ask(mut r, "{\"do\":\"step\"}")
+    assert tags_of(r) == [["jump released"], ["jump held", "jump pressed"]]
+    if r.world is .Some(w) { assert [(p.canvas ?? Canvas { width: 0, height: 0 }).width for p in w.players] == [200, 300] }
+    for line in ["{\"do\":\"input\",\"action\":\"jump\",\"player\":3}", "{\"do\":\"key\",\"key\":\"w\",\"player\":0}", "{\"do\":\"type\",\"keys\":[\"a\"],\"player\":9}", "{\"do\":\"frame\",\"player\":3}", "{\"do\":\"picture\",\"known\":[],\"player\":3}"] { assert ask(mut r, line).contains("unknown_player") }
+    assert ask(mut r, "{\"do\":\"status\"}").contains("\"players\":[{\"player\":1,")
+}
+
+test "nobody is player 0" {
+    if (try load<TParts>(scene("{\"id\":\"a\",\"seat\":{\"number\":0}}"))) is .Err(why) { assert why.at == "a.seat.number" } else { assert false }
+}

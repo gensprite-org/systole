@@ -61,7 +61,7 @@ jobs:
         run: |
           # In twos, because every game is also built here.
           set +e; mkdir -p "$RUNNER_TEMP/out"; export OUT="$RUNNER_TEMP/out"
-          printf '%s\n' coins climb trouble copies models materials editor meteors particles pictures made blocks solid tiles files reload parts menu keys graphite words sounds prefabs |
+          printf '%s\n' coins climb trouble copies models materials editor meteors particles pictures made blocks solid tiles files reload parts menu keys graphite words sounds prefabs players |
             xargs -P 2 -I{} sh -c 'tests/commands.sh {} > "$OUT/{}.txt" 2>&1 || touch "$OUT/wrong"; tail -n 1 "$OUT/{}.txt"'
           for f in "$OUT"/*.txt; do grep -q ', 0 wrong$' "$f" || { echo "=== $f"; head -n 60 "$f" | cut -c1-600; }; done
           [ ! -e "$OUT/wrong" ]
@@ -75,6 +75,10 @@ jobs:
           $python tests/blurring.py || wrong=1
           $on $python tests/exporting.py || wrong=1
           exit $wrong
+      - name: Rooms
+        if: success() || failure()
+        timeout-minutes: 15
+        run: python=$(command -v python3 || command -v python); PYTHONUTF8=1 $python tests/rooms.py
       - name: A page for browsers
         if: success() || failure()
         timeout-minutes: 15
@@ -97,7 +101,7 @@ jobs:
         timeout-minutes: 20
         run: |
           set +e; export OUT="$RUNNER_TEMP/tabs" NODE_PATH="$RUNNER_TEMP/browser/node_modules"; mkdir -p "$OUT"
-          printf '%s\n' coins climb trouble copies models materials editor meteors particles pictures made blocks solid tiles files reload parts menu keys graphite words sounds prefabs |
+          printf '%s\n' coins climb trouble copies models materials editor meteors particles pictures made blocks solid tiles files reload parts menu keys graphite words sounds prefabs players |
             xargs -P 2 -I{} sh -c 'node tests/in-tabs.cjs tests/commands.sh {} > "$OUT/{}.txt" 2>&1 || touch "$OUT/wrong"; tail -n 1 "$OUT/{}.txt"'
           node tests/in-tabs.cjs tests/busy.sh > "$OUT/busy.txt" 2>&1 || touch "$OUT/wrong"
           for f in "$OUT"/*.txt; do grep -q ' 0 wrong$' "$f" || { echo "=== $f"; head -n 60 "$f" | cut -c1-600; }; done

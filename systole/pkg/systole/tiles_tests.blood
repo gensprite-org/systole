@@ -3,7 +3,13 @@ namespace systole
 
 /// `level.json` has a floor of 70 tiles with a gap at 40, and `small.json` is a single block that is half as large.
 layer Outside.Tiled: Outside {
-    fn solid(file: str) -> str fails { Refusal } { fail Refusal { code: "no_model", message: "no models here" } }
+    fn solid(file: str) -> str fails { Refusal } {
+        let (corners, order): (Vec<u8>, Vec<u8>) = ([], [])
+        let ends: [(f64, f64); 4] = [(-50.0, -50.0), (-50.0, 50.0), (50.0, 50.0), (50.0, -50.0)]
+        for (x, z) in ends { push_f(mut corners, x); push_f(mut corners, 0.0); push_f(mut corners, z) }
+        for n in [0u32, 1, 2, 0, 2, 3] { order.push_u32_le(n) }
+        std.json.encode(SolidText.of(corners, order))
+    }
     fn open(path: str) -> str fails { Refusal } { "{}" }
     fn save(path: str, text: str) fails { Refusal } {}
     fn read(path: str) -> str fails { Refusal } {
@@ -17,6 +23,7 @@ layer Outside.Tiled: Outside {
     }
     fn remember(name: str, text: str) fails { Refusal } {}
     fn recall(name: str) -> str fails { Refusal } { "null" }
+    fn peek(name: str) -> str fails { Refusal } { "null" }
     fn wish(what: str) {}
     fn reached(tick: u64) {}
 }
@@ -252,4 +259,47 @@ test "a map that is a trigger sees characters" {
     // It doesn't hold them, but it knows of them as soon as they are in it.
     for _ in 0..30 { for h in physics_2d(mut w) { if h.is_between("hero", "level") && h.trigger { seen = true } } }
     assert seen && w.entities[0].pos().y < 1.5
+}
+
+/// Two who walk over tiles, each as fast as they push their stick, and dig when they pull a trigger. A ball lies on a mesh meanwhile.
+fn two_dig(mut w: World<TParts>, input: Input, mut cmd: Commands) {
+    let level = w.index_of("level") ?? 0
+    for i in 0..w.entities.len() {
+        let .Some(s) = w.entities[i].seat else { continue }
+        let own = input.of(s.number)
+        w.entities[i].set_vel(vec3(own.strength("go") * 4.0, w.entities[i].vel().y, 0.0))
+        if own.was_pressed("dig") { let at = w.cell_at(level, w.entities[i].pos()); let _dug = try w.set_tile(level, Cell { x: at.x + 1, y: 0 }, "") }
+    }
+    let _flat = physics_2d(mut w)
+    let _hits = physics(mut w)
+}
+
+test "a game that goes back has the same tiles, meshes and sticks in the end, and keeps no files with its worlds" {
+    provide { Outside.Tiled } {
+        let keys: Vec<Action> = [Action { name: "go", keys: ["pad_left_stick_right"] }, Action { name: "dig", keys: ["pad_right_trigger"] }]
+        let ends: Vec<str> = []
+        for lag in [Option<u64>.None, .Some(8)] {
+            let r = Running.new<TParts>()
+            let ask = "$LEVEL,{\"id\":\"one\",\"seat\":{},\"transform_2d\":{\"pos\":{\"x\":10,\"y\":1.902}},$HERO,\"character\":{}},{\"id\":\"two\",\"seat\":{\"number\":2},\"transform_2d\":{\"pos\":{\"x\":28,\"y\":1.902}},$HERO,\"character\":{}},{\"id\":\"land\",\"transform\":{},\"collider\":{\"shape\":\"mesh\",\"file\":\"land.glb\"}},{\"id\":\"ball\",\"transform\":{\"pos\":{\"y\":1}},\"collider\":{\"shape\":\"sphere\"},\"body\":{}}"
+            let _ = r.answer(.Open { actions: keys.clone(), width: 100, height: 100, more_keys: [keys.clone()], lag }, two_dig, { _w, mut _d => () })?
+            let _ = r.answer(.Load { scene: scene(ask) }, two_dig, { _w, mut _d => () })?
+            // The second one pushes the stick only a little farther each time, and each time the game has to go back for that.
+            for (n, far) in [(1u64, 0.3f64), (2, 0.3), (2, 0.55), (2, 0.8), (1, 1.0), (2, 0.45), (2, 0.2)] {
+                let _ = r.answer(.Key { key: "pad_left_stick_right", ticks: 1000, strength: .Some(far), player: .Some(n) }, two_dig, { _w, mut _d => () })?
+                for _ in 0..12u64 { let _ = r.answer(.Step { ticks: 1, live: if lag is .None { .None } else { .Some(true) } }, two_dig, { _w, mut _d => () })? }
+            }
+            let _ = r.answer(.Key { key: "pad_right_trigger", ticks: 5, strength: .Some(1.0), player: .Some(2) }, two_dig, { _w, mut _d => () })?
+            for _ in 0..4u64 { let _ = r.answer(.Step { ticks: 1, live: if lag is .None { .None } else { .Some(true) } }, two_dig, { _w, mut _d => () })? }
+            // Only the game itself has what was read from files, not the worlds that it can go back to.
+            for w in r.guess.past { assert w.solids.tiles.len() == 0 && w.solids.meshes.len() == 0 }
+            assert r.solids.tiles.len() == 1 && r.solids.meshes.len() == 1 && (lag is .None || r.guess.past.len() > 0)
+            let _ = r.answer(.Step { ticks: 60 }, two_dig, { _w, mut _d => () })?
+            assert (lag is .None) == (r.guess.times == 0)
+            let .Some(w) = r.world else { assert false; return }
+            assert w.entities[0].tiles is .Some(t) && t.changed.len() == 1 && w.solids.tiles.len() == 0 && about(at_of(w, "ball").y, 0.5, 0.01)
+            assert at_of(w, "one").x > 12.0 && at_of(w, "two").x > 29.0 && w.entities[w.index_of("one") ?? 0].is_on_floor()
+            ends.push(fingerprint(w))
+        }
+        assert ends[0] == ends[1]
+    }
 }

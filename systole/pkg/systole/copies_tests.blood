@@ -12,6 +12,7 @@ layer Outside.Plants: Outside {
     fn save(path: str, text: str) fails { Refusal } {}
     fn remember(name: str, text: str) fails { Refusal } {}
     fn recall(name: str) -> str fails { Refusal } { "null" }
+    fn peek(name: str) -> str fails { Refusal } { "null" }
     fn wish(what: str) {}
     fn reached(tick: u64) {}
     fn read(path: str) -> str fails { Refusal } {
@@ -137,5 +138,31 @@ test "a game knows its copies in every tick, also after one that failed" {
         let change = std.json.decode<std.json.Value>("{\"copies\":{\"file\":\"b.json\"}}")?
         r.answer(.Patch { id: "grove", change }, breaks, { _w, _d => () })?
         assert r.copy_files.len() == 2 && r.copy_files[1].spots.len() == 5000
+    }
+}
+
+/// Remembers how many copies there are, in the tags of whoever has a seat, while its player holds a key.
+fn count_copies(mut w: World<TParts>, input: Input, mut cmd: Commands) {
+    for i in 0..w.entities.len() { if w.entities[i].seat is .Some(s) { if input.of(s.number).is_held("look") { w.entities[i].tags = ["${w.copies(0).len()} at ${w.tick}"] } } }
+}
+
+test "a game that goes back finds its copies again, and the worlds that it keeps for that stay small" {
+    provide { Outside.Plants } {
+        let ends: Vec<str> = []
+        for lag in [Option<u64>.None, .Some(6)] {
+            let r = Running.new<TParts>()
+            let keys: Vec<Action> = [Action { name: "look", keys: ["l"] }]
+            let _ = r.answer(.Open { actions: keys, width: 100, height: 100, more_keys: [keys.clone()], lag }, count_copies, { _w, mut _d => () })?
+            let _ = r.answer(.Load { scene: scene("{\"id\":\"wood\",\"transform\":{},\"copies\":{\"file\":\"b.json\"}},{\"id\":\"eye\",\"seat\":{\"number\":2},\"camera\":{}}") }, count_copies, { _w, mut _d => () })?
+            let _ = r.answer(.Key { key: "l", ticks: 3, player: .Some(2) }, count_copies, { _w, mut _d => () })?
+            for _ in 0..4u64 { let _ = r.answer(.Step { ticks: 1, live: if lag is .None { .None } else { .Some(true) } }, count_copies, { _w, mut _d => () })? }
+            for w in r.guess.past { assert w.copy_files.len() == 0 }
+            assert r.copy_files.len() == 1 && r.answer(.Picture { known: [], player: .Some(2) }, count_copies, { _w, mut _d => () })?.contains("b.json")
+            let _ = r.answer(.Step { ticks: 9 }, count_copies, { _w, mut _d => () })?
+            let .Some(w) = r.world else { assert false; return }
+            assert w.entities[1].tags == ["5000 at 2"]
+            ends.push(fingerprint(w))
+        }
+        assert ends[0] == ends[1]
     }
 }

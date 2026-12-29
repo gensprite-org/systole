@@ -84,33 +84,35 @@ pub struct Leaning { strength: f64, is_down: bool = false, spent: bool = false }
 fn KeyDown.is_down(k: KeyDown) -> bool { if k.leaning is .Some(l) { l.is_down } else { true } }
 
 /// Holds a key down as far as `strength` says, from 0 to 1, for the next `ticks` ticks. It is a new press only if it wasn't down before.
-fn World.lean_on<G>(mut w: World<G>, key: str, ticks: u64, strength: f64) {
-    if w.listening is .Some(l) {
-        if l.key == "" && strength >= PRESSED { w.listening = .Some(Listening { action: l.action.clone(), key: key.clone(), leans: .Some(true) }) }
+fn World.lean_on<G>(mut w: World<G>, key: str, ticks: u64, strength: f64, player: u64) {
+    let me = player - 1
+    if w.players[me].listening is .Some(l) {
+        if l.key == "" && strength >= PRESSED { w.players[me].listening = .Some(Listening { action: l.action.clone(), key: key.clone(), leans: .Some(true) }) }
         return
     }
-    if w.actions_on(key).len() == 0 { return }
-    let before = w.seen_actions()
+    if w.actions_on(key, player).len() == 0 { return }
+    let before = w.seen_actions(player)
     let i: u64 = 0
-    while i < w.keys_down.len() && w.keys_down[i].key != key { i += 1 }
-    if i == w.keys_down.len() { w.keys_down.push(KeyDown { key: key.clone(), ticks, leaning: .Some(Leaning { strength: 0.0 }) }) }
-    let k = w.keys_down[i].clone()
+    while i < w.players[me].keys_down.len() && w.players[me].keys_down[i].key != key { i += 1 }
+    if i == w.players[me].keys_down.len() { w.players[me].keys_down.push(KeyDown { key: key.clone(), ticks, leaning: .Some(Leaning { strength: 0.0 }) }) }
+    let k = w.players[me].keys_down[i].clone()
     let old = k.leaning ?? Leaning { strength: 1.0, is_down: true }
     let is_down = !old.spent && (strength >= PRESSED || old.is_down && (strength >= LET_GO || k.fresh))
     k.fresh = is_down && (k.fresh || !old.is_down)
     k.ticks = ticks
     k.leaning = .Some(Leaning { strength, is_down, spent: old.spent })
-    w.keys_down[i] = k
-    w.let_go_since(before)
+    w.players[me].keys_down[i] = k
+    w.let_go_since(before, player)
 }
 
 /// How far an action is down, for those that aren't down all the way.
-fn World.partly<G>(w: World<G>) -> Vec<Lean> {
+fn World.partly<G>(w: World<G>, player: u64) -> Vec<Lean> {
+    let me = player - 1
     let out: Vec<Lean> = []
-    for k in w.keys_down { if k.leaning is .Some(l) { if !l.spent { for name in w.actions_on(k.key) { most_of(mut out, name, l.strength) } } } }
+    for k in w.players[me].keys_down { if k.leaning is .Some(l) { if !l.spent { for name in w.actions_on(k.key, player) { most_of(mut out, name, l.strength) } } } }
     if out.len() == 0 { return out }
-    for k in w.keys_down { if k.leaning is .None { for name in w.actions_on(k.key) { out.retain { a => a.key != name } } } }
-    for h in w.held { out.retain { a => a.key != h.action } }
+    for k in w.players[me].keys_down { if k.leaning is .None { for name in w.actions_on(k.key, player) { out.retain { a => a.key != name } } } }
+    for h in w.players[me].held { out.retain { a => a.key != h.action } }
     out
 }
 

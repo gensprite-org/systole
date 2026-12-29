@@ -1,7 +1,7 @@
 namespace systole
 
-layer Outside.None: Outside { fn solid(file: str) -> str fails { Refusal } { fail Refusal { code: "no_model", message: "no models here" } } fn open(path: str) -> str fails { Refusal } { fail Refusal { code: "no_file", message: "no files here" } } fn save(path: str, text: str) fails { Refusal } {} fn remember(name: str, text: str) fails { Refusal } {} fn recall(name: str) -> str fails { Refusal } { "{\"level\":3}" } fn wish(what: str) {} fn reached(tick: u64) {} fn read(path: str) -> str fails { Refusal } { fail Refusal { code: "no_file", message: "no files here" } } }
-layer Outside.One: Outside { fn solid(file: str) -> str fails { Refusal } { fail Refusal { code: "no_model", message: "no models here" } } fn open(path: str) -> str fails { Refusal } { "{}" } fn save(path: str, text: str) fails { Refusal } {} fn remember(name: str, text: str) fails { Refusal } {} fn recall(name: str) -> str fails { Refusal } { "{\"level\":3}" } fn wish(what: str) {} fn reached(tick: u64) {} fn read(path: str) -> str fails { Refusal } { "{\"version\":1,\"entities\":[{\"id\":\"door\"}]}" } }
+layer Outside.None: Outside { fn solid(file: str) -> str fails { Refusal } { fail Refusal { code: "no_model", message: "no models here" } } fn open(path: str) -> str fails { Refusal } { fail Refusal { code: "no_file", message: "no files here" } } fn save(path: str, text: str) fails { Refusal } {} fn remember(name: str, text: str) fails { Refusal } {} fn recall(name: str) -> str fails { Refusal } { "{\"level\":3}" } fn peek(name: str) -> str fails { Refusal } { "{\"level\":3}" } fn wish(what: str) {} fn reached(tick: u64) {} fn read(path: str) -> str fails { Refusal } { fail Refusal { code: "no_file", message: "no files here" } } }
+layer Outside.One: Outside { fn solid(file: str) -> str fails { Refusal } { fail Refusal { code: "no_model", message: "no models here" } } fn open(path: str) -> str fails { Refusal } { "{}" } fn save(path: str, text: str) fails { Refusal } {} fn remember(name: str, text: str) fails { Refusal } {} fn recall(name: str) -> str fails { Refusal } { "{\"level\":3}" } fn peek(name: str) -> str fails { Refusal } { "{\"level\":3}" } fn wish(what: str) {} fn reached(tick: u64) {} fn read(path: str) -> str fails { Refusal } { "{\"version\":1,\"entities\":[{\"id\":\"door\"}]}" } }
 
 fn close(a: f64, b: f64) -> bool { std.f64.abs(a - b) < 0.000000001 }
 fn near_to(a: Vec3, b: Vec3) -> bool { a.sub(b).length() < 0.000000001 }
@@ -58,7 +58,7 @@ test "a scene that a tick loads keeps the clock, what is held, and what is to be
     provide { Outside.One } { advance(mut w, mut log, 1280, 720, go)? }
     // The new scene has a door of its own, which wins.
     assert [e.id.clone() for e in w.entities] == ["match", "door"] && w.entities[1].game.health is .None
-    assert (w.entities[0].game.score ?? TScore {}).points == 7 && w.tick == 1 && w.next_id == 9 && w.held.len() == 1 && w.held[0].ticks == 4
+    assert (w.entities[0].game.score ?? TScore {}).points == 7 && w.tick == 1 && w.next_id == 9 && w.players[0].held.len() == 1 && w.players[0].held[0].ticks == 4
     // Something kept can't hang on something that is gone.
     let orphan = load<TParts>(scene("{\"id\":\"a\",\"transform\":{}},{\"id\":\"match\",\"keep\":true,\"parent\":\"a\",\"score\":{}}"))?
     provide { Outside.One } { if (try advance(mut orphan, mut log, 1280, 720, go)) is .Err(why) { assert why.at == "match.parent" && why.message.contains("its parent `a`") } else { assert false } }
@@ -212,6 +212,6 @@ test "a mouse that the game holds only tells how far it moved, once for each tic
         advance(mut w, mut log, 1280, 720, look_around)?
     }
     assert near_to(w.entities[0].pos(), vec3(5.0, -2.0, 0.0))
-    let .Some(p) = w.pointer else { fail Refusal { code: "test", message: "there is no pointer" } }
+    let .Some(p) = w.players[0].pointer else { fail Refusal { code: "test", message: "there is no pointer" } }
     assert p.held is .None && p.x == 100.0 && p.y == 50.0 && p.down
 }

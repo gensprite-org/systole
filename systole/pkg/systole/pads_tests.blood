@@ -10,7 +10,7 @@ fn pad(down: Vec<(u64, f64)>, axes: [f64; 4] = [0.0, 0.0, 0.0, 0.0]) -> Pad {
 
 fn said(all: Vec<Request>) -> Vec<str> {
     let out: Vec<str> = []
-    for r in all { if r is .Key { key, ticks, strength } { out.push(if ticks == 0 { "$key up" } else if strength is .Some(x) { "$key $x" } else { "$key down" }) } }
+    for r in all { if r is .Key { key, ticks, strength, .. } { out.push(if ticks == 0 { "$key up" } else if strength is .Some(x) { "$key $x" } else { "$key down" }) } }
     out
 }
 fn feels(mut h: Hands, pads: Vec<Pad>) -> Vec<str> { said(h.before(Beat { pads: .Some(pads.clone()) })) }
@@ -86,34 +86,34 @@ test "after a pause, buttons have to be pressed again, but sticks go on" {
 
 test "an action is held from half of the way on, and presses once" {
     let w = pushes()?
-    w.press_key("pad_left_stick_right", FOR_LONG, .Some(0.3))
+    w.press_key("pad_left_stick_right", FOR_LONG, 1, .Some(0.3))
     assert hear_tick(mut w)?[0] == "0.3"
-    w.press_key("pad_left_stick_right", FOR_LONG, .Some(0.5))
+    w.press_key("pad_left_stick_right", FOR_LONG, 1, .Some(0.5))
     assert hear_tick(mut w)?[0] == "0.5 pressed held"
     // A little less is no reason to let go, and a little more no other press.
-    for x in [0.45f64, 0.55, 0.42, 1.0] { w.press_key("pad_left_stick_right", FOR_LONG, .Some(x)); assert hear_tick(mut w)?[0] == "$x held" }
-    w.press_key("pad_left_stick_right", FOR_LONG, .Some(0.39))
+    for x in [0.45f64, 0.55, 0.42, 1.0] { w.press_key("pad_left_stick_right", FOR_LONG, 1, .Some(x)); assert hear_tick(mut w)?[0] == "$x held" }
+    w.press_key("pad_left_stick_right", FOR_LONG, 1, .Some(0.39))
     assert hear_tick(mut w)?[0] == "0.39 released"
-    w.press_key("pad_left_stick_right", FOR_LONG, .Some(0.45))
+    w.press_key("pad_left_stick_right", FOR_LONG, 1, .Some(0.45))
     assert hear_tick(mut w)?[0] == "0.45"
     w.press_key("pad_left_stick_right", 0)
-    assert hear_tick(mut w)?[0] == "0.0" && w.keys_down.len() == 0
+    assert hear_tick(mut w)?[0] == "0.0" && w.players[0].keys_down.len() == 0
 }
 
 test "a push that is over before a tick is still a press" {
     let w = pushes()?
-    w.press_key("pad_right_trigger", FOR_LONG, .Some(1.0))
-    w.press_key("pad_right_trigger", FOR_LONG, .Some(0.1))
+    w.press_key("pad_right_trigger", FOR_LONG, 1, .Some(1.0))
+    w.press_key("pad_right_trigger", FOR_LONG, 1, .Some(0.1))
     assert hear_tick(mut w)?[1] == "0.1 pressed held" && hear_tick(mut w)?[1] == "0.1 released" && hear_tick(mut w)?[1] == "0.1"
     w.press_key("pad_right_trigger", 0)
-    w.press_key("pad_right_trigger", FOR_LONG, .Some(0.8))
+    w.press_key("pad_right_trigger", FOR_LONG, 1, .Some(0.8))
     w.press_key("pad_right_trigger", 0)
     assert hear_tick(mut w)?[1] == "0.8 pressed held" && hear_tick(mut w)?[1] == "0.0 released"
 }
 
 test "a key and a stick for the same action" {
     let w = pushes()?
-    w.press_key("pad_left_stick_right", FOR_LONG, .Some(0.3))
+    w.press_key("pad_left_stick_right", FOR_LONG, 1, .Some(0.3))
     w.press_key("d", FOR_LONG)
     assert hear_tick(mut w)?[0] == "1.0 pressed held"
     w.press_key("d", 0)
@@ -133,23 +133,23 @@ test "a trigger that was chosen for an action does nothing until it is let go of
     w.entities[0].visible = false
     let _ = hear_tick(mut w)?
     // Not far enough to be meant.
-    w.press_key("pad_left_trigger", FOR_LONG, .Some(0.3))
-    assert w.listening is .Some(l) && l.key == ""
-    w.press_key("pad_left_trigger", FOR_LONG, .Some(0.6))
-    w.press_key("pad_left_trigger", FOR_LONG, .Some(1.0))
+    w.press_key("pad_left_trigger", FOR_LONG, 1, .Some(0.3))
+    assert w.players[0].listening is .Some(l) && l.key == ""
+    w.press_key("pad_left_trigger", FOR_LONG, 1, .Some(0.6))
+    w.press_key("pad_left_trigger", FOR_LONG, 1, .Some(1.0))
     assert hear_tick(mut w)? == ["0.0", "0.0", "pad_left_trigger"]
-    w.press_key("pad_left_trigger", FOR_LONG, .Some(0.9))
+    w.press_key("pad_left_trigger", FOR_LONG, 1, .Some(0.9))
     assert hear_tick(mut w)?[1] == "0.0"
     w.press_key("pad_left_trigger", 0)
-    w.press_key("pad_left_trigger", FOR_LONG, .Some(0.9))
+    w.press_key("pad_left_trigger", FOR_LONG, 1, .Some(0.9))
     assert hear_tick(mut w)?[1] == "0.9 pressed held"
     // One that was let go of before the tick is ready at once.
     w.press_key("pad_left_trigger", 0)
     w.entities[0].visible = false
     let _ = hear_tick(mut w)?
-    w.press_key("pad_right_trigger", FOR_LONG, .Some(1.0))
+    w.press_key("pad_right_trigger", FOR_LONG, 1, .Some(1.0))
     w.press_key("pad_right_trigger", 0)
-    assert hear_tick(mut w)?[2] == "pad_right_trigger" && w.keys_down.len() == 0
+    assert hear_tick(mut w)?[2] == "pad_right_trigger" && w.players[0].keys_down.len() == 0
 }
 
 test "another key leaves the gamepad alone, and the other way around" {
@@ -166,5 +166,16 @@ test "how keys of a gamepad are called" {
 test "a world without gamepads is written as before" {
     let w = pushes()?
     w.press_key("d", FOR_LONG)
-    assert std.json.encode(w.keys_down) == "[{\"key\":\"d\",\"ticks\":1000000,\"fresh\":true}]"
+    assert std.json.encode(w.players[0].keys_down) == "[{\"key\":\"d\",\"ticks\":1000000,\"fresh\":true}]"
+}
+
+test "how far a stick is pushed gets to other computers" {
+    let stick = Request.Key { key: "pad_left_stick_right", ticks: FOR_LONG, strength: .Some(0.35) }
+    for d in stick.deeds_by(2) {
+        // A room says who it was, and sends it on as text.
+        let there = std.json.decode<Deed>(std.json.encode(d.by(3)))?
+        assert there is .Key { key, player, strength, .. } && key == "pad_left_stick_right" && player == 3 && strength == .Some(0.35)
+    }
+    // A key without one is sent as before.
+    assert std.json.encode(Request.Key { key: "d", ticks: 1 }.deeds_by(1)[0]) == "{\"do\":\"key\",\"key\":\"d\",\"ticks\":1,\"player\":1}"
 }

@@ -49,6 +49,8 @@ fn FileSeen.answer(f: FileSeen) -> systole.Fetched { systole.Fetched { scene: f.
 fn Game.fetch(mut g: Game, mut tab: Vec<Tab>, w: systole.Wanted, project: Project) -> systole.Fetched needs { Hosting } {
     if w.want == "window" { g.wish = w.file.clone(); return systole.Fetched { scene: .Some("") } }
     if w.want == "solid" { return match try project.solid(w.file) { .Ok(text) => systole.Fetched { scene: .Some(text) }, .Err(why) => systole.Fetched { error: .Some(why.failure()) } } }
+    // It is asked for again once it is certain. Only that is a part of a recording.
+    if w.want == "peek" { return match try recall(g.saves, w.file) { .Ok(text) => systole.Fetched { scene: .Some(text) }, .Err(why) => systole.Fetched { error: .Some(why.failure()) } } }
     let about_files = w.want is "open" | "save" | "remember" | "recall"
     if !about_files {
         return match (if w.want.starts_with("assets/") { try project.asset_text(w.want) } else { try project.scene_text(w.want) }) { .Ok(text) => systole.Fetched { scene: .Some(text) }, .Err(why) => systole.Fetched { error: .Some(why.failure()) } }

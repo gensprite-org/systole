@@ -55,12 +55,14 @@ pub fn systole_holds(viewer: u64) -> u32 {
     if holds { 1 } else { 0 }
 }
 
-/// Draws on the canvas, which has this size, if there is anything new.
+/// Draws on the canvas, which has this size, if there is anything new. Answers 1 if there was.
 @export("systole_paint")
-pub fn systole_paint(viewer: u64, width: u32, height: u32) {
-    let .Some(v) = std.hot.try_box_take<systole_web.Viewer>(viewer) else { return }
-    provide { std.Unsafe } { provide { bgpu.Gpu, std.Log.Null } { let d = bgpu.Device.of_page(); v.paint(d, (width, height), |d| d.canvas()); d.close() } }
+pub fn systole_paint(viewer: u64, width: u32, height: u32) -> u32 {
+    let .Some(v) = std.hot.try_box_take<systole_web.Viewer>(viewer) else { return 0 }
+    let has_drawn = false
+    provide { std.Unsafe } { provide { bgpu.Gpu, std.Log.Null } { let d = bgpu.Device.of_page(); has_drawn = v.paint(d, (width, height), |d| d.canvas()); d.close() } }
     std.hot.box_put<systole_web.Viewer>(viewer, move v)
+    if has_drawn { 1 } else { 0 }
 }
 
 /// Names what can be heard in the picture.

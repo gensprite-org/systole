@@ -1,8 +1,8 @@
 #!/usr/bin/env node
 // Plays exported pages in a real browser: the coin game, one that is told what a player does, one that ends by itself, and one with
-// models, and one in which the player chooses the keys. Pictures are compared with those of the native build.
+// models, one in which the player chooses the keys, and one that several play in a room. Pictures are compared with those of the native build.
 // Needs bin/systole, `blood` on the PATH, and Playwright with its Chromium. Run from anywhere: node tests/browser.cjs
-// or only a part of it, which is `coins`, `trouble`, `exported`, `stretched`, `courtyard`, `forest`, `materials` or `keys`: node tests/browser.cjs coins
+// or only a part of it, which is `coins`, `trouble`, `exported`, `stretched`, `courtyard`, `forest`, `materials`, `keys` or `rooms`: node tests/browser.cjs coins
 const { launch, holdsMouse, record, differences, print, settled } = require('./launch.cjs')
 const { spawn } = require('child_process')
 const fs = require('fs'), os = require('os'), path = require('path')
@@ -24,6 +24,8 @@ function holdTime() {
   window.picture = () => { window.pass0(); return document.querySelector('canvas').toDataURL() }
   // Draws again without a tick, if the canvas has a new size.
   window.pass0 = () => { for (const f of waiting.splice(0)) f(now) }
+  // No real time passes in between, in which a picture could get done. So each one is at once, unless a test collects them in `undone`.
+  GPUQueue.prototype.onSubmittedWorkDone = () => window.undone ? new Promise(done => undone.push(done)) : { then: done => done() }
 }
 
 const servers = []
@@ -77,6 +79,30 @@ async function main() {
 
   async function coins() {
     const address = await exported('demos/coins')
+    // The slower a graphics card is, the fewer pictures wait for it, but the game goes on meanwhile: the player falls. The clock is the
+    // test's own. This comes after the other pages, because all that is drawn here keeps them waiting.
+    const slowly = async () => {
+      const page = await open(address)
+      const before = await page.evaluate(() => {
+        window.drawn = 0; window.clock = 0; performance.now = () => clock
+        const next = GPUCanvasContext.prototype.getCurrentTexture
+        GPUCanvasContext.prototype.getCurrentTexture = function () { drawn++; return next.call(this) }
+        // Draws one picture that takes so long. Answers how many are drawn in the ten ticks after it.
+        window.after = async took => {
+          window.undone = []; pass(1); clock += took
+          undone.splice(0).forEach(done => done()); await undefined
+          drawn = 0; pass(10); return drawn
+        }
+        return picture()
+      })
+      const counts = []
+      for (const took of [5, 30, 80]) { counts.push(await page.evaluate(took => after(took), took)); await page.evaluate(async () => { clock += 1000; undone.splice(0).forEach(done => done()); await undefined }) }
+      check('a slower graphics card gets fewer pictures at once', counts.join() === '10,2,1', counts)
+      const moved = await page.evaluate(differences, [before, await page.evaluate(() => picture())])
+      check('the next one shows what has happened since', moved > 1000, moved)
+      check('nothing went wrong', page.said.length === 0, page.said)
+      await page.close()
+    }
     const plays = async () => {
       const page = await open(address)
       await pass(page, 1)
@@ -135,6 +161,7 @@ async function main() {
       says('a file that never comes is named', page => page.route('**/scenes/main.json', route => route.abort('failed')), ['scenes/main.json could not be loaded']),
       says('a scene with a mistake is named', page => page.route('**/scenes/main.json', route => route.fulfill({ body: '{ "entities": [{ "id": "a", "colour": 1 }] }' })), ['`version` is required', 'no field `colour`']),
     ])
+    await slowly()
   }
 
   // What a player does. The game tells what it knows of that when `t` is pressed.
@@ -399,8 +426,71 @@ async function main() {
     check('nothing went wrong', again.said.length === 0 && await trouble(again) === '', [again.said, await trouble(again)])
   }
 
-  const parts = { coins, trouble: troubled, exported: twice, stretched, courtyard, forest, materials, solid, tiles, keys }
+  // Two pages in a room. Its session tells what is going on there. Here time passes as it does, so nothing else is drawn meanwhile, and the
+  // pages are tiny: without a graphics card, all pages of a browser wait while a large picture is drawn in one of them.
+  async function rooms() {
+    const url = await exported('tests/players')
+    const env = { ...process.env, TMPDIR: temporary }; delete env.XDG_RUNTIME_DIR
+    const run = (...args) => new Promise(done => {
+      const p = spawn(path.join(home, 'bin/systole'), [...args, '--session', 'pages'], { cwd: home, env, stdio: ['ignore', 'pipe', 'inherit'] })
+      let said = ''; p.stdout.on('data', data => { said += data }); p.on('close', () => { const r = JSON.parse(said); done(r.data ?? r.error) })
+    })
+    // What a page is doing goes with what is wrong. What takes long is told in any case, because that is the first thing to know if it fails later.
+    const doing = page => page.evaluate(() => ({ loading: !document.querySelector('#loading').hidden, loaded: document.querySelector('#loading').value, trouble: document.querySelector('#trouble').textContent, hidden: document.hidden, since: Math.round(performance.now()) })).then(d => ({ ...d, said: page.said }), String)
+    const soon = async (what, good, page) => {
+      const began = Date.now(); let seen
+      while (!(seen = await good()).good && Date.now() < began + 60000) await new Promise(done => setTimeout(done, 100))
+      const took = Date.now() - began
+      if (took > 10000) console.log(`it took ${took} ms: ${what}`)
+      check(what, seen.good, seen.good ? '' : [seen.seen, page && await doing(page)])
+    }
+    const status = async () => (await run('status')).room
+    const xs = async () => Object.fromEntries((await run('list', '--has', 'hero', '--fields', 'seat,transform.pos')).entities.map(e => [e.seat.number, e['transform.pos'].x]))
+    const visit = async room => {
+      const page = listen(await browser.newPage()); await page.setViewportSize({ width: 160, height: 90 })
+      page.heard = []; page.on('websocket', w => w.on('framereceived', f => { if (/"say":"(welcome|world|no)"/.test(f.payload)) page.heard.push(JSON.parse(f.payload)) }))
+      await page.goto(`${url}?room=${encodeURIComponent(room)}`)
+      return page
+    }
+    // Nobody is at home yet. The browser itself complains about that.
+    const free = await new Promise(done => { const s = require('net').createServer().listen(0, '127.0.0.1', () => { const { port } = s.address(); s.close(() => done(port)) }) })
+    const one = await visit(`ws://localhost:${free}`)
+    await soon('a page asks for a room that isn\'t there yet', async () => ({ good: one.said.some(t => t.includes('WebSocket')), seen: one.said }))
+    check('and goes on asking', await trouble(one) === '', await trouble(one))
+    const opened = await run('host', path.join(home, 'tests/players'), '--port', `${free}`)
+    check('a room opens', opened.room?.state === 'empty', opened)
+    try {
+      await soon('the page comes in', async () => { const seen = await status(); return { good: seen.players === 1, seen } }, one)
+      // It went on asking until the room was open, and that can take a while.
+      one.said = []
+      const two = await visit(`ws://localhost:${free}`)
+      await soon('another page is another player', async () => { const seen = await xs(); return { good: Object.keys(seen).join() === '1,2', seen } }, two)
+      // Both walk into each other.
+      await Promise.all([one.keyboard.down('ArrowRight'), two.keyboard.down('ArrowLeft')])
+      await soon('what they do gets to the room', async () => { const seen = await xs(); return { good: Math.abs(seen[1] - seen[2]) < 0.9, seen } }, two)
+      await Promise.all([one.keyboard.up('ArrowRight'), two.keyboard.up('ArrowLeft')])
+      for (const key of ['ArrowRight', 'ArrowUp', 'ArrowLeft', 'Enter', 'ArrowDown', 'ArrowRight']) { await two.keyboard.press(key, { delay: 150 }); await one.keyboard.press(key, { delay: 70 }) }
+      const before = (await status()).tick
+      await soon('time passes in the room', async () => { const seen = await status(); return { good: seen.tick > before + 250, seen } })
+      check('all have the same world', (await status()).repaired === 0, await status())
+      // A page that is loaded again has the same seat, and a hero of the same player.
+      const key = two.heard[0].key
+      two.heard = []; await two.reload()
+      await soon('a page that is loaded again gets its seat back', async () => ({ good: two.heard.length > 0, seen: two.heard }), two)
+      check('it is the same one', two.heard[0]?.player === 2 && two.heard[0].key === key, two.heard.map(h => [h.say, h.player]))
+      await two.close()
+      await soon('a page that is closed leaves the room after a while', async () => { const seen = await xs(); return { good: Object.keys(seen).join() === '1', seen } })
+      check('nothing went wrong', one.said.length === 0 && await trouble(one) === '' && one.heard.length === 1, [one.said, await trouble(one), one.heard.map(h => [h.say, h.tick])])
+      const lost = await visit('http://example.com')
+      await soon('an address that is none is refused with words', async () => { const seen = await trouble(lost); return { good: seen.includes('begin with ws://'), seen } }, lost)
+      await lost.close()
+    } finally { await run('stop'); await one.close() }
+  }
+
+  const parts = { rooms, coins, trouble: troubled, exported: twice, stretched, courtyard, forest, materials, solid, tiles, keys }
   const wanted = process.argv.length > 2 ? process.argv.slice(2) : Object.keys(parts)
+  const alone = wanted.indexOf('rooms')
+  if (alone >= 0) { wanted.splice(alone, 1); await rooms().catch(e => { wrong++; console.log('WRONG: rooms stopped:', e) }) }
   // In twos, because each one builds its game first.
   const next = async () => { for (let name; (name = wanted.shift());) await parts[name]().catch(e => { wrong++; console.log(`WRONG: ${name} stopped:`, e) }) }
   await Promise.all([next(), next()])

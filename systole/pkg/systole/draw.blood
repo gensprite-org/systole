@@ -125,7 +125,7 @@ pub struct Draw {
     copies: Vec<CopiesShown>
     models: Vec<ModelData>
     /// How much room the shapes in `models` take, by their names.
-    rooms: Vec<(str, Room)>
+    rooms: Vec<(str, Extent)>
     /// The shapes made by the game that the viewer already has, or is about to get.
     there: Set<str>
     /// The first thing that can't be drawn.
@@ -145,6 +145,8 @@ pub struct Draw {
     /// The fonts of the project, and which of them were used.
     fonts: Vec<FontInfo>
     used_fonts: Vec<u64>
+    /// The player who gets to see this.
+    player: u64 = 1
 }
 
 pub fn Draw.on(move sight: Sight, width: u64, height: u64, known: Vec<str>, fonts: Vec<FontInfo> = []) -> Draw {
@@ -537,16 +539,17 @@ fn World.air<G>(w: World<G>) -> Vec<f32> {
     out
 }
 
-/// Describes what the camera sees, with what `draw` adds.
-pub fn World.scenery<G: std.Json + Part>(w: World<G>, width: u64, height: u64, known: Vec<str>, draw: (World<G>, mut Draw) -> ()) -> Scenery fails { Refusal } {
-    let d = w.drawn(w.sight(width, height)?, width, height, known, draw)?
-    d.interface(w, w.interface(d.width, d.height))
+/// Describes what a player's camera sees, with what `draw` adds.
+pub fn World.scenery<G: std.Json + Part>(w: World<G>, width: u64, height: u64, known: Vec<str>, draw: (World<G>, mut Draw) -> (), player: u64 = 1) -> Scenery fails { Refusal } {
+    let d = w.drawn(w.sight(width, height, player)?, width, height, known, draw, player)?
+    d.interface(w, w.interface(d.width, d.height, player))
     w.described(move d, width, height)
 }
 
 /// The world as it is seen from there, with what `draw` adds, and without the interface.
-fn World.drawn<G>(w: World<G>, move sight: Sight, width: u64, height: u64, known: Vec<str>, draw: (World<G>, mut Draw) -> ()) -> Draw fails { Refusal } {
+fn World.drawn<G>(w: World<G>, move sight: Sight, width: u64, height: u64, known: Vec<str>, draw: (World<G>, mut Draw) -> (), player: u64 = 1) -> Draw fails { Refusal } {
     let d = Draw.on(sight, width, height, known, w.fonts)
+    d.player = player
     d.materials = w.materials.clone()
     d.world(w)
     draw(w, mut d)
@@ -567,7 +570,7 @@ fn World.described<G: std.Json + Part>(w: World<G>, move d: Draw, width: u64, he
     Scenery {
         width, height, background: [b.r, b.g, b.b, 1.0], eye: d.sight.rows(), lights: w.lights(), surroundings: w.air(), look: w.effects(), full: w.full(), bounced: w.bounces(), effects: w.camera_effects(d.sight.camera)
         shown: d.shown, copies: d.copies, groups, models: d.models, fonts: [FontFiles { name: d.fonts[i].name.clone(), files: d.fonts[i].files.clone() } for i in d.used_fonts], sounds: w.heard(.Some(d.sight))
-        holds_mouse: if w.pointer is .Some(p) { p.held is .Some(_) } else { false }
+        holds_mouse: if w.players[d.player - 1].pointer is .Some(p) { p.held is .Some(_) } else { false }
         time: if has_own { .Some((w.tick % (TICKS_PER_SECOND * 3600)).to_f64() / TICKS_PER_SECOND.to_f64()) } else { .None }
         function_keys: w.function_keys()
     }

@@ -172,6 +172,7 @@ fn check_together(whole: std.json.Value, at: str, mut out: Vec<Problem>) {
         if has_part(whole, "body") { out.push(problem("conflict", at, "an entity can't have both a `character` and a `body`", "a `character` goes where the game wants, and a `body` is pushed around by forces; remove one of them")) }
         if !has_part(whole, "collider") { out.push(problem("conflict", "$at.character", "a `character` needs a `collider`, or it would fall through everything", "add \"collider\": { \"shape\": \"capsule\", \"size\": { \"x\": 0.6, \"y\": 1.8 } }")) }
     }
+    if field(whole, "seat") is .Some(seat) { if number_of(field(seat, "number") ?? .Null) is .Some(n) { if n < 1.0 { out.push(problem("wrong_value", "$at.seat.number", "there is no player 0: players are counted from 1", "")) } } }
     if has_part(whole, "effects") && !has_part(whole, "camera") { out.push(problem("conflict", "$at.effects", "`effects` need a `camera` whose picture they change", "move them to the entity with the camera")) }
 }
 
