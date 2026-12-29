@@ -111,6 +111,32 @@ fn Game.stuck(g: Game) -> systole.Refusal {
     refuse("stuck", "", "the game didn't answer for ${g.patience / 1000000000} seconds${g.during()}, so it was stopped", "look for a loop in `tick` that never ends. If the game is only slow, run fewer ticks at a time or set SYSTOLE_PATIENCE to more seconds before `systole start`")
 }
 
+/// The engine stops a tick itself when the world isn't what the game says it is, and gives the reason last. This finds the reason,
+/// and what was printed before it. A program gives it in a check that fails, which Blood prints in two lines:
+///
+///     blood failure: assert failed in systole:systole.stop_tick (types.blood:417)
+///     "\x1eBLOOD_FAIL_MSG_V1\x1fsystole stopped the tick: REASON\x1e" != ""
+///
+/// From a tab it comes as a line that begins with [[systole.STOPPED]].
+priv fn stopped_by_engine(text: str) -> Option<(str, str)> {
+    let .Ok(own) = try text.rsplit_once(systole.STOPPED) else { return .None }
+    let (why, before) = (own.after.clone(), own.before.clone())
+    if (try why.rsplit_once(r"\x1e")).ok() is .Some(end) {
+        why = end.before.clone()
+        before = if (try before.rsplit_once("blood failure: ")).ok() is .Some(b) { b.before.clone() } else { "" }
+    }
+    if why.contains("\n") { return .None }
+    .Some((why, before.trim()))
+}
+
+test "the reason why the engine stopped a tick is found" {
+    let check = "blood failure: assert failed in systole:systole.stop_tick (types.blood:417)\n\"\\x1eBLOOD_FAIL_MSG_V1\\x1f${systole.STOPPED}two of `größe`; keep one\\x1e\" != \"\""
+    assert stopped_by_engine(check) == .Some(("two of `größe`; keep one", ""))
+    assert stopped_by_engine("a.blood:1: 7\nb.blood:2: 8\n$check") == .Some(("two of `größe`; keep one", "a.blood:1: 7\nb.blood:2: 8"))
+    assert stopped_by_engine("a.blood:1: 7\n${systole.STOPPED}two; keep one") == .Some(("two; keep one", "a.blood:1: 7"))
+    assert stopped_by_engine("${systole.STOPPED}two; keep one\na.blood:1: 7") is .None && stopped_by_engine("a.blood:1: 7") is .None
+}
+
 /// Why the game is gone, from what it printed on its way out.
 fn Game.crash(g: Game) -> systole.Refusal needs { std.sys.Fs } {
     let text = (std.sys.Fs.read_text(g.errors) ?? "").trim()
@@ -121,15 +147,12 @@ fn Game.crash(g: Game) -> systole.Refusal needs { std.sys.Fs } {
     if (try text.rsplit_once("blood trap: ")).ok() is .Some(p) {
         r.message = "the game crashed${g.during()}: ${p.after}"
         printed = p.before.trim()
-        // The engine stops a tick itself when the world isn't what the game says it is, and gives the reason last.
-        if (try printed.rsplit_once(systole.STOPPED)).ok() is .Some(own) {
-            if !own.after.contains("\n") {
-                let hint = (try own.after.rsplit_once("; ")).ok()
-                r.message = "the game stopped${g.during()}: ${if hint is .Some(h) { h.before } else { own.after }}"
-                r.hint = if hint is .Some(h) { h.after.clone() } else { "fix the code" }
-                printed = if (try own.before.rsplit_once("\n")).ok() is .Some(b) { b.before.clone() } else { "" }
-            }
-        }
+    }
+    if stopped_by_engine(printed) is .Some((why, before)) {
+        let hint = (try why.rsplit_once("; ")).ok()
+        r.message = "the game stopped${g.during()}: ${if hint is .Some(h) { h.before } else { why }}"
+        r.hint = if hint is .Some(h) { h.after.clone() } else { "fix the code" }
+        printed = before.clone()
     }
     // What the game printed with `dbg` before that often says why.
     if printed != "" {

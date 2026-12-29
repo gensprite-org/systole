@@ -235,11 +235,11 @@ pub fn World.set_uniform<G: Part, T: std.Json>(mut w: World<G>, i: u64, name: st
         for u in info.uniforms {
             if !names.contains(u.name) { names.push(u.name.clone()) }
             if u.name != name { continue }
-            for p in wrong_uniforms([u.clone()], shader, with_field(empty_object(), name, v.clone()), "") { stop_tick<G>("`$name` of `$id`: ${p.message}") }
+            for p in wrong_uniforms([u.clone()], shader, with_field(empty_object(), name, v.clone()), "") { stop_tick("`$name` of `$id`: ${p.message}") }
             takes.push(shader.clone())
         }
     }
-    if shaders.len() == 0 { stop_tick<G>("`$id` has no material, so its `$name` can't be set") }
-    if takes.len() == 0 { stop_tick<G>("the material of `$id` has no uniform `$name`; ${if names.len() == 0 { "it has none" } else { hint_for(name, names) }}") }
+    if shaders.len() == 0 { stop_tick("`$id` has no material, so its `$name` can't be set") }
+    if takes.len() == 0 { stop_tick("the material of `$id` has no uniform `$name`; ${if names.len() == 0 { "it has none" } else { hint_for(name, names) }}") }
     w.entities[i].put_uniform(takes, name, v)
 }

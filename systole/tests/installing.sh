@@ -60,6 +60,15 @@ want 0 '' in_shell "$H/my-game" systole input right --ticks 60
 want 0 '"tick":60' in_shell "$H/my-game" systole step 60
 want 0 '"met":true' in_shell "$H/my-game" "systole expect 'player.transform.pos.x > 4.9'"
 want 0 '"width":1280' in_shell "$H/my-game" systole shot moved.png
+# Blood doesn't let the engine print from another repository, but it can say why it stops a tick. What the game prints is there too.
+G="$H/my-game/src/game.blood"; cp "$G" "$T/game.blood"
+sed 's/^    let way: f64 = 0.0$/&; let _ = dbg(w.only("sound"))/' "$T/game.blood" > "$G"
+want 0 '"ok":true' in_shell "$H/my-game" systole reload
+want 4 'the game stopped during tick 60: `w.only(\"sound\")` found' in_shell "$H/my-game" systole step
+sed 's/^    let way: f64 = 0.0$/&; let _ = dbg("just before"); let _ = w.only("sound")/' "$T/game.blood" > "$G"
+want 0 '"ok":true' in_shell "$H/my-game" systole reload
+want 4 'just before' in_shell "$H/my-game" systole step
+cp "$T/game.blood" "$G"; want 0 '"ok":true' in_shell "$H/my-game" systole reload
 # An exported game has the licenses of the release with it.
 want 0 '"ok":true' in_shell "$H/my-game" systole export
 is "licenses in the exported game" "$(ls "$H/.systole/licenses" | wc -l)" "$(find "$H/my-game/dist" -path '*/licenses/*' | wc -l)"

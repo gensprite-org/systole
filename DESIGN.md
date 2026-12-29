@@ -80,7 +80,7 @@ A game can be in a repository of its own. Its `package.blood` then names the eng
 deps: [Dep { name: "systole", source: .Git { url: "https://github.com/gensprite-org/systole.git", rev: "<commit>", path: "systole/pkg/systole" }, caps: [.Stdio] }]
 ```
 
-For that to work, `workspace.blood` is at the top of the engine's repository. Blood also doesn't let code from another repository print anything. So what the engine has to say before it stops a tick is printed by code that `@derive(systole.Part)` makes in the game, for the struct in which all components are optional.
+For that to work, `workspace.blood` is at the top of the engine's repository. Blood also doesn't let code from another repository print anything, except in a check that fails. So the engine stops a tick with such a check, whose text says why.
 
 ## 4. Scene format
 
@@ -1528,7 +1528,7 @@ With Blood 0.0.22 on an M2 Pro:
 - `systole/tests/playing.py` makes 39 checks of playing in real time, some of them in windows of other shapes.
 - `systole/tests/rooms.py` plays in rooms, in 58 checks: near and far guests, with a network that is slow, uneven and sometimes cut, many quick presses, commands, recordings, strangers who send nonsense, new code, ticks that fail, and a crash. In the tests of the library, rooms are played with made-up networks, among them computers that draw slowly, clocks that go wrong, and a world that somebody has changed.
 - `systole/tests/api.py` compares every signature in `API.md`, and the game in `README.md`, with the engine's code.
-- `systole/tests/installing.sh` makes a release of a copy of this repository, installs it into an empty home folder and plays a new game with it, in 37 checks. Damaged downloads, installing twice, and an update while a game is running are among them. `installing.ps1` does the same on Windows, in 12 checks.
+- `systole/tests/installing.sh` makes a release of a copy of this repository, installs it into an empty home folder and plays a new game with it, in 42 checks. Damaged downloads, installing twice, an update while a game is running, and what the engine says before it stops a tick are among them. `installing.ps1` does the same on Windows, in 12 checks.
 - `systole/tests/window.ps1` opens a window on Windows, presses keys in it, and fills the screen and goes back with F11.
 - `systole/tests/exporting.py` exports a game, moves it to another folder and plays it there with an empty home folder and without Blood, in 30 checks, some of them as a room and as a guest: that it has all files and licenses, also the models that only a file with copies names, goes to another scene, remembers something for the next run, closes itself, and leaves a reason when it crashes.
 - `systole/tests/pages.py` exports a game as a page, in 40 checks: that it has all files and licenses, and the code of other packages that the game uses, and that `--serve` gives a browser those files and no others.
