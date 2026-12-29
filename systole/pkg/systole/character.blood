@@ -1,0 +1,166 @@
+/// Somebody who walks, jumps and falls. `systole_box` finds the way; this hands it what is around and takes back what became of it.
+namespace systole
+
+/// Whether it stands on something, or ran into something beside or above it in this tick. False without a `character`.
+pub fn Entity.is_on_floor<G>(e: Entity<G>) -> bool { if e.character is .Some(c) { c.on_floor } else { false } }
+pub fn Entity.is_on_wall<G>(e: Entity<G>) -> bool { if e.character is .Some(c) { c.on_wall } else { false } }
+pub fn Entity.is_on_ceiling<G>(e: Entity<G>) -> bool { if e.character is .Some(c) { c.on_ceiling } else { false } }
+
+/// Something with a collider: which entity it is, where, and how far it reaches from there.
+@derive(Copy) struct Near { index: u64, at: Vec3, reach: f64 }
+
+/// A character that has moved, and from where.
+@derive(Copy) struct Trip { index: u64, from: Vec3 }
+
+fn World.near<G>(w: World<G>, index: u64, c: Collider) -> Near {
+    let p = w.place(index)
+    if w.entities[index].is_flat() { p.at.z = 0.0 }
+    Near { index, at: p.at, reach: c.reach(p) }
+}
+
+/// Whether the entity at `index` hangs on the one called `id`, however far down.
+fn World.hangs_on<G>(w: World<G>, index: u64, id: str) -> bool {
+    let up = w.entities[index].parent.clone()
+    for step in 0..w.entities.len() {
+        if up == "" { return false }
+        if up == id { return true }
+        let .Some(i) = w.index_of(up) else { return false }
+        up = w.entities[i].parent.clone()
+    }
+    false
+}
+
+/// Moves all characters, one after the other, and answers which ones and what they met. `names` are those of [[World.masked]].
+fn World.walk<G>(mut w: World<G>, flat: bool, names: Vec<str>, mut hits: Vec<Hit>) -> Vec<Trip> {
+    let moved: Vec<Trip> = []
+    for i in 0..w.entities.len() { if w.entities[i].character is .Some(_) && w.entities[i].is_flat() == flat && w.entities[i].body is .None { moved.push(Trip { index: i, from: w.entities[i].pos() }) } }
+    if moved.len() == 0 { return moved }
+    let solid: Vec<Near> = []
+    for i in 0..w.entities.len() {
+        if w.entities[i].is_flat() != flat { continue }
+        let .Some(c) = w.entities[i].collider.clone() else { continue }
+        if !c.trigger && c.points_are_finite() && w.place(i).at.is_finite() { solid.push(w.near(i, c)) }
+    }
+    for m in moved {
+        w.walk_one(m.index, flat, names, solid, mut hits)
+        // The next one has to go around where this one is now, and what hangs on it.
+        for k in 0..solid.len() {
+            let i = solid[k].index
+            if i != m.index && w.entities[i].parent == "" { continue }
+            if w.entities[i].collider.clone() is .Some(c) { solid[k] = w.near(i, c) }
+        }
+    }
+    moved
+}
+
+fn World.walk_one<G>(mut w: World<G>, me: u64, flat: bool, names: Vec<str>, solid: Vec<Near>, mut hits: Vec<Hit>) {
+    let .Some(c) = w.entities[me].character.clone() else { return }
+    let from = w.entities[me].pos()
+    // The tick stops with a message that names them, once the game's code is done.
+    if !from.is_finite() || !c.vel.is_finite() { return }
+    let ghost = true
+    if w.entities[me].collider is .Some(x) { ghost = x.trigger || !x.points_are_finite() }
+    if ghost {
+        // Like a body that is a trigger, it goes through everything.
+        c.vel.y -= GRAVITY * c.gravity * TICK
+        w.entities[me].set_pos(from.add(c.vel.times(TICK)))
+        w.entities[me].character = .Some(Character { vel: c.vel, gravity: c.gravity, slope: c.slope, step: c.step, density: c.density })
+        return
+    }
+    let .Some(shape) = w.entities[me].collider.clone() else { return }
+
+    // How far its floor has moved since it got there.
+    let carried = Vec3 {}
+    if c.on_floor && c.floor != "" && c.stood is .Some(s) { if w.index_of(c.floor) is .Some(f) { if w.entities[f].is_flat() == flat {
+        let by = w.place(f).point(s.on).sub(s.at)
+        if flat { by.z = 0.0 }
+        // A floor that is suddenly somewhere else leaves the character behind.
+        if by.length() > 0.000001 && by.length() < 10.0 { carried = by }
+    } } }
+
+    let here = w.near(me, shape)
+    let far = here.reach + (c.vel.length() + GRAVITY * std.f64.abs(c.gravity) * TICK) * TICK + carried.length() + std.f64.abs(c.step) + 1.0
+    let corners: Vec<[f32; 3]> = []
+    let mine = w.thing(me, shape, flat, mut corners)
+    if !mine.is_finite() { return }
+    let (on, touches) = shape.bits(names)
+    mine.layers = on
+    mine.mask = touches
+    let around: Vec<systole_box.Thing> = []
+    let who: Vec<u64> = []
+    for n in solid {
+        if n.index == me { continue }
+        let to = n.at.sub(here.at)
+        if to.length() > far + n.reach { continue }
+        let .Some(x) = w.entities[n.index].collider.clone() else { continue }
+        let (layers, mask) = x.bits(names)
+        if layers & mine.mask == 0 || mine.layers & mask == 0 || w.hangs_on(n.index, w.entities[me].id) { continue }
+        let t = w.thing(n.index, x, flat, mut corners)
+        if !t.is_finite() { continue }
+        t.pos = [to.x.to_f32(), to.y.to_f32(), to.z.to_f32()]
+        around.push(t)
+        who.push(n.index)
+    }
+
+    let wants: [f32; 3] = [narrow(c.vel.x), narrow(c.vel.y), if flat { 0.0 } else { narrow(c.vel.z) }]
+    let floor: Option<u64> = .None
+    for k in 0..who.len() { if w.entities[who[k]].id == c.floor { floor = .Some(k) } }
+    let r = mine.walk(around, corners, flat, systole_box.Walk {
+        vel: wants, carried: [carried.x.to_f32(), carried.y.to_f32(), carried.z.to_f32()], gravity: narrow(c.gravity)
+        flattest: std.f64.cos(std.f64.clamp(c.slope, 0.0, 89.0) / DEGREES).to_f32(), step: narrow(std.f64.max(c.step, 0.0)), on_floor: c.on_floor, floor
+        slides_on: if c.on_floor { [0.0, 0.0, 0.0] } else { [narrow(c.floor_normal.x), narrow(c.floor_normal.y), narrow(c.floor_normal.z)] }
+    }, TICK.to_f32(), GRAVITY.to_f32())
+
+    // What stays the same keeps the number that it had.
+    let to = from
+    if r.by[0] != 0.0 { to.x = small(from.x + r.by[0].to_f64()) }
+    if r.by[1] != 0.0 { to.y = small(from.y + r.by[1].to_f64()) }
+    if r.by[2] != 0.0 { to.z = small(from.z + r.by[2].to_f64()) }
+    if r.vel[0] != wants[0] { c.vel.x = settled_speed(r.vel[0]) }
+    if r.vel[1] != wants[1] { c.vel.y = settled_speed(r.vel[1]) }
+    if !flat && r.vel[2] != wants[2] { c.vel.z = settled_speed(r.vel[2]) }
+    w.entities[me].set_pos(to)
+
+    mine.density = narrow(std.f64.max(c.density, 0.0))
+    let weight = mine.weight(corners, flat).to_f64()
+    for x in r.met {
+        let other = who[x.index]
+        let normal = vec3(tidy(x.normal[0]), tidy(x.normal[1]), tidy(x.normal[2]))
+        let (a, b) = (w.entities[me].id.clone(), w.entities[other].id.clone())
+        let (tags, others) = (w.entities[me].tags.clone(), w.entities[other].tags.clone())
+        hits.push(Hit { id: a.clone(), other: b.clone(), id_tags: tags.clone(), other_tags: others.clone(), normal, trigger: false })
+        hits.push(Hit { id: b, other: a, id_tags: others, other_tags: tags, normal: normal.times(-1.0), trigger: false })
+        if x.is_floor || !(weight > 0.0) { continue }
+        // Both go on together at the speed that is left when something heavy runs into something that isn't.
+        if w.entities[other].body is .Some(pushed) {
+            let way = vec3(x.into[0].to_f64(), x.into[1].to_f64(), x.into[2].to_f64())
+            let slow = pushed.vel.dot(way)
+            let speed = x.speed.to_f64()
+            if speed <= slow { c.vel = c.vel.add(way.times(speed)); continue }
+            let after = slow + (speed - slow) * weight / (weight + around[x.index].weight(corners, flat).to_f64())
+            w.entities[other].set_vel(pushed.vel.add(way.times(after - slow)))
+            if after > 0.0 { c.vel = c.vel.add(way.times(after)) }
+        }
+    }
+
+    // Who stands on the ground isn't on the way up, whatever they push.
+    if r.on_floor { c.vel.y = 0.0 }
+    c.on_floor = r.on_floor
+    c.on_wall = r.on_wall
+    c.on_ceiling = r.on_ceiling
+    c.floor = ""
+    c.floor_normal = Vec3 {}
+    c.stood = .None
+    if r.floor is .Some(k) {
+        c.floor = w.entities[who[k]].id.clone()
+        c.floor_normal = vec3(tidy(r.normal[0]), tidy(r.normal[1]), tidy(r.normal[2]))
+        let feet = w.place(me).at
+        feet.y = small(feet.y - r.feet.to_f64())
+        if r.on_floor { if w.place(who[k]).sees(feet) is .Some(on) { c.stood = .Some(Stood { at: feet, on }) } }
+    }
+    w.entities[me].character = .Some(c)
+}
+
+/// Places of characters are kept to a millionth of a meter, so that saved worlds stay readable.
+fn small(x: f64) -> f64 { if std.f64.abs(x) < 1000000000.0 { std.f64.round(x * 1000000.0) / 1000000.0 + 0.0 } else { x } }
+fn settled_speed(x: f32) -> f64 { if std.f32.abs(x) < 0.00001 { 0.0 } else { tidy(x) } }

@@ -207,6 +207,21 @@ pub struct Collider { shape: ColliderShape = .Box, size: Vec3 = ONE, trigger: bo
 /// which is what characters need. How heavy it is comes from its size and `density`.
 @derive(Copy, std.Json, Part) @std.Json(deny_unknown_fields)
 pub struct Body { vel: Vec3 = Vec3 {}, spin: Vec3 = Vec3 {}, gravity: f64 = 1.0, bounce: f64 = 0.0, friction: f64 = 0.5, density: f64 = 1.0, turns: bool = true }
+/// Where the feet of a character were after the last tick: `at` in the world, and `on` as its floor sees that place. If the floor
+/// moves, the character goes along. The engine writes this.
+@derive(Copy, Eq, std.Json, Part) @std.Json(deny_unknown_fields)
+pub struct Stood { at: Vec3, on: Vec3 }
+/// Somebody who walks, jumps and falls. The game says with `vel` where it wants to go, in meters per second, and [[physics]] moves it:
+/// it stops at what is in the way and slides along it, but nothing pushes it around or tips it over, as it does a [[Body]]. It needs a
+/// `collider`. `gravity` is how strongly it falls: with 0 it flies, or is seen from above, and nothing is a floor to it. It stands and
+/// walks on floors that are up to `slope` degrees steep, and walks up and down steps that are up to `step` meters high. What has a
+/// `body` is pushed as if by something with this `density`; 0 pushes nothing.
+///
+/// The engine writes the rest: whether it is `on_floor`, and in this tick ran into something `on_wall` or `on_ceiling`, the ID of
+/// the `floor` that it stands on, which way that faces, and where it `stood`. If there is a `floor` but it isn't `on_floor`, that is
+/// too steep, and it slides down.
+@derive(std.Json, Part) @std.Json(deny_unknown_fields)
+pub struct Character { vel: Vec3 = Vec3 {}, gravity: f64 = 1.0, slope: f64 = 45.0, step: f64 = 0.3, density: f64 = 1.0, on_floor: bool = false, on_wall: bool = false, on_ceiling: bool = false, @std.Json(omit_empty) floor: str = "", floor_normal: Vec3 = Vec3 {}, @std.Json(omit_empty) stood: Option<Stood> = .None }
 
 /// Says which player something belongs to: 1 is the first. Game code steers it with `input.of(number)`. A camera or an interface that
 /// belongs to a player is only for them, also if the seat is on its parent. Everything else is there for all.
@@ -246,6 +261,7 @@ pub struct Entity<G> {
     sound: Option<Sound> = .None
     collider: Option<Collider> = .None
     body: Option<Body> = .None
+    character: Option<Character> = .None
     seat: Option<Seat> = .None
     game: G
 }
@@ -425,6 +441,7 @@ pub fn Entity.has<G: Part>(e: Entity<G>, component: str) -> bool {
         "sound" => e.sound is .Some(_)
         "collider" => e.collider is .Some(_)
         "body" => e.body is .Some(_)
+        "character" => e.character is .Some(_)
         "seat" => e.seat is .Some(_)
         _ => e.game.has(component)
     }

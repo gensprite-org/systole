@@ -251,7 +251,7 @@ An entity has one of these, or neither:
 - Positions, turns and sizes are relative to the parent. What is left out is 0, and 1 for `scale`.
 - Godot also has nodes without a transform, with a 2D one and with a 3D one. Bevy has one optional transform for both, and uses its z for the drawing order in 2D. Two kinds are clearer in a scene file, and a mistake such as tilting a 2D sprite around x can be reported.
 - Both kinds live in the same world, so a 2D label can hang in a 3D scene.
-- Something that has to be somewhere, which is a `mesh`, `model`, `copies`, `sprite`, `particles`, `text`, `camera`, `light`, `collider` or `body`, gets a `transform` with the defaults if it has neither. That also holds for what a tick adds.
+- Something that has to be somewhere, which is a `mesh`, `model`, `copies`, `sprite`, `particles`, `text`, `camera`, `light`, `collider`, `body` or `character`, gets a `transform` with the defaults if it has neither. That also holds for what a tick adds.
 - A `parent` without a transform moves nothing; its children stay where they are. It can still hide and delete them.
 - `physics` moves things with a `transform`, and `physics_2d` those with a `transform_2d`. They don't feel each other.
 
@@ -576,6 +576,37 @@ A collider without a body never moves by itself. Things with a body fall, slide,
 
 Limits: a `body` can't have a parent, piles stay steady up to about 15 boxes, and nothing moves faster than 600 meters per second.
 
+**`character`: walks, jumps and falls**
+
+A body goes where forces push it. A character goes where the game wants: it stops at walls and slides along them, walks up slopes and steps, and nothing pushes it around. It is what Godot calls `CharacterBody3D` and `CharacterBody2D`, and works with both kinds of transform and with every shape of `collider`, which it needs.
+
+```json
+{ "id": "hero", "transform": { "pos": { "y": 0.9 } }, "collider": { "shape": "capsule", "size": { "x": 0.6, "y": 1.8 } }, "character": {} }
+```
+
+| Field | Default | Meaning |
+|---|---|---|
+| `vel` | 0, 0, 0 | Where the game wants it to go, in meters per second |
+| `gravity` | 1 | How strongly it falls. Platform games often use 2 or 3. With 0 it flies, or is seen from above, and nothing is a floor to it. |
+| `slope` | 45 | The steepest floor that it can stand on, in degrees |
+| `step` | 0.3 | The highest step that it walks up and down, in meters |
+| `density` | 1 | How hard it pushes things with a `body`: as if it had this `density` itself. 0 pushes nothing. |
+| `on_floor`, `on_wall`, `on_ceiling` | false | Written by the engine: whether it stands on something, and whether it ran into something in this tick |
+| `floor`, `floor_normal` | none | The ID of what is under its feet, and which way that faces. If there is one and it isn't `on_floor`, that is too steep, and it slides down. |
+| `stood` | none | Where its feet were, in the world and on the floor. If the floor moves, it goes along. |
+
+- `physics` and `physics_2d` move it, before all bodies and in the order of the scene. [API.md](API.md#characters) has an example.
+- On the ground it is as fast as `vel` says, uphill and downhill too, and `vel.y` is 0. A slope that is too steep is a wall from below. What falls on one slides down.
+- It keeps 2 millimeters away from everything. So it never catches on the edges between the tiles of a floor, and stands completely still on slopes.
+- **Any floor can move:** the game sets the place of a lift, or of its parent, before it calls `physics`. Who stands on it goes along, also around, but isn't turned. Who jumps off keeps the speed of the floor.
+- A door that closes on it pushes it away. Something that it can't get out of, such as a press, ends up in it, and nothing breaks.
+- What hangs on it, such as a shield with a collider of its own, isn't in its way, but in that of others.
+- With a `trigger` for a collider it goes through everything, as a body does.
+
+`demos/climb` is a course with stairs, slopes, a lift, a ferry and crates.
+
+Limits: it can't have a `body` or a `parent`, and stands upright, because up is always `y`. A mesh that is [made in code](#meshes-made-in-code) has no collider, so a game of blocks still walks by itself, as `demos/blocks` does.
+
 **`sound`: something that can be heard**
 
 ```json
@@ -722,7 +753,7 @@ pub fn main() -> u8 needs { std.sys.Stdio } { systole.run<Parts>(tick) }
 
 In game code, your own components are under `game`, because `Parts` is a type of your own: `e.game.spin`. In scenes, commands and conditions there is no `game`.
 
-`systole.change` changes a component where it is, and does nothing if it isn't there. `pos()`, `rot()`, `scale()` and `set_pos(...)`, `set_rot(...)`, `set_scale(...)` work for both kinds of transform, like `vel()` and `set_vel(...)` for a body. `e.has("mesh")` tells whether a component is there.
+`systole.change` changes a component where it is, and does nothing if it isn't there. `pos()`, `rot()`, `scale()` and `set_pos(...)`, `set_rot(...)`, `set_scale(...)` work for both kinds of transform, like `vel()` and `set_vel(...)` for a `body` or a `character`. `e.has("mesh")` tells whether a component is there.
 
 Every component and `Parts` derive `systole.Part`. It tells the engine their fields, which is how `check` and `schema` can list them. Fields can be numbers, true/false, text, lists, optional values, plain enums, and other structs that derive it. Keep the names as they are in Blood: a field renamed with `@std.Json(rename)` isn't recognized.
 
@@ -1135,6 +1166,7 @@ There are two ways into a browser. `systole start --web` is for whoever makes th
 
 - **One program.** The game and what draws it are one WebAssembly file, because a page can't start a second program and wait for it. Its world is a `systole.Running`, as in a session, but gets its requests as values and not as text. The page calls the program once for each picture that the browser shows, and in between the program keeps its state.
 - **The same painter.** `web/bgpu` is a package with the name of bgpu and the functions of it that `pkg/view` uses. The page carries them out with WebGPU, in `web/page/gpu.js`. What the GPU is to make goes there as JSON. What it is to draw goes there as one list of numbers for each command encoder, so a picture takes few calls.
+- **At most two pictures wait.** A graphics card that is too slow gets no third picture before one of them is done. The page leaves it out, and the ticks go on. Browsers let three to five wait by themselves, so everything that a player did was seen later. On GitHub's Macs, which have no graphics card, other pages of the browser even waited for theirs as long as a game played: 7 of 55 new pages did, for more than 25 seconds. With at most two pictures, 0 of 25 did.
 - **What a window does,** `pkg/web` does here. What passes on keys, and what decides which ticks are due, is the same code: `systole.Hands`. So here, too, a game catches up on four ticks at most, and a slow computer plays slower.
 - **All files come first.** `game.json` lists what belongs to the game: its size on the screen, its actions with their keys, and each file with its length. The page brings all of it before the game begins and shows how far it is, because a tick that opens a file can't wait for it. The program finds files by their names in the page.
 - **Mouse, sound and typing** go through the same scripts as in the tab of a session. The sounds are mixed by the game's own program there too, in a worker.
@@ -1337,8 +1369,9 @@ Each step ends with something an agent can check.
 13. **Linux and Windows. Built.** *Done when* all tests pass on both. Still missing: full screen in X11 windows, and somebody who plays on Windows.
 14. **Browser. Built, but nobody has played in it.** `systole start --web` works on a game in a tab with every command, and `systole export --web` makes a page that plays it. Both have all that a game has on a computer. *Done when* `systole export --web` makes a page in which the coin game and the meteors play as in a window, and somebody has played them on a graphics card.
 15. **Particles. Built.** *Done when* sparks, smoke and a trail match saved pictures, and look the same after going back in time.
-16. **Several players. Built.** First in one world, then with a lag that is made up, and then in [rooms](#rooms). *Done when* a game with a lag ends with the fingerprint of one without, and guests on computers and in browsers have the world of their room, bit for bit, over a slow network that gets cut.
-17. **The rest of the "later" list** in section 5, starting with whichever a real game needs first.
+16. **Characters. Built** on 29 December 2026. *Done when* every shape of collider goes up and down stairs and slopes without leaving the ground, stands still to the last bit, rides on what moves, and is never inside of anything in random scenes full of things.
+17. **Several players. Built.** First in one world, then with a lag that is made up, and then in [rooms](#rooms). *Done when* a game with a lag ends with the fingerprint of one without, and guests on computers and in browsers have the world of their room, bit for bit, over a slow network that gets cut.
+18. **The rest of the "later" list** in section 5, starting with whichever a real game needs first.
 
 Animation and generated shapes used to be a step here. They were taken out on 24 December 2026, because they were only examples of what the editor parts are for. Since 28 December 2026 games can make meshes in code, which worlds of blocks need: see [section 6](#meshes-made-in-code).
 
@@ -1362,10 +1395,11 @@ Animation and generated shapes used to be a step here. They were taken out on 24
 With Blood 0.0.22 on an M2 Pro:
 
 - The player of the coin game falls, lands, walks and reaches a score of 3 at tick 113, using commands only. Replaying it, and going back to a snapshot and playing on, both give the same fingerprint. The recording is `systole/demos/coins/checks/three-coins.json`.
-- 249 tests of the libraries cover several players, guessing and going back, rooms, meshes made in code, copies, fonts, also damaged ones, sound files, mixing, sounds in the world, glTF files, clips, shadow maps, surfaces, shaders of a game, what can be seen from where, which lamps show in haze, scenes, transforms in 2D and 3D, data that exists once and is kept, messages about the old form, checking, saving, random numbers, the camera math, physics, pictures, Tailwind classes, layout, controls, particles, undo and editing scenes.
+- 309 tests of the libraries cover several players, guessing and going back, rooms, meshes made in code, copies, fonts, also damaged ones, sound files, mixing, sounds in the world, glTF files, clips, shadow maps, surfaces, shaders of a game, what can be seen from where, which lamps show in haze, scenes, transforms in 2D and 3D, data that exists once and is kept, messages about the old form, checking, saving, random numbers, the camera math, physics, characters, pictures, Tailwind classes, layout, controls, particles, undo and editing scenes.
 - 38 physics scenes have to go exactly as recorded, to the last bit after every one of 600 to 900 ticks: 24 flat ones and 14 in 3D. They fall, tip, slide over tiles, roll, bounce, stand as a tower and a pyramid, pass triggers, hit thin walls with up to 3,000 meters per second, touch 70 to 80 others at once, and pile up in heaps of 150 mixed things. The flat ones gave the same numbers in the C code of Box2D before it was taken out. 16 of them have new numbers since then: things turned in 2D are now found where they really are, and balls no longer catch on the edges between tiles. For the same reason and because fast things in 3D are now stopped where they really are, 4 of those in 3D have new numbers too.
-- `systole/tests/commands.sh` runs 1,197 commands through the real program, in parts that run at the same time: playing in 3D and flat, two and three players, with and without a lag, scenes as prefabs, digging and building in a world of blocks, comparing pictures with saved ones, meshes made in code and mistakes in them, misspellings, broken scenes, code that doesn't compile, crashes, endless loops, changing code while the game runs, an interface, a player who chooses other keys, models with their clips and shadows, copies, each effect alone and all together, lamps that shine through haze past a pillar, particles, shaders that a game wrote, also changed or broken while it runs, and the level editor.
+- `systole/tests/commands.sh` runs more than 1,200 commands through the real program, in parts that run at the same time: playing in 3D and flat, a character who climbs a course from the floor to the ball, two and three players, with and without a lag, scenes as prefabs, digging and building in a world of blocks, comparing pictures with saved ones, meshes made in code and mistakes in them, misspellings, broken scenes, code that doesn't compile, crashes, endless loops, changing code while the game runs, an interface, a player who chooses other keys, models with their clips and shadows, copies, each effect alone and all together, lamps that shine through haze past a pillar, particles, shaders that a game wrote, also changed or broken while it runs, and the level editor.
 - `systole/tests/forest` has what is tested about `copies`: plants that an entity moves, turns and colors look the same as entities whose parent does that; so do they in a scene that is used as a prefab, and in haze with a beam of light in front of them; plants in the middle of going over from one model to another match a saved picture, and the same ones leave out the same dots every time; every mistake in a file is told with its row; a changed file counts after `systole reload`; light bounces off copies; and the game code finds them. 13 tests of the libraries check that the world and the description of a picture are as large with 5,000 copies as with three, that every copy is in one cell, that no dot is missing or drawn twice between two models, and when a shadow map is still good.
+- Characters, as a box, a ball, a capsule and something convex, in 2D and in 3D: they walk exactly as fast as they should over tiles and up and down slopes and four kinds of stairs, stand still to the last bit, ride on floors that move and turn, jump as high as they should, are pushed by doors, and go the same way a million meters from the middle of the world. In 60 random scenes each for 2D and 3D, full of things that are turned any way, they are never inside of anything. While this was built, 1,400 such scenes each were tried.
 - In the level editor, a coin is moved once with the mouse and once with commands. Both save the same file, with one line changed. Undoing everything gives the first file again, letter for letter. Scenes with mistakes and files outside the game's folder are refused.
 - `systole/tests/busy.sh`, which `commands.sh` also runs, sends 40 commands at once, reloads twice at the same moment while more commands arrive, kills a caller in the middle of a request, starts one session twice at the same moment, stops a session while another folder has one with the same name, and kills sessions.
 - Two commands may build the same game at the same moment. The new program replaces the old one in a single step, so a game that starts just then always finds one.
@@ -1376,7 +1410,7 @@ With Blood 0.0.22 on an M2 Pro:
 - `systole/tests/window.ps1` opens a window on Windows, presses keys in it, and fills the screen and goes back with F11.
 - `systole/tests/exporting.py` exports a game, moves it to another folder and plays it there with an empty home folder and without Blood, in 30 checks, some of them as a room and as a guest: that it has all files and licenses, also the models that only a file with copies names, goes to another scene, remembers something for the next run, closes itself, and leaves a reason when it crashes.
 - `systole/tests/pages.py` exports a game as a page, in 40 checks: that it has all files and licenses, and the code of other packages that the game uses, and that `--serve` gives a browser those files and no others.
-- `systole/tests/browser.cjs` plays exported pages in Chromium, in 93 checks: two pages in a room, files that get lost on their way, keys, choosing other keys, also ones that the browser has a use for, the mouse and holding it, typing, a page of another shape, sound, files that a game saves and opens, what it remembers for the next visit, full screen, models, 10,000 copies, shaders of a game, a game that ends itself, and what the page says when something goes wrong.
+- `systole/tests/browser.cjs` plays exported pages in Chromium, in 96 checks: two pages in a room, a graphics card that is too slow, files that get lost on their way, keys, choosing other keys, also ones that the browser has a use for, the mouse and holding it, typing, a page of another shape, sound, files that a game saves and opens, what it remembers for the next visit, full screen, models, 10,000 copies, shaders of a game, a game that ends itself, and what the page says when something goes wrong.
 - `systole/tests/tab.cjs` does in Chromium what a player does with the tab of `systole start --web`, in 80 checks: keys, typing, the mouse and holding it, a tab of another shape, a browser that fails to send, a game that hangs, loading the page again, and closing the tab while the game plays. It also compares pictures with models, particles, meshes made in code, baked light and shaders that are changed meanwhile with those of `systole shot`, and copies with entities, and listens to what the page plays.
 - `systole/tests/in-tabs.cjs` runs another test with its games in tabs. All parts of `tests/commands.sh` pass that way, and so does `tests/busy.sh`.
 - `systole/tests/blurring.py` turns a camera and compares pictures with and without motion blur, in 55 checks: the world and what the player carries get a trace, and a mesh, a model, glass, sprites, particles, words and things with shaders of a game get none if they are attached to the camera.
@@ -1488,6 +1522,8 @@ Flat physics with 1,000 bodies, for one tick, by `systole/tests/speed`:
 | One row on the ground | 0.8 milliseconds | 0.3 | 0.8 | 4.0 |
 | A heap, 40 wide | 1.5 | 0.7 | 1.5 | 7.1 |
 | A deep heap, 15 wide | 1.5 | 0.8 | 1.7 | 7.4 |
+
+100 characters that walk over 1,000 tiles of different heights take 0.4 milliseconds flat and 1.2 in 3D, with `--dev --opt 1`. This was measured with the same program on a rented Linux computer, which needs nearly twice as long as the M2 Pro for bodies in 3D.
 
 The C code was measured before it was taken out. `systole` builds games with `--dev --opt 1`, because physics in Blood is about 5 times slower without it.
 
