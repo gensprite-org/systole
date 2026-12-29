@@ -172,6 +172,13 @@ pub fn Project.file(p: Project, path: str) -> str fails { systole.Refusal } {
 
 pub fn Project.scene_text(p: Project, path: str) -> str needs { std.sys.Fs } fails { systole.Refusal } { read_text(p.file(path)?, path)? }
 
+/// The same for a file in `assets/`. An editor also gets those of the game that it edits, as for [[Project.models]].
+fn Project.asset_text(p: Project, path: str) -> str needs { std.sys.Fs } fails { systole.Refusal } {
+    let own = p.file(path)?
+    if !(std.sys.Fs.exists(own) ?? false) && p.edits is .Some(e) { if e.dir != p.dir { return read_text(std.path.join(e.dir, path), path)? } }
+    read_text(own, path)?
+}
+
 fn is_model(file: str) -> bool { file.ends_with(".glb") || file.ends_with(".gltf") }
 
 fn is_material(file: str) -> bool { file.ends_with(".wgsl") }
@@ -293,6 +300,40 @@ fn model_problem(picture: systole.Picture, path: str) -> Option<systole.Problem>
     .Some(systole.Problem { code: "unknown_clip", at: picture.at.clone(), message: "the model `${picture.file}` has no clip `${picture.clip}`", hint: if names.len() == 0 { "it has no clips at all" } else { "it has ${std.text.join(names, ", ")}" } })
 }
 
+/// What is wrong with a file with the places of copies, and with the models that it names.
+fn Project.copy_problems(p: Project, picture: systole.Picture) -> Vec<systole.Problem> needs { std.sys.Fs } {
+    let out: Vec<systole.Problem> = []
+    let file = "assets/${picture.file}"
+    let own = (try p.file(file)).ok() ?? ""
+    if own == "" || !(std.sys.Fs.exists(own) ?? false) {
+        out.push(systole.Problem { code: "no_copies", at: picture.at.clone(), message: "there is no file `$file`", hint: systole.hint_for(picture.file, [f.clone() for f in assets_in(p.dir) if f.ends_with(".json")]) })
+        return out
+    }
+    let here = "`$file`"
+    match try read_copies_in(own, file) {
+        .Err(why) => {
+            if why.problems.len() == 0 { out.push(systole.Problem { code: "bad_copies", at: picture.at.clone(), message: if why.at == "" || why.at == file { why.message.clone() } else { "in $here, `${why.at}`: ${why.message}" }, hint: why.hint.clone() }) }
+            for x in why.problems { out.push(systole.Problem { code: "bad_copies", at: picture.at.clone(), message: if x.at == "" { "in $here: ${x.message}" } else { "in $here, `${x.at}`: ${x.message}" }, hint: x.hint.clone() }) }
+        }
+        .Ok(f) => {
+            let seen: Vec<str> = []
+            for i in 0..f.kinds.len() { for n in 0..f.kinds[i].models.len() {
+                let model = f.kinds[i].models[n].file.clone()
+                if seen.contains(model) { continue }
+                seen.push(model.clone())
+                let at = "in $here, `kinds.$i.models.$n.file`:"
+                let path = (try p.file("assets/$model")).ok() ?? ""
+                if is_model(model) && (path == "" || !(std.sys.Fs.exists(path) ?? false)) { out.push(systole.Problem { code: "no_model", at: picture.at.clone(), message: "$at there is no model `assets/$model`", hint: systole.hint_for(model, [f.clone() for f in assets_in(p.dir) if is_model(f)]) }); continue }
+                if model_problem(systole.Picture { at: picture.at.clone(), file: model.clone() }, path) is .Some(why) { out.push(systole.Problem { code: why.code.clone(), at: why.at.clone(), message: "$at ${why.message}", hint: why.hint.clone() }); continue }
+                if (try systole_view.read_model(path, false)).ok() is .Some(m) { if m.can_move() { out.push(systole.Problem { code: "bad_model", at: picture.at.clone(), message: "$at the model `$model` has a skeleton or clips that move it, and copies stand still", hint: "export it without them, or give it entities of its own with a `model`" }) } }
+            } }
+        }
+    }
+    out
+}
+
+fn read_copies_in(path: str, shown: str) -> systole.CopyFile needs { std.sys.Fs } fails { systole.Refusal } { systole.read_copies(read_text(path, shown)?)? }
+
 /// A problem for each picture or model that a scene uses and that isn't there or can't be used.
 pub fn Project.missing_pictures(p: Project, pictures: Vec<systole.Picture>) -> Vec<systole.Problem> needs { std.sys.Fs } {
     let problems = p.material_problems(pictures)
@@ -317,6 +358,13 @@ pub fn Project.missing_pictures(p: Project, pictures: Vec<systole.Picture>) -> V
             seen.push(known)
             if is_there || !is_model(picture.file) { if model_problem(picture, path) is .Some(why) { problems.push(why.clone()) } }
             else if picture.clip == "" && picture.part == "" { problems.push(systole.Problem { code: "no_model", at: picture.at.clone(), message: "there is no model `assets/${picture.file}`", hint: "" }) }
+            continue
+        }
+        if picture.at.ends_with(".copies.file") {
+            let known = "${picture.file} copies"
+            if seen.contains(known) { continue }
+            seen.push(known)
+            for why in p.copy_problems(picture) { problems.push(why.clone()) }
             continue
         }
         // It is only made by `systole bake`, so [[Project.missing_light]] looks for it.

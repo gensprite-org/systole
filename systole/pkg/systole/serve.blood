@@ -118,6 +118,8 @@ pub struct Running<G> {
     guess: Guess<G> = Guess {}
     /// Who is at this computer, if the players are at different ones. See [[Request.Sit]].
     me: Option<u64> = .None
+    /// What was read from the files that `copies` name. The world only has it while a request is answered: see [[Running.answer]].
+    copy_files: Vec<CopyFile> = []
 }
 
 pub fn Running.new<G>() -> Running<G> { Running { world: .None, log: [], dropped: 0, actions: [], canvas: Canvas { width: 1280, height: 720 }, models: [], fonts: [], sounds: [] } }
@@ -166,6 +168,8 @@ pub fn Running.answer<G: std.Json + Part + std.Clone + std.Storable>(mut r: Runn
             w.apart = r.me is .Some(_)
             // A room begins without anybody in it.
             if r.me is .Some(0) && w.tick == 0 { for i in 0..w.players.len() { w.players[i] = Player { away: .Some(true) } } }
+            w.read_copies()
+            r.copy_files = std.mem.take(mut w.copy_files)
             r.world = .Some(w)
             r.guess = Guess { lag: r.guess.lag }
             return std.json.encode(CheckData { entities: n, warnings: e.warnings.clone(), pictures: e.pictures.clone(), dropped: d.dropped.clone() })
@@ -186,6 +190,17 @@ pub fn Running.answer<G: std.Json + Part + std.Clone + std.Storable>(mut r: Runn
 
     // Everything below works on a copy, so a request that fails halfway leaves no trace.
     let .Some(w) = r.world.clone() else { fail nothing_loaded() }
+    // There can be many places of copies, and no request changes them. So the copy of the world gets them for a while, instead of its own.
+    w.copy_files = std.mem.take(mut r.copy_files)
+    let result = try r.answer_in(mut w, request, tick, draw)
+    r.copy_files = std.mem.take(mut w.copy_files)
+    let (data, changed) = result?
+    if changed { r.world = .Some(w) }
+    data
+}
+
+/// Answers a request that needs a world, and says whether it has changed it.
+fn Running.answer_in<G: std.Json + Part + std.Clone + std.Storable>(mut r: Running<G>, mut w: World<G>, request: Request, tick: (mut World<G>, Input, mut Commands) -> (), draw: (World<G>, mut Draw) -> ()) -> (str, bool) needs { Outside } fails { Refusal } {
     let changed = true
     let data = match request {
         .Step { ticks, .. } => {
@@ -225,15 +240,22 @@ pub fn Running.answer<G: std.Json + Part + std.Clone + std.Storable>(mut r: Runn
             if deeds.len() == 0 { changed = false; look_only(w, other, r.canvas)? } else { w.obey_all(deeds, r.canvas)? }
         }
     }
-    if changed { r.world = .Some(w) }
-    data
+    // The change may have brought copies from a file that nobody has read yet.
+    if changed { w.read_copies() }
+    (data, changed)
 }
 
 /// What the camera of a player sees, for a viewer in the same program. [[Request.Picture]] is the same for one in another program.
-pub fn Running.picture<G: std.Json + Part + std.Clone + std.Storable>(r: Running<G>, known: Vec<str>, draw: (World<G>, mut Draw) -> (), player: u64 = 1) -> Scenery fails { Refusal } {
+pub fn Running.picture<G: std.Json + Part + std.Clone + std.Storable>(mut r: Running<G>, known: Vec<str>, draw: (World<G>, mut Draw) -> (), player: u64 = 1) -> Scenery fails { Refusal } {
     let .Some(w) = r.world else { fail nothing_loaded() }
     w.check_player(player)?
-    r.seen(w, known, draw, player)?
+    if r.copy_files.len() == 0 { return r.seen(w, known, draw, player)? }
+    // `draw` may want to know where the copies are.
+    let own = w.clone()
+    own.copy_files = std.mem.take(mut r.copy_files)
+    let seen = try r.seen(own, known, draw, player)
+    r.copy_files = std.mem.take(mut own.copy_files)
+    seen?
 }
 
 fn Running.seen<G: std.Json + Part + std.Clone + std.Storable>(r: Running<G>, w: World<G>, known: Vec<str>, draw: (World<G>, mut Draw) -> (), player: u64) -> Scenery fails { Refusal } {

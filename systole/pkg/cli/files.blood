@@ -52,7 +52,7 @@ fn Game.fetch(mut g: Game, mut tab: Vec<Tab>, w: systole.Wanted, project: Projec
     if w.want == "peek" { return match try recall(g.saves, w.file) { .Ok(text) => systole.Fetched { scene: .Some(text) }, .Err(why) => systole.Fetched { error: .Some(why.failure()) } } }
     let about_files = w.want is "open" | "save" | "remember" | "recall"
     if !about_files {
-        return match try project.scene_text(w.want) { .Ok(text) => systole.Fetched { scene: .Some(text) }, .Err(why) => systole.Fetched { error: .Some(why.failure()) } }
+        return match (if w.want.starts_with("assets/") { try project.asset_text(w.want) } else { try project.scene_text(w.want) }) { .Ok(text) => systole.Fetched { scene: .Some(text) }, .Err(why) => systole.Fetched { error: .Some(why.failure()) } }
     }
     if g.script is .Some(left) {
         if left.len() > 0 { if left[0].do == w.want && left[0].path == w.file {

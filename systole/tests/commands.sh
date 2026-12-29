@@ -6,7 +6,7 @@ cd "$(dirname "$0")/.." || exit 1
 S="${SYSTOLE_UNDER_TEST:-$PWD/bin/systole}"; HOME_DIR="$PWD"
 if [ -z "$1" ]; then
   mkdir -p bin && blood build systole_cli.main -o bin/systole || exit 1
-  pids=""; for part in coins meteors particles pictures made blocks models materials trouble files reload parts menu keys graphite words sounds prefabs players editor busy; do "$0" $part & pids="$pids $!"; done
+  pids=""; for part in coins meteors particles pictures made blocks models copies materials trouble files reload parts menu keys graphite words sounds prefabs players editor busy; do "$0" $part & pids="$pids $!"; done
   wrong=0; for p in $pids; do wait $p || wrong=1; done
   exit $wrong
 fi
@@ -14,7 +14,7 @@ fi
 T=$(mktemp -d); export TMPDIR="$T"; unset XDG_RUNTIME_DIR; bad=0; n=0
 # Without this, `ln -s` makes copies on Windows.
 export MSYS=winsymlinks:nativestrict
-trap 'for s in coins meteors particles trouble models materials looks beams grove made blocks menu keys graphite mouse words sounds prefabs places players trio; do "$S" stop --session $s >/dev/null 2>&1; done; rm -rf "$T"' EXIT
+trap 'for s in coins meteors particles trouble models materials looks beams forest grove made blocks menu keys graphite mouse words sounds prefabs places players trio; do "$S" stop --session $s >/dev/null 2>&1; done; rm -rf "$T"' EXIT
 # The saved pictures were made on a Mac. Drivers on Linux smooth textures a little differently, so there 1 pixel in 100 may
 # differ, instead of 1 in 1000. MOST says how many in 100 may differ on every system: 1 for pictures that were made on Linux, because
 # another version of the same driver draws edges differently too, and more for one that is harder than others.
@@ -232,6 +232,121 @@ done
 want 0 '' stop
 }
 
+# almost FILE: the picture must be the same as this one, but for one pixel in ten thousand.
+almost() {
+  n=$((n+1)); out=$("$S" shot "$1" --compare 2>&1); set -- "$1" $(printf %s "$out" | sed -n 's/.*"different":\([0-9]*\),"pixels":\([0-9]*\).*/\1 \2/p')
+  if [ $# != 3 ] || [ $(($2 * 10000)) -gt "$3" ]; then bad=$((bad+1)); echo "WRONG: the picture should be almost the same as $1"; echo "  got: $out" | cut -c1-300; fi
+}
+
+copies() {
+# Many copies from one file. The world only has the name of that.
+want 0 '"entities":6' start tests/forest
+want 0 '"draws":"copies fern.glb","color":"white","copies":103,' frame
+want 0 '"draws":"copies spruce-far.glb"' frame
+want 0 '{"file":"many.copies.json","color":"white","fogless":false,"shadows":"full","surface":"simple"}' get undergrowth.copies
+want 0 '"count":1,' list --has copies
+want 0 '"copies"' schema
+want 2 'there is no field `hide`' patch undergrowth '{"copies":{"hide":["bark"]}}'
+want 2 'is not a color' patch undergrowth '{"copies":{"color":"leafy"}}'
+want 2 'the scene has 10 problems' check tests/forest/checks/broken.json
+want 2 '`places.1`: a place has 8 numbers, not 7' check tests/forest/checks/broken.json
+want 2 '`places.3`: there is no kind 5' check tests/forest/checks/broken.json
+want 2 '`places.5`: its size must be more than 0' check tests/forest/checks/broken.json
+want 2 '`kinds.1.models.1.until`' check tests/forest/checks/broken.json
+want 2 'did you mean `fern.glb`' check tests/forest/checks/broken.json
+want 2 'the model `mill.glb` has a skeleton or clips' check tests/forest/checks/broken.json
+want 2 '`line 2, column 16`: this isn'"'"'t valid JSON' check tests/forest/checks/broken.json
+want 2 'there is no file `assets/gone.copies.json`' check tests/forest/checks/broken.json
+want 0 '"warnings":[]' check tests/forest/scenes/few.json
+# Copies that an entity moves, turns and colors look like entities whose parent does that.
+want 0 '' load scenes/as-entities.json
+want 0 '' shot "$T/entities.png"
+want 0 '' load scenes/as-copies.json
+almost "$T/entities.png"
+want 0 '' shot "$T/copies.png"
+# So do copies in a scene that is used as a prefab.
+want 0 '' load scenes/as-prefab.json
+want 0 '"file":"same.copies.json"' get grove/plants.copies
+want 0 '"different":0' shot "$T/copies.png" --compare
+want 0 '' load scenes/as-copies.json
+for x in '{"copies":{"color":"white"}}' '{"copies":{"color":"#ffd0b0","shadows":"receive"}}' '{"copies":{"shadows":"full","surface":"simple"}}' '{"copies":{"surface":"full","fogless":false}}' '{"copies":{"fogless":true},"tags":[]}' '{"tags":["plant"],"transform":{"pos":{"x":3}}}' '{"transform":{"pos":{"x":1}},"visible":false}'; do
+  want 0 '' patch plants "$x"; want 1 '"met":false' shot "$T/copies.png" --compare
+done
+want 0 '' patch plants '{"visible":true}'
+want 0 '"different":0' shot "$T/copies.png" --compare
+# The same in haze with a thin beam in front of them.
+hazy() {
+  want 0 '' load "$1"
+  want 0 '' patch air '{"fog":null,"haze":{"amount":0.98,"color":"#dfe8ff"},"tones":{"curve":"camera"}}'
+  want 0 '' patch lamp '{"transform":{"pos":{"x":-4,"y":2.4,"z":-3},"rot":{"y":-90}},"light":{"kind":"spot","angle":4,"strength":1500,"range":18,"falloff":1,"in_haze":1,"only_on":""}}'
+}
+hazy scenes/as-entities.json
+for i in $(seq 24); do want 0 '' patch plant-$i '{"model":{"fogless":false}}'; done
+want 0 '' shot "$T/hazy.png"
+hazy scenes/as-copies.json
+want 0 '' patch plants '{"copies":{"fogless":false}}'
+almost "$T/hazy.png"
+want 0 '' patch lamp '{"light":{"in_haze":0}}'
+want 1 '"met":false' shot "$T/hazy.png" --compare
+# Some that are between two models, or about to vanish. Every picture leaves out the same dots.
+MOST=1
+want 0 '' load scenes/between.json
+want 0 '"met":true' shot tests/forest/checks/between.png --compare
+want 0 '' shot "$T/between.png"
+want 0 '"different":0' shot "$T/between.png" --compare
+want 0 '' patch camera '{"transform":{"pos":{"z":-1}}}'
+want 1 '"met":false' shot "$T/between.png" --compare
+want 0 '' patch camera '{"transform":{"pos":{"z":0}},"effects":[{"kind":"steady"}]}'
+want 0 '' patch air '{"tones":{"curve":"camera"}}'
+want 0 '' shot "$T/steady.png"
+want 0 '"different":0' shot "$T/steady.png" --compare
+# A small forest with a lamp and light from the sky. The game knows how many plants are near.
+want 0 '' load scenes/few.json
+want 0 '"met":true' shot tests/forest/checks/few.png --compare
+want 0 '"tick":1' step
+want 0 '"kinds":[2,3,16]' get ranger
+want 0 '' snapshot here
+want 0 '' patch camera '{"transform":{"pos":{"x":9}}}'
+want 0 '' step 2
+want 1 '"met":false' expect 'ranger.nearby.kinds.2 == 16'
+want 0 '' record "$T/run.json"
+want 0 '"same":true' replay "$T/run.json"
+want 0 '"tick":1' restore here
+want 0 '"tick":2' step
+want 0 '"kinds":[2,3,16]' get ranger
+want 0 '' stop
+
+# Another file with the same name counts after a reload. This changes files, so it is done in a copy.
+mkdir -p "$T/w/pkg" "$T/w/tests/forest" && cp -R pkg/systole pkg/box pkg/bbox3d "$T/w/pkg/" && cp -R tests/forest/* "$T/w/tests/forest/" && cd "$T/w" || exit 1
+echo 'Workspace { members: ["pkg/*", "tests/*"] }' > workspace.blood; B=tests/forest
+sed -i.bak 's/many.json/few.json/' $B/project.json
+want 0 '"entities":7' start $B
+want 0 '' step
+want 0 '"kinds":[2,3,16]' get ranger
+want 0 '' shot "$T/before.png"
+# Without most of its places: the first five lines are about the kinds.
+sed 25q $B/assets/few.copies.json | sed '$s/,$//' > "$T/less.json"; echo ']}' >> "$T/less.json"; cp $B/assets/few.copies.json "$T/all.json"; cp "$T/less.json" $B/assets/few.copies.json
+want 0 '"tick":1' reload
+want 0 '"tick":2' step
+want 1 '"met":false' expect 'ranger.nearby.kinds.2 == 16'
+want 1 '"met":false' shot "$T/before.png" --compare
+cp "$T/all.json" $B/assets/few.copies.json
+want 0 '"tick":2' reload
+want 0 '"tick":3' step
+want 0 '"kinds":[2,3,16]' get ranger
+want 0 '"different":0' shot "$T/before.png" --compare
+# Light that bounces also bounces off copies.
+want 0 '' patch air '{"tones":{"curve":"camera"},"bounced":{"file":"test.light","size":{"x":12,"y":6,"z":12},"step":2}}'
+want 0 '"places":108' bake --rays 32
+cp $B/assets/test.light "$T/with.light"
+want 0 '"places":108' bake --rays 32
+n=$((n+1)); cmp -s $B/assets/test.light "$T/with.light" || { bad=$((bad+1)); echo "WRONG: the same scene should give the same light"; }
+want 0 '' patch undergrowth '{"visible":false}'
+want 0 '"places":108' bake --rays 32
+n=$((n+1)); if cmp -s $B/assets/test.light "$T/with.light"; then bad=$((bad+1)); echo "WRONG: light should bounce off copies"; fi
+want 0 '' stop
+}
+
 materials() {
 # Shaders that a game writes itself. In a copy, because some files get broken here.
 mkdir -p "$T/w/pkg" "$T/w/tests/materials" && cp -R pkg/systole pkg/box pkg/bbox3d "$T/w/pkg/" && cp -R tests/materials/* "$T/w/tests/materials/" && cd "$T/w" || exit 1
@@ -286,6 +401,20 @@ pair steps; want 0 '"entities":3,"warnings":[]' check $M/scenes/pairs.json
 pair stepz; want 2 'scenes/pair.json: ball.mesh.material.uniforms.stepz' check $M/scenes/pairs.json
 pair steps; sed -i.bak 's/"steps":2/"steps":true/' $M/scenes/pairs.json; want 2 '"at":"two/ball.mesh.material.uniforms.steps"' check $M/scenes/pairs.json
 rm $M/scenes/pair.json $M/scenes/pairs.json*
+# Corners can go anywhere. So something that is out of sight by itself is drawn if its shader brings it into the picture.
+echo 'uniform by: f32 = 0.0;
+fn vertex() { VERTEX.x += by; }' > $A/far.wgsl
+far() { echo '{"version":1,"entities":[{"id":"camera","transform":{"pos":{"y":1,"z":7}},"camera":{}},{"id":"sun","transform":{"rot":{"x":-50,"y":35}},"light":{},"corners":{}},{"id":"ground","mesh":{"shape":"plane","size":{"x":30,"y":1,"z":30}}},
+{"id":"box","transform":{"pos":{"x":'$(($1 - 1))',"y":0.5}},"mesh":{"shape":"cube","shadows":"off","material":{"shader":"materials/far.wgsl","uniforms":{"by":-'$1'}}}},
+{"id":"post","transform":{"pos":{"x":'$(($1 + 1))'}},"model":{"file":"post.glb","shadows":"off","material":{"shader":"materials/far.wgsl","uniforms":{"by":-'$1'}}}}]}' > $M/scenes/far.json; want 0 '"entities":5,"warnings":[]' load scenes/far.json; }
+far 0; want 0 '' shot "$T/far.png"
+far 40; almost "$T/far.png"
+want 0 '' patch box '{"mesh":{"material":{"uniforms":{"by":0}}}}'
+want 1 '"met":false' shot "$T/far.png" --compare
+want 0 '' patch box '{"mesh":{"material":{"uniforms":{"by":-40}}}}'
+want 0 '' patch post '{"model":{"material":{"uniforms":{"by":0}}}}'
+want 1 '"met":false' shot "$T/far.png" --compare
+rm $A/far.wgsl $M/scenes/far.json
 # A shader is changed while the game runs. One with a mistake changes nothing.
 want 0 '' load scenes/shaders.json
 want 0 '' step 20
@@ -1250,6 +1379,6 @@ want 0 '"same":true' replay "$T/places.json" --session places
 want 0 '' stop --session places
 }
 
-case "$1" in coins|meteors|particles|pictures|made|blocks|models|materials|trouble|files|reload|parts|menu|keys|graphite|words|sounds|prefabs|players|editor) "$1";; busy) exec tests/busy.sh;; *) echo "parts: coins, meteors, particles, pictures, made, blocks, models, materials, trouble, files, reload, parts, menu, keys, graphite, words, sounds, prefabs, players, editor, busy"; exit 2;; esac
+case "$1" in coins|meteors|particles|pictures|made|blocks|models|copies|materials|trouble|files|reload|parts|menu|keys|graphite|words|sounds|prefabs|players|editor) "$1";; busy) exec tests/busy.sh;; *) echo "parts: coins, meteors, particles, pictures, made, blocks, models, copies, materials, trouble, files, reload, parts, menu, keys, graphite, words, sounds, prefabs, players, editor, busy"; exit 2;; esac
 echo "$1: $n commands, $bad wrong"
 [ $bad = 0 ]

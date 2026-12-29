@@ -5,7 +5,7 @@ namespace systole
 pub service Outside {
     /// Tells it that a tick is about to run, so that it knows which one a crash was in.
     fn reached(tick: u64);
-    /// Reads one of the project's scene files.
+    /// Reads one of the project's scene files, or a file of `assets/` that `copies` name.
     fn read(path: str) -> str fails { Refusal };
     /// Reads a data file of the game that is being edited, which is this game unless it was started with --edit.
     fn open(path: str) -> str fails { Refusal };
@@ -47,6 +47,7 @@ fn World.input_of<G: std.Json + Part>(mut w: World<G>, width: u64, height: u64, 
 
 /// Runs one tick: what was done to the interface, your function, then what it asked for, then the clock.
 pub fn advance<G: std.Json + Part + std.Clone + std.Storable>(mut w: World<G>, mut log: Vec<LogLine>, width: u64, height: u64, tick: (mut World<G>, Input, mut Commands) -> ()) needs { Outside } fails { Refusal } {
+    w.read_copies()
     let input = w.input_of(width, height, 1)
     for n in 2..w.players.len() + 1 { input.others.push(w.input_of(width, height, n)) }
     for n in 1..w.players.len() + 1 {
@@ -126,6 +127,7 @@ fn carry_out<G: std.Json + Part + std.Clone>(mut w: World<G>, mut log: Vec<LogLi
             next.models = w.models.clone()
             next.fonts = w.fonts.clone()
             next.sounds = w.sounds.clone()
+            next.copy_files = std.mem.take(mut w.copy_files)
             next.materials = w.materials.clone()
             next.asked = w.asked.clone()
             next.apart = w.apart

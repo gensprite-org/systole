@@ -16,7 +16,8 @@ jobs:
         # Not macos-15, because GitHub often has no machine free for it.
         os: [macos-latest, ubuntu-latest, windows-latest]
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 45
+    # The slowest computers of GitHub with Windows need 45.
+    timeout-minutes: 60
     defaults:
       run:
         shell: bash
@@ -60,7 +61,7 @@ jobs:
         run: |
           # In twos, because every game is also built here.
           set +e; mkdir -p "$RUNNER_TEMP/out"; export OUT="$RUNNER_TEMP/out"
-          printf '%s\n' coins trouble models materials editor meteors particles pictures made blocks files reload parts menu keys graphite words sounds prefabs players |
+          printf '%s\n' coins trouble copies models materials editor meteors particles pictures made blocks files reload parts menu keys graphite words sounds prefabs players |
             xargs -P 2 -I{} sh -c 'tests/commands.sh {} > "$OUT/{}.txt" 2>&1 || touch "$OUT/wrong"; tail -n 1 "$OUT/{}.txt"'
           for f in "$OUT"/*.txt; do grep -q ', 0 wrong$' "$f" || { echo "=== $f"; head -n 60 "$f" | cut -c1-600; }; done
           [ ! -e "$OUT/wrong" ]
@@ -87,7 +88,7 @@ jobs:
           python=$(command -v python3 || command -v python); PYTHONUTF8=1 $python tests/pages.py
       - name: In a browser
         if: success() || failure()
-        timeout-minutes: 15
+        timeout-minutes: 20
         run: |
           npm install --silent --no-save --prefix "$RUNNER_TEMP/browser" playwright@1.63.0
           more=""; if [ "$RUNNER_OS" = Linux ]; then more="--with-deps"; fi
@@ -100,7 +101,7 @@ jobs:
         timeout-minutes: 20
         run: |
           set +e; export OUT="$RUNNER_TEMP/tabs" NODE_PATH="$RUNNER_TEMP/browser/node_modules"; mkdir -p "$OUT"
-          printf '%s\n' coins trouble models materials editor meteors particles pictures made blocks files reload parts menu keys graphite words sounds prefabs players |
+          printf '%s\n' coins trouble copies models materials editor meteors particles pictures made blocks files reload parts menu keys graphite words sounds prefabs players |
             xargs -P 2 -I{} sh -c 'node tests/in-tabs.cjs tests/commands.sh {} > "$OUT/{}.txt" 2>&1 || touch "$OUT/wrong"; tail -n 1 "$OUT/{}.txt"'
           node tests/in-tabs.cjs tests/busy.sh > "$OUT/busy.txt" 2>&1 || touch "$OUT/wrong"
           for f in "$OUT"/*.txt; do grep -q ' 0 wrong$' "$f" || { echo "=== $f"; head -n 60 "$f" | cut -c1-600; }; done

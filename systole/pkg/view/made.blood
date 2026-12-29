@@ -84,22 +84,17 @@ test "a shape is let go of once it wasn't in a picture for a while" {
     assert count_idle(mut idle, known, one) == ["made|b"]
 }
 
-/// Draws the things of a group. Of those that a game has made, only what is in sight from where `rows` look: they can be large and many.
-fn Painter.draw_shape(p: Painter, mut pass: bgpu.RenderPass, x: Shape, drawing: Drawing, group: u64, rows: Vec<f32>) {
+/// Draws the things of a group that are in the view.
+fn Painter.draw_shape(mut p: Painter, mut pass: bgpu.RenderPass, x: Shape, s: systole.Scenery, drawing: Drawing, group: u64, view_: Edges, for_: For) {
     let .Some(corners) = x.corners else { return }
-    let start = drawing.starts[group]
-    let number = (drawing.starts[group + 1] - start) / THING_SIZE
+    let seen = p.ranges_in(s, drawing, group, x, view_)
+    if seen.len() == 0 { return }
     pass.set_vertex_buffer(0, corners)
-    pass.set_vertex_buffer(1, p.things, start, .Some(number * THING_SIZE))
+    pass.set_vertex_buffer(1, p.things, drawing.starts[group], .Some(drawing.starts[group + 1] - drawing.starts[group]))
     if x.tiles is .Some(b) { pass.set_vertex_buffer(2, b) }
-    let .Some(order) = x.order else { pass.draw(0..x.count, 0..number); return }
-    pass.set_index_buffer(order, .Uint32)
-    // Those next to each other are drawn together.
-    let first: u64 = 0
-    for i in 0..number {
-        if is_in_sight(rows, ball_at(drawing.data, start + i * THING_SIZE, x.low, x.high)) { continue }
-        if i > first { pass.draw_indexed(0..x.count, 0, first..i) }
-        first = i + 1
+    if x.order is .Some(order) { pass.set_index_buffer(order, .Uint32) }
+    for (a, b) in seen {
+        if x.order is .Some(_) { pass.draw_indexed(0..x.count, 0, a..b) } else { pass.draw(0..x.count, a..b) }
+        p.work.add(for_, b - a, (b - a) * (x.count / 3))
     }
-    if number > first { pass.draw_indexed(0..x.count, 0, first..number) }
 }

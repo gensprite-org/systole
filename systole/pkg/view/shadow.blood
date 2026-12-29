@@ -62,29 +62,29 @@ fn whole(v: f64, step: f64) -> f64 { std.f64.floor(v / step) * step }
 
 /// Something that throws shadows: the ball around it, which group or model it belongs to, where its row begins, and if it has
 /// bones, where their places begin.
-@derive(Copy) struct Caster { ball: Ball, group: Option<u64>, shown: u64, at: u64, pose: Option<(u64, u64)> }
+///
+/// Copies from the same cell are one of these together. Then `patch` says which ones they are, and `ball` is around all of them.
+@derive(Copy) struct Caster { ball: Ball, group: Option<u64> = .None, shown: u64 = 0, at: u64 = 0, pose: Option<(u64, u64)> = .None, patch: Option<PatchSeen> = .None }
 
-fn Painter.casters(p: Painter, s: systole.Scenery, data: [u8], starts: Vec<u64>, stands: Vec<Stands>, worn: Wardrobe) -> Vec<Caster> {
+fn Painter.casters(p: Painter, s: systole.Scenery, data: [u8], starts: Vec<u64>, stands: Vec<Stands>, balls: Vec<Ball>, worn: Wardrobe) -> Vec<Caster> {
     let out: Vec<Caster> = []
-    let half = systole.vec3(0.5, 0.5, 0.5)
     for i in 0..s.groups.len() {
         if !(s.groups[i].layer is .Solid) || !throws(s.groups[i].look.shadows) { continue }
-        let at = starts[i]
         let moves = if worn.groups[i] is .Some(n) { worn.all[n].moves } else { false }
-        let (low, high) = if (try p.shapes.get_str(s.groups[i].look.shape)).ok() is .Some(x) { if x.is_made() { (x.low, x.high) } else { (half.times(-1.0), half) } } else { (half.times(-1.0), half) }
-        while at < starts[i + 1] { out.push(Caster { ball: ball_at(data, at, low, high).larger(moves), group: .Some(i), shown: 0, at, pose: .None }); at += THING_SIZE }
+        let (_, low, high) = p.box_of_group(s, i)
+        for k in starts[i] / THING_SIZE..starts[i + 1] / THING_SIZE { let at = k * THING_SIZE; out.push(Caster { ball: if moves { ball_at(data, at, low, high).larger(true) } else { balls[k] }, group: .Some(i), at }) }
     }
     for x in stands { if throws(x.shadows) {
         let bones = p.models[x.built].file.joints.len()
-        let moves = false
-        if worn.all.len() > 0 { for m in p.models[x.built].file.materials { if worn.of(x.shown, m.name) is .Some(n) { if worn.all[n].moves { moves = true } } } }
-        for k in 0..x.many { let at = x.thing + k * THING_SIZE; out.push(Caster { ball: ball_at(data, at, p.models[x.built].file.low, p.models[x.built].file.high).larger(moves), group: .None, shown: x.shown, at, pose: if bones > 0 { .Some((x.pose, bones * 48)) } else { .None } }) }
+        let moves = p.is_moved(x, worn)
+        for k in 0..x.many { let at = x.thing + k * THING_SIZE; out.push(Caster { ball: if bones == 0 && !moves { balls[at / THING_SIZE] } else { ball_at(data, at, p.models[x.built].file.low, p.models[x.built].file.high).larger(moves) }, group: .None, shown: x.shown, at, pose: if bones > 0 { .Some((x.pose, bones * 48)) } else { .None } }) }
     } }
     out
 }
 
-/// Everything about it that its shadow depends on.
-fn Caster.describe(c: Caster, mut out: Vec<u8>, s: systole.Scenery, data: [u8], poses: [u8], worn: Wardrobe) {
+/// Everything about it that its shadow in the map of a lamp or of the sky depends on.
+fn Caster.describe(c: Caster, mut out: Vec<u8>, s: systole.Scenery, data: [u8], poses: [u8], worn: Wardrobe, for_: For) {
+    if c.patch is .Some(x) { x.describe(mut out, s, for_); return }
     for b in data[c.at..c.at + 48] { out.push(b) }
     if c.pose is .Some((at, long)) { for b in poses[at..at + long] { out.push(b) } }
     let name = if c.group is .Some(i) { s.groups[i].look.shape.clone() } else { "${s.shown[c.shown].file} ${std.text.join(s.shown[c.shown].hide, " ")}" }
@@ -113,6 +113,8 @@ fn around(casters: Vec<Caster>) -> Ball {
     let (low, top) = (systole.vec3(1000000000.0, 1000000000.0, 1000000000.0), systole.vec3(-1000000000.0, -1000000000.0, -1000000000.0))
     for c in casters {
         let b = c.ball
+        // The box around copies is smaller than the one around their ball.
+        if c.patch is .Some(x) { low = least(low, x.low); top = most_of(top, x.high); continue }
         low = systole.vec3(std.f64.min(low.x, b.at.x - b.radius), std.f64.min(low.y, b.at.y - b.radius), std.f64.min(low.z, b.at.z - b.radius))
         top = systole.vec3(std.f64.max(top.x, b.at.x + b.radius), std.f64.max(top.y, b.at.y + b.radius), std.f64.max(top.z, b.at.z + b.radius))
     }
@@ -152,19 +154,6 @@ fn sight_rows(eye: Vec<f32>) -> Vec<f32> {
 
 /// Without a fourth row nothing gets smaller with the distance.
 fn row_of(rows: Vec<f32>, i: u64) -> [f64; 4] { if i * 4 < rows.len() { [rows[i * 4].to_f64(), rows[i * 4 + 1].to_f64(), rows[i * 4 + 2].to_f64(), rows[i * 4 + 3].to_f64()] } else { [0.0, 0.0, 0.0, 1.0] } }
-
-/// Whether some of a ball may be in what a camera or a light with these rows sees.
-fn is_in_sight(rows: Vec<f32>, b: Ball) -> bool {
-    let last = row_of(rows, 3)
-    for (i, by) in [(0u64, 1.0f64), (0, -1.0), (1, 1.0), (1, -1.0), (2, 1.0), (2, -1.0)] {
-        let r = row_of(rows, i)
-        // Depths begin at 0, everything else at -1.
-        let more = if i == 2 && by > 0.0 { 0.0 } else { 1.0 }
-        let v = systole.vec3(last[0] * more + r[0] * by, last[1] * more + r[1] * by, last[2] * more + r[2] * by)
-        if v.dot(b.at) + last[3] * more + r[3] * by < 0.0 - v.length() * b.radius { return false }
-    }
-    true
-}
 
 /// A sun sees what the camera sees up to `most` meters away, as far as there is anything that throws shadows, and whatever is on
 /// the way there.

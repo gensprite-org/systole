@@ -1,4 +1,4 @@
-/// Draws the same picture again and again, and waits for the GPU each time.
+/// Draws the same picture again and again, and waits for the GPU each time. `FRAMES` in the environment says how often.
 namespace frames
 
 const USUAL_TIMES: u64 = 400
@@ -6,7 +6,7 @@ const USUAL_TIMES: u64 = 400
 fn ms(ns: u64) -> str { let us = ns / 1000; let rest = "${us % 1000}"; while rest.len() < 3 { rest = "0$rest" }; "${us / 1000}.$rest ms" }
 
 fn measure(text: str, assets: str, width: u32, height: u32) needs { systole_view.Painting, std.sys.Stdio } fails { bgpu.Error, bgpu_core.WaitIdleError, std.json.Bad } {
-    let times = std.num.parse_u64(std.sys.Env.var("FRAMES") ?? "") ?? USUAL_TIMES
+    let times = std.num.max(std.num.parse_u64(std.sys.Env.var("FRAMES") ?? "") ?? USUAL_TIMES, 1)
     let begin = std.perf.now_ns()
     let first = std.json.decode<systole.Scenery>(text)?
     let took = std.perf.now_ns() - begin
@@ -42,13 +42,16 @@ fn measure(text: str, assets: str, width: u32, height: u32) needs { systole_view
         say("drawing the first picture: ${ms(std.perf.now_ns() - begin)}")
     }
     let (all, cpu): (Vec<u64>, Vec<u64>) = ([], [])
-    for i in 0..times + 20 {
+    // The first ones still make what the later ones use.
+    let warm = std.num.min(times, 20)
+    for i in 0..times + warm {
         begin = std.perf.now_ns()
         p.paint(d, s, view, flat, width, height)
+        // Some maps are kept, so the first picture takes more of them than the later ones.
+        if i < 2 { say(counted(if i == 0 { "the first picture" } else { "a later one" }, p.work())) }
         let sent = std.perf.now_ns() - begin
         let _ = d.poll()?
-        // The first ones still make what the later ones use.
-        if i >= 20 { all.push(std.perf.now_ns() - begin); cpu.push(sent) }
+        if i >= warm { all.push(std.perf.now_ns() - begin); cpu.push(sent) }
     }
     all.sort()
     cpu.sort()
@@ -57,6 +60,11 @@ fn measure(text: str, assets: str, width: u32, height: u32) needs { systole_view
     begin = std.perf.now_ns()
     for i in 0..times { p.paint(d, s, view, flat, width, height); if i % 4 == 3 { let _ = d.poll()? } }
     say("one after the other without waiting: ${ms((std.perf.now_ns() - begin) / times)} each")
+}
+
+fn counted(what: str, w: systole_view.Work) -> str {
+    let depth = if w.depth.copies > 0 { ", for its depth ${w.depth.copies} with ${w.depth.triangles}" } else { "" }
+    "$what: ${w.picture.copies} things with ${w.picture.triangles} triangles$depth, and in ${w.map_count} maps of shadows ${w.maps.copies} with ${w.maps.triangles}"
 }
 
 fn say(line: str) needs { std.sys.Stdio } { std.sys.Stdio.eprintln(line) }
