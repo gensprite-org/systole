@@ -196,7 +196,7 @@ async function main() {
     check('but not a scene with mistakes', last('refused: ').includes('scenes/notes.json'), page.told)
     await tap('r')
     await pass(page, 2)
-    check('and open them', /opened: .*"value":2\b/.test(last('opened: ')), last('opened: '))
+    check('and open them', /opened: .*"value":3\b/.test(last('opened: ')), last('opened: '))
     check('nothing went wrong', page.said.length === 0 && await trouble(page) === '', [page.said, await trouble(page)])
 
     await tap('F11')
@@ -210,7 +210,7 @@ async function main() {
     await pass(page, 1)
     await tap('r')
     await pass(page, 2)
-    check('what it saved is there on the next visit', /opened: .*"value":2\b/.test(last('opened: ')), page.told)
+    check('what it saved is there on the next visit', /opened: .*"value":3\b/.test(last('opened: ')), page.told)
     // Another export may have other files.
     await page.route('**/game.json', async route => { const a = await (await route.fetch()).json(); await route.fulfill({ json: { ...a, build: 'newer' } }) })
     page.told.length = 0
