@@ -58,11 +58,9 @@ pub struct DynamicTree {
     priv count: i32 = 0
     /// Every node comes before those inside, as a rebuild leaves them. New proxies can break it.
     priv ordered: bool = true
-    // For rebuilding: the other list of nodes, and the leaves with the order they get.
+    /// For rebuilding: the other list of nodes.
     priv swap_nodes: Vec<TreeNode> = []
-    priv leaf_nodes: Vec<TreeNode> = []
-    priv leaf_indices: Vec<i32> = []
-    priv leaf_centers: Vec<Vec3> = []
+    priv rebuild_buffers: RebuildBuffers = RebuildBuffers {}
 }
 
 priv fn empty_node() -> TreeNode {
@@ -83,6 +81,9 @@ pub fn DynamicTree.new(capacity: u64) -> DynamicTree {
     }
     t
 }
+
+/// No tree, for the place of one that is elsewhere for a while. It can do nothing.
+pub fn DynamicTree.none() -> DynamicTree { DynamicTree { nodes: [], parents: [] } }
 
 priv fn allocate_pair(mut t: DynamicTree) -> i32 {
     let pair = t.free_pair
@@ -110,7 +111,7 @@ priv fn free_pair(mut t: DynamicTree, pair: i32) {
 priv fn node_height(n: TreeNode) -> i32 { if n.is_leaf() { 0 } else { n.height } }
 
 /// The node around a pair.
-@inline
+@inline(always)
 priv fn internal_node(nodes: [TreeNode], pair: i32) -> TreeNode {
     let c1 = nodes[pair.to_u64()]
     let c2 = nodes[pair.to_u64() + 1]
@@ -206,6 +207,8 @@ priv fn find_best_sibling(nodes: [TreeNode], box: AABB) -> i32 {
             area_base = area1
             direct_cost = direct_cost1
         } else {
+            // Only with boxes that are no numbers does it come to one that has none inside.
+            if leaf2 { return best }
             index = child2
             area_base = area2
             direct_cost = direct_cost2

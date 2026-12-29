@@ -40,11 +40,20 @@ fn World.cast<G>(w: World<G>, ray: Ray, far: f64, mask: Vec<str>, triggers: bool
             for name in mask { if c.is_on(name) { counts = true } }
             if !counts { continue }
         }
-        // Most are too far away from the ray, which a ball around the whole collider tells quickly.
         let p = w.place(i)
+        if c.shape is .Tiles {
+            if flat { if w.ray_to_tiles(i, p, ray.from_, way, nearest) is .Some((distance, normal)) { if distance < nearest || first is .None {
+                nearest = distance
+                first = .Some(RayHit { index: i, id: w.entities[i].id.clone(), point: ray.from_.add(way.times(distance)), normal, distance })
+            } } }
+            continue
+        }
+        // Most are too far away from the ray, which a ball around the whole collider tells quickly.
         let to = p.at.sub(ray.from_)
         if flat { to.z = 0.0 }
-        let radius = c.reach(p)
+        let mesh: Option<u64> = if c.shape is .Mesh { w.solids.find(w.entities[i].solid_file()) } else { .None }
+        if c.shape is .Mesh && mesh is .None { continue }
+        let radius = w.reach_of(i, c, p)
         let beside = to.dot(way)
         if !(beside + radius >= 0.0 && beside - radius <= nearest && to.dot(to) - beside * beside <= radius * radius * 1.0001) { continue }
         // Small numbers are exact, so the ray begins again just before the collider.
@@ -54,13 +63,23 @@ fn World.cast<G>(w: World<G>, ray: Ray, far: f64, mask: Vec<str>, triggers: bool
         let t = w.thing(i, c, flat, mut corners)
         if !t.is_finite() || !c.points_are_finite() { continue }
         let left = std.f64.min(nearest, beside + radius + 1.0) - skipped
-        let .Some(hit) = t.ray(corners, flat, [from_.x.to_f32(), from_.y.to_f32(), from_.z.to_f32()], [way.x.to_f32(), way.y.to_f32(), way.z.to_f32()], left.to_f32()) else { continue }
+        let found = if mesh is .Some(k) { t.ray_to_mesh(w.solids.meshes[k], [from_.x.to_f32(), from_.y.to_f32(), from_.z.to_f32()], [way.x.to_f32(), way.y.to_f32(), way.z.to_f32()], left.to_f32()) } else { t.ray(corners, flat, [from_.x.to_f32(), from_.y.to_f32(), from_.z.to_f32()], [way.x.to_f32(), way.y.to_f32(), way.z.to_f32()], left.to_f32()) }
+        let .Some(hit) = found else { continue }
         let distance = skipped + tidy(hit.distance)
         if distance >= nearest && first is .Some(_) { continue }
         nearest = distance
         first = .Some(RayHit { index: i, id: w.entities[i].id.clone(), point: ray.from_.add(way.times(distance)), normal: vec3(tidy(hit.normal[0]), tidy(hit.normal[1]), tidy(hit.normal[2])), distance })
     }
     first
+}
+
+/// The radius of a ball around the place of an entity that all of its collider is in, also if its size comes from a file.
+fn World.reach_of<G>(w: World<G>, i: u64, c: Collider, p: Place) -> f64 {
+    let room = match c.shape { .Mesh => w.solid_room(i), .Tiles => w.tile_room(i), _ => return c.reach(p) }
+    let .Some((middle, size)) = room else { return c.reach(p) }
+    let far = vec3(std.f64.abs(middle.x), std.f64.abs(middle.y), std.f64.abs(middle.z)).add(size.times(0.5))
+    // With a parent that is stretched its axes may not be square to each other.
+    vec3(far.x * p.x.length(), far.y * p.y.length(), far.z * p.z.length()).length() * 1.7321 + 0.02
 }
 
 /// The radius of a ball around its place that all of it is in.
@@ -72,6 +91,7 @@ fn Collider.reach(c: Collider, p: Place) -> f64 {
         .Sphere => x * 0.5 + least
         .Capsule => std.f64.max(x, y) * 0.5 + least
         .Box => vec3(x, y, z).length() * 0.5 + least
+        .Mesh | .Tiles => least
         .Convex => {
             let far = 0.0
             for v in c.points { far = std.f64.max(far, vec3(v.x * x, v.y * y, v.z * z).dot(vec3(v.x * x, v.y * y, v.z * z))) }

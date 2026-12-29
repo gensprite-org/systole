@@ -8,14 +8,19 @@ pub fn World.sound_seconds<G>(w: World<G>, file: str) -> Option<f64> {
 }
 
 /// Plays a file from `assets/` once, on top of everything else. It is an entity called `sound-1` or so until it is over.
-pub fn Commands.play_sound(mut c: Commands, file: str, volume: f64 = 1.0, pitch: f64 = 1.0) { c.orders.push(.PlaySound { file: file.clone(), volume, pitch }) }
+pub fn Commands.play_sound(mut c: Commands, file: str, volume: f64 = 1.0, pitch: f64 = 1.0) { c.orders.push(.PlaySound { file: file.clone(), volume, pitch, at: .None, range: .None }) }
 
-fn World.play_sound<G: std.Json + Part>(mut w: World<G>, file: str, volume: f64, pitch: f64) fails { Refusal } {
+/// The same for a sound that comes from the place `pos` in the world and can be heard up to `range` meters away: see [[Sound]].
+pub fn Commands.play_sound_at(mut c: Commands, file: str, pos: Vec3, range: f64, volume: f64 = 1.0, pitch: f64 = 1.0) { c.orders.push(.PlaySound { file: file.clone(), volume, pitch, at: .Some(pos), range: .Some(range) }) }
+
+fn World.play_sound<G: std.Json + Part>(mut w: World<G>, file: str, volume: f64, pitch: f64, at: Option<Vec3>, range: Option<f64>) fails { Refusal } {
     if w.sound_seconds(file) is .None { fail Refusal { code: "no_sound", at: file.clone(), message: "there is no sound `assets/$file`, or it can't be read", hint: hint_for(file, [s.file.clone() for s in w.sounds]) } }
     let id = "sound-${w.next_id}"
     while w.index_of(id) is .Some(_) { w.next_id += 1; id = "sound-${w.next_id}" }
     w.next_id += 1
-    w.entities.push(entity_from<G>(with_field(with_field(empty_object(), "id", text_value(id)), "sound", to_value(Sound { file: file.clone(), volume, pitch, once: true })), id)?)
+    let whole = with_field(with_field(empty_object(), "id", text_value(id)), "sound", to_value(Sound { file: file.clone(), volume, pitch, once: true, range }))
+    if at is .Some(p) { whole = with_field(whole, "transform", to_value(Transform { pos: p })) }
+    w.entities.push(entity_from<G>(whole, id)?)
 }
 
 /// What is played once stays this much longer than it lasts, so that a window that is late doesn't miss it.
@@ -38,11 +43,44 @@ fn World.hear<G: std.Json + Part>(mut w: World<G>) {
     for id in over { let _gone = w.delete(id) }
 }
 
-/// A sound that is playing: whose it is, and how far into the file it is, in seconds.
-@derive(std.Json) pub struct SoundShown { id: str, file: str, volume: f64, pitch: f64, loops: bool, time: f64, low_pass: f64 }
+/// A sound that is playing: whose it is, and how far into the file it is, in seconds. One that comes from a place says how much of it
+/// gets to the `left` ear and how much to the `right` one, from 0 to 1.
+@derive(std.Json) pub struct SoundShown { id: str, file: str, volume: f64, pitch: f64, loops: bool, time: f64, low_pass: f64, @std.Json(omit_empty) left: Option<f64> = .None, @std.Json(omit_empty) right: Option<f64> = .None }
 
-pub fn World.heard<G>(w: World<G>) -> Vec<SoundShown> {
+/// How much the ear on the far side still hears of something that is right beside the camera.
+const FAR_EAR: f64 = 0.2
+/// What is softer than this can't be heard.
+const SILENT: f64 = 0.0005
+
+/// How much of a sound at `p` that can be heard up to `range` meters away gets to the left ear and to the right one.
+fn Sight.ears(s: Sight, p: Vec3, range: f64) -> (f64, f64) {
+    let to = s.from_eye(p)
+    // A flat picture has no depth: what counts there is how far it is from the middle of the picture.
+    let away = if s.flat { std.f64.sqrt(to.x * to.x + to.y * to.y) } else { to.length() }
+    if !(away < range) { return (0.0, 0.0) }
+    let near = range * 0.1
+    // In the open, something twice as far away moves the air half as much. This gets to nothing a little sooner.
+    let loud = if away <= near { 1.0 } else { (near / away - 0.1) / 0.9 }
+    // What is nearer than a meter doesn't jump from one ear to the other.
+    let side = std.f64.max(-1.0, std.f64.min(1.0, if s.flat { to.x / s.half_wide } else { to.x / std.f64.max(away, 1.0) }))
+    let less = 1.0 - (1.0 - FAR_EAR) * side.abs()
+    if side < 0.0 { (loud, loud * less) } else { (loud * less, loud) }
+}
+
+/// Everything that can be heard by somebody who is where the picture is seen from. Without a picture, nothing is too far away.
+pub fn World.heard<G>(w: World<G>, from_: Option<Sight>) -> Vec<SoundShown> {
     let out: Vec<SoundShown> = []
-    for e in w.entities { if e.sound is .Some(s) { if s.playing && s.volume > 0.0 && !(s.once && s.time >= (w.sound_seconds(s.file) ?? 0.0)) { out.push(SoundShown { id: e.id.clone(), file: s.file.clone(), volume: s.volume, pitch: s.pitch, loops: s.loops, time: round(s.time, 1000.0), low_pass: s.low_pass }) } } }
+    for i in 0..w.entities.len() {
+        let .Some(s) = w.entities[i].sound.clone() else { continue }
+        if !s.playing || !(s.volume > 0.0) || s.once && s.time >= (w.sound_seconds(s.file) ?? 0.0) { continue }
+        let (left, right): (Option<f64>, Option<f64>) = (.None, .None)
+        if s.range is .Some(range) { if from_ is .Some(sight) {
+            let (l, r) = sight.ears(w.place(i).at, range)
+            if std.f64.max(l, r) * s.volume < SILENT { continue }
+            left = .Some(round(l, 1000.0))
+            right = .Some(round(r, 1000.0))
+        } }
+        out.push(SoundShown { id: w.entities[i].id.clone(), file: s.file.clone(), volume: s.volume, pitch: s.pitch, loops: s.loops, time: round(s.time, 1000.0), low_pass: s.low_pass, left, right })
+    }
     out
 }

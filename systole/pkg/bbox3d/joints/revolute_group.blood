@@ -1,0 +1,245 @@
+/// Eight hinges at once.
+namespace bbox3d
+
+/// One in the solver.
+@derive(Copy)
+pub struct RevoluteGroup {
+    pub points: JointGroup,
+    /// Not set where neither body can turn.
+    can_turn: simd<bool, 8>,
+    /// Which joints have which, and which have any of them.
+    springs: simd<bool, 8>, motors: simd<bool, 8>, limits: simd<bool, 8>, axial: simd<bool, 8>,
+    /// As in `RevoluteJoint`.
+    perp_x: Vec3x8, perp_y: Vec3x8, perp_impulse_x: simd<f32, 8>, perp_impulse_y: simd<f32, 8>,
+    axis: Vec3x8,
+    spring_impulse: simd<f32, 8>, motor_impulse: simd<f32, 8>, lower_impulse: simd<f32, 8>, upper_impulse: simd<f32, 8>,
+    max_spring_torque: simd<f32, 8>, target_angle: simd<f32, 8>, lower_angle: simd<f32, 8>, upper_angle: simd<f32, 8>,
+    max_motor_torque: simd<f32, 8>, motor_speed: simd<f32, 8>,
+    /// As in `RevoluteSolver`.
+    axial_mass: simd<f32, 8>, spring: Softnessx8,
+    /// How the frames were turned when the step began.
+    q_a: Quatx8, q_b: Quatx8,
+    /// Where the bodies are now: how far the second axis leans from the first, the inverse mass of that, how far the spring is from its target,
+    /// and the angle.
+    lean_x: simd<f32, 8>, lean_y: simd<f32, 8>, lean_mass: SymMatrix2x8, error: simd<f32, 8>, angle: simd<f32, 8>,
+}
+
+/// Lays out the hinges of `ids`, eight in a group.
+pub fn add_revolutes(mut groups: Vec<RevoluteGroup>, mut warm: Vec<WarmStart>, w: World, ids: [i32], step: JointStep) {
+    let start: u64 = 0
+    while start < ids.len {
+        let (points, frames) = JointGroup.new(w, eight_of(ids, start), step)
+        let g = RevoluteGroup.new(w.joints.revolutes.items[..], points, frames, step)
+        warm.push(g.points.warm_start(g.angular_impulse()))
+        g.look(still_x8(), still_x8())
+        groups.push(g)
+        start += 8
+    }
+}
+
+/// As `RevoluteSolver.new`.
+priv fn RevoluteGroup.new(joints: [RevoluteJoint], points: JointGroup, frames: JointFrames, step: JointStep) -> RevoluteGroup {
+    let none = [splat_x8(0.0); 8]
+    let (first, second, third) = (none, none, none)
+    let (springs, motors, limits): (u32, u32, u32) = (0, 0, 0)
+    for lane in 0..8u64 {
+        if points.joints[lane] == NONE { continue }
+        let j = joints[points.slots[lane].to_u64()]
+        let bit = 1u32 << lane.to_u32()
+        if j.enable_spring { springs = springs | bit }
+        if j.enable_motor { motors = motors | bit }
+        if j.enable_limit { limits = limits | bit }
+        let push = j.linear_impulse
+        first[lane] = std.simd.f32x8.from_array([push.x, push.y, push.z, j.perp_impulse.x, j.perp_impulse.y, j.spring_impulse, j.motor_impulse, j.lower_impulse])
+        second[lane] = std.simd.f32x8.from_array([j.upper_impulse, j.hertz, j.damping_ratio, j.max_spring_torque, j.target_angle, j.lower_angle, j.upper_angle, 0.0])
+        third[lane] = std.simd.f32x8.from_array([j.max_motor_torque, j.motor_speed, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0])
+    }
+    let a = transpose_x8(first)
+    let b = transpose_x8(second)
+    let c = transpose_x8(third)
+    let zero = splat_x8(0.0)
+    let (q_a, q_b, can_turn) = (frames.q_a, frames.q_b, frames.can_turn)
+    let axis = q_a.rotate(Vec3x8.splat(Vec3.AXIS_Z))
+    let k = axis.dot(points.inv_i_a.add(points.inv_i_b).mul_vec(axis))
+    let (perp_x, perp_y) = lean_axes_x8(q_a, q_a.inv_mul(q_a.nearer(q_b)))
+
+    let kept = if step.warm_starting { can_turn } else { lanes_of(0) }
+    let g = RevoluteGroup {
+        points: points, can_turn: can_turn, springs: lanes_of(springs) & can_turn, motors: lanes_of(motors) & can_turn, limits: lanes_of(limits) & can_turn,
+        axial: lanes_of(springs | motors | limits) & can_turn, perp_x: perp_x, perp_y: perp_y, perp_impulse_x: keep_x8(a[3], kept),
+        perp_impulse_y: keep_x8(a[4], kept), axis: axis, spring_impulse: keep_x8(a[5], kept), motor_impulse: keep_x8(a[6], kept),
+        lower_impulse: keep_x8(a[7], kept), upper_impulse: keep_x8(b[0], kept), max_spring_torque: b[3], target_angle: b[4],
+        lower_angle: b[5], upper_angle: b[6], max_motor_torque: c[0], motor_speed: c[1], axial_mass: inverse_or_zero_x8(k),
+        spring: Softnessx8.new(b[1], b[2], step.h), q_a: q_a, q_b: q_b, lean_x: zero, lean_y: zero,
+        lean_mass: SymMatrix2x8 { cxx: zero, cxy: zero, cyy: zero }, error: zero, angle: zero,
+    }
+    if step.warm_starting { g.points.linear_impulse = Vec3x8 { x: a[0], y: a[1], z: a[2] } }
+    g
+}
+
+/// As `lean_axes`.
+@inline(always)
+priv fn lean_axes_x8(q_a: Quatx8, rel_q: Quatx8) -> (Vec3x8, Vec3x8) {
+    let half = splat_x8(0.5)
+    let axis_x = Vec3x8.splat(Vec3.AXIS_X)
+    let axis_y = Vec3x8.splat(Vec3.AXIS_Y)
+    let x = q_a.rotate(axis_x.scale(rel_q.s).add(rel_q.v.cross(axis_x))).scale(half)
+    let y = q_a.rotate(axis_y.scale(rel_q.s).add(rel_q.v.cross(axis_y))).scale(half)
+    (x, y)
+}
+
+/// As `RevoluteJoint.angular_impulse`.
+@inline(always)
+priv fn RevoluteGroup.angular_impulse(g: RevoluteGroup) -> Vec3x8 {
+    let axial = g.spring_impulse + g.motor_impulse + g.lower_impulse - g.upper_impulse
+    g.perp_x.scale(g.perp_impulse_x).add(g.perp_y.scale(g.perp_impulse_y)).mul_add(axial, g.axis)
+}
+
+/// Computes how far the bodies are turned, once they moved.
+@inline
+priv fn RevoluteGroup.look(mut g: RevoluteGroup, a: Deltax8, b: Deltax8) {
+    let q_a = a.dq.mul(g.q_a)
+    // On the same side of the sphere, for an angle from -pi to pi.
+    let rel_q = q_a.inv_mul(q_a.nearer(b.dq.mul(g.q_b)))
+    if any_x8(g.springs | g.limits) {
+        g.angle = rel_q.twist_angle()
+        g.error = unwind_angle_x8(g.angle - g.target_angle)
+    }
+    g.lean_x = rel_q.v.x
+    g.lean_y = rel_q.v.y
+    let (x, y) = lean_axes_x8(q_a, rel_q)
+    g.perp_x = blend3_x8(g.perp_x, x, g.can_turn)
+    g.perp_y = blend3_x8(g.perp_y, y, g.can_turn)
+
+    // As `turning_inverse_mass`, and then what `Matrix2.solve` makes of it.
+    let sum = g.points.inv_i_a.add(g.points.inv_i_b)
+    let kxx = x.dot(sum.mul_vec(x))
+    let kyy = y.dot(sum.mul_vec(y))
+    let kxy = x.dot(sum.mul_vec(y))
+    let det = kxx * kyy - kxy * kxy
+    let has_one = det > splat_x8(TINY)
+    let inv_det = splat_x8(1.0) / det
+    g.lean_mass = SymMatrix2x8 { cxx: keep_x8(inv_det * kyy, has_one), cxy: keep_x8(inv_det * kxy, has_one), cyy: keep_x8(inv_det * kxx, has_one) }
+}
+
+/// As `RevoluteSolver.solve`, up to the points.
+@inline
+priv fn RevoluteGroup.solve(mut g: RevoluteGroup, mut p: JointPairx8, step: JointStep, use_bias: bool) {
+    if any_x8(g.axial) { g.solve_axis(mut p, step, use_bias) }
+
+    let speed = p.w_b.sub(p.w_a)
+    let bias_x = splat_x8(0.0)
+    let bias_y = splat_x8(0.0)
+    let mass_scale = splat_x8(1.0)
+    let impulse_scale = splat_x8(0.0)
+    if use_bias {
+        let soft = g.points.softness
+        bias_x = soft.bias_rate * g.lean_x
+        bias_y = soft.bias_rate * g.lean_y
+        mass_scale = soft.mass_scale
+        impulse_scale = soft.impulse_scale
+    }
+    let rhs_x = speed.dot(g.perp_x) + bias_x
+    let rhs_y = speed.dot(g.perp_y) + bias_y
+    let m = g.lean_mass
+    let has_one = m.cxx != splat_x8(0.0)
+    let solved_x = keep_x8(m.cxx * rhs_x - m.cxy * rhs_y, has_one)
+    let solved_y = keep_x8(-m.cxy * rhs_x + m.cyy * rhs_y, has_one)
+    let impulse_x = -mass_scale * solved_x - impulse_scale * g.perp_impulse_x
+    let impulse_y = -mass_scale * solved_y - impulse_scale * g.perp_impulse_y
+    g.perp_impulse_x = blend_x8(g.perp_impulse_x, g.perp_impulse_x + impulse_x, g.can_turn)
+    g.perp_impulse_y = blend_x8(g.perp_impulse_y, g.perp_impulse_y + impulse_y, g.can_turn)
+    p.turn(g.points, g.perp_x.scale(impulse_x).add(g.perp_y.scale(impulse_y)), g.can_turn)
+}
+
+/// As `solve_revolute_axis`.
+@inline
+priv fn RevoluteGroup.solve_axis(mut g: RevoluteGroup, mut p: JointPairx8, step: JointStep, use_bias: bool) {
+    let h = splat_x8(step.h)
+    let axis = g.axis
+    let turn_a = g.points.inv_i_a.mul_vec(axis)
+    let turn_b = g.points.inv_i_b.mul_vec(axis)
+    let k = axis.dot(turn_a.add(turn_b))
+    let speed = p.w_b.sub(p.w_a).dot(axis)
+    let total = splat_x8(0.0)
+
+    if any_x8(g.springs) {
+        let most = h * g.max_spring_torque
+        let old = g.spring_impulse
+        let impulse = Rowx8.soft(g.spring, g.error).impulse(g.axial_mass, speed, old)
+        let new = old + impulse
+        let beyond = (new < -most) | (most < new)
+        new = clamp_x8(new, -most, most)
+        impulse = blend_x8(impulse, new - old, beyond)
+        g.spring_impulse = blend_x8(old, new, g.springs)
+        speed = blend_x8(speed, speed + k * impulse, g.springs)
+        total = blend_x8(total, total + impulse, g.springs)
+    }
+
+    if any_x8(g.motors) {
+        let old = g.motor_impulse
+        let most = g.max_motor_torque * h
+        let impulse = clamp_x8(-g.axial_mass * (speed - g.motor_speed), -most - old, most - old)
+        g.motor_impulse = blend_x8(old, old + impulse, g.motors)
+        speed = blend_x8(speed, speed + k * impulse, g.motors)
+        total = blend_x8(total, total + impulse, g.motors)
+    }
+
+    if any_x8(g.limits) {
+        let old_lower = g.lower_impulse
+        let row = Rowx8.limit(g.angle - g.lower_angle, g.points.softness, step, use_bias)
+        let lower = max_x8(row.impulse(g.axial_mass, speed, old_lower), -old_lower)
+        g.lower_impulse = blend_x8(old_lower, old_lower + lower, g.limits)
+        speed = blend_x8(speed, speed + k * lower, g.limits)
+        total = blend_x8(total, total + lower, g.limits)
+
+        // The other way round, so that this impulse is positive too.
+        let old_upper = g.upper_impulse
+        let row = Rowx8.limit(g.upper_angle - g.angle, g.points.softness, step, use_bias)
+        let upper = max_x8(row.impulse(g.axial_mass, -speed, old_upper), -old_upper)
+        g.upper_impulse = blend_x8(old_upper, old_upper + upper, g.limits)
+        total = blend_x8(total, total - upper, g.limits)
+    }
+
+    p.w_a = blend3_x8(p.w_a, p.w_a.mul_sub(total, turn_a), g.axial)
+    p.w_b = blend3_x8(p.w_b, p.w_b.mul_add(total, turn_b), g.axial)
+}
+
+/// As `push_sphericals`.
+pub fn push_revolutes<B: MovingBodies>(mut states: B, shared: [SharedState], mut groups: [RevoluteGroup], step: JointStep) {
+    for g in mut groups {
+        let p = JointPairx8.load(states, shared, g.points)
+        g.solve(mut p, step, true)
+        p.hold_points(mut g.points, true)
+        p.store(mut states, shared, g.points)
+    }
+}
+
+/// As `relax_sphericals`.
+pub fn relax_revolutes<B: MovingBodies>(mut states: B, shared: [SharedState], mut groups: [RevoluteGroup], mut warm: [WarmStart], step: JointStep, is_last: bool) {
+    for i in 0..groups.len {
+        let a = states.gather_deltas(shared, groups[i].points.index_a)
+        let b = states.gather_deltas(shared, groups[i].points.index_b)
+        groups[i].points.look(a, b)
+        groups[i].look(a, b)
+        let p = JointPairx8.load(states, shared, groups[i].points)
+        groups[i].solve(mut p, step, false)
+        p.hold_points(mut groups[i].points, false)
+        p.store(mut states, shared, groups[i].points)
+        if !is_last { warm[i] = groups[i].points.warm_start(groups[i].angular_impulse()) }
+    }
+}
+
+/// Writes what one of the joints did to `j`.
+@inline
+pub fn RevoluteGroup.write(g: RevoluteGroup, lane: u64, mut j: RevoluteJoint) {
+    j.linear_impulse = g.points.linear_impulse.lane(lane)
+    j.perp_impulse = Vec2.new(g.perp_impulse_x.lane(lane), g.perp_impulse_y.lane(lane))
+    j.spring_impulse = g.spring_impulse.lane(lane)
+    j.motor_impulse = g.motor_impulse.lane(lane)
+    j.lower_impulse = g.lower_impulse.lane(lane)
+    j.upper_impulse = g.upper_impulse.lane(lane)
+    j.axis = g.axis.lane(lane)
+    j.perp_x = g.perp_x.lane(lane)
+    j.perp_y = g.perp_y.lane(lane)
+}

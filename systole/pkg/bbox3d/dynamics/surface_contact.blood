@@ -1,0 +1,249 @@
+/// The narrow phase for a shape that touches a surface made of triangles.
+namespace bbox3d
+
+/// How far the box in which a contact looks for triangles goes beyond the shape, so that it needs not look again when that moves a little.
+priv const PATCH_MARGIN: f32 = MAX_AABB_MARGIN + SPECULATIVE_DISTANCE
+
+/// Whether the manifold of a step is one of the step before: their normals differ by less than 6 degrees.
+priv const NORMAL_MATCH_TOLERANCE: f32 = 0.995
+
+/// The two sides of a contact with a surface.
+@derive(Copy)
+priv struct SurfaceSides {
+    /// Where the surface is, and where the shape is.
+    xf_a: WorldTransform
+    xf_b: WorldTransform
+    /// From the origins of the bodies to their centers of mass.
+    center_a: Vec3
+    center_b: Vec3
+    /// From the origin of the first body to where the surface is, if it is a child of a compound: `xf_a` is of the child then.
+    offset: Option<Vec3> = .None
+}
+
+/// Updates the contact of a surface with a convex shape. Says whether they touch.
+priv fn update_surface_contact<H: StepHooks>(
+    w: ShapeViews, mut hooks: H, mut sim: ContactSim, mut record: ContactSurface, mut manifolds: ManifoldPool, mut patches: PatchPool, patch: i32,
+    mut s: NarrowScratch, sides: SurfaceSides, is_fast: bool,
+) -> bool {
+    let c = sim
+    let shape_a: view Shape = w.shapes[c.shape_a.to_u64()]
+    let shape_b: view Shape = w.shapes[c.shape_b.to_u64()]
+    let toucher: Toucher = match shape_b.geometry {
+        .Sphere { sphere } => Toucher { kind: .Sphere { sphere: sphere }, hull: w.solids.no_hull },
+        .Capsule { capsule } => Toucher { kind: .Capsule { capsule: capsule }, hull: w.solids.no_hull },
+        .Hull { hull } => Toucher { kind: .Hull, hull: w.solids.hulls.items[hull.to_u64()] },
+        .Mesh { .. } | .HeightField { .. } | .Compound { .. } => return false,
+    }
+    let one: [SurfaceMaterial; 1] = [shape_a.material]
+    let materials: [SurfaceMaterial] = if shape_a.material_count > 1 { w.materials[c.shape_a.to_u64()][..] } else { one[..] }
+    let options = SurfaceOptions { speculative: c.flags & SIM_SPECULATIVE != 0, is_fast: is_fast }
+    let touching = match shape_a.geometry {
+        // Which kind of surface it is, is asked only here.
+        .Mesh { mesh, scale } => touch_surface(mut hooks, mut s.surfaces, mut patches, mut manifolds, mut record, patch,
+            MeshSurface.of(w.solids.meshes.items[mesh.to_u64()], scale), materials, [], shape_b, toucher, sides, options),
+        .HeightField { field } => touch_surface(mut hooks, mut s.surfaces, mut patches, mut manifolds, mut record, patch,
+            HeightSurface { field: w.solids.fields.items[field.to_u64()] }, materials, [], shape_b, toucher, sides, options),
+        .Sphere { .. } | .Capsule { .. } | .Hull { .. } | .Compound { .. } => false,
+    }
+    count_surface_calls(mut s, mut sim, touching && (shape_a.flags | shape_b.flags) & SHAPE_HIT_EVENTS != 0)
+    touching
+}
+
+/// Adds up what the scratch counted in one contact, and says of it whether it can give a hit event.
+@inline
+priv fn count_surface_calls(mut s: NarrowScratch, mut sim: ContactSim, hits: bool) {
+    s.sat_calls += s.surfaces.sat_calls
+    s.sat_cache_hits += s.surfaces.sat_cache_hits
+    s.surfaces.sat_calls = 0
+    s.surfaces.sat_cache_hits = 0
+    sim.flags = if hits { sim.flags | SIM_ENABLE_HIT_EVENT } else { sim.flags & ~SIM_ENABLE_HIT_EVENT }
+}
+
+/// Collides a shape with a surface and gives the contact its manifolds, with the impulses of the points that stay. If there is a `material_map`, the materials
+/// of the surface are places in it, and there are their places in `materials`.
+priv fn touch_surface<H: StepHooks, S: TriangleSurface>(
+    mut hooks: H, mut s: SurfaceScratch, mut patches: PatchPool, mut manifolds: ManifoldPool, mut record: ContactSurface, id: i32, surface: S,
+    materials: [SurfaceMaterial], material_map: [u16], shape_b: Shape, toucher: Toucher, sides: SurfaceSides, options: SurfaceOptions,
+) -> bool {
+    find_patch(mut patches, mut s, id, surface, sides.xf_a, shape_b.aabb)
+    let patch = patches.patches[id.to_u64()]
+    let count = collide_surface(mut s, mut patches.caches, patch.start.to_u64(), patch.count.to_u64(), surface, toucher, sides.xf_b.inv_mul(sides.xf_a),
+        options).to_i32()
+
+    let old_start = record.manifold_start
+    let old_count = record.manifold_count
+    if count == 1 && old_count == 1 {
+        // As most contacts are from one step to the next. It is written where it was.
+        rewrite_manifold(mut manifolds, s, old_start.to_u64(), sides)
+        mix_materials(mut hooks, mut record, manifolds, surface, materials, material_map, shape_b, toucher, sides)
+        return true
+    }
+    record.manifold_start = manifolds.alloc(count)
+    record.manifold_count = count
+    // The old ones are read until the new ones are written.
+    if count > 0 { write_manifolds(mut manifolds, s, record.manifold_start.to_u64(), old_start, old_count, sides) }
+    manifolds.release(old_start, old_count)
+    if count == 0 { return false }
+    mix_materials(mut hooks, mut record, manifolds, surface, materials, material_map, shape_b, toucher, sides)
+    true
+}
+
+/// Looks for the triangles near a shape, if it left the box in which that was done last.
+@inline
+priv fn find_patch<S: TriangleSurface>(mut patches: PatchPool, mut s: SurfaceScratch, id: i32, surface: S, xf: WorldTransform, box: AABB) {
+    if patches.patches[id.to_u64()].bounds.contains(box) { return }
+    let bounds = box.inflate(PATCH_MARGIN)
+    patches.patches[id.to_u64()].bounds = bounds
+    surface.triangles_in(bounds.transform((Transform { p: xf.p.to_vec3(), q: xf.q }).invert()), mut s.found)
+    patches.replace(id, s.found)
+}
+
+/// Writes the clusters that `collide_surface` left as the manifolds from `start` on. Of the old ones each serves one new one, that with the
+/// nearest normal, and each of its points one new point.
+priv fn write_manifolds(mut pool: ManifoldPool, s: SurfaceScratch, start: u64, old_start: i32, old_count: i32, sides: SurfaceSides) {
+    let turn = Matrix3.from_quat(sides.xf_b.q)
+    let between = sides.xf_b.p.sub(sides.xf_a.p)
+    let is_child = sides.offset is .Some(_)
+    let offset = sides.offset ?? Vec3.ZERO
+    let used: [bool; 8] = [false; 8]
+    for i in 0..s.clusters.len() {
+        let c = s.clusters[i]
+        let normal = turn.mul_vec(c.normal)
+        let match_at = NONE
+        let best = NORMAL_MATCH_TOLERANCE
+        for j in 0..old_count {
+            if used[j.to_u64()] { continue }
+            let cosine = pool.all[(old_start + j).to_u64()].normal.dot(normal)
+            if cosine > best {
+                match_at = j
+                best = cosine
+            }
+        }
+
+        let to = start + i
+        pool.all[to].normal = normal
+        pool.all[to].point_count = c.count.to_i32()
+        let old_points: u64 = 0
+        let from: u64 = 0
+        if match_at != NONE {
+            used[match_at.to_u64()] = true
+            from = (old_start + match_at).to_u64()
+            old_points = pool.all[from].point_count.to_u64()
+            pool.all[to].friction_impulse = pool.all[from].friction_impulse
+            pool.all[to].rolling_impulse = pool.all[from].rolling_impulse
+            pool.all[to].twist_impulse = pool.all[from].twist_impulse
+        }
+        let claimed: [bool; 4] = [false; 4]
+        for j in 0..c.count.to_u64() {
+            let source = s.cluster_points[c.start.to_u64() + j]
+            let anchor = turn.mul_vec(source.point)
+            let from_a = anchor.add(between)
+            if is_child { from_a = from_a.add(offset) }
+            let separation = source.separation - MESH_REST_OFFSET
+            let point = ManifoldPoint {
+                anchor_a: from_a.sub(sides.center_a), anchor_b: anchor.sub(sides.center_b), separation: separation, base_separation: separation,
+                feature_id: source.pair.id(), triangle_index: source.triangle_index, triangle_feature: source.triangle_feature, mesh_flags: source.mesh_flags,
+            }
+            for k in 0..old_points {
+                if !claimed[k] && pool.all[from].points[k].feature_id == point.feature_id && pool.all[from].points[k].triangle_index == point.triangle_index {
+                    point.normal_impulse = pool.all[from].points[k].normal_impulse
+                    point.persisted = true
+                    claimed[k] = true
+                    break
+                }
+            }
+            pool.all[to].points[j] = point
+        }
+    }
+}
+
+/// Does what `write_manifolds` does for a contact that had one manifold and still has one, in its place. What it has no points for is zero, as in a new
+/// one: a snapshot holds that too.
+priv fn rewrite_manifold(mut pool: ManifoldPool, s: SurfaceScratch, at: u64, sides: SurfaceSides) {
+    let turn = Matrix3.from_quat(sides.xf_b.q)
+    let between = sides.xf_b.p.sub(sides.xf_a.p)
+    let is_child = sides.offset is .Some(_)
+    let offset = sides.offset ?? Vec3.ZERO
+    let count = s.clusters[0].count.to_u64()
+    let start = s.clusters[0].start.to_u64()
+    let normal = turn.mul_vec(s.clusters[0].normal)
+    // The old points that can go on, before they are written over.
+    let had = pool.all[at].point_count.to_u64()
+    let old_points: u64 = 0
+    let old_ids: [u32; 4] = [0; 4]
+    let old_triangles: [i32; 4] = [0; 4]
+    let old_impulses: [f32; 4] = [0.0; 4]
+    if pool.all[at].normal.dot(normal) > NORMAL_MATCH_TOLERANCE {
+        old_points = had
+        for k in 0..old_points {
+            old_ids[k] = pool.all[at].points[k].feature_id
+            old_triangles[k] = pool.all[at].points[k].triangle_index
+            old_impulses[k] = pool.all[at].points[k].normal_impulse
+        }
+    } else {
+        pool.all[at].friction_impulse = Vec3.ZERO
+        pool.all[at].rolling_impulse = Vec3.ZERO
+        pool.all[at].twist_impulse = 0.0
+    }
+    pool.all[at].normal = normal
+    pool.all[at].point_count = count.to_i32()
+    let claimed: [bool; 4] = [false; 4]
+    for j in 0..count {
+        let source = s.cluster_points[start + j]
+        let anchor = turn.mul_vec(source.point)
+        let from_a = anchor.add(between)
+        if is_child { from_a = from_a.add(offset) }
+        let separation = source.separation - MESH_REST_OFFSET
+        let point = ManifoldPoint {
+            anchor_a: from_a.sub(sides.center_a), anchor_b: anchor.sub(sides.center_b), separation: separation, base_separation: separation,
+            feature_id: source.pair.id(), triangle_index: source.triangle_index, triangle_feature: source.triangle_feature, mesh_flags: source.mesh_flags,
+        }
+        for k in 0..old_points {
+            if !claimed[k] && old_ids[k] == point.feature_id && old_triangles[k] == point.triangle_index {
+                point.normal_impulse = old_impulses[k]
+                point.persisted = true
+                claimed[k] = true
+                break
+            }
+        }
+        pool.all[at].points[j] = point
+    }
+    while had > count {
+        had -= 1
+        pool.all[at].points[had] = ManifoldPoint {}
+    }
+}
+
+/// How the surfaces meet: the mean over all points, since each can be on a triangle of another material.
+priv fn mix_materials<H: StepHooks, S: TriangleSurface>(
+    mut hooks: H, mut record: ContactSurface, pool: ManifoldPool, surface: S, materials: [SurfaceMaterial], material_map: [u16], shape_b: Shape,
+    toucher: Toucher, sides: SurfaceSides,
+) {
+    let mb = shape_b.material
+    let friction: f32 = 0.0
+    let restitution: f32 = 0.0
+    let velocity = Vec3.ZERO
+    let samples: f32 = 0.0
+    for m in pool.run(record.manifold_start, record.manifold_count) {
+        for j in 0..m.point_count.to_u64() {
+            let place = surface.material_index(m.points[j].triangle_index.to_u64())
+            if material_map.len > 0 { place = material_map[place.to_u64()].to_i32() }
+            let index = std.num.clamp(place, 0, materials.len.to_i32() - 1)
+            let ma = materials[index.to_u64()]
+            friction = friction + hooks.mix_friction(ma.friction, ma.user_material_id, mb.friction, mb.user_material_id)
+            restitution = restitution + hooks.mix_restitution(ma.restitution, ma.user_material_id, mb.restitution, mb.user_material_id)
+            velocity = velocity.add(ma.tangent_velocity)
+            samples = samples + 1.0
+        }
+    }
+    let inverse = 1.0 / samples
+    record.friction = inverse * friction
+    record.restitution = inverse * restitution
+    record.tangent_velocity = sides.xf_a.q.rotate(velocity.scale(inverse)).sub(sides.xf_b.q.rotate(mb.tangent_velocity))
+    let radius = match toucher.kind {
+        .Sphere { sphere } => sphere.radius,
+        .Capsule { capsule } => capsule.radius,
+        .Hull => toucher.hull.inner_radius,
+    }
+    record.rolling_resistance = mb.rolling_resistance * radius
+}

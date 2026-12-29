@@ -1,0 +1,180 @@
+/// Writes down what is done to a world, so that it can be done again: here, or in Box3D and its viewer. A recording begins with a snapshot of the world, and
+/// has then every call that changes it, every step, and after each step a number of where all bodies are.
+///
+/// ```
+/// w.start_recording()
+/// ...
+/// if w.stop_recording() is .Some(bytes) { save(bytes) }
+/// ```
+namespace bbox3d
+
+/// What a recording begins with.
+priv const RECORDING_MAGIC: u32 = 0x43523342
+priv const RECORDING_MAJOR: u16 = 9
+priv const RECORDING_MINOR: u16 = 11
+priv const RECORDING_HEADER: u64 = 48
+
+/// More bytes than this the size of one record cannot say.
+priv const MOST_RECORD_BYTES: u64 = 0xFFFFFF
+
+/// Tells one query from others in a viewer: whose it is, and what for. Both can be left out.
+pub struct QueryTag { pub id: u64 = 0, pub name: str = "" }
+
+priv struct KnownTag { key: u64, tag: QueryTag }
+
+/// What a world keeps while it is recorded.
+pub struct WorldRecorder {
+    priv out: std.bytes.Bytes
+    priv shapes: GeometryTable
+    priv tags: Vec<KnownTag>
+    /// The box around all that the world has been.
+    priv bounds: Option<AABB>
+    /// Something was too large to be written, so what is there is not all that was done.
+    priv is_incomplete: bool
+}
+
+@inline
+pub fn World.is_recording(w: World) -> bool { !w.recorder.is_empty() }
+
+/// How many bytes the recording has so far.
+pub fn World.recording_size(w: World) -> u64 { if w.is_recording() { w.recorder[0].out.len() } else { 0 } }
+
+/// Begins to record, with the world as it is now. Does nothing if it is recorded already. The functions of the user in `StepHooks` are not in a recording: if they
+/// decide something, it can only be played with the same ones.
+pub fn World.start_recording(mut w: World) {
+    if w.is_recording() { return }
+    let r = WorldRecorder { out: std.bytes.Bytes.with_capacity(1 << 16), shapes: GeometryTable.new(), tags: [], bounds: .None, is_incomplete: false }
+    let at = make_place(mut r.out, RECORDING_HEADER)
+    let start = r.out.len()
+    write_image(w, mut r.shapes, mut r.out, false)
+    let size = r.out.len() - start
+    r.out.put_u32_le(at, RECORDING_MAGIC)
+    r.out.put_u16_le(at + 4, RECORDING_MAJOR)
+    r.out.put_u16_le(at + 6, RECORDING_MINOR)
+    // Of a pointer.
+    r.out.set(at + 8, 8)
+    r.out.put_u32_le(at + 12, LENGTH_UNITS_PER_METER.to_bits())
+    r.out.put_u64_le(at + 24, size)
+    w.recorder.push(move r)
+    note_hash(mut w)
+}
+
+/// Ends the recording and gives its bytes. `.None` if there was none, or if something could not be written: a record has less than 16 MB.
+pub fn World.stop_recording(mut w: World) -> Option<Vec<u8>> {
+    let .Some(r) = w.recorder.try_pop() else { return .None }
+    if r.is_incomplete { return .None }
+    let box = r.bounds ?? AABB {}
+    begin_record(mut r.out, OP_RECORDING_BOUNDS)
+    push_vec3(mut r.out, box.lower_bound)
+    push_vec3(mut r.out, box.upper_bound)
+    end_record(mut r.out, 24)
+    begin_record(mut r.out, OP_DESTROY_WORLD)
+    r.out.push_u32_le(world_number(w))
+    end_record(mut r.out, 4)
+
+    let at = r.out.len()
+    r.shapes.write_bytes(mut r.out)
+    r.out.push_u32_le(r.tags.len().to_u32())
+    for t in r.tags {
+        r.out.push_u64_le(t.key)
+        r.out.push_u64_le(t.tag.id)
+        push_text(mut r.out, t.tag.name)
+    }
+    r.out.put_u64_le(32, at)
+    r.out.put_u64_le(40, r.out.len() - at)
+    .Some(r.out.into_vec())
+}
+
+/// How Box3D writes the id of a world.
+@inline
+priv fn world_number(w: World) -> u32 { (w.world_id.to_u32() + 1) << 16 }
+
+@inline
+priv fn begin_record(mut out: std.bytes.Bytes, op: u8) {
+    out.push_byte(op)
+    out.push_u24_le(0)
+}
+
+/// Writes the size of the record that ends here.
+@inline
+priv fn end_record(mut out: std.bytes.Bytes, size: u64) { out.put_u24_le(out.len() - size - 3, size.to_u32()) }
+
+/// Writes down that something was done to the thing with the number `id`, and what else `rest` writes. Without a recording this is one comparison, and `rest` is
+/// not asked.
+@inline
+pub fn World.note(mut w: World, op: u8, id: u64, rest: |mut std.bytes.Bytes| -> ()) {
+    if !w.is_recording() { return }
+    let out = std.mem.take(mut w.recorder[0].out)
+    begin_record(mut out, op)
+    let start = out.len()
+    out.push_u64_le(id)
+    rest(mut out)
+    w.recorder[0].out = move out
+    keep_record(mut w.recorder[0], start)
+}
+
+/// The same for what is done to the world itself.
+@inline
+pub fn World.note_world(mut w: World, op: u8, rest: |mut std.bytes.Bytes| -> ()) {
+    if !w.is_recording() { return }
+    let world = world_number(w)
+    let out = std.mem.take(mut w.recorder[0].out)
+    begin_record(mut out, op)
+    let start = out.len()
+    out.push_u32_le(world)
+    rest(mut out)
+    w.recorder[0].out = move out
+    keep_record(mut w.recorder[0], start)
+}
+
+@inline
+pub fn World.note_f32(mut w: World, op: u8, id: u64, x: f32) { w.note(op, id, { mut out => push_f32(mut out, x) }) }
+@inline
+pub fn World.note_bool(mut w: World, op: u8, id: u64, x: bool) { w.note(op, id, { mut out => push_bool(mut out, x) }) }
+@inline
+pub fn World.note_only(mut w: World, op: u8, id: u64) { w.note(op, id, { mut _out => () }) }
+
+/// Writes down that a joint was made, and from what.
+@inline
+priv fn note_joint(mut w: World, op: u8, joint: i32, def: |mut std.bytes.Bytes| -> ()) {
+    let made = joint_id(w, joint).to_u64()
+    w.note_world(op, { mut out =>
+        def(mut out)
+        out.push_u64_le(made)
+    })
+}
+
+/// Ends the record whose content begins at `start`. One that is too large is taken away.
+priv fn keep_record(mut r: WorldRecorder, start: u64) {
+    let size = r.out.len() - start
+    if size > MOST_RECORD_BYTES {
+        r.out.truncate(start - 4)
+        r.is_incomplete = true
+        return
+    }
+    end_record(mut r.out, size)
+}
+
+/// Writes down where everything is.
+priv fn note_hash(mut w: World) {
+    let hash = hash_world(w)
+    w.note_world(OP_STATE_HASH, { mut out => out.push_u64_le(hash) })
+}
+
+/// The end of a step that is recorded.
+@cold
+priv fn note_step_end(mut w: World) {
+    note_hash(mut w)
+    if w.broad_phase.trees[0].proxy_count() + w.broad_phase.trees[1].proxy_count() + w.broad_phase.trees[2].proxy_count() == 0 { return }
+    let box = w.bounds()
+    w.recorder[0].bounds = .Some(if w.recorder[0].bounds is .Some(b) { b.union(box) } else { box })
+}
+
+/// The number that a hull has in the recording, if there is one.
+priv fn number_of_hull(mut w: World, hull: Hull) -> u32 { if w.is_recording() { intern_hull(mut w.recorder[0].shapes, hull) } else { 0 } }
+
+priv fn number_of_mesh(mut w: World, mesh: Mesh) -> u32 { if w.is_recording() { intern_mesh(mut w.recorder[0].shapes, mesh) } else { 0 } }
+
+priv fn number_of_field(mut w: World, field: HeightField) -> u32 { if w.is_recording() { intern_field(mut w.recorder[0].shapes, field) } else { 0 } }
+
+priv fn number_of_compound(mut w: World, compound: Compound) -> u32 { if w.is_recording() { intern_compound(mut w.recorder[0].shapes, compound) } else { 0 } }

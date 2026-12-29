@@ -1,0 +1,142 @@
+/// Gamepads. Their buttons are keys like any others, and so is each way that a stick can be pushed, only that those can be down a little.
+/// What windows and pages tell of a gamepad is turned into keys here, so that all of them do the same.
+namespace systole
+
+/// How a gamepad is held at a moment, in the order that browsers give to all of them: 17 buttons from 0 to 1, and then x and y of the
+/// left and of the right stick from -1 to 1, to the right and down.
+@derive(Eq, std.Json) pub struct Pad { buttons: Vec<f64>, axes: Vec<f64> }
+
+/// The keys for the buttons. They have the names of an Xbox gamepad, and are where those are on it: `pad_a` is the lowest of the four.
+const PAD_BUTTONS: [str; 17] = [
+    "pad_a", "pad_b", "pad_x", "pad_y", "pad_left_shoulder", "pad_right_shoulder", "pad_left_trigger", "pad_right_trigger"
+    "pad_back", "pad_start", "pad_left_stick", "pad_right_stick", "pad_up", "pad_down", "pad_left", "pad_right", "pad_home"
+]
+/// Two keys for each axis: one for less than nothing, and one for more.
+const PAD_WAYS: [str; 8] = [
+    "pad_left_stick_left", "pad_left_stick_right", "pad_left_stick_up", "pad_left_stick_down"
+    "pad_right_stick_left", "pad_right_stick_right", "pad_right_stick_up", "pad_right_stick_down"
+]
+
+/// A stick that nobody touches is seldom quite in the middle, and one that is pushed all the way seldom gets quite to its end.
+const STICK_REST: f64 = 0.15
+const STICK_END: f64 = 0.95
+const TRIGGER_REST: f64 = 0.05
+
+/// From where on something that can be pushed a little counts as pressed, and from where on no longer. Between the two it stays as it
+/// was, or a stick held there would press again and again.
+const PRESSED: f64 = 0.5
+const LET_GO: f64 = 0.4
+
+/// Whether this is a key of a gamepad.
+pub fn is_pad_key(key: str) -> bool {
+    for k in PAD_BUTTONS { if k == key { return true } }
+    for k in PAD_WAYS { if k == key { return true } }
+    false
+}
+
+/// Whether it can be down a little: a trigger, or a way to push a stick.
+fn is_gradual(key: str) -> bool {
+    for k in PAD_WAYS { if k == key { return true } }
+    key == "pad_left_trigger" || key == "pad_right_trigger"
+}
+
+/// A number from 0 to 1, in steps of a hundredth. More of them can't be told apart, and would only make recordings longer.
+fn step_of(x: f64) -> f64 { if x > 0.0 { std.f64.min(std.f64.round(x * 100.0) / 100.0, 1.0) } else { 0.0 } }
+
+/// Where a stick is without the parts of its way that don't count, around its middle and at its end.
+fn stick_at(x: f64, y: f64) -> (f64, f64) {
+    let far = std.f64.sqrt(x * x + y * y)
+    if !(far > STICK_REST) || !std.f64.is_finite(far) { return (0.0, 0.0) }
+    let by = std.f64.min((far - STICK_REST) / (STICK_END - STICK_REST), 1.0) / far
+    (x * by, y * by)
+}
+
+@derive(Eq) struct Lean { key: str, strength: f64 }
+
+/// The keys that are down on these gamepads, and how far. They all count as one, so whoever has several can use any.
+fn pad_keys(pads: Vec<Pad>) -> Vec<Lean> {
+    let out: Vec<Lean> = []
+    for p in pads {
+        for i in 0..std.num.min(p.buttons.len(), PAD_BUTTONS.len()) {
+            let x = p.buttons[i]
+            if is_gradual(PAD_BUTTONS[i]) { most_of(mut out, PAD_BUTTONS[i], step_of((x - TRIGGER_REST) / (1.0 - TRIGGER_REST))) }
+            else if x >= PRESSED { most_of(mut out, PAD_BUTTONS[i], 1.0) }
+        }
+        for s in 0..std.num.min(p.axes.len() / 2, 2) {
+            let (x, y) = stick_at(p.axes[s * 2], p.axes[s * 2 + 1])
+            for (n, much) in [(0u64, -x), (1, x), (2, -y), (3, y)] { most_of(mut out, PAD_WAYS[s * 4 + n], step_of(much)) }
+        }
+    }
+    out
+}
+
+fn most_of(mut all: Vec<Lean>, key: str, strength: f64) {
+    if strength <= 0.0 { return }
+    for i in 0..all.len() { if all[i].key == key { all[i].strength = std.f64.max(all[i].strength, strength); return } }
+    all.push(Lean { key: key.clone(), strength })
+}
+
+/// How far a key is down that can be down a little. It counts as pressed while it `is_down`. One that a player has just chosen for an action
+/// is `spent` until it is let go of, or it would do at once what it was chosen for.
+@derive(Copy, Eq, std.Json, Part) @std.Json(deny_unknown_fields)
+pub struct Leaning { strength: f64, is_down: bool = false, spent: bool = false }
+
+fn KeyDown.is_down(k: KeyDown) -> bool { if k.leaning is .Some(l) { l.is_down } else { true } }
+
+/// Holds a key down as far as `strength` says, from 0 to 1, for the next `ticks` ticks. It is a new press only if it wasn't down before.
+fn World.lean_on<G>(mut w: World<G>, key: str, ticks: u64, strength: f64, player: u64) {
+    let me = player - 1
+    if w.players[me].listening is .Some(l) {
+        if l.key == "" && strength >= PRESSED { w.players[me].listening = .Some(Listening { action: l.action.clone(), key: key.clone(), leans: .Some(true) }) }
+        return
+    }
+    if w.actions_on(key, player).len() == 0 { return }
+    let before = w.seen_actions(player)
+    let i: u64 = 0
+    while i < w.players[me].keys_down.len() && w.players[me].keys_down[i].key != key { i += 1 }
+    if i == w.players[me].keys_down.len() { w.players[me].keys_down.push(KeyDown { key: key.clone(), ticks, leaning: .Some(Leaning { strength: 0.0 }) }) }
+    let k = w.players[me].keys_down[i].clone()
+    let old = k.leaning ?? Leaning { strength: 1.0, is_down: true }
+    let is_down = !old.spent && (strength >= PRESSED || old.is_down && (strength >= LET_GO || k.fresh))
+    k.fresh = is_down && (k.fresh || !old.is_down)
+    k.ticks = ticks
+    k.leaning = .Some(Leaning { strength, is_down, spent: old.spent })
+    w.players[me].keys_down[i] = k
+    w.let_go_since(before, player)
+}
+
+/// How far an action is down, for those that aren't down all the way.
+fn World.partly<G>(w: World<G>, player: u64) -> Vec<Lean> {
+    let me = player - 1
+    let out: Vec<Lean> = []
+    for k in w.players[me].keys_down { if k.leaning is .Some(l) { if !l.spent { for name in w.actions_on(k.key, player) { most_of(mut out, name, l.strength) } } } }
+    if out.len() == 0 { return out }
+    for k in w.players[me].keys_down { if k.leaning is .None { for name in w.actions_on(k.key, player) { out.retain { a => a.key != name } } } }
+    for h in w.players[me].held { out.retain { a => a.key != h.action } }
+    out
+}
+
+/// How a key of a gamepad is called: `Pad A`, `Pad left stick up`.
+fn pad_label(key: str) -> str {
+    let out = "Pad "
+    let rest = std.bytes.of_str(key)
+    for i in 4..rest.len() { out.push_byte(if rest.len() == 5 { std.text.ascii_upper(rest[i]) } else if rest[i] == '_' { ' ' } else { rest[i] }) }
+    out
+}
+
+/// What a gamepad did since the last time, as what the game has to be asked for.
+fn Hands.feel(mut h: Hands, pads: Vec<Pad>) -> Vec<Request> {
+    let out: Vec<Request> = []
+    let now = pad_keys(pads)
+    let down = [k.key.clone() for k in now]
+    h.tired.retain { key => down.contains(key) }
+    now.retain { k => !h.tired.contains(k.key) }
+    for old in h.pads.clone() { if !down.contains(old.key) { h.note(old.key, false); out.push(.Key { key: old.key.clone(), ticks: 0 }) } }
+    for k in now {
+        if h.pads.contains(k) { continue }
+        h.note(k.key, true)
+        out.push(.Key { key: k.key.clone(), ticks: FOR_LONG, strength: if is_gradual(k.key) { .Some(k.strength) } else { .None } })
+    }
+    h.pads = now
+    out
+}

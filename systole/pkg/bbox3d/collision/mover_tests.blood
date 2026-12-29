@@ -1,0 +1,65 @@
+/// The tests of Box3D for the planes of a character: `test_mover.c`, but for meshes, height fields and compounds. Those that need a world
+/// are in `body_query_tests.blood`.
+namespace bbox3d
+
+priv fn hard_plane(normal: Vec3, offset: f32) -> CollisionPlane { CollisionPlane { plane: Plane { normal: normal, offset: offset } } }
+
+test "a mover comes out of the farther of two parallel planes" {
+    let planes = [hard_plane(Vec3.AXIS_Z, 0.5), hard_plane(Vec3.AXIS_Z, 1.0)]
+    let result = solve_planes(mut planes, Vec3.ZERO)
+    assert result.iteration_count == 2 && near(result.delta.z, 1.0, 0.0055)
+}
+
+test "a mover deep in two planes takes all the rounds there are" {
+    let target = Vec3.new(-2.5390625, 0.0, -73.6880798)
+    let planes = [hard_plane(Vec3.new(0.0, -0.23941046, 0.970918416), 0.390724182), hard_plane(Vec3.AXIS_Z, 1.49998093)]
+    for plane in mut planes { plane.plane.offset -= plane.plane.normal.dot(target) }
+    assert solve_planes(mut planes, Vec3.ZERO).iteration_count == 20
+}
+
+test "a soft plane pushes no farther than it can, and leaves the velocity" {
+    let planes = [CollisionPlane { plane: Plane { normal: Vec3.AXIS_Y, offset: 1.0 }, push_limit: 0.25, clip_velocity: false }]
+    let result = solve_planes(mut planes, Vec3.ZERO)
+    assert result.delta == Vec3.new(0.0, 0.25, 0.0) && planes[0].push == 0.25
+    let velocity = Vec3.new(1.0, -2.0, 0.0)
+    assert clip_vector(planes, velocity) == velocity
+    planes[0].clip_velocity = true
+    assert clip_vector(planes, velocity) == Vec3.AXIS_X
+    // What goes away from it stays, and so does all that goes into a plane that did not push.
+    assert clip_vector(planes, Vec3.AXIS_Y) == Vec3.AXIS_Y
+    planes[0].push = 0.0
+    assert clip_vector(planes, velocity) == velocity
+}
+
+test "a mover and a sphere" {
+    let shape = Sphere { radius: 0.5 }
+    assert shape.collide_mover(Capsule { center1: Vec3.new(4.0, 3.0, 0.0), center2: Vec3.new(6.0, 3.0, 0.0), radius: 0.2 }) is .None
+    let .Some(touching) = shape.collide_mover(Capsule { center1: Vec3.new(-1.0, 0.6, 0.0), center2: Vec3.new(1.0, 0.6, 0.0), radius: 0.2 }) else { assert false; return }
+    assert touching.plane.normal.is_normalized() && touching.plane.normal.y > 0.99 && near(touching.plane.offset, 0.1, 1.0e-5)
+    // Right through its center.
+    let .Some(deep) = shape.collide_mover(Capsule { center1: Vec3.new(-1.0, 0.0, 0.0), center2: Vec3.AXIS_X, radius: 0.2 }) else { assert false; return }
+    assert deep.plane.normal.is_normalized() && near(deep.plane.normal.x, 0.0, 1.0e-5) && near(deep.plane.offset, 0.7, 1.0e-5)
+}
+
+test "a mover and a capsule" {
+    let shape = Capsule { center1: Vec3.new(-1.0, 0.0, 0.0), center2: Vec3.AXIS_X, radius: 0.3 }
+    assert shape.collide_mover(Capsule { center1: Vec3.new(-1.0, 5.0, 0.0), center2: Vec3.new(1.0, 5.0, 0.0), radius: 0.2 }) is .None
+    let .Some(touching) = shape.collide_mover(Capsule { center1: Vec3.new(-1.0, 0.4, 0.0), center2: Vec3.new(1.0, 0.4, 0.0), radius: 0.2 }) else { assert false; return }
+    assert touching.plane.normal.is_normalized() && touching.plane.normal.y > 0.99 && near(touching.plane.offset, 0.1, 1.0e-5)
+    // Across it, through the middle.
+    let .Some(deep) = shape.collide_mover(Capsule { center1: Vec3.new(0.0, 0.0, -1.0), center2: Vec3.AXIS_Z, radius: 0.2 }) else { assert false; return }
+    let n = deep.plane.normal
+    assert n.is_normalized() && near(n.x, 0.0, 1.0e-5) && near(n.z, 0.0, 1.0e-5) && near(deep.plane.offset, 0.5, 1.0e-5)
+    // In the same place.
+    let .Some(same) = shape.collide_mover(Capsule { radius: 0.2, ..shape }) else { assert false; return }
+    assert same.plane.normal.is_normalized() && near(same.plane.normal.x, 0.0, 1.0e-5) && near(same.plane.offset, 0.5, 1.0e-5)
+}
+
+test "a mover and a hull" {
+    let shape = Hull.from_cube(0.5)
+    assert shape.collide_mover(Capsule { center1: Vec3.new(-0.3, 5.0, 0.0), center2: Vec3.new(0.3, 5.0, 0.0), radius: 0.2 }) is .None
+    let .Some(touching) = shape.collide_mover(Capsule { center1: Vec3.new(-0.3, 0.6, 0.0), center2: Vec3.new(0.3, 0.6, 0.0), radius: 0.2 }) else { assert false; return }
+    assert touching.plane.normal.is_normalized() && touching.plane.normal.y > 0.99 && near(touching.plane.offset, 0.1, 1.0e-4)
+    // Inside there is no plane.
+    assert shape.collide_mover(Capsule { center1: Vec3.new(-0.2, 0.0, 0.0), center2: Vec3.new(0.2, 0.0, 0.0), radius: 0.1 }) is .None
+}

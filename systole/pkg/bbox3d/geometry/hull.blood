@@ -22,6 +22,8 @@ pub struct Hull {
     pub volume: f32 = 0.0
     /// The radius of the largest ball around the center that fits in.
     pub inner_radius: f32 = 0.0
+    /// How far its farthest point is from the center of its box.
+    pub outer_radius: f32 = 0.0
     /// The center of mass.
     pub center: Vec3 = Vec3 {}
     /// The inertia about the center, for a density of 1.
@@ -38,9 +40,44 @@ pub struct Hull {
     pub soa_points: Vec<f32> = []
     /// The normals of the faces in the same way, filled up with zeros.
     pub soa_normals: Vec<f32> = []
+    /// The offsets of the faces, filled up with infinities.
+    pub soa_offsets: Vec<f32> = []
     /// For each edge, the cosine of the angle between the normals of its faces.
     pub edge_cosines: Vec<f32> = []
+    /// The edges again, eight to a group, with what tells whether one can make the axis that parts the hull from another.
+    pub edge_groups: Vec<EdgeGroup> = []
+    /// Where the edges of each group are.
+    pub edge_lines: Vec<EdgeLines> = []
+    /// For each half edge, the unit vector along it.
+    pub edge_axes: Vec<Vec3> = []
+    /// The planes through the edges of each face that bound what is over it, eight to a group. Those of face `f` are the groups
+    /// from `face_sides[f]` to `face_sides[f + 1]`, in the order of its edges.
+    pub side_groups: Vec<SideGroup> = []
+    pub face_sides: Vec<u16> = []
 }
+
+/// Eight sides of a face, and their half edges. Over the end nothing is ever beyond them: their offsets are infinite.
+@derive(Copy)
+pub struct SideGroup {
+    pub normal: Vec3x8
+    pub offset: simd<f32, 8>
+    pub edges: [u8; 8]
+}
+
+/// Eight edges: the planes of the two faces of each, and the cosine between them. Over the end the offsets are NaN, so that what
+/// is computed from them never compares.
+@derive(Copy)
+pub struct EdgeGroup {
+    pub normal1: Vec3x8
+    pub offset1: simd<f32, 8>
+    pub normal2: Vec3x8
+    pub offset2: simd<f32, 8>
+    pub cosine: simd<f32, 8>
+}
+
+/// Where eight edges start, and from there to their ends. Over the end all is zero.
+@derive(Copy)
+pub struct EdgeLines { pub start: Vec3x8, pub along: Vec3x8 }
 
 /// How long a list for eight at a time is.
 @inline(always)
@@ -63,32 +100,26 @@ pub fn Hull.support_vertex(h: Hull, direction: Vec3) -> u64 {
     let ys = h.soa_points[stride..2 * stride]
     let zs = h.soa_points[2 * stride..3 * stride]
     let d = Vec3x8.splat(direction)
+    let least = std.simd.f32x8.splat(-std.f32.MAX)
+    if stride == 8 {
+        // A box, or not much more. What does not compare is never the most, and if nothing is, it is the first vertex.
+        let dots = max_x8(d.dot(Vec3x8.load(xs, ys, zs, 0)), least)
+        return (dots == max_lane_x8(dots)).bitmask().trailing_zeros().to_u64() & 7
+    }
     let eight = std.simd.f32x8.splat(8.0)
     let index = std.simd.f32x8.from_array([0.0, 1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0])
-    let best_dot = std.simd.f32x8.splat(-std.f32.MAX)
-    let best_index = std.simd.f32x8.splat(-1.0)
+    let best_dot = least
+    let best_index = std.simd.f32x8.splat(0.0)
     let i: u64 = 0
     while i < stride {
-        let v = Vec3x8.load(xs, ys, zs, i)
-        let dot = d.dot(v)
+        let dot = d.dot(Vec3x8.load(xs, ys, zs, i))
         let better = dot > best_dot
         best_dot = blend_x8(best_dot, dot, better)
         best_index = blend_x8(best_index, index, better)
         index = index + eight
         i = i + 8
     }
-    let dots: [f32; 8] = std.simd.f32x8.to_array(best_dot)
-    let indices: [f32; 8] = std.simd.f32x8.to_array(best_index)
-    let best: f32 = -1.0
-    let most = -std.f32.MAX
-    for lane in 0..8 {
-        let at = indices[lane]
-        if at >= 0.0 && (dots[lane] > most || (dots[lane] == most && at < best)) {
-            best = at
-            most = dots[lane]
-        }
-    }
-    max_f32(best, 0.0).to_u64()
+    first_of_most_x8(best_dot, best_index)
 }
 
 /// The face whose normal goes most along a direction. The first one wins.
@@ -219,12 +250,22 @@ pub fn Hull.is_valid(h: Hull) -> bool {
     h.volume > 0.0 && h.surface_area > 0.0 && h.inner_radius > 0.0
 }
 
-/// Whether two hulls are the same, bit for bit.
+/// Whether two hulls are the same, bit for bit, in all that `write_bytes` writes.
 pub fn Hull.same(a: Hull, b: Hull) -> bool {
-    if a.hash != b.hash || a.points.len() != b.points.len() || a.edges.len() != b.edges.len() { return false }
-    let first = std.bytes.Bytes.new()
-    let second = std.bytes.Bytes.new()
-    a.write_bytes(mut first)
-    b.write_bytes(mut second)
-    first.view_of() == second.view_of()
+    if a.hash != b.hash || a.points.len() != b.points.len() || a.edges.len() != b.edges.len() || a.planes.len() != b.planes.len() { return false }
+    if !same_aabb(a.aabb, b.aabb) || !same_f32(a.surface_area, b.surface_area) || !same_f32(a.volume, b.volume) ||
+        !same_f32(a.inner_radius, b.inner_radius) || !same_vec3(a.center, b.center) || !same_vec3(a.central_inertia.cx, b.central_inertia.cx) ||
+        !same_vec3(a.central_inertia.cy, b.central_inertia.cy) || !same_vec3(a.central_inertia.cz, b.central_inertia.cz) {
+        return false
+    }
+    if a.vertex_edges != b.vertex_edges || a.face_edges != b.face_edges || !same_vec3s(a.points, b.points) { return false }
+    for i in 0..a.edges.len() {
+        let (x, y) = (a.edges[i], b.edges[i])
+        if x.next != y.next || x.twin != y.twin || x.origin != y.origin || x.face != y.face { return false }
+    }
+    for i in 0..a.planes.len() {
+        let (x, y) = (a.planes[i], b.planes[i])
+        if !same_vec3(x.normal, y.normal) || !same_f32(x.offset, y.offset) { return false }
+    }
+    same_f32s(a.soa_points, b.soa_points) && same_f32s(a.soa_normals, b.soa_normals) && same_f32s(a.edge_cosines, b.edge_cosines)
 }

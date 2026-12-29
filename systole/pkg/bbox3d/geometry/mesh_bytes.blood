@@ -1,0 +1,93 @@
+/// A mesh as the bytes that Box3D keeps it in, and the hash of them.
+namespace bbox3d
+
+/// What the bytes of a mesh begin with. It changes when what they mean does.
+pub const MESH_VERSION: u64 = 0x24AA0BF74682501D
+
+priv const MESH_HEADER: u64 = 104
+
+/// Appends the mesh in little endian: the numbers, where each list starts, and the lists, each from a multiple of 8.
+pub fn Mesh.write_bytes(m: Mesh, mut out: std.bytes.Bytes) {
+    let start = out.len()
+    let vertices = m.vertices.len()
+    let triangles = m.triangles.len()
+    let has_edges = !m.edge_angles.is_empty()
+    let vertex_at = MESH_HEADER + align8(32 * m.nodes.len())
+    let triangle_at = vertex_at + align8(12 * vertices)
+    let material_at = triangle_at + align8(12 * triangles)
+    let flag_at = material_at + align8(triangles)
+    let angle_at = flag_at + align8(triangles)
+    let vertex_flag_at = angle_at + align8(3 * triangles)
+    let ring_start_at = vertex_flag_at + align8(vertices)
+    let ring_at = ring_start_at + align8(4 * (vertices + 1))
+    let size = angle_at
+    if has_edges {
+        size = ring_at + align8(2 * m.ring_codes.len() + 2 * ringed_count(m))
+    }
+
+    out.push_u64_le(MESH_VERSION)
+    out.push_u64_le(m.hash)
+    out.push_u32_le(size.to_u32())
+    push_vec3(mut out, m.aabb.lower_bound)
+    push_vec3(mut out, m.aabb.upper_bound)
+    push_f32(mut out, m.surface_area)
+    out.push_u32_le(m.tree_height.to_u32())
+    out.push_u32_le(m.degenerate_count.to_u32())
+    for n in [MESH_HEADER, m.nodes.len(), vertex_at, vertices, triangle_at, triangles, material_at] { out.push_u32_le(n.to_u32()) }
+    out.push_u32_le(m.material_count.to_u32())
+    out.push_u32_le(flag_at.to_u32())
+    for n in [angle_at, vertex_flag_at, ring_start_at] { out.push_u32_le(if has_edges { n.to_u32() } else { 0 }) }
+
+    for n in m.nodes {
+        push_vec3(mut out, n.lower_bound)
+        out.push_u32_le(n.data)
+        push_vec3(mut out, n.upper_bound)
+        out.push_u32_le(if n.is_leaf() { n.link } else { 0 })
+    }
+    for p in m.vertices { push_vec3(mut out, p) }
+    pad8(mut out, start)
+    for t in m.triangles { for c in t.corners { out.push_u32_le(c) } }
+    pad8(mut out, start)
+    out.push_bytes(m.material_indices)
+    pad8(mut out, start)
+    out.push_bytes(m.flags)
+    pad8(mut out, start)
+    if !has_edges { return }
+
+    for a in m.edge_angles { out.push_byte(a.to_u8()) }
+    pad8(mut out, start)
+    out.push_bytes(m.vertex_flags)
+    pad8(mut out, start)
+    // In bytes, with the number of cliffs before the directions of each vertex that has any.
+    let at = ring_at
+    for v in 0..vertices {
+        out.push_u32_le(at.to_u32())
+        let n = (m.ring_starts[v + 1] - m.ring_starts[v]).to_u64()
+        if n > 0 { at += 2 + 2 * n }
+    }
+    out.push_u32_le(at.to_u32())
+    pad8(mut out, start)
+    for v in 0..vertices {
+        let codes: [u16] = m.ring_codes[m.ring_starts[v].to_u64()..m.ring_starts[v + 1].to_u64()]
+        if codes.is_empty() { continue }
+        out.push_u16_le(m.ring_cliffs[v])
+        for code in codes { out.push_u16_le(code) }
+    }
+    pad8(mut out, start)
+}
+
+/// How many vertices have directions.
+priv fn ringed_count(m: Mesh) -> u64 {
+    let n: u64 = 0
+    for v in 0..m.vertices.len() { if m.ring_starts[v + 1] > m.ring_starts[v] { n += 1 } }
+    n
+}
+
+/// Sets the hash, which is taken with zero in its place. It is never zero.
+priv fn set_mesh_hash(mut m: Mesh) {
+    m.hash = 0
+    let bytes = std.bytes.Bytes.with_capacity(MESH_HEADER + 32 * m.nodes.len() + 12 * m.vertices.len() + 40 * m.triangles.len())
+    m.write_bytes(mut bytes)
+    let hash = rapidhash(bytes.view_of())
+    m.hash = if hash == 0 { 1 } else { hash }
+}

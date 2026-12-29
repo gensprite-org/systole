@@ -1,0 +1,106 @@
+/// Surfaces made of triangles, as what touches them sees them.
+namespace bbox3d
+
+/// What a contact asks of a surface: a mesh, or anything else that has triangles. The code that asks is compiled for each kind of surface by
+/// itself, so it is chosen once for a contact and costs nothing for each triangle.
+///
+/// The corners of a triangle are 0 to 2, seen from the front turning left, and the edge 0 to 2 starts at the corner of the same number.
+pub trait TriangleSurface {
+    /// Lists the triangles that overlap a box, or are near it, from the least to the greatest.
+    fn triangles_in(self_: Self, bounds: AABB, mut found: Vec<i32>)
+
+    fn corners(self_: Self, triangle: u64) -> [Vec3; 3]
+
+    /// The normal of the triangle on the other side of an edge. False if there is none.
+    fn neighbor_normal(self_: Self, triangle: u64, edge: u64, mut normal: Vec3) -> bool
+
+    /// Whether nothing is folded to the front at a corner, and something is to the back.
+    fn is_convex_corner(self_: Self, triangle: u64, corner: u64) -> bool
+
+    /// Whether a contact with a corner can have this normal: one that leans to no edge there, by more than the sine `tolerance`.
+    fn is_in_corner_cone(self_: Self, triangle: u64, corner: u64, normal: Vec3, tolerance: f32) -> bool
+
+    /// The place of the triangle in the materials of the shape.
+    fn material_index(self_: Self, triangle: u64) -> i32
+}
+
+/// A mesh at a scale.
+@derive(Copy)
+pub struct MeshSurface {
+    pub mesh: view Mesh
+    pub scale: Vec3
+    /// The second and the third corner of a triangle as the mesh has them. They change places in a mirror.
+    priv second: u64
+    priv third: u64
+}
+
+@inline
+pub fn MeshSurface.of(mesh: Mesh, scale: Vec3) -> MeshSurface from { mesh } {
+    let mirrored = is_mirrored(scale)
+    MeshSurface { mesh: mesh, scale: scale, second: if mirrored { 2 } else { 1 }, third: if mirrored { 1 } else { 2 } }
+}
+
+impl TriangleSurface for MeshSurface {
+    fn triangles_in(self_: Self, bounds: AABB, mut found: Vec<i32>) { self_.mesh.triangles_in(self_.scale, bounds, mut found) }
+
+    @inline(always)
+    fn corners(self_: Self, triangle: u64) -> [Vec3; 3] {
+        let c = self_.mesh.triangles[triangle].corners
+        [
+            self_.scale.mul(self_.mesh.vertices[c[0].to_u64()]), self_.scale.mul(self_.mesh.vertices[c[self_.second].to_u64()]),
+            self_.scale.mul(self_.mesh.vertices[c[self_.third].to_u64()]),
+        ]
+    }
+
+    fn neighbor_normal(self_: Self, triangle: u64, edge: u64, mut normal: Vec3) -> bool {
+        self_.mesh.neighbor_normal(self_.scale, triangle, edge, mut normal)
+    }
+
+    fn is_convex_corner(self_: Self, triangle: u64, corner: u64) -> bool {
+        self_.mesh.vertex_flag(self_.scale, triangle, corner) & (MESH_FLAT_VERTEX | MESH_CONCAVE_VERTEX) == 0
+    }
+
+    fn is_in_corner_cone(self_: Self, triangle: u64, corner: u64, normal: Vec3, tolerance: f32) -> bool {
+        self_.mesh.is_in_vertex_ring(self_.scale, triangle, corner, normal, tolerance)
+    }
+
+    @inline
+    fn material_index(self_: Self, triangle: u64) -> i32 { self_.mesh.material_indices[triangle].to_i32() }
+}
+
+/// A height field, which always has the scale that it was made with.
+@derive(Copy)
+pub struct HeightSurface { pub field: view HeightField }
+
+impl TriangleSurface for HeightSurface {
+    fn triangles_in(self_: Self, bounds: AABB, mut found: Vec<i32>) { self_.field.triangles_in(bounds, mut found) }
+
+    @inline(always)
+    fn corners(self_: Self, triangle: u64) -> [Vec3; 3] { self_.field.corners(triangle) }
+
+    fn neighbor_normal(self_: Self, triangle: u64, edge: u64, mut normal: Vec3) -> bool { self_.field.neighbor_normal(triangle, edge, mut normal) }
+
+    fn is_convex_corner(self_: Self, triangle: u64, corner: u64) -> bool { self_.field.is_convex_corner(triangle, corner) }
+
+    fn is_in_corner_cone(self_: Self, triangle: u64, corner: u64, normal: Vec3, tolerance: f32) -> bool {
+        self_.field.is_in_corner_cone(triangle, corner, normal, tolerance)
+    }
+
+    @inline
+    fn material_index(self_: Self, triangle: u64) -> i32 { self_.field.material_indices[triangle >> 1].to_i32() }
+}
+
+/// What touches a surface.
+@derive(Copy)
+pub struct Toucher {
+    pub kind: ToucherKind
+    /// Which one, if it is a hull, and else any, like `Solids.no_hull`. It is here and not in `ToucherKind`, so that there always is one.
+    pub hull: view Hull
+}
+
+@derive(Copy)
+pub enum ToucherKind {
+    Sphere { sphere: Sphere }
+    Capsule { capsule: Capsule }
+    Hull
+}

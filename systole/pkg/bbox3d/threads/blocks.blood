@@ -1,0 +1,224 @@
+/// The work of the solver in blocks, each of which one thread has at a time. A contact stays in its block and in its lane from step to step, so
+/// that its lanes can be used again, as they are with one thread.
+namespace bbox3d
+
+/// How much work is worth a thread, for `World.set_work_sizes`. With less in each part more threads find something to do, but taking a part costs too.
+/// Nothing but time depends on it.
+@derive(Copy, Eq)
+pub struct WorkSizes {
+    /// With at least this many awake bodies, use all available threads. Otherwise allow one thread per
+    /// group of this many awake contacts and joints, with at least one thread for the step.
+    pub step: u64 = 256
+    /// How many contacts, bodies and joints are solved together. The first two are multiples of eight.
+    pub contacts: u64 = 64
+    pub bodies: u64 = 128
+    pub joints: u64 = 128
+    /// The least part of a list where little is to do for each item.
+    pub items: u64 = 256
+    /// The same for what takes long: fast bodies and sensors.
+    pub sweeps: u64 = 4
+}
+
+/// All as small as can be, to try whether threads do right with little to do.
+pub const WorkSizes.LEAST: WorkSizes = WorkSizes { step: 0, contacts: 8, bodies: 8, joints: 1, items: 1, sweeps: 1 }
+
+pub fn World.work_sizes(w: World) -> WorkSizes { w.step.blocks.sizes }
+
+/// Sets how `World.step_threads` shares out its work.
+pub fn World.set_work_sizes(mut w: World, sizes: WorkSizes) fails { WorldError } {
+    let eights = sizes.contacts > 0 && sizes.contacts % 8 == 0 && sizes.bodies > 0 && sizes.bodies % 8 == 0
+    if !eights || sizes.joints == 0 || sizes.items == 0 || sizes.sweeps == 0 { fail .InvalidInput }
+    w.step.blocks.sizes = sizes
+    w.step.blocks.forget()
+}
+
+/// Convex contacts of one color.
+pub struct ContactBlock {
+    wide: Vec<WideContact> = []
+    rest: Vec<WideRest> = []
+    warm: Vec<WarmStart> = []
+    /// Which contacts of the color they are.
+    color: u64 = 0, start: u64 = 0, end: u64 = 0
+    /// The lanes have impulses that were stored, and nobody told them yet.
+    is_stored: bool = false
+}
+
+/// Contacts with surfaces, of one color.
+pub struct RunBlock {
+    runs: RunBuffers = RunBuffers {}
+    /// How many of `runs.wide` are in use.
+    used: u64 = 0
+    is_stored: bool = false
+}
+
+/// Joints of one color.
+pub struct JointBlock {
+    joints: JointBuffers
+    /// Which joints of the color they are.
+    color: u64 = 0, start: u64 = 0, end: u64 = 0
+    /// The runs of all of them.
+    range: ColorRange = ColorRange {}
+    /// Ids of those that pulled harder than their thresholds. One can be here several times.
+    loud: Vec<i32> = []
+}
+
+/// Bodies that follow each other in the awake set.
+pub struct BodyBlock {
+    start: u64 = 0, end: u64 = 0
+    motions: Vec<BodyMotion> = []
+    gyroscopes: Vec<WideGyroscope> = []
+}
+
+/// The contacts and joints that found no color, which one thread solves in order, before the first color.
+pub struct SlowBlock {
+    contacts: Vec<OverflowContact> = []
+    manifolds: Vec<OverflowManifold> = []
+    joints: JointBuffers
+    has_work: bool = false
+}
+
+/// One thing for a thread to do in a stage: a block, by its place in the list of its kind.
+@derive(Copy)
+pub struct Unit { kind: UnitKind, index: u64 }
+
+@derive(Copy, Eq)
+pub enum UnitKind { Slow, Bodies, Contacts, Runs, Joints }
+
+/// Units that follow each other in `SolverBlocks.units`.
+@derive(Copy)
+pub struct UnitRange { start: u64 = 0, end: u64 = 0 }
+
+/// What the solver keeps when it works with threads.
+pub struct SolverBlocks {
+    pub sizes: WorkSizes = WorkSizes {}
+    contacts: Vec<ContactBlock> = []
+    runs: Vec<RunBlock> = []
+    /// Boxed so wrapping and locking each block moves a small handle instead of all of `JointBuffers`.
+    joints: Vec<std.Box<JointBlock>> = []
+    bodies: Vec<BodyBlock> = []
+    /// Of each color, its blocks in `contacts` and in `runs`. It keeps them also while it has no use for them.
+    contact_places: Vec<Vec<u64>> = []
+    run_places: Vec<Vec<u64>> = []
+    units: Vec<Unit> = []
+    /// Of all bodies, and of each color that has any.
+    body_units: UnitRange = UnitRange {}
+    color_units: Vec<UnitRange> = []
+    /// The contacts with surfaces of a color, in the order in which they are solved.
+    sorted: Vec<i32> = []
+    stages: Vec<SolverStage> = []
+    /// The last step was solved here, and not by one thread, which has lanes of its own.
+    in_use: bool = false
+}
+
+/// Shares out all awake bodies, joints and contacts, but for the overflow.
+priv fn lay_out_blocks(mut b: SolverBlocks, colors: [GraphColor], surfaces: [ContactSurface], body_count: u64) {
+    b.units.clear()
+    b.color_units.clear()
+    b.units.push(Unit { kind: .Slow, index: 0 })
+
+    let count = (body_count + b.sizes.bodies - 1) / b.sizes.bodies
+    grow_with(mut b.bodies, count) { BodyBlock {} }
+    for i in 0..count {
+        b.bodies[i].start = i * b.sizes.bodies
+        b.bodies[i].end = std.num.min((i + 1) * b.sizes.bodies, body_count)
+        b.units.push(Unit { kind: .Bodies, index: i })
+    }
+    b.body_units = UnitRange { start: 1, end: b.units.len() }
+    grow_with(mut b.contact_places, colors.len) { [] }
+    grow_with(mut b.run_places, colors.len) { [] }
+
+    let joint_blocks: u64 = 0
+    for color in 0..OVERFLOW_COLOR.to_u64() {
+        let start = b.units.len()
+        let joint_count = colors[color].joints.len()
+        let from: u64 = 0
+        while from < joint_count {
+            if joint_blocks == b.joints.len() { b.joints.push(std.Box.new(JointBlock { joints: JointBuffers.new() })) }
+            let end = std.num.min(from + b.sizes.joints, joint_count)
+            let slot = b.joints[joint_blocks].view_of_mut()
+            slot[0].color = color
+            slot[0].start = from
+            slot[0].end = end
+            b.units.push(Unit { kind: .Joints, index: joint_blocks })
+            joint_blocks += 1
+            from = end
+        }
+        lay_out_contacts(mut b, color, colors[color].convex.len())
+        lay_out_surfaces(mut b, color, colors[color].others, surfaces)
+        if b.units.len() > start { b.color_units.push(UnitRange { start: start, end: b.units.len() }) }
+    }
+}
+
+priv fn lay_out_contacts(mut b: SolverBlocks, color: u64, count: u64) {
+    let part: u64 = 0
+    while part * b.sizes.contacts < count {
+        if part == b.contact_places[color].len() {
+            b.contact_places[color].push(b.contacts.len())
+            b.contacts.push(ContactBlock { color: color })
+        }
+        let at = b.contact_places[color][part]
+        let start = part * b.sizes.contacts
+        let end = std.num.min(start + b.sizes.contacts, count)
+        let groups = (end - start + 7) / 8
+        b.contacts[at].start = start
+        b.contacts[at].end = end
+        grow_to(mut b.contacts[at].wide, groups, WideContact.empty())
+        grow_to(mut b.contacts[at].rest, groups, WideRest.empty())
+        grow_to(mut b.contacts[at].warm, groups, WarmStart.empty())
+        b.units.push(Unit { kind: .Contacts, index: at })
+        part += 1
+    }
+}
+
+priv fn lay_out_surfaces(mut b: SolverBlocks, color: u64, others: [i32], surfaces: [ContactSurface]) {
+    b.sorted.clear()
+    if others.len > 0 { sort_by_manifolds(mut b.sorted, others, surfaces) }
+    let part: u64 = 0
+    while part * b.sizes.contacts < others.len || part < b.run_places[color].len() {
+        if part == b.run_places[color].len() {
+            b.run_places[color].push(b.runs.len())
+            b.runs.push(RunBlock {})
+        }
+        let at = b.run_places[color][part]
+        let start = std.num.min(part * b.sizes.contacts, others.len)
+        let end = std.num.min(start + b.sizes.contacts, others.len)
+        fill_run_block(mut b.runs[at], b.sorted[start..end], surfaces)
+        if end > start { b.units.push(Unit { kind: .Runs, index: at }) }
+        part += 1
+    }
+}
+
+/// Also for none, since then the lanes that are not used have to forget their contacts, which can change until they are used again.
+priv fn fill_run_block(mut b: RunBlock, ids: [i32], surfaces: [ContactSurface]) {
+    b.runs.runs.clear()
+    b.runs.ids.clear()
+    for id in ids { b.runs.ids.push(id) }
+    let needed = cut_runs(mut b.runs, 0, surfaces)
+    grow_to(mut b.runs.wide, needed, WideContact.empty())
+    grow_to(mut b.runs.rest, needed, WideRest.empty())
+    grow_to(mut b.runs.warm, b.runs.runs.len(), WarmStart.empty())
+    for k in needed..b.used { b.runs.rest[k].contacts = [NONE; 8] }
+    b.used = needed
+}
+
+/// The most units that a stage has. More threads than that would have nothing to do.
+pub fn SolverBlocks.widest_stage(b: SolverBlocks) -> u64 {
+    let most = b.body_units.end - b.body_units.start
+    for units in b.color_units { most = std.num.max(most, units.end - units.start) }
+    most
+}
+
+/// Makes lanes load what they need, whatever they have. Also those that get no contact, which would not load.
+priv fn forget_lanes(mut rest: [WideRest]) { for r in mut rest { r = WideRest.empty() } }
+
+/// Forgets what the blocks have, after steps that were solved by one thread.
+pub fn SolverBlocks.forget(mut b: SolverBlocks) {
+    for block in mut b.contacts {
+        forget_lanes(mut block.rest[..])
+        block.is_stored = false
+    }
+    for block in mut b.runs {
+        forget_lanes(mut block.runs.rest[..])
+        block.is_stored = false
+    }
+}

@@ -1,0 +1,262 @@
+/// A slider: the second body moves along the x axis of the joint on the first one, and does not turn against it. With a spring, a motor and
+/// limits for how far it goes.
+namespace bbox3d
+
+@derive(Copy)
+pub struct PrismaticJointDef {
+    pub base: JointDef = JointDef {},
+    pub enable_spring: bool = false,
+    /// In cycles per second.
+    pub hertz: f32 = 0.0,
+    pub damping_ratio: f32 = 0.0,
+    /// Where the spring pulls to, in meters.
+    pub target_translation: f32 = 0.0,
+    pub enable_limit: bool = false,
+    pub lower_translation: f32 = 0.0,
+    pub upper_translation: f32 = 0.0,
+    pub enable_motor: bool = false,
+    pub max_motor_force: f32 = 0.0,
+    /// In meters per second.
+    pub motor_speed: f32 = 0.0,
+}
+
+/// As `RevoluteJoint`.
+@derive(Copy)
+pub struct PrismaticJoint {
+    pub perp_impulse: Vec2 = Vec2 {}, pub angular_impulse: Vec3 = Vec3 {},
+    pub spring_impulse: f32 = 0.0, pub motor_impulse: f32 = 0.0, pub lower_impulse: f32 = 0.0, pub upper_impulse: f32 = 0.0,
+    pub hertz: f32 = 0.0, pub damping_ratio: f32 = 0.0, pub target_translation: f32 = 0.0,
+    pub lower_translation: f32 = 0.0, pub upper_translation: f32 = 0.0,
+    pub max_motor_force: f32 = 0.0, pub motor_speed: f32 = 0.0,
+    pub enable_spring: bool = false, pub enable_limit: bool = false, pub enable_motor: bool = false,
+}
+
+/// Makes a slider between two bodies.
+pub fn World.create_prismatic_joint(mut w: World, def: PrismaticJointDef) -> JointId fails { WorldError } {
+    if !(def.hertz.is_finite() && def.damping_ratio.is_finite() && def.target_translation.is_finite() && def.lower_translation.is_finite() &&
+        def.upper_translation.is_finite() && def.max_motor_force.is_finite() && def.motor_speed.is_finite() &&
+        def.lower_translation <= def.upper_translation) { fail .InvalidInput }
+    let id = create_joint(mut w, def.base, .Prismatic)?
+    w.joints.sims[id.to_u64()].slot = w.joints.prismatics.add(PrismaticJoint {
+        hertz: def.hertz, damping_ratio: def.damping_ratio, target_translation: def.target_translation,
+        lower_translation: def.lower_translation, upper_translation: def.upper_translation, max_motor_force: def.max_motor_force, motor_speed: def.motor_speed,
+        enable_spring: def.enable_spring, enable_limit: def.enable_limit, enable_motor: def.enable_motor,
+    })
+    note_joint(mut w, OP_CREATE_PRISMATIC_JOINT, id, { mut out => push_prismatic_def(mut out, def) })
+    joint_id(w, id)
+}
+
+priv fn World.prismatic(w: World, id: JointId) -> u64 fails { WorldError } { joint_slot(w, id, .Prismatic)? }
+
+pub fn World.is_prismatic_spring_enabled(w: World, id: JointId) -> bool fails { WorldError } { w.joints.prismatics.items[w.prismatic(id)?].enable_spring }
+pub fn World.enable_prismatic_spring(mut w: World, id: JointId, on: bool) fails { WorldError } {
+    let i = w.prismatic(id)?
+    w.note_bool(OP_PRISMATIC_JOINT_ENABLE_SPRING, id.to_u64(), on)
+    if on != w.joints.prismatics.items[i].enable_spring { w.joints.prismatics.items[i].spring_impulse = 0.0 }
+    w.joints.prismatics.items[i].enable_spring = on
+}
+
+pub fn World.prismatic_spring_hertz(w: World, id: JointId) -> f32 fails { WorldError } { w.joints.prismatics.items[w.prismatic(id)?].hertz }
+pub fn World.set_prismatic_spring_hertz(mut w: World, id: JointId, hertz: f32) fails { WorldError } {
+    w.joints.prismatics.items[w.prismatic(id)?].hertz = zero_or_more(hertz)?
+    w.note_f32(OP_PRISMATIC_JOINT_SET_SPRING_HERTZ, id.to_u64(), hertz)
+}
+
+pub fn World.prismatic_spring_damping_ratio(w: World, id: JointId) -> f32 fails { WorldError } { w.joints.prismatics.items[w.prismatic(id)?].damping_ratio }
+pub fn World.set_prismatic_spring_damping_ratio(mut w: World, id: JointId, damping_ratio: f32) fails { WorldError } {
+    w.joints.prismatics.items[w.prismatic(id)?].damping_ratio = zero_or_more(damping_ratio)?
+    w.note_f32(OP_PRISMATIC_JOINT_SET_SPRING_DAMPING_RATIO, id.to_u64(), damping_ratio)
+}
+
+/// Where the spring pulls to, in meters.
+pub fn World.prismatic_target_translation(w: World, id: JointId) -> f32 fails { WorldError } { w.joints.prismatics.items[w.prismatic(id)?].target_translation }
+pub fn World.set_prismatic_target_translation(mut w: World, id: JointId, translation: f32) fails { WorldError } {
+    w.joints.prismatics.items[w.prismatic(id)?].target_translation = finite(translation)?
+    w.note_f32(OP_PRISMATIC_JOINT_SET_TARGET_TRANSLATION, id.to_u64(), translation)
+}
+
+pub fn World.is_prismatic_limit_enabled(w: World, id: JointId) -> bool fails { WorldError } { w.joints.prismatics.items[w.prismatic(id)?].enable_limit }
+pub fn World.enable_prismatic_limit(mut w: World, id: JointId, on: bool) fails { WorldError } {
+    let i = w.prismatic(id)?
+    w.note_bool(OP_PRISMATIC_JOINT_ENABLE_LIMIT, id.to_u64(), on)
+    if on != w.joints.prismatics.items[i].enable_limit {
+        w.joints.prismatics.items[i].lower_impulse = 0.0
+        w.joints.prismatics.items[i].upper_impulse = 0.0
+    }
+    w.joints.prismatics.items[i].enable_limit = on
+}
+
+pub fn World.prismatic_lower_limit(w: World, id: JointId) -> f32 fails { WorldError } { w.joints.prismatics.items[w.prismatic(id)?].lower_translation }
+pub fn World.prismatic_upper_limit(w: World, id: JointId) -> f32 fails { WorldError } { w.joints.prismatics.items[w.prismatic(id)?].upper_translation }
+pub fn World.set_prismatic_limits(mut w: World, id: JointId, lower: f32, upper: f32) fails { WorldError } {
+    if !lower.is_finite() || !upper.is_finite() { fail .InvalidInput }
+    let i = w.prismatic(id)?
+    w.note(OP_PRISMATIC_JOINT_SET_LIMITS, id.to_u64(), { mut out =>
+        push_f32(mut out, lower)
+        push_f32(mut out, upper)
+    })
+    w.joints.prismatics.items[i].lower_translation = min_f32(lower, upper)
+    w.joints.prismatics.items[i].upper_translation = max_f32(lower, upper)
+}
+
+pub fn World.is_prismatic_motor_enabled(w: World, id: JointId) -> bool fails { WorldError } { w.joints.prismatics.items[w.prismatic(id)?].enable_motor }
+pub fn World.enable_prismatic_motor(mut w: World, id: JointId, on: bool) fails { WorldError } {
+    let i = w.prismatic(id)?
+    w.note_bool(OP_PRISMATIC_JOINT_ENABLE_MOTOR, id.to_u64(), on)
+    if on != w.joints.prismatics.items[i].enable_motor { w.joints.prismatics.items[i].motor_impulse = 0.0 }
+    w.joints.prismatics.items[i].enable_motor = on
+}
+
+/// In meters per second.
+pub fn World.prismatic_motor_speed(w: World, id: JointId) -> f32 fails { WorldError } { w.joints.prismatics.items[w.prismatic(id)?].motor_speed }
+pub fn World.set_prismatic_motor_speed(mut w: World, id: JointId, speed: f32) fails { WorldError } {
+    w.joints.prismatics.items[w.prismatic(id)?].motor_speed = finite(speed)?
+    w.note_f32(OP_PRISMATIC_JOINT_SET_MOTOR_SPEED, id.to_u64(), speed)
+}
+
+pub fn World.max_prismatic_motor_force(w: World, id: JointId) -> f32 fails { WorldError } { w.joints.prismatics.items[w.prismatic(id)?].max_motor_force }
+pub fn World.set_max_prismatic_motor_force(mut w: World, id: JointId, force: f32) fails { WorldError } {
+    w.joints.prismatics.items[w.prismatic(id)?].max_motor_force = zero_or_more(force)?
+    w.note_f32(OP_PRISMATIC_JOINT_SET_MAX_MOTOR_FORCE, id.to_u64(), force)
+}
+
+/// How hard the motor pushed in the last step.
+pub fn World.prismatic_motor_force(w: World, id: JointId) -> f32 fails { WorldError } { w.inv_h * w.joints.prismatics.items[w.prismatic(id)?].motor_impulse }
+
+/// How far along its axis the slider is now.
+pub fn World.prismatic_translation(w: World, id: JointId) -> f32 fails { WorldError } {
+    let _ = w.prismatic(id)?
+    let joint = joint_index(w, id)?
+    let sim = w.joints.sims[joint.to_u64()]
+    let (a, b) = joint_transforms(w, joint)
+    let axis = a.q.rotate(sim.local_frame_a.q.rotate(Vec3.AXIS_X))
+    b.p.sub(a.p).add(b.q.rotate(sim.local_frame_b.p).sub(a.q.rotate(sim.local_frame_a.p))).dot(axis)
+}
+
+/// How fast it slides now.
+pub fn World.prismatic_speed(w: World, id: JointId) -> f32 fails { WorldError } {
+    let _ = w.prismatic(id)?
+    let sim = w.joints.sims[joint_index(w, id)?.to_u64()]
+    let (a, b) = (w.sim_at(sim.body_a), w.sim_at(sim.body_b))
+    let axis = a.transform.q.rotate(sim.local_frame_a.q.rotate(Vec3.AXIS_X))
+    let r_a = a.transform.q.rotate(sim.local_frame_a.p.sub(a.local_center))
+    let r_b = b.transform.q.rotate(sim.local_frame_b.p.sub(b.local_center))
+    let d = b.center.sub(a.center).add(r_b.sub(r_a))
+    let (v_a, w_a) = velocities_or_none(w, sim.body_a)
+    let (v_b, w_b) = velocities_or_none(w, sim.body_b)
+    // The axis turns with the first body.
+    d.dot(w_a.cross(axis)) + axis.dot(v_b.add(w_b.cross(r_b)).sub(v_a.add(w_a.cross(r_a))))
+}
+
+/// One in the solver.
+@derive(Copy)
+pub struct PrismaticSolver {
+    pub base: JointBase = JointBase {},
+    pub j: PrismaticJoint = PrismaticJoint {},
+    axis: Vec3 = Vec3 {}, perp_y: Vec3 = Vec3 {}, perp_z: Vec3 = Vec3 {},
+    rotation_mass: Matrix3 = Matrix3 {},
+    spring: Softness = Softness {},
+}
+
+/// All that it does along its axis.
+@inline
+pub fn PrismaticJoint.axial_impulse(j: PrismaticJoint) -> f32 { j.spring_impulse + j.motor_impulse + j.lower_impulse - j.upper_impulse }
+
+pub fn PrismaticSolver.new(base: JointBase, joint: PrismaticJoint, step: JointStep) -> PrismaticSolver {
+    let j = joint
+    if !step.warm_starting {
+        j.perp_impulse = Vec2 {}
+        j.motor_impulse = 0.0
+        j.spring_impulse = 0.0
+        j.lower_impulse = 0.0
+        j.upper_impulse = 0.0
+    }
+    if !step.warm_starting || base.fixed_rotation { j.angular_impulse = Vec3.ZERO }
+    let axes = Matrix3.from_quat(base.frame_a.q)
+    PrismaticSolver {
+        base: base, j: j, axis: axes.cx, perp_y: axes.cy, perp_z: axes.cz, rotation_mass: base.inv_i_a.add(base.inv_i_b).invert(),
+        spring: Softness.new(j.hertz, j.damping_ratio, step.h),
+    }
+}
+
+pub fn PrismaticSolver.warm_start<B: MovingBodies>(s: PrismaticSolver, mut states: B, shared: [SharedState]) {
+    let p = JointPair.load(states, shared, s.base)
+    let at = Slide.of(p, s.base)
+    let (x, y, z) = (p.dq_a.rotate(s.axis), p.dq_a.rotate(s.perp_y), p.dq_a.rotate(s.perp_z))
+    let (ix, iy, iz) = (s.j.axial_impulse(), s.j.perp_impulse.x, s.j.perp_impulse.y)
+    let turn_a = blend3(ix, at.reach_a.cross(x), iy, at.reach_a.cross(y), iz, at.reach_a.cross(z))
+    let turn_b = blend3(ix, at.r_b.cross(x), iy, at.r_b.cross(y), iz, at.r_b.cross(z))
+    p.push_turning(s.base, blend3(ix, x, iy, y, iz, z), turn_a.add(s.j.angular_impulse), turn_b.add(s.j.angular_impulse))
+    p.store(mut states, shared, s.base)
+}
+
+/// The axis in a sub-step, and what an impulse along it turns.
+@derive(Copy)
+priv struct SlideAxis { axis: Vec3, turn_a: Vec3, turn_b: Vec3 }
+
+@inline
+priv fn push_along(mut p: JointPair, c: JointBase, x: SlideAxis, impulse: f32) { p.push_turning(c, x.axis.scale(impulse), x.turn_a.scale(impulse), x.turn_b.scale(impulse)) }
+
+pub fn PrismaticSolver.solve<B: MovingBodies>(mut s: PrismaticSolver, mut states: B, shared: [SharedState], step: JointStep, use_bias: bool) {
+    let p = JointPair.load(states, shared, s.base)
+    let at = Slide.of(p, s.base)
+    if s.j.enable_spring || s.j.enable_motor || s.j.enable_limit { solve_prismatic_axis(mut s, mut p, at, step, use_bias) }
+
+    if !s.base.fixed_rotation {
+        let row = Row3 {}
+        if use_bias {
+            let q_a = p.dq_a.mul(s.base.frame_a.q)
+            row = Row3.soft(s.base.softness, turn_from_rest(q_a, q_a.inv_mul(p.dq_b.mul(s.base.frame_b.q))))
+        }
+        let impulse = s.rotation_mass.mul_vec(p.w_b.sub(p.w_a).add(row.bias)).scale(-row.mass_scale).mul_sub(row.impulse_scale, s.j.angular_impulse)
+        s.j.angular_impulse = s.j.angular_impulse.add(impulse)
+        p.turn(s.base, impulse)
+    }
+
+    hold_on_line(mut p, mut s.j.perp_impulse, at, p.dq_a.rotate(s.perp_y), p.dq_a.rotate(s.perp_z), s.base, use_bias)
+    p.store(mut states, shared, s.base)
+}
+
+/// The spring, the motor and the limits.
+@inline
+priv fn solve_prismatic_axis(mut s: PrismaticSolver, mut p: JointPair, at: Slide, step: JointStep, use_bias: bool) {
+    let axis = p.dq_a.rotate(s.axis)
+    let x = SlideAxis { axis: axis, turn_a: at.reach_a.cross(axis), turn_b: at.r_b.cross(axis) }
+    let translation = at.d.dot(axis)
+    // Made anew in each sub-step, or it would grow without end where the joint is pulled hard.
+    let mass = inverse_or_zero(axial_inverse_mass(s.base, x.turn_a, x.turn_b))
+
+    if s.j.enable_spring {
+        let impulse = Row.soft(s.spring, translation - s.j.target_translation).impulse(mass, at.speed(p).dot(axis), s.j.spring_impulse)
+        s.j.spring_impulse += impulse
+        push_along(mut p, s.base, x, impulse)
+    }
+
+    if s.j.enable_motor {
+        let old = s.j.motor_impulse
+        let most = s.j.max_motor_force * step.h
+        s.j.motor_impulse = clamp_f32(old + -mass * (at.speed(p).dot(axis) - s.j.motor_speed), -most, most)
+        push_along(mut p, s.base, x, s.j.motor_impulse - old)
+    }
+
+    if s.j.enable_limit {
+        // A limit that is far away does nothing.
+        let near = 0.25 * (s.j.upper_translation - s.j.lower_translation)
+        let lower_room = translation - s.j.lower_translation
+        if lower_room < near {
+            let old = s.j.lower_impulse
+            let impulse = Row.limit(lower_room, s.base, step, use_bias).impulse(mass, at.speed(p).dot(axis), old)
+            s.j.lower_impulse = max_f32(old + impulse, 0.0)
+            push_along(mut p, s.base, x, s.j.lower_impulse - old)
+        } else { s.j.lower_impulse = 0.0 }
+
+        let upper_room = s.j.upper_translation - translation
+        if upper_room < near {
+            // The other way round, so that this impulse is positive too.
+            let old = s.j.upper_impulse
+            let impulse = Row.limit(upper_room, s.base, step, use_bias).impulse(mass, -at.speed(p).dot(axis), old)
+            s.j.upper_impulse = max_f32(old + impulse, 0.0)
+            push_along(mut p, s.base, x, old - s.j.upper_impulse)
+        } else { s.j.upper_impulse = 0.0 }
+    }
+}

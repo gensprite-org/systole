@@ -1,0 +1,168 @@
+/// Things on, against and in meshes.
+namespace systole_box
+
+const DT60: f32 = 0.016666668
+
+/// A thing with the numbers of a box, unless `flags` say something else.
+fn one(at: [f32; 3], half: [f32; 3], flags: u32 = BODY) -> Thing {
+    Thing { pos: at, rot: [0.0, 0.0, 0.0, 1.0], vel: [0.0, 0.0, 0.0], spin: [0.0, 0.0, 0.0], half, gravity: 1.0, bounce: 0.0, friction: 0.5, density: 1.0, flags }
+}
+
+/// A field of `wide` by `wide` squares of one meter around the middle, as high as `height` says.
+fn field_of(wide: u64, height: (f32, f32) -> f32) -> SolidMesh fails { std.NotFound } {
+    let (corners, order): (Vec<[f32; 3]>, Vec<u32>) = ([], [])
+    let half = wide.to_f32() * 0.5
+    for i in 0..=wide { for k in 0..=wide { let (x, z) = (i.to_f32() - half, k.to_f32() - half); corners.push([x, height(x, z), z]) } }
+    for i in 0..wide { for k in 0..wide {
+        let a = (i * (wide + 1) + k).to_u32()
+        let (b, c, d) = (a + 1, a + wide.to_u32() + 1, a + wide.to_u32() + 2)
+        for n in [a, b, d, a, d, c] { order.push(n) }
+    } }
+    SolidMesh.of(corners, order) ?? fail std.NotFound {}
+}
+
+/// The things that are `meshes`, in front of others, and their corners.
+fn ground(meshes: Vec<SolidMesh>, mut corners: Vec<[f32; 3]>) -> Vec<Thing> {
+    let all: Vec<Thing> = []
+    for i in 0..meshes.len() {
+        let (low, high) = meshes[i].ends()
+        let t = one([0.0, 0.0, 0.0], [1.0, 1.0, 1.0], MESH)
+        t.mesh = i.to_u32()
+        t.first = corners.len().to_u32()
+        t.count = 2
+        corners.push(low)
+        corners.push(high)
+        all.push(t)
+    }
+    all
+}
+
+struct Went { things: Vec<Thing>, touches: Vec<Touch>, lowest: f32, highest: f32, slowest: f32 }
+
+/// Lets time pass, and says where the last thing was on its way.
+fn passes(mut meshes: Vec<SolidMesh>, start: Vec<Thing>, corners: Vec<[f32; 3]>, ticks: u64) -> Went fails { TooMany } {
+    let w = Went { things: start.clone(), touches: [], lowest: 1000.0, highest: -1000.0, slowest: 1000.0 }
+    for _ in 0..ticks {
+        w.touches = step_on(mut w.things, corners, mut meshes, w.touches, false, DT60, 9.81)?
+        let t = w.things[w.things.len() - 1]
+        w.lowest = least(w.lowest, t.pos[1])
+        w.highest = most(w.highest, t.pos[1])
+        w.slowest = least(w.slowest, t.vel[0])
+    }
+    w
+}
+
+test "a ball, a capsule and a box glide over the edges between triangles" {
+    for (flags, half, middle) in [(BODY | ROUND, [0.4f32, 0.4, 0.4], 0.4f32), (BODY | CAPSULE | UPRIGHT, [0.3, 0.8, 0.3], 0.8), (BODY | UPRIGHT, [0.4, 0.4, 0.4], 0.4)] {
+        let meshes: Vec<SolidMesh> = [field_of(40, { _x, _z => 0.0 })?]
+        let corners: Vec<[f32; 3]> = []
+        let all = ground(meshes, mut corners)
+        let t = one([-9.7, middle, 0.13], half, flags)
+        t.vel = [4.0, 0.0, 0.3]
+        t.friction = 0.0
+        all.push(t)
+        let w = passes(mut meshes, all, corners, 240)?
+        // It neither hops nor slows down.
+        assert w.highest < middle + 0.006 && w.lowest > middle - 0.02
+        assert w.slowest > 3.95 && w.things[1].pos[0] > 5.0
+    }
+}
+
+test "a pile stands on a mesh as on a box" {
+    let meshes: Vec<SolidMesh> = [field_of(20, { _x, _z => 0.0 })?]
+    let corners: Vec<[f32; 3]> = []
+    let all = ground(meshes, mut corners)
+    for i in 0..10u64 { all.push(one([0.3, 0.5 + i.to_f32(), 0.2], [0.5, 0.5, 0.5])) }
+    let w = passes(mut meshes, all, corners, 600)?
+    assert w.lowest > 9.4 && w.things[10].vel[0].abs() < 0.01 && w.things[10].vel[1].abs() < 0.01
+    // Every touch keeps its forces, and says of which triangles its points are.
+    assert w.touches.len() == 10 && w.touches[0].a == 0 && w.touches[0].count == 4 && w.touches[0].triangle[0] >= 0 && w.touches[0].push[0] > 0.0
+    assert w.touches[1].triangle[0] == -1
+}
+
+test "hills: down one side and up the next" {
+    let meshes: Vec<SolidMesh> = [field_of(40, { x, _z => (x * x) * 0.02 })?]
+    let corners: Vec<[f32; 3]> = []
+    let all = ground(meshes, mut corners)
+    all.push(one([-10.0, 2.6, 0.0], [0.5, 0.5, 0.5], BODY | ROUND))
+    let w = passes(mut meshes, all, corners, 300)?
+    let t = w.things[1]
+    assert w.lowest > 0.45 && t.pos[1] > 0.45 && w.highest < 2.7 && t.pos[0] > -10.0 && t.pos[0] < 10.0
+}
+
+test "in a corner, each side of the mesh is a touch" {
+    // A floor, and a wall to the right that faces left.
+    let corners: Vec<[f32; 3]> = [[-5.0, 0.0, 5.0], [2.0, 0.0, 5.0], [2.0, 0.0, -5.0], [-5.0, 0.0, -5.0], [2.0, 5.0, 5.0], [2.0, 5.0, -5.0]]
+    let meshes: Vec<SolidMesh> = [SolidMesh.of(corners, [0, 1, 2, 0, 2, 3, 1, 4, 5, 1, 5, 2]) ?? fail std.NotFound {}]
+    let ends: Vec<[f32; 3]> = []
+    let all = ground(meshes, mut ends)
+    let t = one([1.0, 0.5, 0.0], [0.5, 0.5, 0.5], BODY | UPRIGHT)
+    t.vel = [3.0, 0.0, 0.0]
+    all.push(t)
+    let still = all.clone()
+    let touches: Vec<Touch> = []
+    for _ in 0..60 {
+        // Somebody who keeps walking against it.
+        still[1].vel[0] = 3.0
+        touches = step_on(mut still, ends, mut meshes, touches, false, DT60, 9.81)?
+    }
+    assert (still[1].pos[0] - 1.5).abs() < 0.02 && (still[1].pos[1] - 0.5).abs() < 0.02
+    assert touches.len() == 2 && touches[0].part == 0 && touches[1].part == 1
+    let up = if touches[0].normal[1] > 0.9 { touches[0] } else { touches[1] }
+    let side = if touches[0].normal[1] > 0.9 { touches[1] } else { touches[0] }
+    assert up.normal[1] > 0.99 && side.normal[0] < -0.99 && up.push[0] > 0.0
+}
+
+test "nothing falls through, however fast, and nothing stops what comes from behind" {
+    let meshes: Vec<SolidMesh> = [field_of(20, { _x, _z => 0.0 })?]
+    let corners: Vec<[f32; 3]> = []
+    let all = ground(meshes, mut corners)
+    let t = one([0.2, 80.0, 0.3], [0.2, 0.2, 0.2], BODY | ROUND)
+    t.vel = [0.0, -500.0, 0.0]
+    all.push(t)
+    assert passes(mut meshes, all, corners, 60)?.lowest > 0.1
+    all[1].pos = [0.2, -5.0, 0.3]
+    all[1].vel = [0.0, 30.0, 0.0]
+    assert passes(mut meshes, all, corners, 60)?.highest > 5.0
+}
+
+test "a mesh can be moved, turned and made larger, and used twice" {
+    let meshes: Vec<SolidMesh> = [field_of(4, { _x, _z => 0.0 })?]
+    let (low, high) = meshes[0].ends()
+    let corners: Vec<[f32; 3]> = [[low[0] * 3.0, low[1], low[2] * 3.0], [high[0] * 3.0, high[1], high[2] * 3.0]]
+    let a = Thing { first: 0, count: 2, ..one([20.0, 3.0, 0.0], [3.0, 1.0, 3.0], MESH) }
+    // Turned by 30 degrees around z, so what is on it slides to the left.
+    let b = Thing { rot: [0.0, 0.0, 0.25881904, 0.9659258], ..a }
+    b.pos = [-20.0, 3.0, 0.0]
+    let all: Vec<Thing> = [a, b, one([25.0, 4.0, 0.0], [0.5, 0.5, 0.5]), one([-20.0, 4.0, 0.0], [0.5, 0.5, 0.5])]
+    all[3].friction = 0.0
+    let w = passes(mut meshes, all, corners, 60)?
+    assert (w.things[2].pos[1] - 3.5).abs() < 0.01 && (w.things[2].pos[0] - 25.0).abs() < 0.01
+    assert w.things[3].pos[0] < -21.0 && w.things[3].pos[1] < 3.6
+}
+
+test "triggers and rays find a mesh" {
+    let meshes: Vec<SolidMesh> = [field_of(20, { _x, _z => 1.0 })?]
+    let corners: Vec<[f32; 3]> = []
+    let all = ground(meshes, mut corners)
+    all.push(one([0.0, 3.0, 0.0], [0.5, 0.5, 0.5], TRIGGER))
+    assert step_on(mut all, corners, mut meshes, [], false, DT60, 9.81)?.len() == 0
+    all[1].pos[1] = 1.2
+    let touches = step_on(mut all, corners, mut meshes, [], false, DT60, 9.81)?
+    assert touches.len() == 1 && touches[0].trigger == 1 && touches[0].a == 0 && touches[0].b == 1
+    // One that flies through in a single tick.
+    all[1].flags = TRIGGER | BODY
+    all[1].pos[1] = 8.0
+    all[1].vel[1] = -900.0
+    assert step_on(mut all, corners, mut meshes, [], false, DT60, 9.81)?.len() == 1
+
+    let hit = all[0].ray_to_mesh(meshes[0], [0.3, 5.0, 0.2], [0.0, -1.0, 0.0], 100.0)
+    assert hit is .Some(s) && (s.distance - 4.0).abs() < 0.0001 && s.normal[1] > 0.999
+    assert all[0].ray_to_mesh(meshes[0], [0.3, 5.0, 0.2], [0.0, -1.0, 0.0], 3.0) is .None
+    assert all[0].ray_to_mesh(meshes[0], [0.3, -5.0, 0.2], [0.0, 1.0, 0.0], 100.0) is .None
+}
+
+test "triangles without an area are no mesh" {
+    let line: Vec<[f32; 3]> = [[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [2.0, 0.0, 0.0]]
+    assert SolidMesh.of(line, [0, 1, 2]) is .None && SolidMesh.of(line, []) is .None && SolidMesh.of([], [0, 1, 2]) is .None
+}

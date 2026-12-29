@@ -1,0 +1,52 @@
+/// Somebody who walks over tiles, collects some and digs others away.
+namespace tiles
+
+/// `stuck` counts the ticks in which they wanted to walk and something in front of them was in the way.
+@derive(Copy, std.Json, systole.Part) @std.Json(deny_unknown_fields) pub struct Hero { began: bool = false, coins: u64 = 0, on_ground: bool = false, stuck: u64 = 0, hurt: bool = false, below: f64 = 0.0 }
+@derive(std.Json, systole.Part) @std.Json(deny_unknown_fields) pub struct Parts { @std.Json(omit_empty) hero: Option<Hero> = .None }
+
+pub fn tick(mut w: systole.World<Parts>, input: systole.Input, mut cmd: systole.Commands) {
+    let (i, level) = (w.index_of("player") ?? 0, w.index_of("level") ?? 0)
+    let hero = w.entities[i].game.hero ?? Hero {}
+    if !hero.began {
+        // The level says where they start.
+        for cell in w.cells_with(level, "P") { let at = w.cell_middle(level, cell); w.entities[i].set_pos(systole.vec3(at.x, at.y + 0.3, 1.0)) }
+        hero.began = true
+    }
+
+    let vel = w.entities[i].vel()
+    vel.x = (input.strength("right") - input.strength("left")) * 4.0
+    if input.was_pressed("jump") && hero.on_ground { vel.y = 7.5 }
+    w.entities[i].set_vel(vel)
+    hero.on_ground = false
+    let in_the_way = false
+    for hit in systole.physics_2d(mut w) {
+        if !hit.is_between("player", "level") { continue }
+        if hit.is_ground() { hero.on_ground = true }
+        if hit.normal.x * vel.x < -0.5 { in_the_way = true }
+    }
+    if in_the_way { hero.stuck += 1 }
+
+    // What the tiles do is up to the game: it looks at those where the player is.
+    let feet = w.entities[i].pos().sub(systole.vec3(0.0, 0.7, 0.0))
+    let here = w.cell_at(level, feet)
+    match w.tile(level, here) {
+        "o" => { hero.coins += 1; let _taken = try w.set_tile(level, here, "") }
+        "^" => hero.hurt = true
+        _ => {}
+    }
+    if input.was_pressed("dig") { let _dug = try w.set_tile(level, systole.Cell { x: here.x, y: here.y - 1 }, "") }
+    if input.was_pressed("cave") { systole.change(mut w.entities[level].tiles) { t => t.map = "cave"; t.changed = [] }; hero.began = false }
+    if input.was_pressed("wrong") { systole.change(mut w.entities[level].tiles) { t => t.map = "cav" } }
+    let down = systole.Ray { from_: w.entities[i].pos(), along: systole.vec3(0.0, -1.0, 0.0) }
+    hero.below = if w.raycast_2d(down, 20.0) is .Some(hit) { hit.distance } else { -1.0 }
+    w.entities[i].game.hero = .Some(hero)
+
+    let camera = w.index_of("camera") ?? 0
+    let half = 5.5 * 640.0 / 360.0
+    let at = w.entities[camera].pos()
+    at.x = std.f64.clamp(w.entities[i].pos().x, half, std.f64.max(half, w.map_size(level).x.to_f64() - half))
+    w.entities[camera].set_pos(at)
+}
+
+pub fn main() -> u8 needs { std.sys.Stdio } { systole.run<Parts>(tick) }

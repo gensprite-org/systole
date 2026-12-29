@@ -1,0 +1,384 @@
+/// Height fields: ground as a grid of heights, with two triangles in each cell.
+///
+/// The columns of the grid go along x and its rows along z, and the first point is the origin. Cells go by rows too. The triangles of the cell `i` are
+/// `2 * i`, at the corner nearest to the origin, and `2 * i + 1`, at the farthest, and they meet along the other diagonal.
+namespace bbox3d
+
+/// The material of a cell that is not there.
+pub const HEIGHT_FIELD_HOLE: u8 = 0xFF
+
+/// What a height field is made of.
+pub struct HeightFieldDef {
+    /// By rows, `count_x * count_z` of them.
+    pub heights: Vec<f32> = []
+    /// For each cell its place in `ShapeDef.materials`, or `HEIGHT_FIELD_HOLE`. By rows, `(count_x - 1) * (count_z - 1)` of them, or none, which puts
+    /// all of them at 0.
+    pub material_indices: Vec<u8> = []
+    /// How far points are apart along x and z, and what heights are multiplied by. Above zero.
+    pub scale: Vec3 = Vec3 { x: 1.0, y: 1.0, z: 1.0 }
+    pub count_x: i32 = 0
+    pub count_z: i32 = 0
+    /// Heights are kept in 16 bits between these two, before the scale, and what is outside is moved to the nearer one. Fields that lie side by side
+    /// line up exactly if they have the same two.
+    pub min_height: f32 = 0.0
+    pub max_height: f32 = 0.0
+    /// Turns the triangles over, so that the field collides from below.
+    pub is_clockwise: bool = false
+}
+
+/// Heights on a grid. Make one with `HeightField.new`, and do not change it.
+pub struct HeightField {
+    /// Tells height fields apart. Two that are alike have the same one.
+    pub hash: u64 = 0
+    pub aabb: AABB = AABB {}
+    pub min_height: f32 = 0.0
+    pub max_height: f32 = 0.0
+    /// What one step of the 16 bits is.
+    pub height_scale: f32 = 0.0
+    pub scale: Vec3 = Vec3 {}
+    pub column_count: i32 = 0
+    pub row_count: i32 = 0
+    pub is_clockwise: bool = false
+    /// By rows. A height is `min_height + height_scale * heights[i]`, times the scale.
+    pub heights: Vec<u16> = []
+    /// Of each cell.
+    pub material_indices: Vec<u8> = []
+    /// Of each triangle, the bits of `Mesh.flags`.
+    pub flags: Vec<u8> = []
+    /// A bit for each point: whether nothing is folded to the front there, and something is to the back.
+    pub convex_bits: Vec<u8> = []
+}
+
+/// The corners of a cell: at its row and column, at the next column, at the next row, and at both.
+@derive(Copy)
+pub struct CellCorners { pub p11: Vec3, pub p12: Vec3, pub p21: Vec3, pub p22: Vec3 }
+
+/// What making a field needs of its grid.
+priv struct GridBuild {
+    /// As they come back from their 16 bits.
+    heights: Vec<f32>
+    /// Of the two triangles of each cell, from above.
+    planes: Vec<Plane>
+    /// Bits of `Mesh.vertex_flags`.
+    vertex_flags: Vec<u8>
+}
+
+/// `.None` if the counts, the lists, the scale or the range of the heights make no sense.
+pub fn HeightField.new(def: HeightFieldDef) -> Option<HeightField> {
+    if def.count_x < 2 || def.count_z < 2 || def.count_x.to_i64() * def.count_z.to_i64() > MOST_GRID_POINTS { return .None }
+    let points = (def.count_x * def.count_z).to_u64()
+    let cells = ((def.count_x - 1) * (def.count_z - 1)).to_u64()
+    if def.heights.len() != points || (!def.material_indices.is_empty() && def.material_indices.len() != cells) { return .None }
+    if !def.scale.is_valid() || !(def.scale.min_element() > 0.0) { return .None }
+    if !def.min_height.is_finite() || !def.max_height.is_finite() || def.min_height > def.max_height { return .None }
+    for h in def.heights { if !h.is_finite() { return .None } }
+
+    let range = max_f32(def.max_height - def.min_height, LINEAR_SLOP)
+    let f = HeightField {
+        min_height: def.min_height, max_height: def.max_height, height_scale: range / 65535.0, scale: def.scale, column_count: def.count_x,
+        row_count: def.count_z, is_clockwise: def.is_clockwise, heights: Vec.with_capacity<u16>(points),
+        material_indices: if def.material_indices.is_empty() { Vec.filled(cells, 0u8) } else { def.material_indices.clone() },
+        flags: Vec.filled(2 * cells, 0u8), convex_bits: Vec.filled((points + 7) / 8, 0u8),
+    }
+    let lowest = f.max_height
+    let highest = f.min_height
+    let inverse = 1.0 / f.height_scale
+    for height in def.heights {
+        let h = clamp_f32(height, f.min_height, f.max_height)
+        f.heights.push(min_f32((h - f.min_height) * inverse, 65535.0).to_i32().to_u16())
+        lowest = min_f32(lowest, h)
+        highest = max_f32(highest, h)
+    }
+    f.aabb = AABB {
+        lower_bound: Vec3.new(0.0, f.scale.y * lowest, 0.0),
+        upper_bound: Vec3.new(f.scale.x * (f.column_count - 1).to_f32(), f.scale.y * highest, f.scale.z * (f.row_count - 1).to_f32()),
+    }
+
+    let g = GridBuild { heights: Vec.with_capacity<f32>(points), planes: Vec.with_capacity<Plane>(2 * cells), vertex_flags: Vec.filled(points, MESH_FLAT_VERTEX) }
+    for h in f.heights { g.heights.push(f.min_height + f.height_scale * h.to_f32()) }
+    for row in 0..f.row_count - 1 {
+        for column in 0..f.column_count - 1 {
+            let c = grid_corners(f, g.heights, row, column)
+            g.planes.push(Plane.from_points(c.p11, c.p21, c.p12))
+            g.planes.push(Plane.from_points(c.p22, c.p12, c.p21))
+        }
+    }
+    for row in 0..f.row_count - 1 { for column in 0..f.column_count - 1 { flag_triangles(mut f, g, row, column) } }
+    for row in 0..f.row_count { for column in 0..f.column_count { flag_edges(mut g, f, row, column) } }
+    for i in 0..points { if g.vertex_flags[i] == 0 { f.convex_bits[i >> 3] = f.convex_bits[i >> 3] | (1u8 << (i & 7).to_u8()) } }
+    set_height_field_hash(mut f)
+    .Some(move f)
+}
+
+/// So that no index of a triangle is too large, and no size in bytes.
+priv const MOST_GRID_POINTS: i64 = 1 << 28
+
+@inline(always)
+priv fn grid_point(f: HeightField, heights: [f32], row: i32, column: i32) -> Vec3 {
+    f.scale.mul(Vec3.new(column.to_f32(), heights[(row * f.column_count + column).to_u64()], row.to_f32()))
+}
+
+priv fn grid_corners(f: HeightField, heights: [f32], row: i32, column: i32) -> CellCorners {
+    CellCorners {
+        p11: grid_point(f, heights, row, column), p12: grid_point(f, heights, row, column + 1), p21: grid_point(f, heights, row + 1, column),
+        p22: grid_point(f, heights, row + 1, column + 1),
+    }
+}
+
+/// The index of a cell, if there is one and it is no hole.
+@inline
+priv fn HeightField.solid_cell(f: HeightField, row: i32, column: i32) -> Option<u64> {
+    if row < 0 || row >= f.row_count - 1 || column < 0 || column >= f.column_count - 1 { return .None }
+    let cell = (row * (f.column_count - 1) + column).to_u64()
+    if f.material_indices[cell] == HEIGHT_FIELD_HOLE { .None } else { .Some(cell) }
+}
+
+/// The bits of an edge between a triangle and one with the normal `other`, whose far corner is `far`.
+priv fn fold_flags(plane: Plane, other: Vec3, far: Vec3, concave: u8, inverse_concave: u8) -> u8 {
+    let separation = plane.separation(far)
+    let cos_angle = plane.normal.dot(other)
+    let flags: u8 = 0
+    if separation > 0.0 || cos_angle > NEARLY_FLAT { flags = flags | concave }
+    if separation < 0.0 || cos_angle > NEARLY_FLAT { flags = flags | inverse_concave }
+    flags
+}
+
+/// Sets the flags of the two triangles of a cell.
+priv fn flag_triangles(mut f: HeightField, g: GridBuild, row: i32, column: i32) {
+    let .Some(cell) = f.solid_cell(row, column) else { return }
+    let first = g.planes[2 * cell]
+    let second = g.planes[2 * cell + 1]
+    let heights: [f32] = g.heights
+    let shared = fold_flags(first, second.normal, grid_point(f, heights, row + 1, column + 1), MESH_CONCAVE_EDGE2, MESH_INVERSE_CONCAVE_EDGE2)
+    let flags1 = shared
+    let flags2 = shared
+    if f.solid_cell(row - 1, column) is .Some(above) {
+        flags1 = flags1 | fold_flags(first, g.planes[2 * above + 1].normal, grid_point(f, heights, row - 1, column + 1), MESH_CONCAVE_EDGE3,
+            MESH_INVERSE_CONCAVE_EDGE3)
+    }
+    if f.solid_cell(row + 1, column) is .Some(below) {
+        flags2 = flags2 | fold_flags(second, g.planes[2 * below].normal, grid_point(f, heights, row + 2, column), MESH_CONCAVE_EDGE3, MESH_INVERSE_CONCAVE_EDGE3)
+    }
+    if f.solid_cell(row, column - 1) is .Some(left) {
+        flags1 = flags1 | fold_flags(first, g.planes[2 * left + 1].normal, grid_point(f, heights, row + 1, column - 1), MESH_CONCAVE_EDGE1,
+            MESH_INVERSE_CONCAVE_EDGE1)
+    }
+    if f.solid_cell(row, column + 1) is .Some(right) {
+        flags2 = flags2 | fold_flags(second, g.planes[2 * right].normal, grid_point(f, heights, row, column + 2), MESH_CONCAVE_EDGE1, MESH_INVERSE_CONCAVE_EDGE1)
+    }
+    f.flags[2 * cell] = flags1
+    f.flags[2 * cell + 1] = flags2
+}
+
+/// Tells the points at the ends of an edge how it is folded, from the point `from` to `to` with the triangle of the first normal at its left.
+priv fn flag_fold(mut g: GridBuild, f: HeightField, from: (i32, i32), to: (i32, i32), normal1: Vec3, normal2: Vec3) {
+    let start = grid_point(f, g.heights, from.0, from.1)
+    let end = grid_point(f, g.heights, to.0, to.1)
+    let outward = end.sub(start).normalize().cross(normal1)
+    let angle = atan2(normal2.dot(outward), normal2.dot(normal1))
+    let folded = quantize_edge_angle(if f.is_clockwise { -angle } else { angle })
+    if folded == 0 { return }
+    for (row, column) in [from, to] {
+        let i = (row * f.column_count + column).to_u64()
+        g.vertex_flags[i] = (g.vertex_flags[i] & ~MESH_FLAT_VERTEX) | (if folded < 0 { MESH_CONCAVE_VERTEX } else { 0 })
+    }
+}
+
+/// The two points of an edge with nothing on one side are not flat.
+priv fn flag_border(mut g: GridBuild, f: HeightField, a: (i32, i32), b: (i32, i32)) {
+    for (row, column) in [a, b] {
+        let i = (row * f.column_count + column).to_u64()
+        g.vertex_flags[i] = g.vertex_flags[i] & ~MESH_FLAT_VERTEX
+    }
+}
+
+/// Looks at the edges that go from a point to the next column, to the next row, and across the cell between them.
+priv fn flag_edges(mut g: GridBuild, f: HeightField, row: i32, column: i32) {
+    let cell = f.solid_cell(row, column)
+    if column < f.column_count - 1 {
+        let above = f.solid_cell(row - 1, column)
+        if cell is .Some(c) && above is .Some(a) {
+            let (n1, n2) = (g.planes[2 * c].normal, g.planes[2 * a + 1].normal)
+            flag_fold(mut g, f, (row, column + 1), (row, column), n1, n2)
+        } else if cell is .Some(_) || above is .Some(_) { flag_border(mut g, f, (row, column), (row, column + 1)) }
+    }
+    if row < f.row_count - 1 {
+        let left = f.solid_cell(row, column - 1)
+        if cell is .Some(c) && left is .Some(l) {
+            let (n1, n2) = (g.planes[2 * c].normal, g.planes[2 * l + 1].normal)
+            flag_fold(mut g, f, (row, column), (row + 1, column), n1, n2)
+        } else if cell is .Some(_) || left is .Some(_) { flag_border(mut g, f, (row, column), (row + 1, column)) }
+    }
+    if cell is .Some(c) {
+        let (n1, n2) = (g.planes[2 * c].normal, g.planes[2 * c + 1].normal)
+        flag_fold(mut g, f, (row + 1, column), (row, column + 1), n1, n2)
+    }
+}
+
+/// How many triangles there are, with those of holes.
+@inline(always)
+pub fn HeightField.triangle_count(f: HeightField) -> u64 { 2 * f.material_indices.len() }
+
+/// The box around the field at a transform. It can be larger than one made from the points.
+@inline
+pub fn HeightField.world_aabb(f: HeightField, transform: Transform) -> AABB { f.aabb.transform(transform) }
+
+/// The corners of a cell. It has to be there.
+@inline(always)
+pub fn HeightField.cell_corners(f: HeightField, row: i32, column: i32) -> CellCorners {
+    let at = (row * f.column_count + column).to_u64()
+    let near: [u16] = f.heights[at..at + 2]
+    let next = at + f.column_count.to_u64()
+    let far: [u16] = f.heights[next..next + 2]
+    let (x1, x2) = (f.scale.x * column.to_f32(), f.scale.x * (column + 1).to_f32())
+    let (z1, z2) = (f.scale.z * row.to_f32(), f.scale.z * (row + 1).to_f32())
+    CellCorners {
+        p11: Vec3 { x: x1, y: f.scale.y * (f.min_height + f.height_scale * near[0].to_f32()), z: z1 },
+        p12: Vec3 { x: x2, y: f.scale.y * (f.min_height + f.height_scale * near[1].to_f32()), z: z1 },
+        p21: Vec3 { x: x1, y: f.scale.y * (f.min_height + f.height_scale * far[0].to_f32()), z: z2 },
+        p22: Vec3 { x: x2, y: f.scale.y * (f.min_height + f.height_scale * far[1].to_f32()), z: z2 },
+    }
+}
+
+/// The row and the column of the cell of a triangle.
+@inline(always)
+priv fn HeightField.cell_of(f: HeightField, triangle: u64) -> (i32, i32) {
+    let cell = (triangle >> 1).to_u32()
+    let columns = (f.column_count - 1).to_u32()
+    let row = cell / columns
+    (row.to_i32(), (cell - row * columns).to_i32())
+}
+
+/// The corners of a triangle, which turn left seen from the front.
+@inline
+pub fn HeightField.corners(f: HeightField, triangle: u64) -> [Vec3; 3] {
+    let (row, column) = f.cell_of(triangle)
+    let c = f.cell_corners(row, column)
+    let (a, b) = if f.is_clockwise { (c.p12, c.p21) } else { (c.p21, c.p12) }
+    if triangle & 1 == 0 { [c.p11, a, b] } else { [c.p22, b, a] }
+}
+
+/// The points of the grid that a triangle has, in the same order.
+pub fn HeightField.corner_indices(f: HeightField, triangle: u64) -> [u32; 3] {
+    let (row, column) = f.cell_of(triangle)
+    let i11 = (row * f.column_count + column).to_u32()
+    let (i12, i21) = (i11 + 1, i11 + f.column_count.to_u32())
+    let (a, b) = if f.is_clockwise { (i12, i21) } else { (i21, i12) }
+    if triangle & 1 == 0 { [i11, a, b] } else { [i21 + 1, b, a] }
+}
+
+/// The normal of the triangle on the other side of an edge, which is 0 to 2 and starts at the corner of the same number. False if there is none.
+pub fn HeightField.neighbor_normal(f: HeightField, triangle: u64, edge: u64, mut normal: Vec3) -> bool {
+    let k = if f.is_clockwise { 2 - edge } else { edge }
+    let (row, column) = f.cell_of(triangle)
+    let odd = triangle & 1 == 1
+    let step: i32 = if odd { 1 } else { -1 }
+    let cell = match k {
+        0 => f.solid_cell(row, column + step),
+        2 => f.solid_cell(row + step, column),
+        _ => f.solid_cell(row, column),
+    }
+    let .Some(other) = cell else { return false }
+    let c = f.corners(2 * other + (if odd { 0 } else { 1 }))
+    normal = normal_from_points(c[0], c[1], c[2])
+    true
+}
+
+/// Whether nothing is folded to the front at a corner, and something is to the back.
+pub fn HeightField.is_convex_corner(f: HeightField, triangle: u64, corner: u64) -> bool {
+    let i = f.corner_indices(triangle)[corner].to_u64()
+    f.convex_bits[i >> 3] & (1u8 << (i & 7).to_u8()) != 0
+}
+
+/// Lists the triangles around a point of the grid, up to six, and says how many there are.
+pub fn HeightField.triangles_around(f: HeightField, point: u32, mut found: [u32; 6]) -> u64 {
+    let row = (point / f.column_count.to_u32()).to_i32()
+    let column = (point % f.column_count.to_u32()).to_i32()
+    let count: u64 = 0
+    // Each cell with the first and the last of its triangles that have the point.
+    for (r, c, first, last) in [(row, column, 0u32, 0u32), (row, column - 1, 0, 1), (row - 1, column, 0, 1), (row - 1, column - 1, 1, 1)] {
+        let .Some(cell) = f.solid_cell(r, c) else { continue }
+        for k in first..=last {
+            found[count] = 2 * cell.to_u32() + k
+            count += 1
+        }
+    }
+    count
+}
+
+/// Whether a contact with a corner can have this normal: one that leans to no edge there, by more than the sine `tolerance`.
+pub fn HeightField.is_in_corner_cone(f: HeightField, triangle: u64, corner: u64, normal: Vec3, tolerance: f32) -> bool {
+    let vertex = f.corner_indices(triangle)[corner]
+    let around: [u32; 6] = [0; 6]
+    let count = f.triangles_around(vertex, mut around)
+    for t in around[0..count] {
+        let at = t.to_u64()
+        let indices = f.corner_indices(at)
+        let c = f.corners(at)
+        let k = corner_of(indices, vertex)
+        let previous = previous_corner(k)
+        for (end, edge) in [(next_corner(k), k), (previous, previous)] {
+            let direction = c[end].sub(c[k])
+            let lean = normal.dot(direction)
+            if lean > 0.0 && lean * lean > tolerance * tolerance * direction.length_squared() { return false }
+            let neighbor = Vec3.ZERO
+            // Down a cliff, at a border or a hole.
+            if !f.neighbor_normal(at, edge, mut neighbor) && normal.dot(normal_from_points(c[0], c[1], c[2])) < -tolerance { return false }
+        }
+    }
+    true
+}
+
+/// Whether the parts fit together.
+pub fn HeightField.is_valid(f: HeightField) -> bool {
+    if f.column_count < 2 || f.row_count < 2 || f.column_count.to_i64() * f.row_count.to_i64() > MOST_GRID_POINTS { return false }
+    let points = (f.column_count * f.row_count).to_u64()
+    let cells = ((f.column_count - 1) * (f.row_count - 1)).to_u64()
+    if f.heights.len() != points || f.material_indices.len() != cells || f.flags.len() != 2 * cells || f.convex_bits.len() != (points + 7) / 8 { return false }
+    f.scale.is_valid() && f.scale.min_element() > 0.0 && f.min_height.is_finite() && f.height_scale.is_finite() && f.aabb.is_valid()
+}
+
+/// Whether two height fields are the same, bit for bit, in all that `write_bytes` writes.
+pub fn HeightField.same(a: HeightField, b: HeightField) -> bool {
+    if a.hash != b.hash || a.column_count != b.column_count || a.row_count != b.row_count || a.is_clockwise != b.is_clockwise { return false }
+    if !same_aabb(a.aabb, b.aabb) || !same_f32(a.min_height, b.min_height) || !same_f32(a.max_height, b.max_height) ||
+        !same_f32(a.height_scale, b.height_scale) || !same_vec3(a.scale, b.scale) {
+        return false
+    }
+    a.heights == b.heights && a.material_indices == b.material_indices && a.flags == b.flags && a.convex_bits == b.convex_bits
+}
+
+/// Where a cell is a hole if there have to be some: every sixteenth.
+priv fn hole_pattern(row_count: i32, column_count: i32, make_holes: bool) -> Vec<u8> {
+    let out: Vec<u8> = []
+    if !make_holes || row_count < 2 || column_count < 2 { return out }
+    for i in 0..((row_count - 1) * (column_count - 1)).to_u64() { out.push(if i > 0 && i % 16 == 0 { HEIGHT_FIELD_HOLE } else { 0 }) }
+    out
+}
+
+/// A flat field, with every sixteenth cell a hole if it is to have them.
+pub fn HeightField.from_grid(row_count: i32, column_count: i32, scale: Vec3, make_holes: bool) -> Option<HeightField> {
+    if row_count < 2 || column_count < 2 || row_count.to_i64() * column_count.to_i64() > MOST_GRID_POINTS { return .None }
+    HeightField.new(HeightFieldDef {
+        heights: Vec.filled((row_count * column_count).to_u64(), 0.0f32), material_indices: hole_pattern(row_count, column_count, make_holes), scale: scale,
+        count_x: column_count, count_z: row_count, min_height: -256.0, max_height: 256.0,
+    })
+}
+
+/// A field whose height is the product of a sine along the rows and one along the columns. The frequencies are in waves for each cell.
+pub fn HeightField.from_wave(
+    row_count: i32, column_count: i32, scale: Vec3, row_frequency: f32, column_frequency: f32, make_holes: bool,
+) -> Option<HeightField> {
+    if row_count < 2 || column_count < 2 || row_count.to_i64() * column_count.to_i64() > MOST_GRID_POINTS { return .None }
+    let omega_z = 2.0 * PI * row_frequency
+    let omega_x = 2.0 * PI * column_frequency
+    let heights: Vec<f32> = Vec.with_capacity<f32>((row_count * column_count).to_u64())
+    for i in 0..row_count {
+        let row_height = cos_sin(omega_z * i.to_f32()).sine
+        for j in 0..column_count { heights.push(row_height * cos_sin(omega_x * j.to_f32()).sine) }
+    }
+    HeightField.new(HeightFieldDef {
+        heights: move heights, material_indices: hole_pattern(row_count, column_count, make_holes), scale: scale, count_x: column_count, count_z: row_count,
+        min_height: -256.0, max_height: 256.0,
+    })
+}

@@ -1,0 +1,251 @@
+/// Tells real contacts of a surface from ghosts. What slides over a surface meets the edges between its triangles, and nothing should catch on
+/// those. So a normal that comes from an edge or a corner has to be one that the surface has there: between the normals of the triangles that
+/// meet. If it is not, the contact belongs to a neighbor, or the normal becomes that of the triangle.
+namespace bbox3d
+
+/// What to do with the contact of a triangle.
+@derive(Copy, Eq)
+priv enum GhostVerdict {
+    /// It is real.
+    Admit
+    /// A neighbor has it.
+    Skip
+    /// Its normal has to be that of the triangle.
+    Snap
+    /// It is down a cliff.
+    Drop
+}
+
+/// The sine of the angle that a normal can be off: one degree.
+priv const NEIGHBOR_TOLERANCE: f32 = 0.0175
+
+/// A triangle of a surface that something touches, in the frame of the latter.
+@derive(Copy)
+priv struct TouchedTriangle {
+    index: u64
+    corners: [Vec3; 3]
+    normal: Vec3
+    /// Turns normals of the surface to the frame of what touches it.
+    turn: Matrix3
+}
+
+/// Along the triangle on the other side of an edge and away from this one, or down if there is none. False then.
+priv fn neighbor_tangent<S: TriangleSurface>(surface: S, t: TouchedTriangle, edge: u64, mut tangent: Vec3) -> bool {
+    let normal = Vec3.ZERO
+    if !surface.neighbor_normal(t.index, edge, mut normal) {
+        tangent = t.normal.neg()
+        return false
+    }
+    tangent = t.corners[next_corner(edge)].sub(t.corners[edge]).normalize().cross(t.turn.mul_vec(normal))
+    true
+}
+
+/// Whether a normal leans to neither of the edges of a triangle at a corner.
+@inline
+priv fn is_over_corner(t: TouchedTriangle, corner: u64, normal: Vec3) -> bool {
+    let vertex = t.corners[corner]
+    normal.dot(t.corners[next_corner(corner)].sub(vertex)) <= 0.0 && normal.dot(t.corners[previous_corner(corner)].sub(vertex)) <= 0.0
+}
+
+@inline
+priv fn is_in_cone<S: TriangleSurface>(surface: S, t: TouchedTriangle, corner: u64, normal: Vec3) -> bool {
+    surface.is_in_corner_cone(t.index, corner, t.turn.transpose().mul_vec(normal), NEIGHBOR_TOLERANCE)
+}
+
+/// The part of a triangle that a contact is on, if it is not the face: an edge, or a corner with the edges beside it.
+@derive(Copy)
+priv struct NearPart { edges: [u64; 2], edge_count: u64, corner: Option<u64> }
+
+@inline
+priv fn part_of(feature: TriangleFeature) -> Option<NearPart> {
+    match feature {
+        .Edge1 => .Some(NearPart { edges: [0, 0], edge_count: 1, corner: .None })
+        .Edge2 => .Some(NearPart { edges: [1, 0], edge_count: 1, corner: .None })
+        .Edge3 => .Some(NearPart { edges: [2, 0], edge_count: 1, corner: .None })
+        .Vertex1 => .Some(NearPart { edges: [0, 2], edge_count: 2, corner: .Some(0) })
+        .Vertex2 => .Some(NearPart { edges: [0, 1], edge_count: 2, corner: .Some(1) })
+        .Vertex3 => .Some(NearPart { edges: [1, 2], edge_count: 2, corner: .Some(2) })
+        .None | .TriangleFace | .HullFace => .None
+    }
+}
+
+/// Tries the normal of a contact with an edge or a corner against those of the neighbors. `owner` becomes the first edge whose neighbor it leans
+/// into, if there is one.
+priv fn judge_normal<S: TriangleSurface>(surface: S, t: TouchedTriangle, feature: TriangleFeature, normal: Vec3, mut owner: Option<u64>) -> GhostVerdict {
+    owner = .None
+    let .Some(part) = part_of(feature) else { return .Admit }
+    let admit = true
+    let convex = false
+    for i in 0..part.edge_count {
+        let edge = part.edges[i]
+        let tangent = Vec3.ZERO
+        let has_neighbor = neighbor_tangent(surface, t, edge, mut tangent)
+        let admitted = normal.dot(tangent) <= NEIGHBOR_TOLERANCE
+        if !admitted && has_neighbor && owner is .None { owner = .Some(edge) }
+        admit = admit && admitted
+        convex = convex || t.normal.dot(tangent) < -NEIGHBOR_TOLERANCE
+    }
+
+    if admit {
+        let .Some(corner) = part.corner else { return .Admit }
+        if is_in_cone(surface, t, corner, normal) { return .Admit }
+        return if is_over_corner(t, corner, normal) { .Skip } else { .Snap }
+    }
+    // At a saddle an edge can say no where the corner has room for it, and all triangles saying no would let things through.
+    if part.corner is .Some(corner) && is_over_corner(t, corner, normal) && is_in_cone(surface, t, corner, normal) { return .Admit }
+    if !convex { return .Snap }
+    if owner is .None { .Drop } else { .Skip }
+}
+
+/// Says which corner or edge of the triangle a point of a clipped face of a hull is at, with a bit in `corners` or in `edges`. False if it is at
+/// none, or if the triangle is so small that it is at all.
+priv fn classify_point(t: TouchedTriangle, point: Vec3, pair: FeaturePair, mut corners: u32, mut edges: u32) -> bool {
+    let found: [u64; 3] = [0; 3]
+    let count: u64 = 0
+    // Where it was clipped by a side of the triangle, that says it.
+    if pair.owner1 == 0 {
+        found[count] = pair.index1.to_u64()
+        count += 1
+    }
+    if pair.owner2 == 0 && (count == 0 || pair.index2.to_u64() != found[0]) {
+        found[count] = pair.index2.to_u64()
+        count += 1
+    }
+    if count == 0 {
+        for i in 0..3u64 {
+            let vertex = t.corners[i]
+            let inward = t.normal.cross(t.corners[next_corner(i)].sub(vertex).normalize())
+            if inward.dot(point.sub(vertex)) <= LINEAR_SLOP {
+                found[count] = i
+                count += 1
+            }
+        }
+    }
+    if count == 0 || count == 3 { return false }
+    if count == 2 {
+        // The corner between both.
+        let (a, b) = (found[0], found[1])
+        corners = corners | (1u32 << (if next_corner(a) == b { b } else { a }).to_u32())
+        return true
+    }
+    let edge = found[0]
+    let next = next_corner(edge)
+    if point.distance_squared(t.corners[edge]) <= LINEAR_SLOP * LINEAR_SLOP { corners = corners | (1u32 << edge.to_u32()) } else if
+        point.distance_squared(t.corners[next]) <= LINEAR_SLOP * LINEAR_SLOP { corners = corners | (1u32 << next.to_u32()) } else {
+        edges = edges | (1u32 << edge.to_u32())
+    }
+    true
+}
+
+/// The corner or the edge that the deepest points of a contact are at, and none if they are not all at one.
+priv fn common_part(corners: u32, edges: u32) -> TriangleFeature {
+    if edges == 0 && corners != 0 && corners & (corners - 1) == 0 { return VERTEX_FEATURES[corners.trailing_zeros().to_u64()] }
+    for i in 0..3u64 {
+        let ends = (1u32 << i.to_u32()) | (1u32 << next_corner(i).to_u32())
+        if edges & ~(1u32 << i.to_u32()) == 0 && corners & ~ends == 0 { return EDGE_FEATURES[i] }
+    }
+    .None
+}
+
+/// Tries the contact of a triangle with a face of a hull, whose normal does not come from the triangle. What counts is where the deepest points are,
+/// since that is what would touch first. `near` becomes the part of the triangle that the normal belongs to, if it is not the face.
+/// It never says to skip it: every triangle there could do so.
+priv fn judge_hull_face<S: TriangleSurface>(
+    surface: S, t: TouchedTriangle, m: TriangleManifold, points: [LocalManifoldPoint], mut near: TriangleFeature,
+) -> GhostVerdict {
+    near = .None
+    let normal = m.normal
+    let cos_angle = normal.dot(t.normal)
+    if cos_angle > 0.0 && cos_angle * cos_angle >= 1.0 - NEIGHBOR_TOLERANCE * NEIGHBOR_TOLERANCE { return .Admit }
+
+    let least = points[0].separation
+    for i in 1..m.point_count { least = min_f32(least, points[i].separation) }
+    let limit = least + LINEAR_SLOP
+    let corners: u32 = 0
+    let edges: u32 = 0
+    let on_face = false
+    for i in 0..m.point_count {
+        if points[i].separation > limit { continue }
+        // They were moved to the face of the hull, and go back to the triangle.
+        let point = points[i].point.mul_sub(points[i].separation, normal)
+        let at_side = classify_point(t, point, points[i].pair, mut corners, mut edges)
+        on_face = on_face || !at_side
+    }
+
+    if least < 0.0 {
+        for i in 0..3u64 {
+            if corners & (1u32 << i.to_u32()) == 0 { continue }
+            if is_over_corner(t, i, normal) && surface.is_convex_corner(t.index, i) && is_in_cone(surface, t, i, normal) {
+                near = VERTEX_FEATURES[i]
+                return .Admit
+            }
+        }
+    }
+    if on_face { return .Snap }
+
+    let feature = common_part(corners, edges)
+    let .Some(part) = part_of(feature) else { return .Snap }
+    for i in 0..part.edge_count {
+        let edge = part.edges[i]
+        let along = t.corners[next_corner(edge)].sub(t.corners[edge]).normalize()
+        if normal.dot(t.normal.cross(along)) > NEIGHBOR_TOLERANCE { return .Snap }
+        if part.edge_count == 1 && abs_f32(normal.dot(along)) > NEIGHBOR_TOLERANCE { return .Snap }
+    }
+
+    near = feature
+    let owner: Option<u64> = .None
+    match judge_normal(surface, t, feature, normal, mut owner) {
+        .Admit => .Admit
+        .Skip | .Drop | .Snap => .Snap
+    }
+}
+
+/// One point where a hull is nearest to an edge that has no neighbor, for when clipping left nothing there.
+priv fn touch_boundary<S: TriangleSurface>(
+    surface: S, mut m: TriangleManifold, mut points: [LocalManifoldPoint], t: TouchedTriangle, hull: Hull, reach: f32,
+) {
+    let cache = SimplexCache {}
+    let d = shape_distance(ShapeProxy.new(t.corners, 0.0), ShapeProxy.new(hull.points, 0.0), Transform.IDENTITY, false, mut cache)
+    if d.distance < OVERLAP_SLOP || d.distance > reach { return }
+
+    let tolerance: f32 = 0.01 * LINEAR_SLOP
+    let feature: TriangleFeature = .None
+    let on_boundary = false
+    for i in 0..3u64 {
+        let a = t.corners[i]
+        let e = t.corners[next_corner(i)].sub(a)
+        let closest = a.mul_add(clamp_f32(d.point_a.sub(a).dot(e) / e.length_squared(), 0.0, 1.0), e)
+        if closest.distance_squared(d.point_a) >= tolerance * tolerance { continue }
+        let normal = Vec3.ZERO
+        on_boundary = on_boundary || !surface.neighbor_normal(t.index, i, mut normal)
+        if a.distance_squared(d.point_a) < tolerance * tolerance { feature = VERTEX_FEATURES[i] } else if
+            a.add(e).distance_squared(d.point_a) < tolerance * tolerance { feature = VERTEX_FEATURES[next_corner(i)] } else if feature == .None {
+            feature = EDGE_FEATURES[i]
+        }
+    }
+    if !on_boundary || feature == .None { return }
+    let owner: Option<u64> = .None
+    if judge_normal(surface, t, feature, d.normal, mut owner) != .Admit { return }
+
+    let id = feature_number(feature)
+    points[0] = LocalManifoldPoint {
+        point: d.point_a.lerp(d.point_b, 0.5), separation: d.distance, pair: FeaturePair { index1: id, index2: id },
+    }
+    m = TriangleManifold { normal: d.normal, point_count: 1, feature: feature }
+}
+
+/// A number for each part of a triangle, to tell points apart.
+@inline
+priv fn feature_number(feature: TriangleFeature) -> u8 {
+    match feature {
+        .None => 0
+        .TriangleFace => 1
+        .HullFace => 2
+        .Edge1 => 3
+        .Edge2 => 4
+        .Edge3 => 5
+        .Vertex1 => 6
+        .Vertex2 => 7
+        .Vertex3 => 8
+    }
+}

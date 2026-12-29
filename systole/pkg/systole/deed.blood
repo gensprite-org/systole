@@ -5,7 +5,8 @@ namespace systole
 @derive(std.Json) @std.Json(tag: "do", rename_all: "snake_case", deny_unknown_fields)
 pub enum Deed {
     Input { action: str, ticks: u64 = 1, player: u64 }
-    Key { key: str, ticks: u64 = 1, player: u64 }
+    /// `strength` is how far a stick or a trigger is pushed.
+    Key { key: str, ticks: u64 = 1, player: u64, @std.Json(omit_empty) strength: Option<f64> = .None }
     Point { x: f64, y: f64, press: bool = false, release: bool = false, right: bool = false, scroll: f64 = 0.0, dx: f64 = 0.0, dy: f64 = 0.0, player: u64 }
     Type { keys: Vec<str>, player: u64 }
     Canvas { width: u64, height: u64, taller: f64 = 1.0, player: u64 }
@@ -37,7 +38,7 @@ pub fn Deed.player(d: Deed) -> u64 {
 pub fn Deed.by(d: Deed, player: u64) -> Deed {
     match d {
         .Input { action, ticks, .. } => .Input { action: action.clone(), ticks, player }
-        .Key { key, ticks, .. } => .Key { key: key.clone(), ticks, player }
+        .Key { key, ticks, strength, .. } => .Key { key: key.clone(), ticks, player, strength }
         .Point { x, y, press, release, right, scroll, dx, dy, .. } => .Point { x, y, press, release, right, scroll, dx, dy, player }
         .Type { keys, .. } => .Type { keys: keys.clone(), player }
         .Canvas { width, height, taller, .. } => .Canvas { width, height, taller, player }
@@ -73,7 +74,7 @@ fn Deed.is_fair(d: Deed) -> bool {
 pub fn Request.deeds_by(r: Request, player: u64) -> Vec<Deed> {
     match r {
         .Input { action, ticks, player: n } => [.Input { action: action.clone(), ticks, player: n ?? player }]
-        .Key { key, ticks, player: n } => [.Key { key: key.clone(), ticks, player: n ?? player }]
+        .Key { key, ticks, strength, player: n } => [.Key { key: key.clone(), ticks, player: n ?? player, strength }]
         .Point { x, y, press, release, right, scroll, dx, dy, player: n } => [.Point { x, y, press, release, right, scroll, dx, dy, player: n ?? player }]
         .Type { keys, player: n } => [.Type { keys: keys.clone(), player: n ?? player }]
         .Act { id, value, player: n } => [.Act { id: id.clone(), value: value.clone(), player: n ?? player }]
@@ -105,7 +106,7 @@ pub fn Request.seen_by(r: Request, player: u64) -> Request {
 
 /// The same for players who share a computer: a key may be for several of them, and the size of the window is for all.
 pub fn World.deeds_of<G>(w: World<G>, r: Request) -> Vec<Deed> {
-    if r is .Key { key, ticks, player } { if player is .None { return [Deed.Key { key: key.clone(), ticks, player: n } for n in w.players_on(key)] } }
+    if r is .Key { key, ticks, strength, player } { if player is .None { return [Deed.Key { key: key.clone(), ticks, player: n, strength } for n in w.players_on(key)] } }
     if r is .Canvas { width, height, taller, player } { if player is .None {
         let out: Vec<Deed> = []
         for i in 0..w.players.len() { out.push(.Canvas { width, height, taller, player: i + 1 }) }
@@ -138,12 +139,13 @@ fn World.obey<G: std.Json + Part + std.Clone>(mut w: World<G>, deed: Deed, usual
             w.hold(action, ticks, player)
             "{}"
         }
-        .Key { key, ticks, player } => {
+        .Key { key, ticks, player, strength } => {
             if ticks > 0 { check_ticks(ticks)? }
+            if strength is .Some(x) { if !(x >= 0.0 && x <= 1.0) { fail Refusal { code: "bad_request", at: "$x", message: "a strength must be from 0 to 1" } } }
             check_key(key)?
             let actions = w.actions_on(key, player)
             if w.players[player - 1].listening is .Some(l) { actions = [l.action.clone()] }
-            w.press_key(key, ticks, player)
+            w.press_key(key, ticks, player, strength)
             std.json.encode(KeyData { actions })
         }
         .Point { x, y, press, release, right, scroll, dx, dy, player } => {

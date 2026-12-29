@@ -97,7 +97,7 @@ pub fn wrong_uniforms(known: Vec<Uniform>, file: str, given: std.json.Value, at:
 }
 
 /// The components that can have a `material`. Models and copies of them also have `materials`, each for one of those that they came with.
-const COMPONENTS_WITH_MATERIAL: [str; 6] = ["mesh", "sprite", "model", "copies", "particles", "text"]
+const COMPONENTS_WITH_MATERIAL: [str; 7] = ["mesh", "sprite", "tiles", "model", "copies", "particles", "text"]
 
 /// Each material of an entity in JSON: where it is, its file, and what it says for its uniforms.
 fn materials_in(whole: std.json.Value) -> Vec<(str, str, std.json.Value)> {
@@ -126,6 +126,7 @@ fn Entity.materials<G>(e: Entity<G>) -> Vec<(str, Material)> {
     let out: Vec<(str, Material)> = []
     if e.mesh is .Some(c) { if c.material is .Some(m) { out.push(("mesh.material", m.clone())) } }
     if e.sprite is .Some(c) { if c.material is .Some(m) { out.push(("sprite.material", m.clone())) } }
+    if e.tiles is .Some(c) { if c.material is .Some(m) { out.push(("tiles.material", m.clone())) } }
     if e.model is .Some(c) {
         if c.material is .Some(m) { out.push(("model.material", m.clone())) }
         for i in 0..c.materials.len() { out.push(("model.materials.$i", c.materials[i].alone())) }
@@ -149,6 +150,7 @@ fn put_uniforms(mut all: Vec<ModelMaterial>, files: Vec<str>, name: str, v: std.
 fn Entity.put_uniform<G>(mut e: Entity<G>, files: Vec<str>, name: str, v: std.json.Value) {
     change(mut e.mesh) { c => change(mut c.material) { m => m.put_uniform(files, name, v) } }
     change(mut e.sprite) { c => change(mut c.material) { m => m.put_uniform(files, name, v) } }
+    change(mut e.tiles) { c => change(mut c.material) { m => m.put_uniform(files, name, v) } }
     change(mut e.model) { c =>
         change(mut c.material) { m => m.put_uniform(files, name, v) }
         put_uniforms(mut c.materials, files, name, v)
@@ -181,8 +183,8 @@ fn Draw.dress(d: Draw, mut look: Look, m: Option<Material>) -> bool {
     let .Some(own) = m else { return false }
     look.material = .Some(d.shown_as(own))
     let .Some(info) = known_material(d.materials, own.shader) else { return false }
-    // Light doesn't fall on pictures, particles and letters, unless the material says how.
-    if info.lit && look.shape == BOARD && !look.glows { look.lit = true; look.shadows = .Receive }
+    // Light doesn't fall on pictures, tiles, particles and letters, unless the material says how.
+    if info.lit && (look.shape == BOARD || look.shape.starts_with(TILED)) && !look.glows { look.lit = true; look.shadows = .Receive }
     info.clear
 }
 

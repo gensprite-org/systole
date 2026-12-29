@@ -1,0 +1,292 @@
+/// Eight joints of one kind and of one color at once: their bodies, and the rows that hold two points together. No dynamic body is in two of
+/// them, so they do not see each other. A lane gives the bits that `JointBase` and `JointPair` give for a joint alone.
+///
+/// Bodies only move between the two solves of a sub-step. So the second one computes where the points and the angles are, and leaves that for the
+/// first one of the next sub-step, together with what the impulses add to the velocities before it.
+namespace bbox3d
+
+/// As `Softness`.
+@derive(Copy)
+pub struct Softnessx8 { pub bias_rate: simd<f32, 8>, pub mass_scale: simd<f32, 8>, pub impulse_scale: simd<f32, 8> }
+
+/// As `Softness.new`.
+@inline(always)
+pub fn Softnessx8.new(hertz: simd<f32, 8>, zeta: simd<f32, 8>, h: f32) -> Softnessx8 {
+    let one = splat_x8(1.0)
+    let step = splat_x8(h)
+    let omega = splat_x8(2.0 * PI) * hertz
+    let a1 = splat_x8(2.0) * zeta + step * omega
+    let a2 = step * omega * a1
+    let a3 = one / (one + a2)
+    let some = hertz != splat_x8(0.0)
+    Softnessx8 { bias_rate: keep_x8(omega / a1, some), mass_scale: keep_x8(a2 * a3, some), impulse_scale: keep_x8(a3, some) }
+}
+
+/// As `Row`.
+@derive(Copy)
+pub struct Rowx8 { pub bias: simd<f32, 8>, pub mass_scale: simd<f32, 8>, pub impulse_scale: simd<f32, 8> }
+
+/// As `Row.limit`.
+@inline(always)
+pub fn Rowx8.limit(room: simd<f32, 8>, s: Softnessx8, step: JointStep, use_bias: bool) -> Rowx8 {
+    let zero = splat_x8(0.0)
+    let one = splat_x8(1.0)
+    let some = room > zero
+    let hard = room * splat_x8(step.inv_h)
+    if !use_bias { return Rowx8 { bias: keep_x8(hard, some), mass_scale: one, impulse_scale: zero } }
+    Rowx8 {
+        bias: blend_x8(s.bias_rate * room, hard, some), mass_scale: blend_x8(s.mass_scale, one, some),
+        impulse_scale: blend_x8(s.impulse_scale, zero, some),
+    }
+}
+
+/// As `Row.soft`.
+@inline(always)
+pub fn Rowx8.soft(s: Softnessx8, error: simd<f32, 8>) -> Rowx8 {
+    Rowx8 { bias: s.bias_rate * error, mass_scale: s.mass_scale, impulse_scale: s.impulse_scale }
+}
+
+/// As `Row.impulse`.
+@inline(always)
+pub fn Rowx8.impulse(row: Rowx8, mass: simd<f32, 8>, speed: simd<f32, 8>, given: simd<f32, 8>) -> simd<f32, 8> {
+    -row.mass_scale * mass * (speed + row.bias) - row.impulse_scale * given
+}
+
+/// As `inverse_or_zero`.
+@inline(always)
+pub fn inverse_or_zero_x8(k: simd<f32, 8>) -> simd<f32, 8> { keep_x8(splat_x8(1.0) / k, k > splat_x8(0.0)) }
+
+/// The inverse of how much an impulse at the points changes their speed, but for a factor. That is zero where there is none.
+@derive(Copy)
+priv struct PointMassx8 { m: SymMatrix3x8, factor: simd<f32, 8> }
+
+/// The first half of `solve_point`.
+@inline(always)
+priv fn PointMassx8.new(g: JointGroup) -> PointMassx8 {
+    let (r_a, r_b, i_a, i_b) = (g.arm_a, g.arm_b, g.inv_i_a, g.inv_i_b)
+    let axy = r_a.z * i_a.cy.y - r_a.y * i_a.cz.y
+    let axz = r_a.z * i_a.cy.z - r_a.y * i_a.cz.z
+    let ay = i_a.cz.scale(r_a.x).sub(i_a.cx.scale(r_a.z))
+    let az = i_a.cx.scale(r_a.y).sub(i_a.cy.scale(r_a.x))
+
+    let bxy = r_b.z * i_b.cy.y - r_b.y * i_b.cz.y
+    let bxz = r_b.z * i_b.cy.z - r_b.y * i_b.cz.z
+    let by = i_b.cz.scale(r_b.x).sub(i_b.cx.scale(r_b.z))
+    let bz = i_b.cx.scale(r_b.y).sub(i_b.cy.scale(r_b.x))
+
+    let m = g.inv_mass_a + g.inv_mass_b
+    let kxx = (axy * r_a.z - axz * r_a.y) + (bxy * r_b.z - bxz * r_b.y) + m
+    let kyy = (ay.z * r_a.x - ay.x * r_a.z) + (by.z * r_b.x - by.x * r_b.z) + m
+    let kzz = (az.x * r_a.y - az.y * r_a.x) + (bz.x * r_b.y - bz.y * r_b.x) + m
+    let kxy = (ay.y * r_a.z - ay.z * r_a.y) + (by.y * r_b.z - by.z * r_b.y)
+    let kxz = (az.y * r_a.z - az.z * r_a.y) + (bz.y * r_b.z - bz.z * r_b.y)
+    let kyz = (az.z * r_a.x - az.x * r_a.z) + (bz.z * r_b.x - bz.x * r_b.z)
+
+    let cxx = kyy * kzz - kyz * kyz
+    let cyy = kxx * kzz - kxz * kxz
+    let czz = kxx * kyy - kxy * kxy
+    let cxy = kxz * kyz - kxy * kzz
+    let cxz = kxy * kyz - kyy * kxz
+    let cyz = kxy * kxz - kxx * kyz
+
+    let det = kxx * cxx + kxy * cxy + kxz * cxz
+    PointMassx8 {
+        m: SymMatrix3x8 { cxx: cxx, cxy: cxy, cxz: cxz, cyy: cyy, cyz: cyz, czz: czz },
+        factor: keep_x8(splat_x8(1.0) / det, abs_x8(det) > splat_x8(TINY)),
+    }
+}
+
+/// The other half.
+@inline(always)
+priv fn PointMassx8.solve(k: PointMassx8, rhs: Vec3x8) -> Vec3x8 {
+    let m = k.m
+    keep3_x8(Vec3x8 {
+        x: k.factor * (m.cxx * rhs.x + m.cxy * rhs.y + m.cxz * rhs.z),
+        y: k.factor * (m.cxy * rhs.x + m.cyy * rhs.y + m.cyz * rhs.z),
+        z: k.factor * (m.cxz * rhs.x + m.cyz * rhs.y + m.czz * rhs.z),
+    }, k.factor != splat_x8(0.0))
+}
+
+/// As `JointBase`, but for the rotations of the frames, which not every joint needs.
+@derive(Copy)
+pub struct JointGroup {
+    /// As in `WideContact`.
+    pub index_a: [u32; 8], pub index_b: [u32; 8],
+    pub inv_mass_a: simd<f32, 8>, pub inv_mass_b: simd<f32, 8>,
+    pub inv_i_a: Matrix3x8, pub inv_i_b: Matrix3x8,
+    pub softness: Softnessx8,
+    pub linear_impulse: Vec3x8,
+    /// Where the bodies are now: from their centers to the points, and from the first point to the second.
+    arm_a: Vec3x8, arm_b: Vec3x8,
+    gap: Vec3x8,
+    point_mass: PointMassx8,
+    /// Where they were when the step began.
+    first_arm_a: Vec3x8, first_arm_b: Vec3x8, delta_center: Vec3x8,
+    /// Ids, or `NONE` in a lane without a joint.
+    pub joints: [i32; 8], pub slots: [i32; 8],
+}
+
+/// How the frames of eight joints are turned, for what is made of them once in a step.
+@derive(Copy)
+pub struct JointFrames {
+    pub q_a: Quatx8, pub q_b: Quatx8,
+    /// Not set where neither body can turn.
+    pub can_turn: simd<bool, 8>,
+}
+
+/// The velocities of the bodies of a group while it is solved.
+@derive(Copy)
+pub struct JointPairx8 { pub v_a: Vec3x8, pub w_a: Vec3x8, pub v_b: Vec3x8, pub w_b: Vec3x8 }
+
+/// One side of eight joints, as rows.
+@derive(Copy)
+priv struct SideRows { pose: [simd<f32, 8>; 8], inertia: [simd<f32, 8>; 8], frame: [simd<f32, 8>; 8] }
+
+/// The same as columns.
+@derive(Copy)
+priv struct JointSide { inv_mass: simd<f32, 8>, inv_inertia: Matrix3x8, center: Vec3x8, rotation: Quatx8, frame_p: Vec3x8, frame_q: Quatx8 }
+
+@inline(always)
+priv fn SideRows.empty() -> SideRows {
+    let none = [splat_x8(0.0); 8]
+    SideRows { pose: none, inertia: none, frame: none }
+}
+
+/// Reads a body and the frame that a joint has on it, and gives its index for the solver.
+@inline(always)
+priv fn SideRows.read(mut r: SideRows, w: World, body: i32, frame: Transform, lane: u64) -> u32 {
+    let set = w.bodies[body.to_u64()].set_index
+    let local = w.bodies[body.to_u64()].local_index
+    let sim = w.sets[set.to_u64()].sims[local.to_u64()]
+    let (q, c, i) = (sim.transform.q, sim.center, sim.inv_inertia_world)
+    r.pose[lane] = std.simd.f32x8.from_array([q.v.x, q.v.y, q.v.z, q.s, c.x, c.y, c.z, sim.inv_mass])
+    r.inertia[lane] = std.simd.f32x8.from_array([i.cx.x, i.cx.y, i.cx.z, i.cy.x, i.cy.y, i.cy.z, i.cz.x, i.cz.y])
+    let p = frame.p.sub(sim.local_center)
+    r.frame[lane] = std.simd.f32x8.from_array([p.x, p.y, p.z, frame.q.v.x, frame.q.v.y, frame.q.v.z, frame.q.s, i.cz.z])
+    if set != AWAKE_SET { return 0 }
+    let index = (local + 1).to_u32()
+    if sim.flags & BODY_DYNAMIC != 0 { index } else { index | INDEX_READ_ONLY }
+}
+
+@inline(always)
+priv fn SideRows.columns(r: SideRows) -> JointSide {
+    let a = transpose_x8(r.pose)
+    let i = transpose_x8(r.inertia)
+    let f = transpose_x8(r.frame)
+    let q = Quatx8 { v: Vec3x8 { x: a[0], y: a[1], z: a[2] }, s: a[3] }
+    JointSide {
+        inv_mass: a[7],
+        inv_inertia: Matrix3x8 { cx: Vec3x8 { x: i[0], y: i[1], z: i[2] }, cy: Vec3x8 { x: i[3], y: i[4], z: i[5] }, cz: Vec3x8 { x: i[6], y: i[7], z: f[7] } },
+        center: Vec3x8 { x: a[4], y: a[5], z: a[6] }, rotation: q,
+        frame_p: q.rotate(Vec3x8 { x: f[0], y: f[1], z: f[2] }), frame_q: q.mul(Quatx8 { v: Vec3x8 { x: f[3], y: f[4], z: f[5] }, s: f[6] }),
+    }
+}
+
+/// How much bodies moved that did not.
+@inline(always)
+pub fn still_x8() -> Deltax8 { Deltax8 { dp: Vec3x8.zero(), dq: Quatx8 { v: Vec3x8.zero(), s: splat_x8(1.0) } } }
+
+/// Reads the bodies of eight joints. An id of `NONE` gives a lane that does nothing. The impulses are still to be read.
+@inline
+pub fn JointGroup.new(w: World, ids: [i32; 8], step: JointStep) -> (JointGroup, JointFrames) {
+    let rows_a = SideRows.empty()
+    let rows_b = SideRows.empty()
+    let index_a: [u32; 8] = [0; 8]
+    let index_b: [u32; 8] = [0; 8]
+    let slots: [i32; 8] = [NONE; 8]
+    let hertz: [f32; 8] = [0.0; 8]
+    let zeta: [f32; 8] = [0.0; 8]
+    for lane in 0..8u64 {
+        if ids[lane] == NONE { continue }
+        let sim = w.joints.sims[ids[lane].to_u64()]
+        slots[lane] = sim.slot
+        hertz[lane] = sim.constraint_hertz
+        zeta[lane] = sim.constraint_damping_ratio
+        index_a[lane] = rows_a.read(w, sim.body_a, sim.local_frame_a, lane)
+        index_b[lane] = rows_b.read(w, sim.body_b, sim.local_frame_b, lane)
+    }
+    let a = rows_a.columns()
+    let b = rows_b.columns()
+    let none = Vec3x8.zero()
+    let g = JointGroup {
+        index_a: index_a, index_b: index_b, inv_mass_a: a.inv_mass, inv_mass_b: b.inv_mass, inv_i_a: a.inv_inertia, inv_i_b: b.inv_inertia,
+        // It cannot be stiffer than the sub-steps let it be.
+        softness: Softnessx8.new(min_x8(std.simd.f32x8.from_array(hertz), splat_x8(0.25 * step.inv_h)), std.simd.f32x8.from_array(zeta), step.h),
+        linear_impulse: none, arm_a: none, arm_b: none, gap: none, point_mass: PointMassx8 { m: SymMatrix3x8.zero(), factor: splat_x8(0.0) },
+        first_arm_a: a.frame_p, first_arm_b: b.frame_p, delta_center: b.center.sub(a.center), joints: ids, slots: slots,
+    }
+    g.look(still_x8(), still_x8())
+    (g, JointFrames { q_a: a.frame_q, q_b: b.frame_q, can_turn: !(a.inv_inertia.add(b.inv_inertia).det() < splat_x8(TINY)) })
+}
+
+/// Computes where the points are, once the bodies moved.
+@inline(always)
+pub fn JointGroup.look(mut g: JointGroup, a: Deltax8, b: Deltax8) {
+    g.arm_a = a.dq.rotate(g.first_arm_a)
+    g.arm_b = b.dq.rotate(g.first_arm_b)
+    g.gap = b.dp.sub(a.dp).add(g.arm_b.sub(g.arm_a)).add(g.delta_center)
+    g.point_mass = PointMassx8.new(g)
+}
+
+@inline(always)
+pub fn JointPairx8.load<B: MovingBodies>(states: B, shared: [SharedState], g: JointGroup) -> JointPairx8 {
+    let a = states.gather_velocities(shared, g.index_a)
+    let b = states.gather_velocities(shared, g.index_b)
+    JointPairx8 { v_a: a.v, w_a: a.w, v_b: b.v, w_b: b.w }
+}
+
+@inline(always)
+pub fn JointPairx8.store<B: MovingBodies>(p: JointPairx8, mut states: B, shared: [SharedState], g: JointGroup) {
+    states.scatter_velocities(shared, g.index_a, p.v_a, p.w_a)
+    states.scatter_velocities(shared, g.index_b, p.v_b, p.w_b)
+}
+
+/// As `JointPair.turn`, in some lanes.
+@inline(always)
+pub fn JointPairx8.turn(mut p: JointPairx8, g: JointGroup, impulse: Vec3x8, lanes: simd<bool, 8>) {
+    p.w_a = blend3_x8(p.w_a, p.w_a.sub(g.inv_i_a.mul_vec(impulse)), lanes)
+    p.w_b = blend3_x8(p.w_b, p.w_b.add(g.inv_i_b.mul_vec(impulse)), lanes)
+}
+
+/// As `hold_points`.
+@inline(always)
+pub fn JointPairx8.hold_points(mut p: JointPairx8, mut g: JointGroup, use_bias: bool) {
+    let speed = p.v_b.add(p.w_b.cross(g.arm_b)).sub(p.v_a).sub(p.w_a.cross(g.arm_a))
+    let bias = Vec3x8.zero()
+    let mass_scale = splat_x8(1.0)
+    let impulse_scale = splat_x8(0.0)
+    if use_bias {
+        bias = g.gap.scale(g.softness.bias_rate)
+        mass_scale = g.softness.mass_scale
+        impulse_scale = g.softness.impulse_scale
+    }
+    let impulse = g.point_mass.solve(speed.add(bias)).scale(-mass_scale).mul_sub(impulse_scale, g.linear_impulse)
+    g.linear_impulse = g.linear_impulse.add(impulse)
+    p.v_a = p.v_a.mul_sub(g.inv_mass_a, impulse)
+    p.w_a = p.w_a.sub(g.inv_i_a.mul_vec(g.arm_a.cross(impulse)))
+    p.v_b = p.v_b.mul_add(g.inv_mass_b, impulse)
+    p.w_b = p.w_b.add(g.inv_i_b.mul_vec(g.arm_b.cross(impulse)))
+}
+
+/// What the impulses add to the velocities when a sub-step begins. `turn` is what the joints do besides to how the bodies turn.
+@inline(always)
+pub fn JointGroup.warm_start(g: JointGroup, turn: Vec3x8) -> WarmStart {
+    let zero = splat_x8(0.0)
+    let push = g.linear_impulse
+    let v_a = push.scale(g.inv_mass_a).neg()
+    let w_a = g.inv_i_a.mul_vec(g.arm_a.cross(push).add(turn)).neg()
+    let v_b = push.scale(g.inv_mass_b)
+    let w_b = g.inv_i_b.mul_vec(g.arm_b.cross(push).add(turn))
+    WarmStart {
+        index_a: g.index_a, index_b: g.index_b, add_a: transpose_x8([v_a.x, v_a.y, v_a.z, zero, w_a.x, w_a.y, w_a.z, zero]),
+        add_b: transpose_x8([v_b.x, v_b.y, v_b.z, zero, w_b.x, w_b.y, w_b.z, zero]),
+    }
+}
+
+/// Eight of the ids from `start` on, with `NONE` after the last one.
+@inline
+pub fn eight_of(ids: [i32], start: u64) -> [i32; 8] {
+    let out: [i32; 8] = [NONE; 8]
+    for lane in 0..std.num.min(ids.len - start, 8) { out[lane] = ids[start + lane] }
+    out
+}

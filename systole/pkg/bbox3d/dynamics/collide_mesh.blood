@@ -1,0 +1,42 @@
+/// Where a shape touches a mesh, without a world. For who wants to look at one contact, or to test it: a world keeps from step to step what is made
+/// anew here.
+namespace bbox3d
+
+/// The contact of a mesh with a hull. `xf` takes points of the hull to the frame of the mesh. The anchors of the points are from the origin of each,
+/// and like the normals, which go from the mesh to the hull, in the directions of the mesh.
+pub fn collide_mesh_and_hull(mesh: Mesh, scale: Vec3, hull: Hull, xf: Transform, options: SurfaceOptions) -> Vec<Manifold> {
+    collide_mesh(mesh, scale, Toucher { kind: .Hull, hull: hull }, hull.aabb, xf, options)
+}
+
+/// The same with a sphere.
+pub fn collide_mesh_and_sphere(mesh: Mesh, scale: Vec3, sphere: Sphere, xf: Transform, options: SurfaceOptions) -> Vec<Manifold> {
+    let none = Hull {}
+    let bounds = AABB.from_points([sphere.center], sphere.radius)
+    collide_mesh(mesh, scale, Toucher { kind: .Sphere { sphere: sphere }, hull: none }, bounds, xf, options)
+}
+
+/// The same with a capsule.
+pub fn collide_mesh_and_capsule(mesh: Mesh, scale: Vec3, capsule: Capsule, xf: Transform, options: SurfaceOptions) -> Vec<Manifold> {
+    let none = Hull {}
+    let bounds = AABB.from_points([capsule.center1, capsule.center2], capsule.radius)
+    collide_mesh(mesh, scale, Toucher { kind: .Capsule { capsule: capsule }, hull: none }, bounds, xf, options)
+}
+
+/// `bounds` is the box of the shape in its own frame.
+priv fn collide_mesh(mesh: Mesh, scale: Vec3, toucher: Toucher, bounds: AABB, xf: Transform, options: SurfaceOptions) -> Vec<Manifold> {
+    if options.capacity == 0 { return [] }
+    let s = SurfaceScratch.new()
+    let surface = MeshSurface.of(mesh, scale)
+    surface.triangles_in(bounds.transform(xf).inflate(SPECULATIVE_DISTANCE), mut s.found)
+    let count = s.found.len()
+    let caches = TriangleCaches { triangles: s.found.clone(), sat: Vec.filled(count, SatCache {}), simplex: Vec.filled(count, SimplexCache {}) }
+    let limits = SurfaceOptions { capacity: std.num.min(options.capacity, MAX_MANIFOLDS), ..options }
+    let made = collide_surface(mut s, mut caches, 0, count, surface, toucher, xf.invert(), limits)
+
+    let pool = ManifoldPool.new()
+    let start = pool.alloc(made.to_i32())
+    let shape = WorldTransform { p: Pos.from_vec3(xf.p), q: xf.q }
+    let sides = SurfaceSides { xf_a: WorldTransform { p: Pos.ZERO, q: Quat.IDENTITY }, xf_b: shape, center_a: Vec3.ZERO, center_b: Vec3.ZERO }
+    if made > 0 { write_manifolds(mut pool, s, start.to_u64(), NONE, 0, sides) }
+    move pool.all
+}

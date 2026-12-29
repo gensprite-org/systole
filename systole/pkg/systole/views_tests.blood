@@ -139,3 +139,17 @@ test "fog, haze and what the camera does are left out, and the night is brighter
     assert side.effects.len() == 0 && side.surroundings.len() == 12 && side.surroundings[9] == 0.0 && side.full.len() == through.full.len() && side.full[6] == 0.0
     assert side.surroundings[0] == 0.3 && side.surroundings[3] == 0.15 && side.background == through.background
 }
+
+test "a level made of tiles is shown whole, or around somebody in it" {
+    let w = load<TParts>(scene("$LEVEL,{\"id\":\"box\",\"transform_2d\":{\"pos\":{\"x\":48,\"y\":1.5}},\"mesh\":{\"shape\":\"cube\",\"color\":\"red\"}},{\"id\":\"eye\",\"transform_2d\":{\"layer\":10},\"camera\":{\"kind\":\"orthographic\",\"height\":4}}"))?
+    goes(mut w, 1)?
+    // It is 70 meters wide and 4 high, in three blocks. All of them are in the first picture, though its camera sees one.
+    let seen = w.views([.Front, .Back], "", 700, 100, draw_no_more)?
+    let blocks = [m.key.clone() for m in seen.pictures[0].models if m.key.starts_with(TILED)]
+    assert blocks.len() == 3 && [m.key.clone() for m in seen.pictures[1].models if m.key.starts_with(TILED)].len() == 0
+    assert about(seen.pixels_per_meter, 10.0 / 1.1, 0.001) && is_near(spot_in(seen.pictures[0], vec3(35.0, 2.0, 0.0)), 350.0, 50.0)
+    for s in seen.pictures { for key in blocks { assert [g.look.shape.clone() for g in s.groups].contains(key) } }
+    // Around the box, in the middle of the second block, only that one shows.
+    let near = w.views([.Front], "box", 100, 100, draw_no_more)?
+    assert [m.key.clone() for m in near.pictures[0].models if m.key.starts_with(TILED)].len() == 1 && is_near(spot_in(near.pictures[0], vec3(48.0, 1.5, 0.0)), 50.0, 50.0)
+}

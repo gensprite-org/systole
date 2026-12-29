@@ -1,0 +1,112 @@
+/// Holds two bodies as if they were one, or with springs, as a soft body is made. Many in a row are never quite rigid.
+namespace bbox3d
+
+@derive(Copy)
+pub struct WeldJointDef {
+    pub base: JointDef = JointDef {},
+    /// In cycles per second. 0 is as stiff as can be, here and for turning.
+    pub linear_hertz: f32 = 0.0,
+    pub angular_hertz: f32 = 0.0,
+    pub linear_damping_ratio: f32 = 0.0,
+    pub angular_damping_ratio: f32 = 0.0,
+}
+
+/// As `RevoluteJoint`.
+@derive(Copy)
+pub struct WeldJoint {
+    pub linear_impulse: Vec3 = Vec3 {}, pub angular_impulse: Vec3 = Vec3 {},
+    pub linear_hertz: f32 = 0.0, pub linear_damping_ratio: f32 = 0.0, pub angular_hertz: f32 = 0.0, pub angular_damping_ratio: f32 = 0.0,
+}
+
+/// Makes two bodies one.
+pub fn World.create_weld_joint(mut w: World, def: WeldJointDef) -> JointId fails { WorldError } {
+    if !(is_not_negative(def.linear_hertz) && is_not_negative(def.linear_damping_ratio) && is_not_negative(def.angular_hertz) &&
+        is_not_negative(def.angular_damping_ratio)) { fail .InvalidInput }
+    let id = create_joint(mut w, def.base, .Weld)?
+    w.joints.sims[id.to_u64()].slot = w.joints.welds.add(WeldJoint {
+        linear_hertz: def.linear_hertz, linear_damping_ratio: def.linear_damping_ratio,
+        angular_hertz: def.angular_hertz, angular_damping_ratio: def.angular_damping_ratio,
+    })
+    note_joint(mut w, OP_CREATE_WELD_JOINT, id, { mut out => push_weld_def(mut out, def) })
+    joint_id(w, id)
+}
+
+priv fn World.weld(w: World, id: JointId) -> u64 fails { WorldError } { joint_slot(w, id, .Weld)? }
+
+pub fn World.weld_linear_hertz(w: World, id: JointId) -> f32 fails { WorldError } { w.joints.welds.items[w.weld(id)?].linear_hertz }
+pub fn World.set_weld_linear_hertz(mut w: World, id: JointId, hertz: f32) fails { WorldError } {
+    w.joints.welds.items[w.weld(id)?].linear_hertz = zero_or_more(hertz)?
+    w.note_f32(OP_WELD_JOINT_SET_LINEAR_HERTZ, id.to_u64(), hertz)
+}
+
+pub fn World.weld_linear_damping_ratio(w: World, id: JointId) -> f32 fails { WorldError } { w.joints.welds.items[w.weld(id)?].linear_damping_ratio }
+pub fn World.set_weld_linear_damping_ratio(mut w: World, id: JointId, damping_ratio: f32) fails { WorldError } {
+    w.joints.welds.items[w.weld(id)?].linear_damping_ratio = zero_or_more(damping_ratio)?
+    w.note_f32(OP_WELD_JOINT_SET_LINEAR_DAMPING_RATIO, id.to_u64(), damping_ratio)
+}
+
+pub fn World.weld_angular_hertz(w: World, id: JointId) -> f32 fails { WorldError } { w.joints.welds.items[w.weld(id)?].angular_hertz }
+pub fn World.set_weld_angular_hertz(mut w: World, id: JointId, hertz: f32) fails { WorldError } {
+    w.joints.welds.items[w.weld(id)?].angular_hertz = zero_or_more(hertz)?
+    w.note_f32(OP_WELD_JOINT_SET_ANGULAR_HERTZ, id.to_u64(), hertz)
+}
+
+pub fn World.weld_angular_damping_ratio(w: World, id: JointId) -> f32 fails { WorldError } { w.joints.welds.items[w.weld(id)?].angular_damping_ratio }
+pub fn World.set_weld_angular_damping_ratio(mut w: World, id: JointId, damping_ratio: f32) fails { WorldError } {
+    w.joints.welds.items[w.weld(id)?].angular_damping_ratio = zero_or_more(damping_ratio)?
+    w.note_f32(OP_WELD_JOINT_SET_ANGULAR_DAMPING_RATIO, id.to_u64(), damping_ratio)
+}
+
+/// One in the solver.
+@derive(Copy)
+pub struct WeldSolver {
+    pub base: JointBase = JointBase {},
+    pub j: WeldJoint = WeldJoint {},
+    angular_mass: Matrix3 = Matrix3 {},
+    linear_spring: Softness = Softness {},
+    angular_spring: Softness = Softness {},
+}
+
+pub fn WeldSolver.new(base: JointBase, joint: WeldJoint, step: JointStep) -> WeldSolver {
+    let j = joint
+    if !step.warm_starting { j.linear_impulse = Vec3.ZERO }
+    if !step.warm_starting || base.fixed_rotation { j.angular_impulse = Vec3.ZERO }
+    WeldSolver {
+        base: base, j: j, angular_mass: base.inv_i_a.add(base.inv_i_b).invert(),
+        linear_spring: if j.linear_hertz == 0.0 { base.softness } else { Softness.new(j.linear_hertz, j.linear_damping_ratio, step.h) },
+        angular_spring: if j.angular_hertz == 0.0 { base.softness } else { Softness.new(j.angular_hertz, j.angular_damping_ratio, step.h) },
+    }
+}
+
+pub fn WeldSolver.warm_start<B: MovingBodies>(s: WeldSolver, mut states: B, shared: [SharedState]) {
+    let p = JointPair.load(states, shared, s.base)
+    let r_a = p.dq_a.rotate(s.base.frame_a.p)
+    let r_b = p.dq_b.rotate(s.base.frame_b.p)
+    let push = s.j.linear_impulse
+    p.push_turning(s.base, push, r_a.cross(push).add(s.j.angular_impulse), r_b.cross(push).add(s.j.angular_impulse))
+    p.store(mut states, shared, s.base)
+}
+
+pub fn WeldSolver.solve<B: MovingBodies>(mut s: WeldSolver, mut states: B, shared: [SharedState], use_bias: bool) {
+    let p = JointPair.load(states, shared, s.base)
+    if !s.base.fixed_rotation {
+        let row = Row3 {}
+        if use_bias || s.j.angular_hertz > 0.0 {
+            let q_a = p.dq_a.mul(s.base.frame_a.q)
+            let rel_q = q_a.inv_mul(nearer(q_a, p.dq_b.mul(s.base.frame_b.q)))
+            row = Row3.soft(s.angular_spring, turn_from_rest(q_a, rel_q))
+        }
+        let impulse = s.angular_mass.mul_vec(p.w_b.sub(p.w_a).add(row.bias)).scale(-row.mass_scale).mul_sub(row.impulse_scale, s.j.angular_impulse)
+        s.j.angular_impulse = s.j.angular_impulse.add(impulse)
+        p.turn(s.base, impulse)
+    }
+
+    let r_a = p.dq_a.rotate(s.base.frame_a.p)
+    let r_b = p.dq_b.rotate(s.base.frame_b.p)
+    let row = Row3 {}
+    if use_bias || s.j.linear_hertz > 0.0 { row = Row3.soft(s.linear_spring, p.dp.add(r_b.sub(r_a)).add(s.base.delta_center)) }
+    let impulse = solve_point(s.base, r_a, r_b, point_speed(p, r_a, r_b).add(row.bias)).scale(-row.mass_scale).mul_sub(row.impulse_scale, s.j.linear_impulse)
+    s.j.linear_impulse = s.j.linear_impulse.add(impulse)
+    p.push(s.base, r_a, r_b, impulse)
+    p.store(mut states, shared, s.base)
+}

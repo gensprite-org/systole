@@ -33,6 +33,8 @@ fn World.box_of<G>(w: World<G>, i: u64) -> Option<(Place, Vec3)> {
         if w.model_info(m.file) is .Some(info) { p.at = p.point(info.low.add(info.high).times(0.5)); return .Some((p, info.high.sub(info.low))) }
     }
     if w.entities[i].mesh is .None && w.entities[i].sprite is .None && w.entities[i].text is .None {
+        if w.entities[i].tiles is .Some(_) { if w.tile_room(i) is .Some((middle, size)) { p.at = p.point(middle); return .Some((p, size)) } }
+        if w.solid_room(i) is .Some((middle, size)) { p.at = p.point(middle); return .Some((p, size)) }
         if w.entities[i].collider is .Some(c) { p.at = p.point(c.room().0) }
     }
     if w.entities[i].size(w.fonts) is .Some(size) { .Some((p, size)) } else { .None }
@@ -58,9 +60,15 @@ pub fn World.pick<G>(w: World<G>, sight: Sight, x: f64, y: f64, tag: str) -> Opt
         let .Some(meant) = owner else { continue }
         if !w.entities[i].is_somewhere() || !w.is_shown(i) { continue }
         let .Some((at, size)) = w.box_of(i) else { continue }
-        if r.into_box(at, size) is .Some(d) { if d < nearest { nearest = d; best = .Some(meant) } }
+        if r.into_box(at, size) is .Some(d) { if d < nearest && w.is_not_a_gap(i, r, d) { nearest = d; best = .Some(meant) } }
     }
     best
+}
+
+/// Where a map has no tile, one sees what is behind it.
+fn World.is_not_a_gap<G>(w: World<G>, i: u64, r: Ray, far: f64) -> bool {
+    if w.entities[i].tiles is .None || w.entities[i].mesh is .Some(_) || w.entities[i].sprite is .Some(_) || w.entities[i].model is .Some(_) || w.entities[i].text is .Some(_) { return true }
+    w.has_tile_at(i, r.from_.add(r.along.times(far)))
 }
 
 /// The handles of one entity: where they are, which way each goes, and how long they are to look the same at any distance.

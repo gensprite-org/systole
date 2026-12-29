@@ -101,10 +101,11 @@ fn Running.run_guess<G: std.Json + Part + std.Clone + std.Storable>(mut r: Runni
     let .Some(before) = r.world.clone() else { fail nothing_loaded() }
     if before.asked is .None { before.asked = .Some([]) }
     let w = r.ready(before.clone())
-    // As in [[Running.answer]], only the world that runs has the places of copies. Those before it needn't keep them.
-    w.copy_files = std.mem.take(mut r.copy_files)
+    // As in [[Running.answer]], only the world that runs has what was read from files. Those before it needn't keep that.
+    r.lend(mut w)
     let went = try advance(mut w, mut log, r.canvas.width, r.canvas.height, tick)
-    r.copy_files = std.mem.take(mut w.copy_files)
+    if went is .Ok(_) { w.bring_early() }
+    r.take_back(mut w)
     if went is .Err(why) {
         if r.guess.late.len() == 0 { for a in w.asked ?? [] { if a.order is .Log { text } { log.push(LogLine { tick: a.tick, text: text.clone() }) } } }
         fail why.clone()
@@ -218,9 +219,9 @@ fn Running.answer_late<G: std.Json + Part + std.Clone + std.Storable>(mut r: Run
             let w = r.ready(now)
             w.check_player(player ?? 1)?
             if canvas is .Some(_) { w.players[(player ?? 1) - 1].canvas = canvas }
-            w.copy_files = std.mem.take(mut r.copy_files)
+            r.lend(mut w)
             let seen = try r.seen(w, known, draw, player ?? 1)
-            r.copy_files = std.mem.take(mut w.copy_files)
+            r.take_back(mut w)
             .Some(std.json.encode(seen?))
         }
         // While a game plays, its world is kept every second. That must not make it know more.

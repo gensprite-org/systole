@@ -196,7 +196,8 @@ In a scene this is written like any text: `"bell": { "lifts": "lamp" }`. If ther
 - anything in the form from before step 6 of section 12, such as `state` or a `pos` outside `transform`, with how to write it now
 - duplicate IDs, unknown prefabs, `parent` or `look_at` that points nowhere, parent loops
 - prefabs whose scene isn't there, has several roots, or is inside of itself
-- picture files that don't exist, and mistakes in a file with places for `copies`, with the row
+- picture files that don't exist, and mistakes in files with places for `copies` or with `tiles`, with the row
+- models that don't exist or can't be read, for drawing and for `mesh` colliders
 - shaders that don't exist or have a mistake, with its line, and values that don't fit their uniforms
 - in interfaces: unknown Tailwind classes, conditions and paths that lead nowhere, and controls without a name
 - no camera (a warning, because a game can run without one). A scene with only an interface needs none.
@@ -251,7 +252,7 @@ An entity has one of these, or neither:
 - Positions, turns and sizes are relative to the parent. What is left out is 0, and 1 for `scale`.
 - Godot also has nodes without a transform, with a 2D one and with a 3D one. Bevy has one optional transform for both, and uses its z for the drawing order in 2D. Two kinds are clearer in a scene file, and a mistake such as tilting a 2D sprite around x can be reported.
 - Both kinds live in the same world, so a 2D label can hang in a 3D scene.
-- Something that has to be somewhere, which is a `mesh`, `model`, `copies`, `sprite`, `particles`, `text`, `camera`, `light`, `collider`, `body` or `character`, gets a `transform` with the defaults if it has neither. That also holds for what a tick adds.
+- Something that has to be somewhere, which is a `mesh`, `model`, `copies`, `sprite`, `tiles`, `particles`, `text`, `camera`, `light`, `collider`, `body`, `character` or a `sound` with a `range`, gets a `transform` with the defaults if it has neither. That also holds for what a tick adds.
 - A `parent` without a transform moves nothing; its children stay where they are. It can still hide and delete them.
 - `physics` moves things with a `transform`, and `physics_2d` those with a `transform_2d`. They don't feel each other.
 
@@ -358,6 +359,55 @@ Game code uses `play("Walk")`, which goes over from the last clip within 0.2 sec
 | `glow` | false | Adds its light to what is behind it, for lamps and sparks |
 | `fogless` | false | Can be seen through the `fog` |
 | `material` | none | A shader that the game wrote, as for a `mesh` |
+
+**`tiles`: a level made of tiles**
+
+The ground of a platformer, a dungeon, a town. One entity holds a whole level:
+
+```json
+{ "id": "level", "transform_2d": {}, "tiles": { "file": "level.json" }, "collider": { "shape": "tiles" } }
+```
+
+| Field | Default | Meaning |
+|---|---|---|
+| `file` | required | A JSON file in `assets/` with the tiles |
+| `map` | the first one | Which map of that file |
+| `color` | `white` | Tint |
+| `material` | none | A shader that the game wrote, as for a `mesh` |
+| `changed` | none | The tiles that are not as in the file: `{ "x": 6, "y": 3, "to": "" }`. `w.set_tile` writes them. |
+
+The file has a picture, what each letter stands for, and the level as rows of letters:
+
+```json
+{
+  "image": "tiles.png", "columns": 4, "rows": 2, "size": 1,
+  "kinds": {
+    "#": { "frame": 0, "solid": true },
+    "o": { "frame": 4 },
+    "P": {}
+  },
+  "maps": {
+    "main": [
+      "........oo....",
+      "..P....####...",
+      "##########..##"
+    ]
+  }
+}
+```
+
+- **A letter is a kind of tile.** `frame` is the cell of the picture, counted as for a `sprite`. `solid` ones block, if the entity has a `tiles` collider. A kind without a `frame` can't be seen: it marks a place that the game looks for, such as where the player begins. `.` and a space are no tile. A letter can be any single sign, also `é` or `╔`.
+- **`size` is how many meters a tile is wide and high.** The lower left corner of the map is where the entity is. Cells are counted from there, from 0: `x` to the right and `y` up. The entity can also be moved, turned and stretched.
+- **A sheet needs no edges between its tiles.** Nothing of a neighbor shows, whatever the camera does.
+- **What a tile does is up to the game.** It asks for the one at a place, and changes it: see [Tiles](API.md#tiles) in the API. The file stays as it is. The world only remembers what is different, so a snapshot of a large level is small.
+- **Tiles look like sprites:** no light falls on them, and dots can be half clear. What has the same `layer` is drawn in the order of the scene, so put the level first, or on a lower layer than who walks there. For something in front of the player use a second entity with another `map`.
+- **A `material` sees the level as one thing.** `VERTEX` goes from the lower left corner of the map, in meters, so waves go on from tile to tile. Each tile has four corners that it can move. As with sprites, light falls on tiles only if the material says how.
+- **`systole check` reads the file.** It names mistakes by their place: `maps.main.3` is the fourth row from the top.
+- **Large levels cost nothing extra.** Only tiles that the camera sees are drawn, and only those near something that moves take part in physics. A tick took as long with 1,000,000 tiles, the most that a map can have, as with 864. A map can be 4,096 tiles wide or high.
+
+As with a [`mesh` collider](#what-colliders-can-be), the file is not in a snapshot or a recording, so an old recording may go another way after a change of the level. The game reads the file again after `systole reload` or `load`.
+
+Not built: platforms that one can jump through from below, slopes, tiles that choose the right edge by their neighbors, tiles that move by themselves, and files of the editor Tiled.
 
 **`particles`: many small pictures that fly and fade**
 
@@ -528,10 +578,11 @@ For `motion_blur`, `strength` is the part of the time between two pictures for w
 
 | Field | Default | Meaning |
 |---|---|---|
-| `shape` | `box` | Or `sphere`, `capsule` or `convex` |
+| `shape` | `box` | Or `sphere`, `capsule`, `convex`, `mesh` or `tiles` |
 | `size` | 1, 1, 1 | Matches `mesh.size`, so a default cube fits a default box. Multiplied by `scale`. |
 | `trigger` | false | Reports touches without blocking |
 | `points` | none | The corners of a `convex` one, around the entity |
+| `file` | none | The model with the triangles of a `mesh` one. Without it, they are those of the entity's own `model`. |
 | `layers` | none | The names of the layers that it is on. Without one it is on `default`. |
 | `mask` | none | The names of the layers that it touches. Without one it touches all. |
 
@@ -546,7 +597,23 @@ For `motion_blur`, `strength` is the part of the time between two pictures for w
 { "id": "ramp", "transform": {}, "collider": { "shape": "convex", "points": [{ "z": -1 }, { "x": 4, "z": -1 }, { "x": 4, "y": 2, "z": -1 }, { "z": 1 }, { "x": 4, "z": 1 }, { "x": 4, "y": 2, "z": 1 }] } }
 ```
 
-Something with dents takes several entities, each with a convex part of it. If it has to move as one, that isn't possible yet, because a body can't have a parent.
+Something with dents that moves takes several entities, each with a convex part of it. If it has to move as one, that isn't possible yet, because a body can't have a parent.
+
+- A `mesh` has the triangles of a model, whatever their shape: hills, caves, a whole level. It takes nothing but this:
+
+```json
+{ "id": "land", "transform": {}, "model": { "file": "land.glb" }, "collider": { "shape": "mesh" } }
+```
+
+- **It never moves by itself.** So it can't have a `body`, and it is only for 3D. Game code can move it, but it doesn't push things then.
+- **Only the front of a triangle stops something,** which is the side that glTF calls so. What comes from behind goes through. There is nothing between the triangles, so a mesh can't be a trigger, and what is inside of one is free.
+- **A simpler model is better.** What nobody can touch needn't be there. With a `file` such as `"land-solid.glb"` the collider has other triangles than the `model` that is drawn. A model that can move is taken as it is at rest.
+- **Nothing catches on the edges between its triangles,** neither balls nor boxes, because neighbors know each other. For that, their corners have to be in the same places.
+- **It costs little.** In a game built as usual, a tick with a mesh of 1,154 triangles took 0.15 milliseconds, and one with 100,352 took 0.6. Reading that large one took a third of a second, once.
+
+The world only has the name of the file. `systole` reads it, and the game makes a tree of the triangles that finds those near something. Neither is in a snapshot or a recording, so after a change of the file an old recording may go another way. The game reads the file again after `systole reload` or `load`.
+
+- `tiles` are the solid ones of the entity's [`tiles`](#optional-components), for flat games. They have no `size` of their own and can't have a `body`. Neighbors count as one piece, so nothing catches on the edges between them, and something that touches the ground and a wall touches the level twice. As a `trigger`, the solid ones are touched without blocking.
 
 A `convex` body turns around the middle of its weight, wherever its points are. Its `vel` is the speed of that middle.
 
@@ -602,6 +669,7 @@ A body goes where forces push it. A character goes where the game wants: it stop
 - It keeps 2 millimeters away from everything. So it never catches on the edges between the tiles of a floor, and stands completely still on slopes.
 - **Any floor can move:** the game sets the place of a lift, or of its parent, before it calls `physics`. Who stands on it goes along, also around, but isn't turned. Who jumps off keeps the speed of the floor.
 - A door that closes on it pushes it away. Something that it can't get out of, such as a press, ends up in it, and nothing breaks.
+- It also walks on the triangles of a [`mesh` collider](#what-colliders-can-be) and on `tiles`, and goes the same way on them as among boxes of that shape. It can't have such a collider itself. On ground with 100,352 triangles, each about 10 centimeters wide, one character took 1.4 milliseconds a tick, and on ground with 1,154 less than 0.2 with everything else.
 - What hangs on it, such as a shield with a collider of its own, isn't in its way, but in that of others.
 - With a `trigger` for a collider it goes through everything, as a body does.
 
@@ -615,9 +683,20 @@ Limits: it can't have a `body` or a `parent`, and stands upright, because up is 
 "sound": { "file": "music/room.ogg", "volume": 0.5, "loops": true }
 ```
 
-`file` is a WAV or Ogg Vorbis file in `assets/`. `pitch` 2 is twice as fast and as high. `playing` and `time`, in seconds, can be read and changed like everything else. `low_pass` 500 leaves little of what vibrates more than 500 times a second, as if the sound came through a wall. A sound comes from both sides equally, wherever its entity is.
+`file` is a WAV or Ogg Vorbis file in `assets/`. `pitch` 2 is twice as fast and as high. `playing` and `time`, in seconds, can be read and changed like everything else. `low_pass` 500 leaves little of what vibrates more than 500 times a second, as if the sound came through a wall.
 
-Effects need no entity of their own: `cmd.play_sound("sfx/door.wav", 0.8)` plays a file once. A name that doesn't exist fails with a hint.
+With a `range` the sound comes from its entity. Without one, like music, it is as loud everywhere:
+
+```json
+{ "id": "stream", "transform": { "pos": { "x": 6 } }, "sound": { "file": "stream.ogg", "loops": true, "range": 25 } }
+```
+
+- **It is heard from the camera.** Up to a tenth of its `range`, here 2.5 meters, it is as loud as its `volume` says. Farther away it gets softer about as in the open, where twice as far is half as loud, and at the end of its `range` nothing is left.
+- **It comes from its side.** The ear on the other side still hears a fifth of it. With an `orthographic` camera, sides are those of the picture, and only what is seen counts, not how far the camera is in front of it.
+- **It is worked out for each picture,** so a tick, a snapshot and a fingerprint don't know of it. `systole frame` says for each such sound how much gets to the `left` and to the `right`, from 0 to 1, and leaves out what is too far away. So it can be checked without ears.
+- Walls don't stop it. A game can cast a [ray](API.md#rays) and set `low_pass` and `volume`.
+
+Effects need no entity of their own: `cmd.play_sound("sfx/door.wav", 0.8)` plays a file once, and `cmd.play_sound_at("sfx/door.wav", pos, 20.0)` does it at a place, with a range of 20 meters. A name that doesn't exist fails with a hint.
 
 The game only knows which sounds play and how far they are, so it stays repeatable, and `systole frame` lists them. The window mixes them and plays them. Set `SYSTOLE_SOUND` before `systole start` to `off` for silence, or to the name of a WAV file to write down what would be heard instead of playing it. With `--web` there is only `off`, and an exported page has no such setting.
 
@@ -706,7 +785,7 @@ One thing differs from a browser: the outermost elements are always placed on th
 
 ### Later
 
-Tile maps. Better light and effects have their own plan in section 10. A tile map will be one component that holds many items, as `copies` and `particles` are, because an entity per tile would be wasteful. Until then, a game can draw one with a [mesh that it makes itself](#meshes-made-in-code).
+Better light and effects have their own plan in section 10.
 
 ## 6. Game code
 
@@ -765,7 +844,7 @@ The world also offers `index_of(id)`, `part(i, name)`, `only(component)`, `tagge
 
 1. Input for this tick is fixed. The world looks up which actions the keys are for. Controls write the values they stand for, and what was done to them is in `input.acts`.
 2. Your `tick` runs. Physics happens when you call `physics`, and it returns what touched.
-3. `cmd` requests are applied in the order they were made: `spawn`, `delete`, `load_scene`, `play_sound`, `log`, `open`, `save`, `remember`, `recall`, `close_window`, `toggle_full_screen`, `bind`, `reset_keys`, `listen`, `save_keys`, `load_keys`.
+3. `cmd` requests are applied in the order they were made: `spawn`, `delete`, `load_scene`, `play_sound`, `play_sound_at`, `log`, `open`, `save`, `remember`, `recall`, `close_window`, `toggle_full_screen`, `bind`, `reset_keys`, `listen`, `save_keys`, `load_keys`.
 4. The tick number goes up by one.
 
 If a tick fails, for example because it spawns a prefab that doesn't exist or a position stops being a number, the whole command is undone. Its log messages are kept, since they help to find the cause.
@@ -810,7 +889,7 @@ d.made("rock ${r.seed}", w.place(i), texture: "stone.png") { s => fill(r, mut s)
 
 A mesh may use one tile of a picture for each corner. The shader keeps to that tile, whatever the distance and the angle, so tiles need no edges between them.
 
-Not built: colliders in the shape of a mesh. bbox3d has none, and all colliders are handed to it anew in every tick, which would be slow for thousands of triangles.
+Not built: colliders in the shape of a mesh that a game has made. A [`mesh` collider](#what-colliders-can-be) needs a model in a file. `demos/blocks` works out by itself what somebody walks into.
 
 ### Windows of other shapes
 
@@ -859,6 +938,7 @@ The names of keys are
 - `space`, `enter`, `escape`, `tab`, `backspace`, `shift`, `control`, `alt`
 - `left`, `right`, `up`, `down`, `home`, `end`, `page_up`, `page_down`, `insert`, `delete`
 - `f1` to `f12`. In a browser, those that no action has stay with the browser.
+- those of a [gamepad](#gamepads), such as `pad_a`
 - `mouse_left`, `mouse_right`, `mouse_middle`, `wheel_up` and `wheel_down`. A turn of the wheel is down for two ticks, and one that goes on is one press.
 
 `input` offers `is_held`, `was_pressed`, `was_released`, `axis` and `vector` for actions, `pointer` for the mouse, `typed` for letters, and `did(id)` and `act(id)` for controls. `w.sight(width, height)` turns a pixel into a place in the world, see [API.md](API.md#from-the-mouse-to-the-world). A click on the interface doesn't also count as a click in the world. Each `systole input` counts as a new press. People press keys and agents send actions, and the game can't tell the difference.
@@ -867,7 +947,30 @@ The names of keys are
 
 The world itself turns keys into actions, not the window. So `systole press space` does what the space bar does, also while the game waits for a new key, and a window, a tab and an exported page can't differ.
 
-There are no gamepads yet, and no combinations such as Control and S.
+There are no combinations of keys yet, such as Control and S.
+
+### Gamepads
+
+A gamepad needs no setup: it is there as soon as it is plugged in or connected, also while a game runs. Its buttons are keys, with the names of an Xbox gamepad. On others, the button in the same place has that name, so `pad_a` is always the lowest of the four, and on a PlayStation the cross.
+
+- `pad_a`, `pad_b`, `pad_x`, `pad_y`, `pad_up`, `pad_down`, `pad_left`, `pad_right`
+- `pad_left_shoulder`, `pad_right_shoulder`, `pad_left_trigger`, `pad_right_trigger`, `pad_back`, `pad_start`, `pad_home`
+- `pad_left_stick` and `pad_right_stick`, for pressing on a stick, and `pad_left_stick_up`, `_down`, `_left` and `_right` for pushing it, the same for the right one
+
+**Sticks and triggers can be down a little.** The world keeps how far, in steps of a hundredth, and `input.strength`, `axis` and `vector` tell it. An action counts as held from half of the way on, and until less than 0.4 is left, so that a stick that is held there doesn't press again and again. Around the middle of a stick, up to 0.15, nothing happens, and from 0.95 on it is at its end.
+
+**It is the same for agents:** `systole press pad_a`, and `systole press pad_left_stick_right --ticks 30 --strength 0.6`. Recordings have what a gamepad did as such presses.
+
+All gamepads of a computer count as one, so two players at one computer can't have one each yet. In a [room](#rooms) everybody uses their own, and how far a stick is pushed goes over the network like any key. They don't rumble, and can't move from control to control in an interface.
+
+| System | How | What works |
+|---|---|---|
+| Linux | Files of the kernel in `/dev/input` | All that the kernel knows as a gamepad, if the person at the computer may read them, as is usual |
+| Windows | XInput | Those that work like an Xbox gamepad. One of a PlayStation needs a program such as Steam that makes it look like one. |
+| macOS | GameController | Those of Xbox, PlayStation, Nintendo and others that macOS supports, while the game's window is in front |
+| Browser | The Gamepad API | Those that the browser gives its standard layout, after somebody has pressed a button on it |
+
+Nobody has tried any of them with a real gamepad yet. Tests cover how the numbers of each system are read, and pretend to be a gamepad in a window and in Chromium.
 
 ### Several players
 
@@ -1028,7 +1131,7 @@ Use `--session NAME` when more than one game is running. `systole help COMMAND` 
 | `systole until CONDITION --max N` | Steps until something is true, or exits with 1 after N ticks |
 | `systole play` / `systole pause` | Runs in real time in a window, with keyboard and mouse. Other commands keep working. |
 | `systole input ACTION [--ticks N]` | Holds an action for the next N ticks, 1 by default; 0 lets go |
-| `systole press KEY [--ticks N]` | Holds a key or a mouse button in the same way, for whatever actions have it now |
+| `systole press KEY [--ticks N] [--strength X]` | Holds a key, or a button of the mouse or of a gamepad, in the same way, for whatever actions have it now. `--strength` is how far a stick or a trigger is pushed, from 0 to 1. |
 | `systole act CONTROL [VALUE]` | Uses a control by name, as if by hand: `systole act volume 0.5` |
 | `systole point X,Y [--click]` | Moves the mouse. Also `--press`, `--release`, `--right` and `--scroll N`. |
 | `systole type TEXT [--key KEY]` | Types letters, or a key such as `enter` |
@@ -1244,7 +1347,7 @@ There is one shader for light. What a scene doesn't use is left out of it when i
 
 A game can write materials of its own, as in Godot: one file with `vertex()`, `fragment()` and `light()`, of which it needs at least one, and values that the scene sets. [API.md](API.md#your-own-materials) lists everything they can use.
 
-- **There is one system for all of them.** Meshes, models, copies, sprites, particles, words, and what a game draws in code have the same `material` with the same files. One place puts it on whatever is to be drawn, one checks it, and one changes its values. A component with a field `material` that isn't on their list fails a test.
+- **There is one system for all of them.** Meshes, models, copies, sprites, tiles, particles, words, and what a game draws in code have the same `material` with the same files. One place puts it on whatever is to be drawn, one checks it, and one changes its values. A component with a field `material` that isn't on their list fails a test.
 - **The engine's shader stays the only one.** It has a few places where nothing happens. For a material, the functions of the game are put there, and what they don't need is left out. So a material gets shadows, many lights, fog, baked light and all effects without doing anything for them, and one that only has `vertex()` looks as before.
 - **A shadow does what its thing does.** Corners that `vertex()` moves are moved for shadows too, and `discard` leaves holes in them.
 - **It is checked before anything is drawn.** Reading the file finds wrong names, types and places. Then bnaga checks all of it, as it does for the engine's own shader. Mistakes are told with the line in the file of the game. A shader that can't be used never gets to a browser, which would only say so in its console.
@@ -1263,7 +1366,7 @@ Without `bounced`, light doesn't bounce: `inside` is one number for the whole sc
 | Windows | bgpu, Direct3D 12 or Vulkan | Built, and tested by programs only; Blood on Windows is experimental |
 | Browser | WebGPU, through our own `web/bgpu` | Everything that games have elsewhere. Tested by programs only, in Chromium |
 
-bgpu handles windows, keyboard and mouse. It has no text drawing, gamepads or sound. Letters are drawn from TrueType files by our own `pkg/type`, once in each size that is needed. Sound files are read and mixed by our own `pkg/sound`, and go to the speakers through the sound queues of macOS, on Linux through ALSA, which PipeWire and PulseAudio answer too, and on Windows through `waveOut`. Nobody has listened to it on Windows yet.
+bgpu handles windows, keyboard and mouse. It has no text drawing, gamepads or sound. Gamepads are read by our own `pkg/pad`. Letters are drawn from TrueType files by our own `pkg/type`, once in each size that is needed. Sound files are read and mixed by our own `pkg/sound`, and go to the speakers through the sound queues of macOS, on Linux through ALSA, which PipeWire and PulseAudio answer too, and on Windows through `waveOut`. Nobody has listened to it on Windows yet.
 
 Commands reach a session through a Unix socket. Windows 10 and newer have these too, but Blood's library doesn't use them there, so `pkg/cli/wire.blood` calls Windows itself.
 
@@ -1403,8 +1506,8 @@ Animation and generated shapes used to be a step here. They were taken out on 24
 | JSON is too slow for frames in big scenes | 5,000 coins run at about 52 frames per second. Switch that one link to binary if a real game needs more. |
 | Bounced light is hard to get both fast and free of flicker | It comes last, stays optional, and is dropped if it can't meet its test |
 | Large drawing features make the engine hard to follow | Each one is separate. A game without effects runs the same few steps as before there were any. |
-| bbox3d is at version 0.1.0 and young | Keep a fixed copy, with its 155 tests. It gave the same results bit for bit as the Box3D version it was made from: see section 14. |
-| Every entity reserves room for every component | Fine for thousands. `copies` and `particles` are a single component each, and so will be tile maps. |
+| bbox3d is at version 0.2.3 and young | Keep a fixed copy, with 352 of its tests. It gave the same results bit for bit as the Box3D version it was made from: see section 14. |
+| Every entity reserves room for every component | Fine for thousands. `copies`, `particles` and `tiles` are a single component each. |
 | Computers in a room calculate differently | They haven't so far, on any system: see section 7. They compare fingerprints, and whoever has another world gets that of the room. |
 | Strangers send something to a room that does harm | A guest can only say what a player does, for their own player, and only so much of it. A room is open for other computers only with `--lan`. Nobody has tried hard to break one yet. |
 | Rebuild time grows with the engine | About 2 seconds for the coin game today, also with `--opt 1`, up from 1 before physics and interfaces. Measure again after each step. |
@@ -1414,9 +1517,9 @@ Animation and generated shapes used to be a step here. They were taken out on 24
 With Blood 0.0.22 on an M2 Pro:
 
 - The player of the coin game falls, lands, walks and reaches a score of 3 at tick 113, using commands only. Replaying it, and going back to a snapshot and playing on, both give the same fingerprint. The recording is `systole/demos/coins/checks/three-coins.json`.
-- 320 tests of the libraries cover several players, guessing and going back, rooms, meshes made in code, copies, the world from its sides, fonts, also damaged ones, sound files, mixing, sounds in the world, glTF files, clips, shadow maps, surfaces, shaders of a game, what can be seen from where, which lamps show in haze, scenes, transforms in 2D and 3D, data that exists once and is kept, messages about the old form, checking, saving, random numbers, the camera math, physics, characters, pictures, Tailwind classes, layout, controls, particles, undo and editing scenes.
+- 399 tests of the libraries, without those of bbox3d, cover several players, guessing and going back, rooms, meshes made in code, copies, the world from its sides, fonts, also damaged ones, sound files, mixing, sounds in the world and from which side they come, gamepads, colliders in the shape of a model, levels made of tiles, glTF files, clips, shadow maps, surfaces, shaders of a game, what can be seen from where, which lamps show in haze, scenes, transforms in 2D and 3D, data that exists once and is kept, messages about the old form, checking, saving, random numbers, the camera math, physics, characters, pictures, Tailwind classes, layout, controls, particles, undo and editing scenes.
 - 38 physics scenes have to go exactly as recorded, to the last bit after every one of 600 to 900 ticks: 24 flat ones and 14 in 3D. They fall, tip, slide over tiles, roll, bounce, stand as a tower and a pyramid, pass triggers, hit thin walls with up to 3,000 meters per second, touch 70 to 80 others at once, and pile up in heaps of 150 mixed things. The flat ones gave the same numbers in the C code of Box2D before it was taken out. 16 of them have new numbers since then: things turned in 2D are now found where they really are, and balls no longer catch on the edges between tiles. For the same reason and because fast things in 3D are now stopped where they really are, 4 of those in 3D have new numbers too.
-- `systole/tests/commands.sh` runs more than 1,200 commands through the real program, in parts that run at the same time: playing in 3D and flat, a character who climbs a course from the floor to the ball, two and three players, with and without a lag, scenes as prefabs, digging and building in a world of blocks, comparing pictures with saved ones, looking at the world from its sides, meshes made in code and mistakes in them, misspellings, broken scenes, code that doesn't compile, crashes, endless loops, changing code while the game runs, an interface, a player who chooses other keys, models with their clips and shadows, copies, each effect alone and all together, lamps that shine through haze past a pillar, particles, shaders that a game wrote, also changed or broken while it runs, and the level editor.
+- `systole/tests/commands.sh` runs 1,477 commands through the real program, in parts that run at the same time: playing in 3D and flat, a character who climbs a course from the floor to the ball, two and three players, with and without a lag, scenes as prefabs, digging and building in a world of blocks, walking over a hill and over tiles, comparing pictures with saved ones, looking at the world from its sides, meshes made in code and mistakes in them, misspellings, broken scenes, code that doesn't compile, crashes, endless loops, changing code while the game runs, an interface, a player who chooses other keys or takes a gamepad, models with their clips and shadows, copies, each effect alone and all together, lamps that shine through haze past a pillar, particles, shaders that a game wrote, also changed or broken while it runs, and the level editor.
 - `systole/tests/forest` has what is tested about `copies`: plants that an entity moves, turns and colors look the same as entities whose parent does that; so do they in a scene that is used as a prefab, and in haze with a beam of light in front of them; plants in the middle of going over from one model to another match a saved picture, and the same ones leave out the same dots every time; shaders of the game do the same to copies as to entities, with wind, holes and shadows, also between two models; every mistake in a file is told with its row; a changed file counts after `systole reload`; light bounces off copies; and the game code finds them. 14 tests of the libraries check that the world and the description of a picture are as large with 5,000 copies as with three, that every copy is in one cell, that no dot is missing or drawn twice between two models, when a shadow map is still good, and how far out of the picture copies are drawn that a material moves.
 - Characters, as a box, a ball, a capsule and something convex, in 2D and in 3D: they walk exactly as fast as they should over tiles and up and down slopes and four kinds of stairs, stand still to the last bit, ride on floors that move and turn, jump as high as they should, are pushed by doors, and go the same way a million meters from the middle of the world. In 60 random scenes each for 2D and 3D, full of things that are turned any way, they are never inside of anything. While this was built, 1,400 such scenes each were tried.
 - In the level editor, a coin is moved once with the mouse and once with commands. Both save the same file, with one line changed. Undoing everything gives the first file again, letter for letter. Scenes with mistakes and files outside the game's folder are refused.
@@ -1425,12 +1528,12 @@ With Blood 0.0.22 on an M2 Pro:
 - `systole/tests/playing.py` makes 39 checks of playing in real time, some of them in windows of other shapes.
 - `systole/tests/rooms.py` plays in rooms, in 58 checks: near and far guests, with a network that is slow, uneven and sometimes cut, many quick presses, commands, recordings, strangers who send nonsense, new code, ticks that fail, and a crash. In the tests of the library, rooms are played with made-up networks, among them computers that draw slowly, clocks that go wrong, and a world that somebody has changed.
 - `systole/tests/api.py` compares every signature in `API.md`, and the game in `README.md`, with the engine's code.
-- `systole/tests/installing.sh` makes a release of a copy of this repository, installs it into an empty home folder and plays a new game with it, in 35 checks. Damaged downloads, installing twice, and an update while a game is running are among them. `installing.ps1` does the same on Windows, in 12 checks.
+- `systole/tests/installing.sh` makes a release of a copy of this repository, installs it into an empty home folder and plays a new game with it, in 37 checks. Damaged downloads, installing twice, and an update while a game is running are among them. `installing.ps1` does the same on Windows, in 12 checks.
 - `systole/tests/window.ps1` opens a window on Windows, presses keys in it, and fills the screen and goes back with F11.
 - `systole/tests/exporting.py` exports a game, moves it to another folder and plays it there with an empty home folder and without Blood, in 30 checks, some of them as a room and as a guest: that it has all files and licenses, also the models that only a file with copies names, goes to another scene, remembers something for the next run, closes itself, and leaves a reason when it crashes.
 - `systole/tests/pages.py` exports a game as a page, in 40 checks: that it has all files and licenses, and the code of other packages that the game uses, and that `--serve` gives a browser those files and no others.
-- `systole/tests/browser.cjs` plays exported pages in Chromium, in 96 checks: two pages in a room, a graphics card that is too slow, files that get lost on their way, keys, choosing other keys, also ones that the browser has a use for, the mouse and holding it, typing, a page of another shape, sound, files that a game saves and opens, what it remembers for the next visit, full screen, models, 10,000 copies, shaders of a game, a game that ends itself, and what the page says when something goes wrong.
-- `systole/tests/tab.cjs` does in Chromium what a player does with the tab of `systole start --web`, in 80 checks: keys, typing, the mouse and holding it, a tab of another shape, a browser that fails to send, a game that hangs, loading the page again, and closing the tab while the game plays. It also compares pictures with models, particles, meshes made in code, baked light and shaders that are changed meanwhile with those of `systole shot`, and copies with entities, and listens to what the page plays.
+- `systole/tests/browser.cjs` plays exported pages in Chromium, in 105 checks: two pages in a room, a graphics card that is too slow, files that get lost on their way, keys, choosing other keys, also ones that the browser has a use for, the mouse and holding it, typing, a page of another shape, sound, files that a game saves and opens, what it remembers for the next visit, full screen, models, 10,000 copies, colliders in the shape of a model, levels made of tiles, shaders of a game, a game that ends itself, and what the page says when something goes wrong.
+- `systole/tests/tab.cjs` does in Chromium what a player does with the tab of `systole start --web`, in 83 checks: keys, typing, the mouse and holding it, a tab of another shape, a browser that fails to send, a game that hangs, loading the page again, and closing the tab while the game plays. It also compares pictures with models, particles, meshes made in code, baked light and shaders that are changed meanwhile with those of `systole shot`, and copies with entities, and listens to what the page plays.
 - `systole/tests/in-tabs.cjs` runs another test with its games in tabs. All parts of `tests/commands.sh` pass that way, and so does `tests/busy.sh`.
 - `systole/tests/blurring.py` turns a camera and compares pictures with and without motion blur, in 55 checks: the world and what the player carries get a trace, and a mesh, a model, glass, sprites, particles, words and things with shaders of a game get none if they are attached to the camera.
 - `systole/tests/hearing.py` opens a window for three seconds and listens to a recording of what it plays: a loop, a different tone on each side, and a short beep. Reading Ogg Vorbis was compared with ffmpeg on 12 pieces of music, and no number was off by more than 2 of 32,768. `hum.ogg` was made with `oggenc`: ffmpeg's own Vorbis encoder lets tones falter, and its fast decoder can differ from the format's description, which `-cpuflags 0` avoids.
@@ -1556,6 +1659,7 @@ This comparison came before the switch to Blood. Tried outside the engine, on th
 - **Against our copy** (Box3D 0.1.0): different in all 14. Resting piles end up nearly alike, and the tower and the pyramid stand in both. Fast hits and mixed heaps go another way. The difference comes from the newer Box3D, not from the port.
 - **Saved in the middle and loaded again:** the same to the last bit as going on without a break.
 - Its own 155 tests pass here.
+- **Version 0.2.3**, which took the place of 0.1.0 on 29 December 2026: the 38 scenes of `pkg/box` go exactly as before, to the last bit. The five scenes in 3D of `tests/speed` take 5 to 10% less time, as games are built, and building a game takes about 0.2 seconds longer.
 - **In the engine**, measured after the switch, the three scenes in the table below take 6.9, 9.2 and 8.5 milliseconds as games are built, and 2.5, 3.7 and 3.4 with `--release`. Pairs of things that may touch are found in a more direct way than in this comparison, about 10% faster. One tick differs by at most 7 millionths of a meter from the way that was compared, because of rounding.
 
 Typical time for one tick with 1,000 bodies, in milliseconds. At 60 ticks per second there are 16.7 for everything.
@@ -1570,7 +1674,7 @@ Typical time for one tick with 1,000 bodies, in milliseconds. At 60 ticks per se
 
 Not tested: how fast copies are drawn, browsers with a graphics card, Firefox and Safari, and Windows with a graphics card or speakers. The workflow `test` on GitHub runs all tests on macOS, Linux and Windows for every pull request. On Windows, `playing.py` hung once and `hearing.py` once got no recording from its window. Neither happened again in more than 100 repetitions each, and we don't know why they did. Both tests now say more if it happens again. The saved pictures of `models` were made on a Mac. On Linux, 1 pixel in 100 may differ from them instead of 1 in 1,000, because drivers there smooth textures a little differently. Those of `forest` were made on Linux, so for them the same holds on the other systems.
 
-To run the tests, with `blood` on the PATH and from the `systole/` folder: `tests/commands.sh`, then `blood test pkg/box pkg/bbox3d pkg/systole pkg/view pkg/type pkg/sound pkg/web pkg/printed`, `python3 tests/playing.py`, `python3 tests/rooms.py`, `python3 tests/hearing.py`, `python3 tests/blurring.py`, `python3 tests/exporting.py`, `python3 tests/pages.py`, `python3 tests/api.py` and `tests/installing.sh`. Together they take about two minutes, building included. `node tests/browser.cjs`, `node tests/tab.cjs` and `node tests/in-tabs.cjs tests/commands.sh coins` need Playwright with its Chromium.
+To run the tests, with `blood` on the PATH and from the `systole/` folder: `tests/commands.sh`, then `blood test pkg/box pkg/bbox3d pkg/systole pkg/view pkg/type pkg/sound pkg/pad pkg/web pkg/printed`, `python3 tests/playing.py`, `python3 tests/rooms.py`, `python3 tests/hearing.py`, `python3 tests/blurring.py`, `python3 tests/exporting.py`, `python3 tests/pages.py`, `python3 tests/api.py` and `tests/installing.sh`. Together they take about two minutes, building included. `node tests/browser.cjs`, `node tests/tab.cjs` and `node tests/in-tabs.cjs tests/commands.sh coins` need Playwright with its Chromium.
 
 **Making a release.** Set `VERSION` in `systole/pkg/cli/new.blood` and get that into `main`. Then start the workflow `release` on GitHub, under Actions. It runs `tools/release.sh` on macOS, Linux and Windows, which builds `systole` from that commit and packs it with all licenses and with the code that pages are built from. What comes out is collected in a draft under Releases, and nobody else sees it until you publish it there. `tools/release.sh` also works by hand, for the system that it runs on. The tag has to be `v` and the version, because `systole new` writes it into the `package.blood` of new games, and into the links to the documentation in their `AGENTS.md`. A new version of Blood has to be set in `workspace.blood`, `new.blood`, `install.sh` and `install.ps1`; the script refuses if they differ.
 

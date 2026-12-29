@@ -1,0 +1,30 @@
+/// Somebody who walks over a model, and bowls that come while the game runs.
+namespace solid
+
+/// `ground` is how high the land is below them, found by a ray, and `walls` counts the ticks in which they pressed against something steep.
+@derive(Copy, std.Json, systole.Part) @std.Json(deny_unknown_fields) pub struct Walker { ground: f64 = 0.0, on_ground: bool = false, walls: u64 = 0 }
+@derive(std.Json, systole.Part) @std.Json(deny_unknown_fields) pub struct Parts { @std.Json(omit_empty) walker: Option<Walker> = .None }
+
+pub fn tick(mut w: systole.World<Parts>, input: systole.Input, mut cmd: systole.Commands) {
+    let i = w.index_of("player") ?? 0
+    let vel = w.entities[i].vel()
+    vel.x = input.strength("right") * 3.0
+    vel.z = 0.0 - input.strength("back") * 3.0
+    w.entities[i].set_vel(vel)
+
+    let (on_ground, at_wall) = (false, false)
+    for hit in systole.physics(mut w) {
+        if hit.is_between("player", "land") {
+            if hit.is_ground() { on_ground = true }
+            if hit.normal.z > 0.9 { at_wall = true }
+        }
+    }
+    let down = systole.Ray { from_: w.entities[i].pos(), along: systole.vec3(0.0, -1.0, 0.0) }
+    let ground = if w.raycast(down, 50.0) is .Some(h) { h.point.y } else { -100.0 }
+    systole.change(mut w.entities[i].game.walker) { p => p.ground = ground; p.on_ground = on_ground; if at_wall { p.walls += 1 } }
+
+    if input.was_pressed("drop") { cmd.spawn("bowl", systole.vec3(-2.0, 1.0, 6.0)); cmd.spawn("marble", systole.vec3(-1.2, 2.5, 6.3)) }
+    if input.was_pressed("wrong") { systole.change(mut w.entities[i].collider) { c => c.shape = .Mesh; c.file = "land.glb" } }
+}
+
+pub fn main() -> u8 needs { std.sys.Stdio } { systole.run<Parts>(tick) }

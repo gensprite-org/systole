@@ -1,0 +1,242 @@
+/// The queries of a recording: they are asked again, and have to find what they found. What they were and what they met is kept for the frame, to be shown.
+namespace bbox3d
+
+@derive(Copy, Eq)
+pub enum QueryKind { OverlapAABB, OverlapShape, CastRay, CastShape, CastRayClosest, CastMover, CollideMover }
+
+/// A query of the frame that was played last.
+pub struct ReplayQuery {
+    pub kind: QueryKind
+    pub filter: QueryFilter = QueryFilter {}
+    /// The box around all that the query went over, in the world.
+    pub aabb: AABB = AABB {}
+    pub origin: Pos = Pos {}
+    pub translation: Vec3 = Vec3 {}
+    /// The points that were cast or that overlap, from the origin, and how much they are grown. A mover has two.
+    pub points: Vec<Vec3> = []
+    pub radius: f32 = 0.0
+    /// How far a mover could go.
+    pub fraction: f32 = 0.0
+    /// The same for the same query in every frame, by its `QueryTag`. 0 if it has none.
+    pub key: u64 = 0
+    /// What it met is in `Replay.query_hits`.
+    priv first_hit: u64 = 0
+    priv hit_count: u64 = 0
+}
+
+/// What a query met: a shape, or for `CollideMover` one plane between a shape and the mover, from the origin.
+@derive(Copy)
+pub struct ReplayHit {
+    pub shape: ShapeId = ShapeId {}
+    pub point: Pos = Pos {}
+    pub normal: Vec3 = Vec3 {}
+    pub fraction: f32 = 0.0
+    pub user_material_id: u64 = 0
+    pub triangle_index: i32 = 0
+    pub child_index: i32 = 0
+    pub plane: PlaneResult = PlaneResult {}
+    /// How many planes its shape has here.
+    priv plane_count: u64 = 0
+    /// What the user said then.
+    priv answer: f32 = 0.0
+    priv goes_on: bool = false
+}
+
+/// Whether two numbers are the same bits.
+@inline
+priv fn is_same(a: f32, b: f32) -> bool { a.to_bits() == b.to_bits() }
+priv fn is_same_vec3(a: Vec3, b: Vec3) -> bool { is_same(a.x, b.x) && is_same(a.y, b.y) && is_same(a.z, b.z) }
+priv fn is_same_shape(a: ShapeId, b: ShapeId) -> bool { a.index1 == b.index1 && a.generation == b.generation }
+
+/// What is read of the hits of one query, and how far the query that is asked again has come in them.
+priv struct HitList { hits: Vec<ReplayHit>, next: u64, differs: bool }
+
+/// The next hit of the recording, if the shape is the one that it met then.
+priv fn next_hit(mut l: HitList, shape: ShapeId) -> Option<ReplayHit> {
+    if l.next >= l.hits.len() {
+        l.differs = true
+        return .None
+    }
+    let hit = l.hits[l.next]
+    l.next += 1
+    if !is_same_shape(hit.shape, shape) { l.differs = true }
+    .Some(hit)
+}
+
+priv fn overlapped_again(mut l: HitList, shape: ShapeId) -> bool { if next_hit(mut l, shape) is .Some(h) { h.goes_on } else { false } }
+
+priv fn hit_again(mut l: HitList, now: RayHit) -> f32 {
+    let .Some(h) = next_hit(mut l, now.shape) else { return 0.0 }
+    if !is_same_hit(h, now) { l.differs = true }
+    h.answer
+}
+
+priv fn is_same_hit(h: ReplayHit, now: RayHit) -> bool {
+    is_same_vec3(now.point.sub(h.point), Vec3.ZERO) && is_same_vec3(now.normal, h.normal) && is_same(now.fraction, h.fraction) &&
+        now.user_material_id == h.user_material_id && now.triangle_index == h.triangle_index && now.child_index == h.child_index
+}
+
+/// All planes of a shape come at once.
+priv fn collided_again(mut l: HitList, shape: ShapeId, planes: [PlaneResult]) -> bool {
+    if l.next >= l.hits.len() {
+        l.differs = true
+        return true
+    }
+    let head = l.hits[l.next]
+    if !is_same_shape(head.shape, shape) || head.plane_count != planes.len { l.differs = true }
+    for i in 0..std.num.min(head.plane_count, planes.len) {
+        let (a, b) = (l.hits[l.next + i].plane, planes[i])
+        if !is_same_vec3(a.plane.normal, b.plane.normal) || !is_same(a.plane.offset, b.plane.offset) || !is_same_vec3(a.point, b.point) ||
+            a.triangle_index != b.triangle_index || a.child_index != b.child_index || a.material_index != b.material_index { l.differs = true }
+    }
+    l.next += head.plane_count
+    head.goes_on
+}
+
+/// Shapes that somebody was asked about, and what they said.
+priv fn read_asked(mut r: ByteReader, world: u16) -> HitList fails { RecordingError } {
+    let l = HitList { hits: [], next: 0, differs: false }
+    for _i in 0..r.count(9)? { l.hits.push(ReplayHit { shape: next_shape_id(mut r, world)?, goes_on: next_bool(mut r)? }) }
+    l
+}
+
+priv fn read_cast_hits(mut r: ByteReader, world: u16) -> HitList fails { RecordingError } {
+    let l = HitList { hits: [], next: 0, differs: false }
+    for _i in 0..r.count(56)? {
+        l.hits.push(ReplayHit {
+            shape: next_shape_id(mut r, world)?, point: next_pos(mut r)?, normal: next_vec3(mut r)?, fraction: next_f32(mut r)?, user_material_id: r.u64()?,
+            triangle_index: r.i32()?, child_index: r.i32()?, answer: next_f32(mut r)?,
+        })
+    }
+    l
+}
+
+priv fn read_planes(mut r: ByteReader, world: u16) -> HitList fails { RecordingError } {
+    let l = HitList { hits: [], next: 0, differs: false }
+    for _i in 0..r.count(13)? {
+        let shape = next_shape_id(mut r, world)?
+        let n = r.count(40)?
+        let first = l.hits.len()
+        for _k in 0..n {
+            let plane = PlaneResult {
+                plane: Plane { normal: next_vec3(mut r)?, offset: next_f32(mut r)? }, point: next_vec3(mut r)?, triangle_index: r.i32()?, child_index: r.i32()?,
+                material_index: r.i32()?,
+            }
+            l.hits.push(ReplayHit { shape: shape, plane: plane, plane_count: n })
+        }
+        let goes_on = next_bool(mut r)?
+        for k in first..l.hits.len() { l.hits[k].goes_on = goes_on }
+    }
+    l
+}
+
+/// The points of a proxy, of which there is at least one.
+priv fn next_points(mut r: ByteReader) -> Vec<Vec3> fails { RecordingError } {
+    let n = r.count(12)?
+    if n == 0 || n > MAX_SHAPE_CAST_POINTS.to_u64() { fail .Broken }
+    let points: Vec<Vec3> = []
+    for _i in 0..n { points.push(next_vec3(mut r)?) }
+    points
+}
+
+/// The box around the points of a query from where it began to where it went.
+priv fn bounds_of_query(q: ReplayQuery) -> AABB {
+    let ends: [Pos; 2] = [q.origin, q.origin.offset(q.translation)]
+    let points: Vec<Vec3> = []
+    for end in ends {
+        if q.points.is_empty() { points.push(end.to_vec3()) }
+        for p in q.points { points.push(end.offset(p).to_vec3()) }
+    }
+    AABB.from_points(points, q.radius)
+}
+
+/// Asks one query again. `.None` if the record is not one.
+priv fn replay_query(w: World, op: u8, mut r: ByteReader) -> Option<(ReplayQuery, HitList)> fails { RecordingError, WorldError } {
+    if op < OP_QUERY_OVERLAP_AABB || op > OP_QUERY_COLLIDE_MOVER { return .None }
+    let world = w.world_id
+    let q = ReplayQuery { kind: .OverlapAABB }
+    let l = HitList { hits: [], next: 0, differs: false }
+    match op {
+        OP_QUERY_OVERLAP_AABB => {
+            q.aabb = AABB { lower_bound: next_vec3(mut r)?, upper_bound: next_vec3(mut r)? }
+            q.filter = next_query_filter(mut r)?
+            l = read_asked(mut r, world)?
+            let _ = r.take(8)?
+            let _ = w.overlap_aabb(q.aabb, q.filter, { shape => overlapped_again(mut l, shape) })?
+        }
+        OP_QUERY_OVERLAP_SHAPE => {
+            q.kind = .OverlapShape
+            q.origin = next_pos(mut r)?
+            q.points = next_points(mut r)?
+            q.radius = next_f32(mut r)?
+            q.filter = next_query_filter(mut r)?
+            l = read_asked(mut r, world)?
+            let _ = r.take(8)?
+            let _ = w.overlap_shape(q.origin, ShapeProxy.new(q.points, q.radius), q.filter, { shape => overlapped_again(mut l, shape) })?
+        }
+        OP_QUERY_CAST_RAY => {
+            q.kind = .CastRay
+            q.origin = next_pos(mut r)?
+            q.translation = next_vec3(mut r)?
+            q.filter = next_query_filter(mut r)?
+            l = read_cast_hits(mut r, world)?
+            let _ = r.take(8)?
+            let _ = w.cast_ray(q.origin, q.translation, q.filter, { hit => hit_again(mut l, hit) })?
+        }
+        OP_QUERY_CAST_SHAPE => {
+            q.kind = .CastShape
+            q.origin = next_pos(mut r)?
+            q.points = next_points(mut r)?
+            q.radius = next_f32(mut r)?
+            q.translation = next_vec3(mut r)?
+            q.filter = next_query_filter(mut r)?
+            l = read_cast_hits(mut r, world)?
+            let _ = r.take(8)?
+            let _ = w.cast_shape(q.origin, ShapeProxy.new(q.points, q.radius), q.translation, q.filter, { hit => hit_again(mut l, hit) })?
+        }
+        OP_QUERY_CAST_RAY_CLOSEST => {
+            q.kind = .CastRayClosest
+            q.origin = next_pos(mut r)?
+            q.translation = next_vec3(mut r)?
+            q.filter = next_query_filter(mut r)?
+            let then = ReplayHit {
+                shape: next_shape_id(mut r, world)?, point: next_pos(mut r)?, normal: next_vec3(mut r)?, user_material_id: r.u64()?, fraction: next_f32(mut r)?,
+                triangle_index: r.i32()?, child_index: r.i32()?,
+            }
+            let hit = next_bool(mut r)?
+            if hit { l.hits.push(then) }
+            if w.cast_ray_closest(q.origin, q.translation, q.filter)? is .Some(now) {
+                l.differs = !hit || !is_same_shape(now.shape, then.shape) || !is_same_hit(then, now)
+            } else { l.differs = hit }
+            l.next = l.hits.len()
+        }
+        OP_QUERY_CAST_MOVER => {
+            q.kind = .CastMover
+            q.origin = next_pos(mut r)?
+            let mover = next_capsule(mut r)?
+            q.points = [mover.center1, mover.center2]
+            q.radius = mover.radius
+            q.translation = next_vec3(mut r)?
+            q.filter = next_query_filter(mut r)?
+            l = read_asked(mut r, world)?
+            q.fraction = next_f32(mut r)?
+            let now = w.cast_mover(q.origin, mover, q.translation, q.filter, { shape => overlapped_again(mut l, shape) })?
+            if !is_same(now, q.fraction) { l.differs = true }
+        }
+        _ => {
+            q.kind = .CollideMover
+            q.origin = next_pos(mut r)?
+            let mover = next_capsule(mut r)?
+            q.points = [mover.center1, mover.center2]
+            q.radius = mover.radius
+            q.filter = next_query_filter(mut r)?
+            l = read_planes(mut r, world)?
+            w.collide_mover(q.origin, mover, q.filter, { shape, planes => collided_again(mut l, shape, planes) })?
+        }
+    }
+    if l.next != l.hits.len() { l.differs = true }
+    // Those that a mover was asked about are not what it met.
+    if q.kind == .CastMover { l.hits.clear() }
+    if q.kind != .OverlapAABB { q.aabb = bounds_of_query(q) }
+    .Some((move q, move l))
+}

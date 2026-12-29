@@ -1,0 +1,213 @@
+/// Finds which triangles of a mesh share an edge and how they are folded there, and which directions belong to each vertex. That tells a
+/// real contact with an edge from one with an edge inside of a surface, which nothing should feel.
+namespace bbox3d
+
+/// The cosine above which two triangles are nearly flat: 5 degrees.
+priv const NEARLY_FLAT: f32 = 0.9962
+
+/// An edge of a triangle, or of two if it is the first of them.
+@derive(Copy)
+priv struct MeshEdge {
+    /// The lesser place of its two vertices, and the greater.
+    vertex1: u32
+    vertex2: u32
+    /// Which edge it is: three times a triangle, plus which of its edges.
+    edge1: u32
+    /// Of the second triangle.
+    edge2: u32 = NULL_INDEX
+    /// How many triangles have it.
+    count: u32 = 1
+}
+
+/// The corner after the corner `k` of a triangle.
+@inline(always)
+priv fn next_corner(k: u64) -> u64 { if k < 2 { k + 1 } else { 0 } }
+
+/// The corner before it.
+@inline(always)
+priv fn previous_corner(k: u64) -> u64 { if k > 0 { k - 1 } else { 2 } }
+
+/// An angle as a part of half a turn, which is 127.
+pub fn quantize_edge_angle(radians: f32) -> i8 {
+    let scaled = radians * (127.0 / PI)
+    let quantized = if scaled >= 0.0 { (scaled + 0.5).to_i32() } else { -(0.5 - scaled).to_i32() }
+    std.num.clamp(quantized, -127, 127).to_i8()
+}
+
+/// Every edge of every triangle, where the first one with the same two vertices knows the second.
+priv fn pair_edges(m: Mesh) -> Vec<MeshEdge> {
+    let edges: Vec<MeshEdge> = Vec.with_capacity<MeshEdge>(3 * m.triangles.len())
+    for t in m.triangles {
+        for k in 0..3u64 {
+            let (a, b) = (t.corners[k], t.corners[next_corner(k)])
+            edges.push(MeshEdge { vertex1: std.num.min(a, b), vertex2: std.num.max(a, b), edge1: edges.len().to_u32() })
+        }
+    }
+
+    // By their first vertex, in the order that they have.
+    let starts: Vec<u32> = Vec.filled(m.vertices.len() + 1, 0u32)
+    for e in edges { starts[e.vertex1.to_u64() + 1] += 1 }
+    for v in 0..m.vertices.len() { starts[v + 1] += starts[v] }
+    let sorted: Vec<u32> = Vec.filled(edges.len(), 0u32)
+    let ends = starts.clone()
+    for i in 0..edges.len() {
+        let v = edges[i].vertex1.to_u64()
+        sorted[ends[v].to_u64()] = i.to_u32()
+        ends[v] += 1
+    }
+
+    // For each second vertex, the first vertex that last came with it, and the first edge of both.
+    let seen: Vec<u32> = Vec.filled(m.vertices.len(), NULL_INDEX)
+    let firsts: Vec<u32> = Vec.filled(m.vertices.len(), 0u32)
+    for v in 0..m.vertices.len() {
+        for j in starts[v].to_u64()..starts[v + 1].to_u64() {
+            let i = sorted[j]
+            let other = edges[i.to_u64()].vertex2.to_u64()
+            if seen[other] != v.to_u32() {
+                seen[other] = v.to_u32()
+                firsts[other] = i
+                continue
+            }
+            let base = firsts[other].to_u64()
+            if edges[base].count == 1 { edges[base].edge2 = i }
+            edges[base].count += 1
+        }
+    }
+    edges
+}
+
+/// Works out the flags, the angles and the flags of the vertices, and gives the normals of the triangles.
+priv fn identify_edges(mut m: Mesh) -> Vec<Vec3> {
+    let normals: Vec<Vec3> = Vec.with_capacity<Vec3>(m.triangles.len())
+    for t in m.triangles {
+        let a = m.vertices[t.corners[0].to_u64()]
+        normals.push(m.vertices[t.corners[1].to_u64()].sub(a).cross(m.vertices[t.corners[2].to_u64()].sub(a)).normalize())
+    }
+
+    m.edge_angles = Vec.filled(3 * m.triangles.len(), BOUNDARY_EDGE_ANGLE)
+    for e in pair_edges(m) {
+        // An edge with three triangles has no neighbor on either side.
+        if e.count != 2 { continue }
+        let (t1, k1) = ((e.edge1 / 3).to_u64(), (e.edge1 % 3).to_u64())
+        let (t2, k2) = ((e.edge2 / 3).to_u64(), (e.edge2 % 3).to_u64())
+        let corners1 = m.triangles[t1].corners
+        let corners2 = m.triangles[t2].corners
+        let n1 = normals[t1]
+        let n2 = normals[t2]
+        let cos_angle = n1.dot(n2)
+
+        // Only if both go around the same way, and so along the edge in opposite ones.
+        if corners1[k1] == corners2[next_corner(k2)] {
+            let along = m.vertices[corners1[next_corner(k1)].to_u64()].sub(m.vertices[corners1[k1].to_u64()])
+            let x = n2.dot(n1) * along.dot(along).sqrt()
+            let angle = quantize_edge_angle(atan2(n2.dot(along.cross(n1)), x))
+            m.edge_angles[e.edge1.to_u64()] = angle
+            m.edge_angles[e.edge2.to_u64()] = angle
+        }
+
+        let opposite = m.vertices[corners2[previous_corner(k2)].to_u64()]
+        let volume = signed_volume(m.vertices[corners1[0].to_u64()], m.vertices[corners1[1].to_u64()], m.vertices[corners1[2].to_u64()], opposite)
+        if volume > 0.0 || cos_angle > NEARLY_FLAT {
+            m.flags[t1] = m.flags[t1] | (MESH_CONCAVE_EDGE1 << k1.to_u8())
+            m.flags[t2] = m.flags[t2] | (MESH_CONCAVE_EDGE1 << k2.to_u8())
+        }
+        if volume < 0.0 || cos_angle > NEARLY_FLAT {
+            m.flags[t1] = m.flags[t1] | (MESH_INVERSE_CONCAVE_EDGE1 << k1.to_u8())
+            m.flags[t2] = m.flags[t2] | (MESH_INVERSE_CONCAVE_EDGE1 << k2.to_u8())
+        }
+    }
+
+    m.vertex_flags = Vec.filled(m.vertices.len(), MESH_FLAT_VERTEX)
+    for i in 0..m.triangles.len() {
+        let corners = m.triangles[i].corners
+        for k in 0..3u64 {
+            let angle = m.edge_angles[3 * i + k]
+            for v in [corners[k].to_u64(), corners[next_corner(k)].to_u64()] {
+                if angle != 0 { m.vertex_flags[v] = m.vertex_flags[v] & ~MESH_FLAT_VERTEX }
+                if angle < 0 && angle != BOUNDARY_EDGE_ANGLE { m.vertex_flags[v] = m.vertex_flags[v] | MESH_CONCAVE_VERTEX }
+            }
+        }
+    }
+    normals
+}
+
+/// A direction in 16 bits: folded onto a square, and eight bits for each side of that.
+priv fn encode_direction(d: Vec3) -> u16 {
+    let sum = abs_f32(d.x) + abs_f32(d.y) + abs_f32(d.z)
+    let x = d.x / sum
+    let y = d.y / sum
+    if d.z < 0.0 {
+        let folded_x = (1.0 - abs_f32(y)) * (if x < 0.0 { -1.0f32 } else { 1.0 })
+        y = (1.0 - abs_f32(x)) * (if y < 0.0 { -1.0f32 } else { 1.0 })
+        x = folded_x
+    }
+    let u = std.num.clamp((127.5 * (x + 1.0) + 0.5).to_i32(), 0, 255)
+    let v = std.num.clamp((127.5 * (y + 1.0) + 0.5).to_i32(), 0, 255)
+    (u | (v << 8)).to_u16()
+}
+
+/// The direction of a code, a unit vector.
+@inline
+priv fn decode_direction(code: u16) -> Vec3 {
+    let x = (code & 0xff).to_f32() * (2.0 / 255.0) - 1.0
+    let y = (code >> 8).to_f32() * (2.0 / 255.0) - 1.0
+    let z = 1.0 - abs_f32(x) - abs_f32(y)
+    if z < 0.0 {
+        let folded_x = (1.0 - abs_f32(y)) * (if x >= 0.0 { 1.0f32 } else { -1.0 })
+        y = (1.0 - abs_f32(x)) * (if y >= 0.0 { 1.0f32 } else { -1.0 })
+        x = folded_x
+    }
+    Vec3.new(x, y, z).normalize()
+}
+
+/// Lists the triangles around each vertex: those of vertex `v` are from `starts[v]` to `starts[v + 1]`, the first ones first.
+priv fn list_fans(m: Mesh, mut starts: Vec<u32>, mut fans: Vec<u32>) {
+    starts = Vec.filled(m.vertices.len() + 1, 0u32)
+    for t in m.triangles { for c in t.corners { starts[c.to_u64() + 1] += 1 } }
+    for v in 0..m.vertices.len() { starts[v + 1] += starts[v] }
+    let ends = starts.clone()
+    fans = Vec.filled(3 * m.triangles.len(), 0u32)
+    for i in 0..m.triangles.len() {
+        for c in m.triangles[i].corners {
+            fans[ends[c.to_u64()].to_u64()] = i.to_u32()
+            ends[c.to_u64()] += 1
+        }
+    }
+}
+
+/// Lists for each vertex that is not flat what a normal there must not lean to: its edges, and down where there is a cliff beside it.
+priv fn build_vertex_rings(mut m: Mesh, normals: [Vec3]) {
+    let starts: Vec<u32> = []
+    let fans: Vec<u32> = []
+    list_fans(m, mut starts, mut fans)
+    // The vertex that each vertex was last listed for, since two triangles share an edge.
+    let seen: Vec<u32> = Vec.filled(m.vertices.len(), NULL_INDEX)
+    for v in 0..m.vertices.len() {
+        m.ring_starts.push(m.ring_codes.len().to_u32())
+        m.ring_cliffs.push(0)
+        if m.vertex_flags[v] & MESH_FLAT_VERTEX != 0 { continue }
+        let fan: [u32] = fans[starts[v].to_u64()..starts[v + 1].to_u64()]
+        for t in fan {
+            let corners = m.triangles[t.to_u64()].corners
+            let k = corner_of(corners, v.to_u32())
+            for other in [corners[next_corner(k)], corners[previous_corner(k)]] {
+                if seen[other.to_u64()] == v.to_u32() { continue }
+                seen[other.to_u64()] = v.to_u32()
+                m.ring_codes.push(encode_direction(m.vertices[other.to_u64()].sub(m.vertices[v])))
+            }
+        }
+        for t in fan {
+            let k = corner_of(m.triangles[t.to_u64()].corners, v.to_u32())
+            for edge in [k, previous_corner(k)] {
+                if m.edge_angles[3 * t.to_u64() + edge] != BOUNDARY_EDGE_ANGLE { continue }
+                m.ring_codes.push(encode_direction(normals[t.to_u64()].neg()))
+                m.ring_cliffs[v] += 1
+            }
+        }
+    }
+    m.ring_starts.push(m.ring_codes.len().to_u32())
+}
+
+/// Which corner of a triangle a vertex is.
+@inline
+priv fn corner_of(corners: [u32; 3], vertex: u32) -> u64 { if corners[0] == vertex { 0 } else if corners[1] == vertex { 1 } else { 2 } }

@@ -10,12 +10,19 @@ pub struct RayHit {
     /// How much of the translation was done. 0 if it began inside.
     pub fraction: f32 = 0.0,
     pub user_material_id: u64 = 0,
+    /// The triangle of a mesh or of a height field.
+    pub triangle_index: i32 = 0,
+    /// The part of a compound.
+    pub child_index: i32 = 0,
+    /// How much work it was to find.
+    pub iterations: u32 = 0,
 }
 
 priv fn ray_hit(w: World, shape: i32, origin: Pos, out: CastOutput) -> RayHit {
     RayHit {
         shape: w.shape_id(shape), point: origin.offset(out.point), normal: out.normal, fraction: out.fraction,
-        user_material_id: w.shapes[shape.to_u64()].material.user_material_id,
+        user_material_id: material_by_index(w, shape, out.material_index).user_material_id, triangle_index: out.triangle_index, child_index: out.child_index,
+        iterations: out.iterations,
     }
 }
 
@@ -33,7 +40,7 @@ pub fn World.cast_ray(w: World, origin: Pos, translation: Vec3, filter: QueryFil
             if !shape.filter.accepts(filter) { at.max_fraction } else {
                 // From the origin of the ray, which keeps precision far from that of the world.
                 let transform = w.sim_at(shape.body).transform.relative_to(origin)
-                let out = shape.geometry.ray_cast(w.hulls.hulls, transform, RayCastInput { translation: at.translation, max_fraction: at.max_fraction })
+                let out = shape.geometry.ray_cast(w.solids, transform, RayCastInput { translation: at.translation, max_fraction: at.max_fraction })
                 if !out.hit { at.max_fraction } else {
                     let fraction = f(ray_hit(w, index, origin, out))
                     if 0.0 <= fraction && fraction <= 1.0 { least = fraction }
@@ -85,7 +92,7 @@ pub fn World.overlap_shape(w: World, origin: Pos, proxy: ShapeProxy, filter: Que
         let s = w.broad_phase.trees[kind].query(aabb, filter.mask_bits, false, { _proxy, user =>
             let index = user.to_i32()
             let shape = w.shapes[index.to_u64()]
-            let hit = shape.filter.accepts(filter) && shape.geometry.overlaps(w.hulls.hulls, w.sim_at(shape.body).transform.relative_to(origin), proxy)
+            let hit = shape.filter.accepts(filter) && shape.geometry.overlaps(w.solids, w.sim_at(shape.body).transform.relative_to(origin), proxy)
             if hit { f(w.shape_id(index)) } else { true }
         })
         stats.node_visits += s.node_visits
@@ -107,7 +114,7 @@ pub fn World.cast_shape(w: World, origin: Pos, proxy: ShapeProxy, translation: V
             if !shape.filter.accepts(filter) { at.max_fraction } else {
                 let transform = w.sim_at(shape.body).transform.relative_to(origin)
                 let local = ShapeCastInput { proxy: proxy, translation: translation, max_fraction: at.max_fraction }
-                let out = shape.geometry.shape_cast(w.hulls.hulls, transform, local)
+                let out = shape.geometry.shape_cast(w.solids, transform, local)
                 if !out.hit { at.max_fraction } else {
                     let fraction = f(ray_hit(w, index, origin, out))
                     if 0.0 <= fraction && fraction <= 1.0 { least = fraction }
@@ -127,6 +134,7 @@ pub fn World.cast_shape(w: World, origin: Pos, proxy: ShapeProxy, translation: V
 pub fn World.explode(mut w: World, def: ExplosionDef) fails { WorldError } {
     if !def.position.is_valid() || !def.radius.is_finite() || def.radius < 0.0 || !def.falloff.is_finite() || def.falloff < 0.0 ||
         !def.impulse_per_area.is_finite() { fail .InvalidInput }
+    w.note_world(OP_WORLD_EXPLODE, { mut out => push_explosion(mut out, def) })
     let reach = def.radius + def.falloff
     let box = AABB { lower_bound: Vec3.splat(-reach), upper_bound: Vec3.splat(reach) }.offset(def.position)
     let found = std.mem.take(mut w.step.shapes)
@@ -141,13 +149,13 @@ pub fn World.explode(mut w: World, def: ExplosionDef) fails { WorldError } {
 
 priv fn blast_shape(mut w: World, index: i32, def: ExplosionDef) {
     let shape = w.shapes[index.to_u64()]
-    if shape.explosion_scale == 0.0 { return }
+    if shape.explosion_scale == 0.0 || !shape.geometry.is_convex() { return }
     let xf = w.sim_at(shape.body).transform
     let center = xf.inv_point(def.position)
     let core = shape.geometry.core_points()
     let points: [Vec3; 1] = [center]
     let cache = SimplexCache {}
-    let out = shape_distance(ShapeProxy.new(shape.geometry.cloud(w.hulls.hulls, core), shape.geometry.radius()), ShapeProxy.new(points, 0.0), Transform.IDENTITY, true, mut cache)
+    let out = shape_distance(ShapeProxy.new(shape.geometry.cloud(w.solids, core), shape.geometry.radius()), ShapeProxy.new(points, 0.0), Transform.IDENTITY, true, mut cache)
     if out.distance > def.radius + def.falloff { return }
     wake_body(mut w, shape.body)
     let body = w.bodies[shape.body.to_u64()]
@@ -156,7 +164,7 @@ priv fn blast_shape(mut w: World, index: i32, def: ExplosionDef) {
     let nearest = if out.distance == 0.0 { shape.local_centroid } else { out.point_a }
     let direction = nearest.sub(center)
     direction = if direction.length_squared() > 100.0 * std.f32.EPSILON * std.f32.EPSILON { direction.normalize() } else { Vec3.AXIS_X }
-    let area = shape.geometry.projected_area(w.hulls.hulls, direction)
+    let area = shape.geometry.projected_area(w.solids, direction)
     let scale: f32 = 1.0
     if out.distance > def.radius && def.falloff > 0.0 { scale = clamp_f32((def.radius + def.falloff - out.distance) / def.falloff, 0.0, 1.0) }
     let impulse = xf.q.rotate(direction).scale(def.impulse_per_area * area * scale * shape.explosion_scale)

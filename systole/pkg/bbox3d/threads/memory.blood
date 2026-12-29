@@ -1,0 +1,35 @@
+/// How much memory a world holds for steps with several threads. None, if it never made one.
+namespace bbox3d
+
+pub fn SolverBlocks.byte_count(b: SolverBlocks) -> u64 {
+    let n = bytes_of(b.contacts) + bytes_of(b.runs) + bytes_of(b.joints) + bytes_of(b.bodies) + bytes_of(b.contact_places) + bytes_of(b.run_places) + bytes_of(b.units) +
+        bytes_of(b.color_units) + bytes_of(b.sorted) + bytes_of(b.stages)
+    for c in b.contacts { n += bytes_of(c.wide) + bytes_of(c.rest) + bytes_of(c.warm) }
+    for r in b.runs { n += r.runs.byte_count() }
+    for j in b.joints {
+        let block = j.view()
+        n += std.mem.size_of<JointBlock>() + block.joints.byte_count() + bytes_of(block.loud)
+    }
+    for c in b.bodies { n += bytes_of(c.motions) + bytes_of(c.gyroscopes) }
+    for places in b.contact_places { n += bytes_of(places) }
+    for places in b.run_places { n += bytes_of(places) }
+    n
+}
+
+pub fn PairShares.byte_count(p: PairShares) -> u64 {
+    let n = bytes_of(p.buffers) + bytes_of(p.meetings) + bytes_of(p.parts)
+    for b in p.buffers { n += bytes_of(b.keys) + bytes_of(b.meetings) + bytes_of(b.candidates) }
+    n
+}
+
+priv fn bytes_of_findings(findings: Vec<NarrowFindings>) -> u64 {
+    let n = bytes_of(findings)
+    for f in findings {
+        n += bytes_of(f.scratch) + bytes_of(f.marked) + bytes_of(f.flags) + bytes_of(f.apart) + bytes_of(f.apart_sims) + bytes_of(f.renewed) + bytes_of(f.renewals) +
+            bytes_of(f.manifolds) + bytes_of(f.places) + bytes_of(f.patches) + bytes_of(f.caches.triangles) + bytes_of(f.caches.sat) + bytes_of(f.caches.simplex) +
+            bytes_of(f.changed) + bytes_of(f.own_manifolds) + f.own_patches.byte_count()
+        for s in f.scratch { n += s.surfaces.byte_count() }
+        for pool in f.own_manifolds { n += bytes_of(pool.all) }
+    }
+    n
+}

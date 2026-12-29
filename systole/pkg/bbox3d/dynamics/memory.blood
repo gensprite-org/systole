@@ -1,0 +1,153 @@
+/// How much memory a world holds, by what it is for.
+namespace bbox3d
+
+/// In bytes. Lists count with the room that they have, also if they are not full.
+@derive(Copy, Eq)
+pub struct MemoryUse {
+    pub bodies: u64 = 0,
+    /// Bodies that are awake or not, by sets, with their contacts and islands.
+    pub sets: u64 = 0,
+    pub shapes: u64 = 0,
+    pub hulls: u64 = 0,
+    pub meshes: u64 = 0,
+    pub height_fields: u64 = 0,
+    /// With the hulls and the meshes that are only in them.
+    pub compounds: u64 = 0,
+    pub sensors: u64 = 0,
+    pub contacts: u64 = 0,
+    pub joints: u64 = 0,
+    /// Also the triangles near each contact with a mesh.
+    pub manifolds: u64 = 0,
+    pub islands: u64 = 0,
+    /// The colors of the constraint graph.
+    pub graph: u64 = 0,
+    /// The trees and the pairs.
+    pub broad_phase: u64 = 0,
+    pub events: u64 = 0,
+    /// What only a step needs, kept for the next one.
+    pub step: u64 = 0,
+}
+
+pub fn MemoryUse.total(m: MemoryUse) -> u64 {
+    m.bodies + m.sets + m.shapes + m.hulls + m.meshes + m.height_fields + m.compounds + m.sensors + m.contacts + m.joints + m.manifolds + m.islands + m.graph + m.broad_phase + m.events + m.step
+}
+
+priv fn bytes_of<T>(items: Vec<T>) -> u64 { items.cap() * std.mem.size_of<T>() }
+priv fn IdPool.byte_count(pool: IdPool) -> u64 { bytes_of(pool.free) }
+priv fn BitSet.byte_count(set: BitSet) -> u64 { bytes_of(set.words) }
+
+/// Without the items.
+priv fn SharedTable.byte_count<T>(t: SharedTable<T>) -> u64 { bytes_of(t.uses) + t.ids.byte_count() }
+
+/// How much memory a tree holds.
+pub fn DynamicTree.byte_count(t: DynamicTree) -> u64 {
+    let b = t.rebuild_buffers
+    std.mem.size_of<DynamicTree>() + bytes_of(t.nodes) + bytes_of(t.proxies) + bytes_of(t.parents) + bytes_of(t.swap_nodes) + bytes_of(b.items) +
+        bytes_of(b.below) + bytes_of(b.ranges) + bytes_of(b.built)
+}
+
+/// How much memory a hull holds.
+pub fn Hull.byte_count(h: Hull) -> u64 {
+    std.mem.size_of<Hull>() + bytes_of(h.points) + bytes_of(h.edges) + bytes_of(h.planes) + bytes_of(h.vertex_edges) + bytes_of(h.face_edges) +
+        bytes_of(h.edge_cosines) + bytes_of(h.soa_points) + bytes_of(h.soa_normals) + bytes_of(h.soa_offsets) + bytes_of(h.edge_groups) + bytes_of(h.edge_lines) +
+        bytes_of(h.edge_axes) + bytes_of(h.side_groups) + bytes_of(h.face_sides)
+}
+
+/// How much memory a mesh holds.
+pub fn Mesh.byte_count(m: Mesh) -> u64 {
+    std.mem.size_of<Mesh>() + bytes_of(m.nodes) + m.leaf_boxes.byte_count() + bytes_of(m.vertices) + bytes_of(m.triangles) + bytes_of(m.material_indices) + bytes_of(m.flags) +
+        bytes_of(m.edge_angles) + bytes_of(m.vertex_flags) + bytes_of(m.ring_starts) + bytes_of(m.ring_cliffs) + bytes_of(m.ring_codes)
+}
+
+/// How much memory a height field holds.
+pub fn HeightField.byte_count(f: HeightField) -> u64 {
+    std.mem.size_of<HeightField>() + bytes_of(f.heights) + bytes_of(f.material_indices) + bytes_of(f.flags) + bytes_of(f.convex_bits)
+}
+
+/// How much memory a compound holds, with its hulls and meshes.
+pub fn Compound.byte_count(c: Compound) -> u64 {
+    let n = std.mem.size_of<Compound>() + bytes_of(c.nodes) + bytes_of(c.materials) + bytes_of(c.capsules) + bytes_of(c.hulls) + bytes_of(c.meshes) + bytes_of(c.spheres) +
+        bytes_of(c.mesh_materials)
+    for hull in c.shared_hulls { n += hull.byte_count() }
+    for mesh in c.shared_meshes { n += mesh.byte_count() }
+    n
+}
+
+/// Without itself.
+pub fn SurfaceScratch.byte_count(s: SurfaceScratch) -> u64 {
+    bytes_of(s.found) + bytes_of(s.survivors) + bytes_of(s.points) + bytes_of(s.manifolds) + bytes_of(s.clusters) + bytes_of(s.cluster_points) + bytes_of(s.flat)
+}
+
+pub fn RunBuffers.byte_count(r: RunBuffers) -> u64 {
+    bytes_of(r.wide) + bytes_of(r.rest) + bytes_of(r.warm) + bytes_of(r.runs) + bytes_of(r.ids) + bytes_of(r.places)
+}
+
+pub fn PatchPool.byte_count(pool: PatchPool) -> u64 {
+    let runs = bytes_of(pool.free)
+    for f in pool.free { runs += bytes_of(f) }
+    runs + bytes_of(pool.patches) + bytes_of(pool.caches.triangles) + bytes_of(pool.caches.sat) + bytes_of(pool.caches.simplex)
+}
+
+/// How much memory a world holds. It goes through its lists, so do not ask in every step.
+pub fn World.memory_use(w: World) -> MemoryUse {
+    let m = MemoryUse {
+        bodies: bytes_of(w.bodies) + bytes_of(w.body_names) + w.body_ids.byte_count(),
+        sets: bytes_of(w.sets) + bytes_of(w.spare_sets) + w.set_ids.byte_count(),
+        shapes: bytes_of(w.shapes) + bytes_of(w.shape_names) + bytes_of(w.shape_materials) + bytes_of(w.fat_aabbs) + bytes_of(w.round_shapes) + w.shape_ids.byte_count(),
+        hulls: w.solids.hulls.byte_count() + bytes_of(w.solids.retained_hulls),
+        meshes: w.solids.meshes.byte_count(),
+        height_fields: w.solids.fields.byte_count(),
+        compounds: w.solids.compounds.byte_count(),
+        sensors: bytes_of(w.sensors),
+        contacts: bytes_of(w.contacts) + bytes_of(w.contact_sims) + bytes_of(w.contact_surfaces) + bytes_of(w.contact_gaps) + w.contact_ids.byte_count(),
+        joints: w.joints.byte_count(),
+        islands: bytes_of(w.islands) + bytes_of(w.spare_islands) + w.island_ids.byte_count(),
+        graph: bytes_of(w.graph.colors),
+        broad_phase: bytes_of(w.broad_phase.pairs.lines) + bytes_of(w.broad_phase.pairs.items),
+        events: bytes_of(w.body_events) + bytes_of(w.begin_events) + bytes_of(w.end_events[0]) + bytes_of(w.end_events[1]) + bytes_of(w.hit_events) + bytes_of(w.joints.events) +
+            bytes_of(w.sensor_begin_events) + bytes_of(w.sensor_end_events[0]) + bytes_of(w.sensor_end_events[1]),
+        step: w.step.byte_count(),
+    }
+    for set in w.sets { m.sets += bytes_of(set.sims) + bytes_of(set.states) + bytes_of(set.contacts) + bytes_of(set.joints) + bytes_of(set.islands) }
+    for set in w.spare_sets { m.sets += bytes_of(set.sims) + bytes_of(set.states) + bytes_of(set.contacts) + bytes_of(set.joints) + bytes_of(set.islands) }
+    for hull in w.solids.hulls.items { m.hulls += hull.byte_count() }
+    for mesh in w.solids.meshes.items { m.meshes += mesh.byte_count() }
+    for field in w.solids.fields.items { m.height_fields += field.byte_count() }
+    for compound in w.solids.compounds.items { m.compounds += compound.byte_count() }
+    for materials in w.shape_materials { m.shapes += bytes_of(materials) }
+    for s in w.sensors { m.sensors += bytes_of(s.hits) + bytes_of(s.before) + bytes_of(s.now) }
+    for island in w.islands { m.islands += bytes_of(island.bodies) + bytes_of(island.contacts) + bytes_of(island.joints) }
+    for island in w.spare_islands { m.islands += bytes_of(island.bodies) + bytes_of(island.contacts) + bytes_of(island.joints) }
+    for color in w.graph.colors { m.graph += color.bodies.byte_count() + bytes_of(color.convex) + bytes_of(color.others) + bytes_of(color.joints) }
+    m.manifolds = bytes_of(w.manifolds.all) + w.patches.byte_count()
+    for i in 0..8u64 { m.manifolds += bytes_of(w.manifolds.free[i]) }
+    for kind in 0..3u64 { m.broad_phase += w.broad_phase.trees[kind].byte_count() }
+    m
+}
+
+priv fn StepBuffers.byte_count(s: StepBuffers) -> u64 {
+    let marks = s.grown.byte_count() + s.awake.byte_count() + s.changed.byte_count() + s.hits.byte_count() + s.awake_islands.byte_count() + s.outdated.byte_count()
+    let solver = bytes_of(s.wide) + bytes_of(s.wide_rest) + bytes_of(s.warm_starts) + bytes_of(s.colors) + bytes_of(s.places) + s.runs.byte_count() + bytes_of(s.run_ranges) + bytes_of(s.overflow) +
+        bytes_of(s.overflow_manifolds) + bytes_of(s.solver_bodies) + bytes_of(s.motions) + bytes_of(s.gyroscopes) + bytes_of(s.velocities)
+    let pairs = bytes_of(s.pairs.keys) + bytes_of(s.pairs.meetings) + bytes_of(s.pairs.candidates)
+    let split = bytes_of(s.split.parents) + bytes_of(s.split.ranks) + bytes_of(s.split.root_map) + bytes_of(s.split.contact_places) + bytes_of(s.split.joint_places) + bytes_of(s.split.body_totals) +
+        bytes_of(s.split.contact_totals) + bytes_of(s.split.islands)
+    let surfaces: u64 = 0
+    for scratch in s.narrow { surfaces += scratch.surfaces.byte_count() }
+    marks + solver + pairs + split + surfaces + s.blocks.byte_count() + bytes_of(s.sweeps) + s.pair_shares.byte_count() + bytes_of_findings(s.findings) + bytes_of(s.narrow) + s.joints.byte_count() + bytes_of(s.poses) + bytes_of(s.bullets) + bytes_of(s.masses) + bytes_of(s.shapes) + bytes_of(s.visitor_points)
+}
+
+priv fn JointPool.byte_count<T>(pool: JointPool<T>) -> u64 { bytes_of(pool.items) + pool.ids.byte_count() }
+
+priv fn JointStore.byte_count(j: JointStore) -> u64 {
+    bytes_of(j.list) + bytes_of(j.sims) + j.ids.byte_count() + j.parallels.byte_count() + j.distances.byte_count() + j.motors.byte_count() +
+        j.prismatics.byte_count() + j.revolutes.byte_count() + j.sphericals.byte_count() + j.welds.byte_count() + j.wheels.byte_count() +
+        j.movers.byte_count() + j.pogos.byte_count() + j.motion_locks.byte_count() + j.tires.byte_count()
+}
+
+pub fn JointBuffers.byte_count(b: JointBuffers) -> u64 {
+    bytes_of(b.runs) + b.loud.byte_count() + bytes_of(b.parallels) + bytes_of(b.distances) + bytes_of(b.motors) + bytes_of(b.prismatics) +
+        bytes_of(b.revolutes) + bytes_of(b.sphericals) + bytes_of(b.welds) + bytes_of(b.wheels) + bytes_of(b.movers) + bytes_of(b.pogos) +
+        bytes_of(b.motion_locks) + bytes_of(b.tires) + bytes_of(b.spherical_groups) + bytes_of(b.spherical_turns) + bytes_of(b.spherical_starts) +
+        bytes_of(b.revolute_groups) + bytes_of(b.revolute_starts) + bytes_of(b.spherical_ids) + bytes_of(b.revolute_ids)
+}

@@ -1,0 +1,93 @@
+/// The triangles of models that colliders have. The world only has the name of a file, so neither a snapshot nor a command takes longer with
+/// more of them.
+namespace systole
+
+/// Meshes that were made for colliders, and the files that they come from, in the same order. `in_prefabs` are the files that prefabs
+/// name, which may be needed at any time. `tiles` are the files that [[Tiles]] name.
+pub struct Solids { files: Vec<str> = [], meshes: Vec<systole_box.SolidMesh> = [], in_prefabs: Vec<str> = [], tiles: Vec<TileFile> = [], tiles_in_prefabs: Vec<str> = [] }
+
+/// The triangles of a model as `systole` sends them: three numbers for each corner, and three corners for each triangle, both packed.
+@derive(std.Json) pub struct SolidText { corners: str, order: str }
+
+pub fn SolidText.of(corners: Vec<u8>, order: Vec<u8>) -> SolidText { SolidText { corners: packed(corners), order: packed(order) } }
+
+/// The file with the triangles of a collider that is a mesh.
+fn Entity.solid_file<G>(e: Entity<G>) -> str {
+    let .Some(c) = e.collider else { return "" }
+    if !(c.shape is .Mesh) { return "" }
+    if c.file != "" { return c.file.clone() }
+    if e.model is .Some(m) { m.file.clone() } else { "" }
+}
+
+fn Solids.find(s: Solids, file: str) -> Option<u64> { for i in 0..s.files.len() { if s.files[i] == file { return .Some(i) } }; .None }
+
+/// Finds such files in what is written down, however deep.
+fn solid_files_in(v: std.json.Value, mut out: Vec<str>) {
+    match v {
+        .Object { values, .. } => {
+            if field(v, "collider") is .Some(c) { if text_field(c, "shape") == "mesh" {
+                let file = text_field(c, "file")
+                if file == "" { if field(v, "model") is .Some(m) { file = text_field(m, "file") } }
+                if file != "" && !out.contains(file) { out.push(file) }
+            } }
+            for i in 0..values.len() { solid_files_in(values[i], mut out) }
+        }
+        .List { items } => { for i in 0..items.len() { solid_files_in(items[i], mut out) } }
+        _ => {}
+    }
+}
+
+/// Brings the meshes that colliders need, and lets go of the others. Which ones are there follows from the world alone, so a game goes on
+/// in the same way after it was saved and loaded.
+fn World.bring_solids<G>(mut w: World<G>) needs { Outside } fails { Refusal } {
+    let wanted = w.solids.in_prefabs.clone()
+    // Whose collider it is, for a message.
+    let whose: Vec<str> = ["a prefab" for _ in wanted]
+    for e in w.entities {
+        let file = e.solid_file()
+        if file != "" && !wanted.contains(file) { wanted.push(file); whose.push(e.id.clone()) }
+    }
+    if wanted.len() == 0 && w.solids.files.len() == 0 { return }
+    let i: u64 = 0
+    while i < w.solids.files.len() {
+        if wanted.contains(w.solids.files[i]) { i += 1; continue }
+        let _file = try w.solids.files.remove(i)
+        let _mesh = try w.solids.meshes.remove(i)
+    }
+    for k in 0..wanted.len() {
+        if w.solids.find(wanted[k]) is .Some(_) { continue }
+        w.solids.meshes.push(brought(wanted[k], whose[k])?)
+        w.solids.files.push(wanted[k].clone())
+    }
+}
+
+/// Takes what was read out of another world, without copying any. Which files its prefabs name stays.
+fn Solids.take_from(mut s: Solids, mut old: Solids) {
+    s.files = std.mem.replace(mut old.files, [])
+    s.meshes = std.mem.replace(mut old.meshes, [])
+    s.tiles = std.mem.replace(mut old.tiles, [])
+}
+
+fn brought(file: str, whose: str) -> systole_box.SolidMesh needs { Outside } fails { Refusal } {
+    let text: str = match try Outside.solid(file) {
+        .Ok(t) => t
+        .Err(why) => fail Refusal { code: why.code.clone(), at: if whose == "a prefab" { file.clone() } else { "$whose.collider" }, message: "the collider of ${if whose == "a prefab" { whose.clone() } else { "`$whose`" }} has no triangles: ${why.message}", hint: why.hint.clone() }
+    }
+    let got = std.json.decode<SolidText>(text) ?? SolidText { corners: "", order: "" }
+    let (points, places) = (std.enc.base64_decode_vec(std.bytes.of_str(got.corners), .Standard) ?? [], std.enc.base64_decode_vec(std.bytes.of_str(got.order), .Standard) ?? [])
+    let corners: Vec<[f32; 3]> = [[number_at(points, i * 12), number_at(points, i * 12 + 4), number_at(points, i * 12 + 8)] for i in 0..points.len() / 12]
+    let order: Vec<u32> = [std.bytes.load_u32_le(places, i * 4) for i in 0..places.len() / 4]
+    systole_box.SolidMesh.of(corners, order) ?? fail Refusal { code: "bad_model", at: file.clone(), message: "nothing can stand on `assets/$file`: its triangles have no area", hint: "export the model again" }
+}
+
+fn number_at(data: Vec<u8>, at: u64) -> f32 { std.f32.from_bits(std.bytes.load_u32_le(data, at)) }
+
+/// The box around the mesh of a collider: where its middle is, and its size. There is none until the mesh has been brought.
+fn World.solid_room<G>(w: World<G>, i: u64) -> Option<(Vec3, Vec3)> {
+    let .Some(c) = w.entities[i].collider.clone() else { return .None }
+    let .Some(k) = w.solids.find(w.entities[i].solid_file()) else { return .None }
+    let (low, high) = w.solids.meshes[k].ends()
+    let (a, b) = (vec3(tidy(low[0]), tidy(low[1]), tidy(low[2])), vec3(tidy(high[0]), tidy(high[1]), tidy(high[2])))
+    let (middle, size) = (a.add(b).times(0.5), b.sub(a))
+    .Some((vec3(middle.x * c.size.x, middle.y * c.size.y, middle.z * c.size.z), vec3(size.x * std.f64.abs(c.size.x), size.y * std.f64.abs(c.size.y), size.z * std.f64.abs(c.size.z))))
+}

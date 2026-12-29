@@ -1,0 +1,149 @@
+/// Contact points of a triangle with another shape, from `test/test_manifold.c` of Box3D.
+namespace bbox3d
+
+/// The contact as those of two shapes are, for what looks at those.
+priv fn as_manifold(points: [LocalManifoldPoint], m: TriangleManifold) -> LocalManifold {
+    let out = LocalManifold { normal: m.normal, point_count: m.point_count.to_i32() }
+    for i in 0..std.num.min(m.point_count, 4) { out.points[i] = points[i] }
+    out
+}
+
+/// The contact with a hull that the triangle has not met before.
+priv fn on_triangle(t: [Vec3; 3], hull: Hull, kind: SeparatingFeature) -> (LocalManifold, SatCache) {
+    let s = CollideScratch.new()
+    let cache = SatCache { kind: kind }
+    let points: [LocalManifoldPoint; 8] = [LocalManifoldPoint {}; 8]
+    let m = collide_triangle_and_hull(mut points[..], mut cache, mut s, t, hull, true)
+    (as_manifold(points, m), cache)
+}
+
+/// A cube that stands on an edge along x, right above the origin.
+priv fn cube_on_edge() -> Hull { Hull.from_transformed_box(0.5, 0.5, 0.5, exact_rotation(Vec3.AXIS_X, 0.25 * PI)) }
+
+/// A triangle whose first edge crosses under that edge of the cube, at a distance from it. `tip` tips its plane, so that this does not have the edge of
+/// the cube in it, and `yaw` turns its edge there.
+priv fn crossing_triangle(tip: f32, yaw: f32, gap: f32) -> ([Vec3; 3], Vec3) {
+    let normal = Vec3.new(tip.sin(), tip.cos(), 0.0)
+    let edge = Vec3.new(yaw.sin() * tip.cos(), -yaw.sin() * tip.sin(), yaw.cos())
+    // Out of the cube.
+    let axis = Vec3.AXIS_X.cross(edge).normalize()
+    let p = Vec3.new(0.0, -HALF_ROOT2, 0.0).mul_add(gap, axis)
+    let first = p.mul_sub(1.0, edge)
+    ([first, p.add(edge), first.mul_add(1.5, normal.cross(edge))], axis)
+}
+
+priv const DEGREE: f32 = PI / 180.0
+
+test "an edge of a triangle that crosses an edge of a hull makes one point" {
+    let cube = cube_on_edge()
+    for gap in [0.03f32, 0.01, 0.0, -0.01, -0.1] {
+        let (t, axis) = crossing_triangle(20.0 * DEGREE, 30.0 * DEGREE, gap)
+        let (m, cache) = on_triangle(t, cube, .ManualEdgePair)
+        assert m.point_count == 1 && cache.kind == .EdgePair
+        assert small3(m.normal, axis.neg(), 1.0e-5) && small(m.points[0].separation - gap, 1.0e-5)
+        assert small3(m.points[0].point, Vec3.new(0.0, -HALF_ROOT2, 0.0).mul_add(0.5 * gap, axis), 1.0e-5)
+    }
+    // No face parts them, so it is the edges that say how far they are.
+    for gap in [0.03f32, 0.05] {
+        let (t, _) = crossing_triangle(20.0 * DEGREE, 30.0 * DEGREE, gap)
+        let (m, cache) = on_triangle(t, cube, .Invalid)
+        assert m.point_count == 0 && cache.kind == .EdgePair && small(cache.separation - gap, 1.0e-5)
+    }
+}
+
+test "an edge along a triangle keeps the points of its face however little that is tipped" {
+    let cube = cube_on_edge()
+    let y = -HALF_ROOT2 + 0.01
+    for axis in [Vec3.splat(0.57735027), Vec3.new(HALF_ROOT2, 0.0, HALF_ROOT2), Vec3.new(0.26726124, 0.53452248, 0.80178373), Vec3.new(-0.48507125, 0.72760688, -0.48507125)] {
+        for angle in [0.0f32, 1.0e-7, 1.0e-6, 1.0e-5, 1.0e-4, 1.0e-3, 0.004, 0.005, 0.006, 0.01, 0.05] {
+            let q = exact_quat(axis, angle)
+            let t = [q.rotate(Vec3.new(-2.0, y, -1.0)), q.rotate(Vec3.new(0.0, y, 2.0)), q.rotate(Vec3.new(2.0, y, -1.0))]
+            let (m, cache) = on_triangle(t, cube, .Invalid)
+            assert m.point_count == 4 && cache.kind == .FaceA && m.normal.y > 0.99
+            assert small(least_separation(m) + 0.01, 0.87 * angle + 1.0e-5)
+        }
+    }
+}
+
+test "the contact of an edge of a triangle is where the lines are nearest" {
+    let cube = cube_on_edge()
+    let edges: i32 = 0
+    for tip in [8.0f32, 20.0, 32.0] {
+        for yaw in [20.0f32, 35.0, 50.0, 70.0] {
+            for gap in [0.02f32, 0.0, -0.03, -0.08] {
+                let (t, _) = crossing_triangle(tip * DEGREE, yaw * DEGREE, gap)
+                let (m, cache) = on_triangle(t, cube, .ManualEdgePair)
+                if cache.kind != .EdgePair || m.point_count != 1 { continue }
+                let a = cache.index_a.to_u64()
+                let (p2, e2) = edge_segment(cube, cache.index_b, Transform.IDENTITY)
+                let middle = t[0].add(t[1]).add(t[2]).scale(1.0 / 3.0)
+                check_edge_contact(m, t[a], t[(a + 1) % 3].sub(t[a]), p2, e2, cube.center.sub(middle), 0.0, 1.0e-4, 1.0e-3)
+                edges += 1
+            }
+        }
+    }
+    assert edges >= 30
+}
+
+test "a capsule through the edge of a triangle" {
+    let t = [Vec3.new(-2.0, 0.0, 0.0), Vec3.new(2.0, 0.0, 0.0), Vec3.new(0.0, 0.0, -2.0)]
+    let middle = t[0].add(t[1]).add(t[2]).scale(1.0 / 3.0)
+    let edges: i32 = 0
+    for z in [-0.05f32, -0.03, -0.01] {
+        for tilt in [0.2f32, 0.3, 0.4] {
+            for yaw in [0.4f32, 0.6, 0.8] {
+                for radius in [0.05f32, 0.1] {
+                    let along = Vec3.new(yaw.sin(), tilt, yaw.cos()).normalize()
+                    let c = Vec3.new(0.0, 0.0, z)
+                    let capsule = Capsule { center1: c.mul_add(-0.6, along), center2: c.mul_add(0.6, along), radius: radius }
+                    let points: [LocalManifoldPoint; 8] = [LocalManifoldPoint {}; 8]
+                    let cache = SimplexCache {}
+                    let m = collide_triangle_and_capsule(mut points[..], mut cache, t, capsule)
+                    let edge: u64 = match m.feature { .Edge1 => 0, .Edge2 => 1, .Edge3 => 2, _ => 3 }
+                    if m.point_count != 1 || edge == 3 { continue }
+                    check_edge_contact(as_manifold(points, m), t[edge], t[(edge + 1) % 3].sub(t[edge]), capsule.center1, capsule.center2.sub(capsule.center1),
+                        capsule.center1.lerp(capsule.center2, 0.5).sub(middle), radius, 1.0e-4, 2.0e-4)
+                    edges += 1
+                }
+            }
+        }
+    }
+    assert edges >= 15
+}
+
+test "a capsule that goes into a triangle touches its face with two points" {
+    let t = [Vec3.new(-3.0, 0.0, -2.0), Vec3.new(0.0, 0.0, 4.0), Vec3.new(3.0, 0.0, -2.0)]
+    for yaw in [0.0f32, 0.6, 1.2, 1.8, 2.4] {
+        for tilt in [0.06f32, 0.1, 0.15] {
+            for radius in [0.05f32, 0.1, 0.2] {
+                let axis = Vec3.new(tilt.cos() * yaw.cos(), tilt.sin(), tilt.cos() * yaw.sin())
+                let c = Vec3.new(0.0, 0.01, 0.0)
+                let capsule = Capsule { center1: c.sub(axis), center2: c.add(axis), radius: radius }
+                let points: [LocalManifoldPoint; 8] = [LocalManifoldPoint {}; 8]
+                let cache = SimplexCache {}
+                let m = collide_triangle_and_capsule(mut points[..], mut cache, t, capsule)
+                assert m.point_count == 2 && m.feature == .TriangleFace && small3(m.normal, Vec3.AXIS_Y, 1.0e-5)
+                let (a, b) = (points[0].separation, points[1].separation)
+                let (y1, y2) = (capsule.center1.y, capsule.center2.y)
+                assert small(min_f32(a, b) - (min_f32(y1, y2) - radius), 1.0e-5) && small(max_f32(a, b) - (max_f32(y1, y2) - radius), 1.0e-5)
+                assert min_f32(a, b) < 0.0
+            }
+        }
+    }
+}
+
+test "a triangle tells of a contact before it touches" {
+    let t = [Vec3.new(-2.0, 0.0, -2.0), Vec3.new(0.0, 0.0, 2.0), Vec3.new(2.0, 0.0, -2.0)]
+    for share in [0.0f32, 0.25, 0.75] {
+        let gap = share * SPECULATIVE_DISTANCE
+        let points: [LocalManifoldPoint; 8] = [LocalManifoldPoint {}; 8]
+        let ball = collide_triangle_and_sphere(mut points[..], t, Sphere { center: Vec3.new(0.0, 0.25 + gap, 0.0), radius: 0.25 })
+        assert ball.point_count > 0 && small(points[0].separation - gap, 1.0e-4)
+        let cache = SimplexCache {}
+        let capsule = Capsule { center1: Vec3.new(-0.5, 0.25 + gap, 0.0), center2: Vec3.new(0.5, 0.25 + gap, 0.0), radius: 0.25 }
+        let m = collide_triangle_and_capsule(mut points[..], mut cache, t, capsule)
+        assert m.point_count > 0 && small(least_separation(as_manifold(points, m)) - gap, 1.0e-4)
+        let (box, _) = on_triangle(t, Hull.from_transformed_box(0.5, 0.5, 0.5, slide_y(0.5 + gap)), .Invalid)
+        assert box.point_count > 0 && small(least_separation(box) - gap, 1.0e-4)
+    }
+}

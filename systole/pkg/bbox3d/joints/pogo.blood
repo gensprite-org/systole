@@ -1,0 +1,158 @@
+/// Holds a character above the ground with a spring along the y axis of the second frame, which pushes along the normal of the ground. It keeps
+/// the speed that it corrects with to itself, so that a character does not fly off after a stair.
+namespace bbox3d
+
+@derive(Copy)
+pub struct PogoJointDef {
+    pub base: JointDef = JointDef {},
+    /// Of the ground where the pogo stands, a unit vector.
+    pub normal: Vec3 = Vec3 { x: 0.0, y: 1.0, z: 0.0 },
+    /// In cycles per second. With 0 it does nothing.
+    pub hertz: f32 = 0.0,
+    pub damping_ratio: f32 = 0.0,
+    pub rest_length: f32 = 0.0,
+    /// How hard it can pull to the ground.
+    pub max_tension_force: f32 = 0.0,
+    /// How hard it can push off it.
+    pub max_compression_force: f32 = 0.0,
+    /// Of the pogo before this one, if there is a new one for each step.
+    pub impulse: f32 = 0.0,
+    /// The same.
+    pub velocity: f32 = 0.0,
+}
+
+/// As `RevoluteJoint`.
+@derive(Copy)
+pub struct PogoJoint {
+    pub impulse: f32 = 0.0, pub velocity: f32 = 0.0,
+    pub normal: Vec3 = Vec3 {}, pub rest_length: f32 = 0.0, pub hertz: f32 = 0.0, pub damping_ratio: f32 = 0.0,
+    pub max_tension_force: f32 = 0.0, pub max_compression_force: f32 = 0.0,
+}
+
+/// Holds the second body above the first.
+pub fn World.create_pogo_joint(mut w: World, def: PogoJointDef) -> JointId fails { WorldError } {
+    if !(def.normal.is_valid() && def.normal.is_normalized() && is_not_negative(def.rest_length) && is_not_negative(def.hertz) && is_not_negative(def.damping_ratio) &&
+        is_not_negative(def.max_tension_force) && is_not_negative(def.max_compression_force) && def.impulse.is_finite() && def.velocity.is_finite()) {
+        fail .InvalidInput
+    }
+    let id = create_joint(mut w, def.base, .Pogo)?
+    w.joints.sims[id.to_u64()].slot = w.joints.pogos.add(PogoJoint {
+        normal: def.normal, rest_length: def.rest_length, hertz: def.hertz, damping_ratio: def.damping_ratio,
+        max_tension_force: def.max_tension_force, max_compression_force: def.max_compression_force, impulse: def.impulse, velocity: def.velocity,
+    })
+    note_joint(mut w, OP_CREATE_POGO_JOINT, id, { mut out => push_pogo_def(mut out, def) })
+    joint_id(w, id)
+}
+
+priv fn World.pogo(w: World, id: JointId) -> u64 fails { WorldError } { joint_slot(w, id, .Pogo)? }
+
+pub fn World.pogo_rest_length(w: World, id: JointId) -> f32 fails { WorldError } { w.joints.pogos.items[w.pogo(id)?].rest_length }
+pub fn World.set_pogo_rest_length(mut w: World, id: JointId, length: f32) fails { WorldError } {
+    let i = w.pogo(id)?
+    let _ = zero_or_more(length)?
+    if w.joints.pogos.items[i].rest_length == length { return }
+    w.joints.pogos.items[i].rest_length = length
+    w.note_f32(OP_POGO_JOINT_SET_REST_LENGTH, id.to_u64(), length)
+}
+
+pub fn World.pogo_spring_hertz(w: World, id: JointId) -> f32 fails { WorldError } { w.joints.pogos.items[w.pogo(id)?].hertz }
+pub fn World.set_pogo_spring_hertz(mut w: World, id: JointId, hertz: f32) fails { WorldError } {
+    let i = w.pogo(id)?
+    let _ = zero_or_more(hertz)?
+    if w.joints.pogos.items[i].hertz == hertz { return }
+    w.joints.pogos.items[i].hertz = hertz
+    w.note_f32(OP_POGO_JOINT_SET_SPRING_HERTZ, id.to_u64(), hertz)
+}
+
+pub fn World.pogo_spring_damping_ratio(w: World, id: JointId) -> f32 fails { WorldError } { w.joints.pogos.items[w.pogo(id)?].damping_ratio }
+pub fn World.set_pogo_spring_damping_ratio(mut w: World, id: JointId, damping_ratio: f32) fails { WorldError } {
+    let i = w.pogo(id)?
+    let _ = zero_or_more(damping_ratio)?
+    if w.joints.pogos.items[i].damping_ratio == damping_ratio { return }
+    w.joints.pogos.items[i].damping_ratio = damping_ratio
+    w.note_f32(OP_POGO_JOINT_SET_SPRING_DAMPING_RATIO, id.to_u64(), damping_ratio)
+}
+
+pub fn World.max_pogo_tension_force(w: World, id: JointId) -> f32 fails { WorldError } { w.joints.pogos.items[w.pogo(id)?].max_tension_force }
+pub fn World.set_max_pogo_tension_force(mut w: World, id: JointId, force: f32) fails { WorldError } {
+    let i = w.pogo(id)?
+    let _ = zero_or_more(force)?
+    if w.joints.pogos.items[i].max_tension_force == force { return }
+    w.joints.pogos.items[i].max_tension_force = force
+    w.note_f32(OP_POGO_JOINT_SET_MAX_TENSION_FORCE, id.to_u64(), force)
+}
+
+pub fn World.max_pogo_compression_force(w: World, id: JointId) -> f32 fails { WorldError } { w.joints.pogos.items[w.pogo(id)?].max_compression_force }
+pub fn World.set_max_pogo_compression_force(mut w: World, id: JointId, force: f32) fails { WorldError } {
+    let i = w.pogo(id)?
+    let _ = zero_or_more(force)?
+    if w.joints.pogos.items[i].max_compression_force == force { return }
+    w.joints.pogos.items[i].max_compression_force = force
+    w.note_f32(OP_POGO_JOINT_SET_MAX_COMPRESSION_FORCE, id.to_u64(), force)
+}
+
+/// Of the ground where the pogo stands.
+pub fn World.pogo_normal(w: World, id: JointId) -> Vec3 fails { WorldError } { w.joints.pogos.items[w.pogo(id)?].normal }
+pub fn World.set_pogo_normal(mut w: World, id: JointId, normal: Vec3) fails { WorldError } {
+    if !normal.is_valid() || !normal.is_normalized() { fail .InvalidInput }
+    let i = w.pogo(id)?
+    if w.joints.pogos.items[i].normal == normal { return }
+    w.joints.pogos.items[i].normal = normal
+    w.note(OP_POGO_JOINT_SET_NORMAL, id.to_u64(), { mut out => push_vec3(mut out, normal) })
+}
+
+/// How far the character is above the ground now, along the pogo.
+pub fn World.pogo_current_length(w: World, id: JointId) -> f32 fails { WorldError } {
+    let _ = w.pogo(id)?
+    let joint = joint_index(w, id)?
+    let sim = w.joints.sims[joint.to_u64()]
+    let (world_a, world_b) = joint_transforms(w, joint)
+    let a = world_a.relative_to(world_a.p)
+    let b = world_b.relative_to(world_a.p)
+    b.point(sim.local_frame_b.p).sub(a.point(sim.local_frame_a.p)).dot(b.q.mul(sim.local_frame_b.q).rotate(Vec3.AXIS_Y))
+}
+
+/// The speed that it corrects with, for the pogo after this one.
+pub fn World.pogo_current_speed(w: World, id: JointId) -> f32 fails { WorldError } { w.joints.pogos.items[w.pogo(id)?].velocity }
+/// What it gave in the last sub-step, for the pogo after this one.
+pub fn World.pogo_impulse(w: World, id: JointId) -> f32 fails { WorldError } { w.joints.pogos.items[w.pogo(id)?].impulse }
+
+/// One in the solver.
+@derive(Copy)
+pub struct PogoSolver { pub base: JointBase = JointBase {}, pub j: PogoJoint = PogoJoint {}, mass: f32 = 0.0 }
+
+pub fn PogoSolver.new(base: JointBase, joint: PogoJoint, step: JointStep) -> PogoSolver {
+    let j = joint
+    if !step.warm_starting || j.hertz == 0.0 {
+        j.velocity = 0.0
+        j.impulse = 0.0
+    }
+    PogoSolver { base: base, j: j, mass: inverse_or_zero(axial_inverse_mass(base, base.frame_a.p.cross(j.normal), base.frame_b.p.cross(j.normal))) }
+}
+
+pub fn PogoSolver.warm_start<B: MovingBodies>(s: PogoSolver, mut states: B, shared: [SharedState]) {
+    if s.j.hertz == 0.0 { return }
+    let p = JointPair.load(states, shared, s.base)
+    p.push(s.base, p.dq_a.rotate(s.base.frame_a.p), p.dq_b.rotate(s.base.frame_b.p), s.j.normal.scale(s.j.impulse))
+    p.store(mut states, shared, s.base)
+}
+
+pub fn PogoSolver.solve<B: MovingBodies>(mut s: PogoSolver, mut states: B, shared: [SharedState], step: JointStep, use_bias: bool) {
+    if s.j.hertz == 0.0 { return }
+    let p = JointPair.load(states, shared, s.base)
+    let r_a = p.dq_a.rotate(s.base.frame_a.p)
+    let r_b = p.dq_b.rotate(s.base.frame_b.p)
+    let bias: f32 = 0.0
+    if use_bias {
+        // The pogo itself is mostly upright, whatever the ground is like.
+        let d = p.dp.add(r_b.sub(r_a)).add(s.base.delta_center)
+        let error = s.base.frame_b.q.rotate(Vec3.AXIS_Y).dot(d) - s.j.rest_length
+        s.j.velocity = spring_damper(s.j.hertz, s.j.damping_ratio, error, s.j.velocity, step.h)
+        bias = -s.j.velocity
+    }
+    let speed = s.j.normal.dot(point_speed(p, r_a, r_b))
+    let old = s.j.impulse
+    s.j.impulse = clamp_f32(old + -s.mass * (speed + bias), -(step.h * s.j.max_tension_force), step.h * s.j.max_compression_force)
+    p.push(s.base, r_a, r_b, s.j.normal.scale(s.j.impulse - old))
+    p.store(mut states, shared, s.base)
+}

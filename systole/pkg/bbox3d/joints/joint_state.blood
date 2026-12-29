@@ -1,0 +1,162 @@
+/// What can be asked of a joint of any kind, and changed in it.
+namespace bbox3d
+
+/// The joints that pulled or turned harder than their thresholds in the last step.
+pub fn World.joint_events(w: World) -> [JointEvent] { w.joints.events[..] }
+
+pub fn World.is_joint_valid(w: World, id: JointId) -> bool { (try { joint_index(w, id)? }).is_ok() }
+
+priv fn joint_at(w: World, id: JointId) -> view Joint from { w } fails { WorldError } { w.joints.list[joint_index(w, id)?.to_u64()] }
+priv fn joint_sim_at(w: World, id: JointId) -> view JointSim from { w } fails { WorldError } { w.joints.sims[joint_index(w, id)?.to_u64()] }
+
+pub fn World.joint_type(w: World, id: JointId) -> JointType fails { WorldError } { joint_sim_at(w, id)?.joint_type }
+pub fn World.joint_body_a(w: World, id: JointId) -> BodyId fails { WorldError } { w.body_id(joint_sim_at(w, id)?.body_a) }
+pub fn World.joint_body_b(w: World, id: JointId) -> BodyId fails { WorldError } { w.body_id(joint_sim_at(w, id)?.body_b) }
+
+/// Where the joint is on its first body, from the origin of that.
+pub fn World.joint_local_frame_a(w: World, id: JointId) -> Transform fails { WorldError } { joint_sim_at(w, id)?.local_frame_a }
+pub fn World.set_joint_local_frame_a(mut w: World, id: JointId, frame: Transform) fails { WorldError } {
+    if !frame.is_valid() { fail .InvalidInput }
+    w.joints.sims[joint_index(w, id)?.to_u64()].local_frame_a = frame
+    w.note(OP_JOINT_SET_LOCAL_FRAME_A, id.to_u64(), { mut out => push_transform(mut out, frame) })
+}
+
+/// Where the joint is on its second body, from the origin of that.
+pub fn World.joint_local_frame_b(w: World, id: JointId) -> Transform fails { WorldError } { joint_sim_at(w, id)?.local_frame_b }
+pub fn World.set_joint_local_frame_b(mut w: World, id: JointId, frame: Transform) fails { WorldError } {
+    if !frame.is_valid() { fail .InvalidInput }
+    w.joints.sims[joint_index(w, id)?.to_u64()].local_frame_b = frame
+    w.note(OP_JOINT_SET_LOCAL_FRAME_B, id.to_u64(), { mut out => push_transform(mut out, frame) })
+}
+
+/// Whether the two bodies collide with each other.
+pub fn World.is_joint_collide_connected(w: World, id: JointId) -> bool fails { WorldError } { joint_at(w, id)?.collide_connected }
+
+/// Lets the two bodies collide with each other, or keeps them from it. Another joint between them can still do that.
+pub fn World.set_joint_collide_connected(mut w: World, id: JointId, on: bool) fails { WorldError } {
+    let at = joint_index(w, id)?.to_u64()
+    w.note_bool(OP_JOINT_SET_COLLIDE_CONNECTED, id.to_u64(), on)
+    if w.joints.list[at].collide_connected == on { return }
+    w.joints.list[at].collide_connected = on
+    let a = w.joints.sims[at].body_a
+    let b = w.joints.sims[at].body_b
+    if !on {
+        destroy_contacts_between(mut w, a, b)
+        return
+    }
+    // The next step looks for the pairs of what moved, so one of the two has to have.
+    let (body_a, body_b) = (w.bodies[a.to_u64()], w.bodies[b.to_u64()])
+    let shape = if body_a.shape_count < body_b.shape_count { body_a.head_shape } else { body_b.head_shape }
+    while shape != NONE {
+        if w.shapes[shape.to_u64()].proxy_key != NONE { w.broad_phase.touch_proxy(w.shapes[shape.to_u64()].proxy_key) }
+        shape = w.shapes[shape.to_u64()].next_shape
+    }
+}
+
+pub fn World.joint_user_data(w: World, id: JointId) -> u64 fails { WorldError } { joint_at(w, id)?.user_data }
+pub fn World.set_joint_user_data(mut w: World, id: JointId, data: u64) fails { WorldError } { w.joints.list[joint_index(w, id)?.to_u64()].user_data = data }
+
+/// Wakes both bodies, and all that sleeps with them.
+pub fn World.wake_joint_bodies(mut w: World, id: JointId) fails { WorldError } {
+    let sim = w.joints.sims[joint_index(w, id)?.to_u64()]
+    w.note_only(OP_JOINT_WAKE_BODIES, id.to_u64())
+    let _ = wake_body(mut w, sim.body_a)
+    let _ = wake_body(mut w, sim.body_b)
+}
+
+/// Whether the joint is solved in a step.
+pub fn World.is_joint_awake(w: World, id: JointId) -> bool fails { WorldError } { joint_at(w, id)?.set_index == AWAKE_SET }
+
+/// How stiff a joint is where it has no spring, in cycles per second, and how much it is damped.
+@derive(Copy, Eq)
+pub struct JointTuning { pub hertz: f32 = 0.0, pub damping_ratio: f32 = 0.0 }
+
+pub fn World.joint_constraint_tuning(w: World, id: JointId) -> JointTuning fails { WorldError } {
+    let sim = joint_sim_at(w, id)?
+    JointTuning { hertz: sim.constraint_hertz, damping_ratio: sim.constraint_damping_ratio }
+}
+
+pub fn World.set_joint_constraint_tuning(mut w: World, id: JointId, hertz: f32, damping_ratio: f32) fails { WorldError } {
+    let at = joint_index(w, id)?.to_u64()
+    if !is_not_negative(hertz) || !is_not_negative(damping_ratio) { fail .InvalidInput }
+    w.note(OP_JOINT_SET_CONSTRAINT_TUNING, id.to_u64(), { mut out =>
+        push_f32(mut out, hertz)
+        push_f32(mut out, damping_ratio)
+    })
+    w.joints.sims[at].constraint_hertz = hertz
+    w.joints.sims[at].constraint_damping_ratio = damping_ratio
+}
+
+pub fn World.joint_force_threshold(w: World, id: JointId) -> f32 fails { WorldError } { joint_sim_at(w, id)?.force_threshold }
+/// A step in which the joint pulls at least as hard as this has an event for it. With 0 every step in which it is awake has one.
+pub fn World.set_joint_force_threshold(mut w: World, id: JointId, threshold: f32) fails { WorldError } {
+    w.joints.sims[joint_index(w, id)?.to_u64()].force_threshold = zero_or_more(threshold)?
+    w.note_f32(OP_JOINT_SET_FORCE_THRESHOLD, id.to_u64(), threshold)
+}
+
+pub fn World.joint_torque_threshold(w: World, id: JointId) -> f32 fails { WorldError } { joint_sim_at(w, id)?.torque_threshold }
+/// The same for turning.
+pub fn World.set_joint_torque_threshold(mut w: World, id: JointId, threshold: f32) fails { WorldError } {
+    w.joints.sims[joint_index(w, id)?.to_u64()].torque_threshold = zero_or_more(threshold)?
+    w.note_f32(OP_JOINT_SET_TORQUE_THRESHOLD, id.to_u64(), threshold)
+}
+
+pub fn World.joint_count(w: World, body: BodyId) -> i32 fails { WorldError } { w.bodies[w.body_index(body)?.to_u64()].joint_count }
+
+/// The joints of a body, the last one first.
+pub fn World.joints_of(w: World, body: BodyId) -> Vec<JointId> fails { WorldError } {
+    let out: Vec<JointId> = []
+    let key = w.bodies[w.body_index(body)?.to_u64()].head_joint_key
+    while key != NONE {
+        out.push(joint_id(w, key >> 1))
+        key = w.joints.list[(key >> 1).to_u64()].edges[(key & 1).to_u64()].next_key
+    }
+    out
+}
+
+/// A setting that cannot be negative.
+@inline
+priv fn zero_or_more(x: f32) -> f32 fails { WorldError } {
+    if !is_not_negative(x) { fail .InvalidInput }
+    x
+}
+
+@inline
+priv fn finite(x: f32) -> f32 fails { WorldError } {
+    if !x.is_finite() { fail .InvalidInput }
+    x
+}
+
+/// The rotation, or the same one from the side of the sphere where `q` is.
+@inline
+priv fn nearer(q: Quat, other: Quat) -> Quat { if q.dot(other) < 0.0 { other.neg() } else { other } }
+
+/// The transforms of both bodies of a joint.
+priv fn joint_transforms(w: World, joint: i32) -> (WorldTransform, WorldTransform) {
+    let sim = w.joints.sims[joint.to_u64()]
+    (w.sim_at(sim.body_a).transform, w.sim_at(sim.body_b).transform)
+}
+
+/// How the frames of a joint are turned in the world.
+priv fn frame_rotations(w: World, joint: i32) -> (Quat, Quat) {
+    let sim = w.joints.sims[joint.to_u64()]
+    (w.sim_at(sim.body_a).transform.q.mul(sim.local_frame_a.q), w.sim_at(sim.body_b).transform.q.mul(sim.local_frame_b.q))
+}
+
+/// The second frame of a joint seen from the first, turned by no more than half a turn.
+priv fn relative_rotation_near(w: World, joint: i32) -> Quat {
+    let (q_a, q_b) = frame_rotations(w, joint)
+    q_a.inv_mul(nearer(q_a, q_b))
+}
+
+/// From the point of the joint on its first body to that on the second.
+priv fn joint_offset(w: World, joint: i32) -> Vec3 {
+    let sim = w.joints.sims[joint.to_u64()]
+    let (a, b) = joint_transforms(w, joint)
+    b.point(sim.local_frame_b.p).sub(a.point(sim.local_frame_a.p))
+}
+
+/// The velocities of a body, or none if it sleeps or is static.
+priv fn velocities_or_none(w: World, body: i32) -> (Vec3, Vec3) {
+    if awake_state(w, body) is .Some(s) { (s.linear_velocity(), s.angular_velocity()) } else { (Vec3.ZERO, Vec3.ZERO) }
+}

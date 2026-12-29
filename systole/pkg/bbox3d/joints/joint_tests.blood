@@ -1,0 +1,478 @@
+/// The tests of Box3D for each kind of joint: `test_joint.c`, and that of the tire in `test_vehicle.c`. The rest of that one, a wagon that is
+/// driven about, is among the scenes that both sides play (`tools/oracle/scenes`).
+namespace bbox3d
+
+/// A box in the air beside the ground, without gravity.
+priv fn joint_fixture() -> (World, BodyId, BodyId) fails { WorldError } {
+    let w = World.new(WorldDef { gravity: Vec3.ZERO })?
+    let ground = w.create_body(BodyDef {})?
+    let body = w.create_body(BodyDef { body_type: .Dynamic, position: Pos.new(0.0, 4.0, 0.0) })?
+    let _ = w.create_hull(body, ShapeDef { density: 1.0 }, Hull.from_cube(0.5))?
+    (w, ground, body)
+}
+
+/// Both frames at the center of the box.
+priv fn common(ground: BodyId, body: BodyId) -> JointDef {
+    JointDef { body_a: ground, body_b: body, local_frame_a: Transform { p: Vec3.new(0.0, 4.0, 0.0) } }
+}
+
+priv fn step_times(mut w: World, n: i32) fails { WorldError } { for _ in 0..n { w.step(DT, 4)? } }
+
+/// What every joint can be asked and told.
+priv fn check_any_joint(mut w: World, id: JointId, kind: JointType, a: BodyId, b: BodyId) fails { WorldError } {
+    assert w.is_joint_valid(id) && w.joint_type(id)? == kind && w.joint_body_a(id)? == a && w.joint_body_b(id)? == b
+    let frame_a = w.joint_local_frame_a(id)?
+    let frame_b = w.joint_local_frame_b(id)?
+    let one = Transform { p: Vec3.new(0.1, 0.2, 0.3) }
+    let other = Transform { p: Vec3.new(-0.4, 0.5, -0.6) }
+    w.set_joint_local_frame_a(id, one)?
+    w.set_joint_local_frame_b(id, other)?
+    assert w.joint_local_frame_a(id)? == one && w.joint_local_frame_b(id)? == other
+    w.set_joint_collide_connected(id, true)?
+    assert w.is_joint_collide_connected(id)?
+    w.set_joint_collide_connected(id, false)?
+    assert !w.is_joint_collide_connected(id)?
+    w.set_joint_user_data(id, 77)?
+    w.set_joint_constraint_tuning(id, 90.0, 3.0)?
+    w.set_joint_force_threshold(id, 100.0)?
+    w.set_joint_torque_threshold(id, 200.0)?
+    assert w.joint_user_data(id)? == 77 && w.joint_constraint_tuning(id)? == JointTuning { hertz: 90.0, damping_ratio: 3.0 }
+    assert w.joint_force_threshold(id)? == 100.0 && w.joint_torque_threshold(id)? == 200.0
+    w.wake_joint_bodies(id)?
+    assert w.joint_constraint_force(id)?.is_valid() && w.joint_constraint_torque(id)?.is_valid()
+    assert w.joint_linear_separation(id)? >= 0.0 && w.joint_angular_separation(id)? >= 0.0
+    w.set_joint_local_frame_a(id, frame_a)?
+    w.set_joint_local_frame_b(id, frame_b)?
+}
+
+priv fn finish_joint(mut w: World, id: JointId) fails { WorldError } {
+    step_checked(mut w, 8)?
+    w.destroy_joint(id, true)?
+    assert !w.is_joint_valid(id) && w.find_fault() is .None
+}
+
+test "a motion lock is told what to lock" {
+    let (w, a, b) = joint_fixture()?
+    let id = w.create_motion_lock_joint(MotionLockJointDef { base: common(a, b), lock_linear_y: true, lock_angular_xy: true })?
+    check_any_joint(mut w, id, .MotionLock, a, b)?
+    assert !w.is_motion_lock_linear_enabled(id, 0)? && w.is_motion_lock_linear_enabled(id, 1)? && !w.is_motion_lock_linear_enabled(id, 2)?
+    assert w.is_motion_lock_angular_enabled(id)? && (try { w.is_motion_lock_linear_enabled(id, 3)? }) is .Err(.InvalidInput)
+    w.enable_motion_lock_linear(id, 0, true)?
+    w.enable_motion_lock_linear(id, 2, true)?
+    w.enable_motion_lock_angular(id, false)?
+    assert w.is_motion_lock_linear_enabled(id, 0)? && w.is_motion_lock_linear_enabled(id, 2)? && !w.is_motion_lock_angular_enabled(id)?
+    finish_joint(mut w, id)?
+}
+
+priv const LOCK_ORIGIN: Vec3 = Vec3 { x: 1.0, y: 4.0, z: -2.0 }
+
+/// A box under gravity, locked to the ground at a point of it.
+priv fn locked_box(def: MotionLockJointDef, anchor: Vec3) -> (World, BodyId, BodyId, JointId) fails { WorldError } {
+    let w = World.new(WorldDef {})?
+    let ground = w.create_body(BodyDef {})?
+    let body = w.create_body(BodyDef { body_type: .Dynamic, position: Pos.from_vec3(LOCK_ORIGIN), enable_sleep: false })?
+    let _ = w.create_hull(body, ShapeDef {}, Hull.from_box(0.5, 0.25, 1.0))?
+    let base = JointDef { body_a: ground, body_b: body, local_frame_a: Transform { p: LOCK_ORIGIN.add(anchor) }, local_frame_b: Transform { p: anchor } }
+    let id = w.create_motion_lock_joint(MotionLockJointDef { base: base, ..def })?
+    (w, ground, body, id)
+}
+
+test "every set of locked axes holds against gravity and a push, and the free ones move" {
+    for mask in 1..8 {
+        let locks: [bool; 3] = [mask & 1 != 0, mask & 2 != 0, mask & 4 != 0]
+        let (w, _, body, id) = locked_box(MotionLockJointDef { lock_linear_x: locks[0], lock_linear_y: locks[1], lock_linear_z: locks[2] }, Vec3.ZERO)?
+        w.set_linear_velocity(body, Vec3.new(2.0, 3.0, -1.0))?
+        step_times(mut w, 60)?
+        let d = w.body_position(body)?.to_vec3().sub(LOCK_ORIGIN).abs()
+        assert if locks[0] { d.x < 0.01 } else { d.x > 1.0 }
+        assert if locks[1] { d.y < 0.01 } else { d.y > 1.0 }
+        assert if locks[2] { d.z < 0.01 } else { d.z > 0.5 }
+        assert w.joint_linear_separation(id)? < 0.01
+    }
+}
+
+test "a point that is locked off the center is what a body swings about" {
+    let all = MotionLockJointDef { lock_linear_x: true, lock_linear_y: true, lock_linear_z: true }
+    let (w, _, body, id) = locked_box(all, Vec3.new(0.5, 0.0, 0.5))?
+    step_times(mut w, 120)?
+    assert w.joint_linear_separation(id)? < 0.01 && w.body_linear_velocity(body)?.is_valid()
+    w.enable_motion_lock_linear(id, 1, false)?
+    step_times(mut w, 60)?
+    assert w.joint_linear_separation(id)? < 0.01
+}
+
+test "a body whose rotation is locked still turns about the z axis" {
+    let all = MotionLockJointDef { lock_linear_x: true, lock_linear_y: true, lock_linear_z: true, lock_angular_xy: true }
+    let (w, _, body, id) = locked_box(all, Vec3.ZERO)?
+    w.set_angular_velocity(body, Vec3.new(3.0, -2.0, 4.0))?
+    step_times(mut w, 60)?
+    let omega = w.body_angular_velocity(body)?
+    assert abs_f32(omega.x) < 0.01 && abs_f32(omega.y) < 0.01 && abs_f32(omega.z) > 1.0
+    assert w.body_rotation(body)?.rotate(Vec3.AXIS_Z).z > 0.999 && w.joint_angular_separation(id)? < 0.01
+}
+
+/// Gives a body another mass, and an inertia that goes with it.
+priv fn set_mass(mut w: World, id: BodyId, mass: f32) fails { WorldError } {
+    let data = w.body_mass_data(id)?
+    data.inertia = data.inertia.scale(mass / data.mass)
+    data.mass = mass
+    w.set_mass_data(id, data)?
+}
+
+test "a light platform that is locked carries a heavy ball (211)" {
+    let w = World.new(WorldDef { gravity: Vec3.new(0.0, -20.0, 0.0) })?
+    let ground = w.create_body(BodyDef {})?
+    let platform = w.create_body(BodyDef { body_type: .Dynamic, enable_sleep: false })?
+    let _ = w.create_hull(platform, ShapeDef {}, Hull.from_box(2.0, 0.05, 0.5))?
+    set_mass(mut w, platform, 1.0)?
+    let _ = w.create_motion_lock_joint(MotionLockJointDef {
+        base: JointDef { body_a: ground, body_b: platform }, lock_linear_x: true, lock_linear_y: true, lock_linear_z: true, lock_angular_xy: true,
+    })?
+    let ball = w.create_body(BodyDef { body_type: .Dynamic, position: Pos.new(0.0, 0.65, 0.0), enable_sleep: false })?
+    let _ = w.create_sphere(ball, ShapeDef {}, Sphere { radius: 0.5 })?
+    set_mass(mut w, ball, 10.0)?
+    for _ in 0..200 { w.step(1.0 / 50.0, 4)? }
+    assert near(w.body_position(ball)?.y, 0.55, 0.02)
+}
+
+test "a hinge and a lock that hold the same body share its weight" {
+    let all = MotionLockJointDef { lock_linear_x: true, lock_linear_y: true, lock_linear_z: true }
+    let (w, ground, body, id) = locked_box(all, Vec3.ZERO)?
+    let side = Vec3.new(-0.5, 0.0, 0.0)
+    let _ = w.create_revolute_joint(RevoluteJointDef {
+        base: JointDef { body_a: ground, body_b: body, local_frame_a: Transform { p: LOCK_ORIGIN.add(side) }, local_frame_b: Transform { p: side } },
+    })?
+    step_times(mut w, 120)?
+    assert w.body_linear_velocity(body)?.length() < 0.1 && w.body_angular_velocity(body)?.length() < 0.1 && w.joint_linear_separation(id)? < 0.01
+}
+
+test "the settings of a parallel, a distance and a filter joint" {
+    let (w, a, b) = joint_fixture()?
+    let id = w.create_parallel_joint(ParallelJointDef { base: common(a, b), hertz: 2.0, damping_ratio: 0.5, max_torque: 100.0 })?
+    check_any_joint(mut w, id, .Parallel, a, b)?
+    w.set_parallel_spring_hertz(id, 5.0)?
+    w.set_parallel_spring_damping_ratio(id, 0.7)?
+    w.set_max_parallel_torque(id, 250.0)?
+    assert w.parallel_spring_hertz(id)? == 5.0 && w.parallel_spring_damping_ratio(id)? == 0.7 && w.max_parallel_torque(id)? == 250.0
+    finish_joint(mut w, id)?
+
+    let (w, a, b) = joint_fixture()?
+    let id = w.create_distance_joint(DistanceJointDef { base: common(a, b), length: 2.0 })?
+    check_any_joint(mut w, id, .Distance, a, b)?
+    w.set_distance_length(id, 3.0)?
+    w.enable_distance_spring(id, true)?
+    w.set_distance_spring_force_range(id, -50.0, 75.0)?
+    w.set_distance_spring_hertz(id, 4.0)?
+    w.set_distance_spring_damping_ratio(id, 0.6)?
+    w.enable_distance_limit(id, true)?
+    w.set_distance_length_range(id, 1.0, 5.0)?
+    w.enable_distance_motor(id, true)?
+    w.set_distance_motor_speed(id, 1.5)?
+    w.set_max_distance_motor_force(id, 25.0)?
+    assert w.distance_length(id)? == 3.0 && w.is_distance_spring_enabled(id)? && w.distance_spring_force_range(id)? == (-50.0, 75.0)
+    assert w.distance_spring_hertz(id)? == 4.0 && w.distance_spring_damping_ratio(id)? == 0.6 && w.is_distance_limit_enabled(id)?
+    assert w.distance_min_length(id)? == 1.0 && w.distance_max_length(id)? == 5.0 && w.distance_current_length(id)? == 0.0
+    assert w.is_distance_motor_enabled(id)? && w.distance_motor_speed(id)? == 1.5 && w.max_distance_motor_force(id)? == 25.0 && w.distance_motor_force(id)? == 0.0
+    finish_joint(mut w, id)?
+
+    let (w, a, b) = joint_fixture()?
+    let id = w.create_filter_joint(FilterJointDef { base: JointDef { body_a: a, body_b: b } })?
+    check_any_joint(mut w, id, .Filter, a, b)?
+    finish_joint(mut w, id)?
+}
+
+test "the settings of a motor joint" {
+    let (w, a, b) = joint_fixture()?
+    let id = w.create_motor_joint(MotorJointDef { base: common(a, b) })?
+    check_any_joint(mut w, id, .Motor, a, b)?
+    w.set_motor_linear_velocity(id, Vec3.new(1.0, 2.0, 3.0))?
+    w.set_motor_angular_velocity(id, Vec3.new(0.1, 0.2, 0.3))?
+    w.set_max_motor_velocity_force(id, 500.0)?
+    w.set_max_motor_velocity_torque(id, 600.0)?
+    w.set_motor_linear_hertz(id, 3.0)?
+    w.set_motor_linear_damping_ratio(id, 0.8)?
+    w.set_motor_angular_hertz(id, 4.0)?
+    w.set_motor_angular_damping_ratio(id, 0.9)?
+    w.set_max_motor_spring_force(id, 700.0)?
+    w.set_max_motor_spring_torque(id, 800.0)?
+    assert w.motor_linear_velocity(id)? == Vec3.new(1.0, 2.0, 3.0) && w.motor_angular_velocity(id)? == Vec3.new(0.1, 0.2, 0.3)
+    assert w.max_motor_velocity_force(id)? == 500.0 && w.max_motor_velocity_torque(id)? == 600.0 && w.motor_linear_hertz(id)? == 3.0
+    assert w.motor_linear_damping_ratio(id)? == 0.8 && w.motor_angular_hertz(id)? == 4.0 && w.motor_angular_damping_ratio(id)? == 0.9
+    assert w.max_motor_spring_force(id)? == 700.0 && w.max_motor_spring_torque(id)? == 800.0
+    finish_joint(mut w, id)?
+}
+
+test "a mover gets a body to its velocity, but for up and down" {
+    let (w, a, b) = joint_fixture()?
+    let id = w.create_mover_joint(MoverJointDef { base: common(a, b) })?
+    check_any_joint(mut w, id, .Mover, a, b)?
+    w.set_mover_linear_velocity(id, Vec3.new(1.0, 2.0, -3.0))?
+    w.set_max_mover_velocity_force(id, 1000.0)?
+    assert w.mover_linear_velocity(id)? == Vec3.new(1.0, 2.0, -3.0) && w.max_mover_velocity_force(id)? == 1000.0
+    step_times(mut w, 30)?
+    let v = w.body_linear_velocity(b)?
+    assert near(v.x, 1.0, 1.0e-4) && near(v.y, 0.0, 1.0e-4) && near(v.z, -3.0, 1.0e-4) && w.body_angular_velocity(b)? == Vec3.ZERO
+    finish_joint(mut w, id)?
+}
+
+test "a pogo holds a body at its rest length" {
+    let (w, a, b) = joint_fixture()?
+    w.set_gravity(Vec3.new(0.0, -10.0, 0.0))?
+    let mass = w.body_mass(b)?
+    let id = w.create_pogo_joint(PogoJointDef {
+        base: JointDef { body_a: a, body_b: b, local_frame_a: Transform { p: Vec3.AXIS_Y } },
+        rest_length: 2.0, hertz: 2.0, damping_ratio: 1.0, max_compression_force: 1000.0 * mass, max_tension_force: 1000.0 * mass,
+    })?
+    check_any_joint(mut w, id, .Pogo, a, b)?
+    w.set_pogo_rest_length(id, 2.0)?
+    w.set_pogo_spring_hertz(id, 3.0)?
+    w.set_pogo_spring_damping_ratio(id, 0.9)?
+    w.set_max_pogo_tension_force(id, 500.0 * mass)?
+    w.set_max_pogo_compression_force(id, 600.0 * mass)?
+    assert w.pogo_rest_length(id)? == 2.0 && w.pogo_spring_hertz(id)? == 3.0 && w.pogo_spring_damping_ratio(id)? == 0.9
+    assert w.max_pogo_tension_force(id)? == 500.0 * mass && w.max_pogo_compression_force(id)? == 600.0 * mass
+    let slope = Vec3.new(0.2, 1.0, 0.0).normalize()
+    w.set_pogo_normal(id, slope)?
+    assert w.pogo_normal(id)? == slope
+    w.set_pogo_normal(id, Vec3.AXIS_Y)?
+    // A meter too long at first.
+    assert near(w.pogo_current_length(id)?, 3.0, 1.0e-5)
+    step_times(mut w, 300)?
+    assert near(w.pogo_current_length(id)?, 2.0, 0.01) && near(w.body_linear_velocity(b)?.y, 0.0, 0.01)
+    assert near(w.pogo_impulse(id)?, mass * 10.0 / 240.0, 0.001 * mass) && near(w.joint_constraint_force(id)?.y, mass * 10.0, 0.1 * mass)
+    finish_joint(mut w, id)?
+}
+
+test "the settings of a slider" {
+    let (w, a, b) = joint_fixture()?
+    let id = w.create_prismatic_joint(PrismaticJointDef { base: common(a, b) })?
+    check_any_joint(mut w, id, .Prismatic, a, b)?
+    w.enable_prismatic_spring(id, true)?
+    w.set_prismatic_spring_hertz(id, 5.0)?
+    w.set_prismatic_spring_damping_ratio(id, 0.5)?
+    w.set_prismatic_target_translation(id, 1.0)?
+    w.enable_prismatic_limit(id, true)?
+    w.set_prismatic_limits(id, 2.0, -2.0)?
+    w.enable_prismatic_motor(id, true)?
+    w.set_prismatic_motor_speed(id, 1.5)?
+    w.set_max_prismatic_motor_force(id, 30.0)?
+    assert w.is_prismatic_spring_enabled(id)? && w.prismatic_spring_hertz(id)? == 5.0 && w.prismatic_spring_damping_ratio(id)? == 0.5
+    assert w.prismatic_target_translation(id)? == 1.0 && w.is_prismatic_limit_enabled(id)? && w.prismatic_lower_limit(id)? == -2.0 && w.prismatic_upper_limit(id)? == 2.0
+    assert w.is_prismatic_motor_enabled(id)? && w.prismatic_motor_speed(id)? == 1.5 && w.max_prismatic_motor_force(id)? == 30.0
+    assert w.prismatic_motor_force(id)? == 0.0 && w.prismatic_translation(id)? == 0.0 && w.prismatic_speed(id)? == 0.0
+    finish_joint(mut w, id)?
+}
+
+test "the settings of a hinge" {
+    let (w, a, b) = joint_fixture()?
+    let id = w.create_revolute_joint(RevoluteJointDef { base: common(a, b) })?
+    check_any_joint(mut w, id, .Revolute, a, b)?
+    w.enable_revolute_spring(id, true)?
+    w.set_revolute_spring_hertz(id, 5.0)?
+    w.set_revolute_spring_damping_ratio(id, 0.5)?
+    w.set_revolute_target_angle(id, 0.5)?
+    w.enable_revolute_limit(id, true)?
+    w.set_revolute_limits(id, -1.0, 1.0)?
+    w.enable_revolute_motor(id, true)?
+    w.set_revolute_motor_speed(id, 2.0)?
+    w.set_max_revolute_motor_torque(id, 40.0)?
+    assert w.is_revolute_spring_enabled(id)? && w.revolute_spring_hertz(id)? == 5.0 && w.revolute_spring_damping_ratio(id)? == 0.5
+    assert w.revolute_target_angle(id)? == 0.5 && w.revolute_angle(id)? == 0.0 && w.is_revolute_limit_enabled(id)?
+    assert w.revolute_lower_limit(id)? == -1.0 && w.revolute_upper_limit(id)? == 1.0 && w.is_revolute_motor_enabled(id)?
+    assert w.revolute_motor_speed(id)? == 2.0 && w.max_revolute_motor_torque(id)? == 40.0 && w.revolute_motor_torque(id)? == 0.0
+    finish_joint(mut w, id)?
+}
+
+test "the settings of a ball joint" {
+    let (w, a, b) = joint_fixture()?
+    let id = w.create_spherical_joint(SphericalJointDef { base: common(a, b) })?
+    check_any_joint(mut w, id, .Spherical, a, b)?
+    let quarter = Quat.new(0.0, 0.0, 0.7071068, 0.7071068)
+    w.enable_spherical_cone_limit(id, true)?
+    w.set_spherical_cone_limit(id, 0.5)?
+    w.enable_spherical_twist_limit(id, true)?
+    w.set_spherical_twist_limits(id, -0.5, 0.5)?
+    w.enable_spherical_spring(id, true)?
+    w.set_spherical_spring_hertz(id, 5.0)?
+    w.set_spherical_spring_damping_ratio(id, 0.5)?
+    w.set_spherical_target_rotation(id, quarter)?
+    w.enable_spherical_motor(id, true)?
+    w.set_spherical_motor_velocity(id, Vec3.new(0.1, 0.2, 0.3))?
+    w.set_max_spherical_motor_torque(id, 50.0)?
+    assert w.is_spherical_cone_limit_enabled(id)? && w.spherical_cone_limit(id)? == 0.5 && w.spherical_cone_angle(id)? == 0.0
+    assert w.is_spherical_twist_limit_enabled(id)? && w.spherical_lower_twist_limit(id)? == -0.5 && w.spherical_upper_twist_limit(id)? == 0.5
+    assert w.spherical_twist_angle(id)? == 0.0 && w.is_spherical_spring_enabled(id)? && w.spherical_spring_hertz(id)? == 5.0
+    assert w.spherical_spring_damping_ratio(id)? == 0.5 && w.spherical_target_rotation(id)? == quarter && w.is_spherical_motor_enabled(id)?
+    assert w.spherical_motor_velocity(id)? == Vec3.new(0.1, 0.2, 0.3) && w.max_spherical_motor_torque(id)? == 50.0 && w.spherical_motor_torque(id)? == Vec3.ZERO
+    finish_joint(mut w, id)?
+}
+
+test "the motor of a ball joint turns in the frame of the first body" {
+    let w = World.new(WorldDef { gravity: Vec3.ZERO })?
+    let a = w.create_body(BodyDef { body_type: .Kinematic, angular_velocity: Vec3.new(0.0, 2.0, 0.0) })?
+    let b = w.create_body(BodyDef { body_type: .Dynamic })?
+    let _ = w.create_hull(b, ShapeDef {}, Hull.from_cube(0.5))?
+    let _ = w.create_spherical_joint(SphericalJointDef {
+        base: JointDef { body_a: a, body_b: b }, enable_motor: true, max_motor_torque: 1000.0, motor_velocity: Vec3.AXIS_X,
+    })?
+    step_times(mut w, 120)?
+    let speed = w.body_angular_velocity(b)?.sub(w.body_angular_velocity(a)?)
+    assert w.body_rotation(a)?.inv_rotate(speed).distance(Vec3.AXIS_X) < 0.02
+}
+
+test "the settings of a weld" {
+    let (w, a, b) = joint_fixture()?
+    let id = w.create_weld_joint(WeldJointDef { base: common(a, b) })?
+    check_any_joint(mut w, id, .Weld, a, b)?
+    w.set_weld_linear_hertz(id, 3.0)?
+    w.set_weld_linear_damping_ratio(id, 0.5)?
+    w.set_weld_angular_hertz(id, 4.0)?
+    w.set_weld_angular_damping_ratio(id, 0.7)?
+    assert w.weld_linear_hertz(id)? == 3.0 && w.weld_linear_damping_ratio(id)? == 0.5 && w.weld_angular_hertz(id)? == 4.0 && w.weld_angular_damping_ratio(id)? == 0.7
+    finish_joint(mut w, id)?
+}
+
+test "the settings of a wheel" {
+    let (w, a, b) = joint_fixture()?
+    let id = w.create_wheel_joint(WheelJointDef { base: common(a, b) })?
+    check_any_joint(mut w, id, .Wheel, a, b)?
+    w.enable_wheel_suspension(id, true)?
+    w.set_wheel_suspension_hertz(id, 5.0)?
+    w.set_wheel_suspension_damping_ratio(id, 0.5)?
+    w.enable_wheel_suspension_limit(id, true)?
+    w.set_wheel_suspension_limits(id, -1.0, 1.0)?
+    w.enable_wheel_spin_motor(id, true)?
+    w.set_wheel_spin_motor_speed(id, 6.0)?
+    w.set_max_wheel_spin_torque(id, 35.0)?
+    w.enable_wheel_steering(id, true)?
+    w.set_wheel_steering_hertz(id, 7.0)?
+    w.set_wheel_steering_damping_ratio(id, 0.8)?
+    w.set_max_wheel_steering_torque(id, 45.0)?
+    w.enable_wheel_steering_limit(id, true)?
+    w.set_wheel_steering_limits(id, -0.6, 0.6)?
+    w.set_wheel_target_steering_angle(id, 0.25)?
+    assert w.is_wheel_suspension_enabled(id)? && w.wheel_suspension_hertz(id)? == 5.0 && w.wheel_suspension_damping_ratio(id)? == 0.5
+    assert w.is_wheel_suspension_limit_enabled(id)? && w.wheel_lower_suspension_limit(id)? == -1.0 && w.wheel_upper_suspension_limit(id)? == 1.0
+    assert w.is_wheel_spin_motor_enabled(id)? && w.wheel_spin_motor_speed(id)? == 6.0 && w.max_wheel_spin_torque(id)? == 35.0
+    assert w.is_wheel_steering_enabled(id)? && w.wheel_steering_hertz(id)? == 7.0 && w.wheel_steering_damping_ratio(id)? == 0.8
+    assert w.max_wheel_steering_torque(id)? == 45.0 && w.is_wheel_steering_limit_enabled(id)? && w.wheel_lower_steering_limit(id)? == -0.6
+    assert w.wheel_upper_steering_limit(id)? == 0.6 && w.wheel_target_steering_angle(id)? == 0.25 && w.wheel_spin_speed(id)? == 0.0
+    assert w.wheel_spin_torque(id)? == 0.0 && w.wheel_steering_angle(id)? == 0.0 && w.wheel_steering_torque(id)? == 0.0
+    finish_joint(mut w, id)?
+}
+
+/// The angle of a hinge or of a wheel that is steered.
+priv fn turned_angle(w: World, id: JointId) -> f32 fails { WorldError } {
+    if w.joint_type(id)? == .Revolute { w.revolute_angle(id)? } else { w.wheel_steering_angle(id)? }
+}
+
+test "a spring turns the short way around, past pi" {
+    for hinge in [true, false] {
+        let w = World.new(WorldDef { gravity: Vec3.ZERO })?
+        let ground = w.create_body(BodyDef {})?
+        let axis = if hinge { Vec3.AXIS_Z } else { Vec3.AXIS_X }
+        let body = w.create_body(BodyDef { body_type: .Dynamic, rotation: Quat.from_axis_angle(axis, -3.0) })?
+        let _ = w.create_hull(body, ShapeDef {}, Hull.from_box(0.5, 0.1, 0.1))?
+        let base = JointDef { body_a: ground, body_b: body }
+        let id = if hinge {
+            w.create_revolute_joint(RevoluteJointDef { base: base, enable_spring: true, hertz: 2.0, damping_ratio: 1.0, target_angle: 3.0 })?
+        } else {
+            w.create_wheel_joint(WheelJointDef {
+                base: base, enable_steering: true, steering_hertz: 2.0, steering_damping_ratio: 1.0, max_steering_torque: 1000.0, target_steering_angle: 3.0,
+            })?
+        }
+        assert near(turned_angle(w, id)?, -3.0, 0.01)
+        let least: f32 = PI
+        for _ in 0..180 {
+            w.step(DT, 4)?
+            least = min_f32(least, abs_f32(turned_angle(w, id)?))
+        }
+        assert least > 2.5 && near(turned_angle(w, id)?, 3.0, 0.05)
+    }
+}
+
+test "what is turned off in a joint lets go of what it held" {
+    for which in 0..9 {
+        let (w, a, b) = joint_fixture()?
+        let base = common(a, b)
+        let id = match which {
+            0 | 1 => w.create_motor_joint(MotorJointDef { base: base, linear_hertz: 5.0, linear_damping_ratio: 1.0, max_spring_force: 1000.0 })?
+            2 => w.create_motor_joint(MotorJointDef { base: base, max_velocity_force: 1000.0 })?
+            3 | 4 => w.create_motor_joint(MotorJointDef { base: base, angular_hertz: 5.0, angular_damping_ratio: 1.0, max_spring_torque: 1000.0 })?
+            5 => w.create_motor_joint(MotorJointDef { base: base, max_velocity_torque: 1000.0 })?
+            6 | 7 => {
+                let above = JointDef { body_a: a, body_b: b, local_frame_a: Transform { p: Vec3.new(0.0, 6.0, 0.0) } }
+                let def = DistanceJointDef { base: above, length: 2.0, enable_spring: true }
+                if which == 6 {
+                    def.hertz = 5.0
+                    def.damping_ratio = 1.0
+                } else {
+                    def.enable_limit = true
+                    def.max_length = 2.0
+                }
+                w.create_distance_joint(def)?
+            }
+            _ => w.create_parallel_joint(ParallelJointDef { base: base, hertz: 5.0, damping_ratio: 1.0, max_torque: 1000.0 })?
+        }
+        let angular = which == 3 || which == 4 || which == 5 || which == 8
+        for i in 0..120 {
+            if i == 60 {
+                assert w.body_linear_velocity(b)?.length() < 0.1 && w.body_angular_velocity(b)?.length() < 0.1
+                match which {
+                    0 => w.set_max_motor_spring_force(id, 0.0)?
+                    1 => w.set_motor_linear_hertz(id, 0.0)?
+                    2 => w.set_max_motor_velocity_force(id, 0.0)?
+                    3 => w.set_max_motor_spring_torque(id, 0.0)?
+                    4 => w.set_motor_angular_hertz(id, 0.0)?
+                    5 => w.set_max_motor_velocity_torque(id, 0.0)?
+                    6 => w.set_distance_spring_hertz(id, 0.0)?
+                    7 => w.enable_distance_limit(id, false)?
+                    _ => w.set_max_parallel_torque(id, 0.0)?
+                }
+            }
+            if angular { w.apply_torque(b, Vec3.AXIS_X, true)? } else { w.apply_force_to_center(b, Vec3.new(0.0, -10.0, 0.0), true)? }
+            w.step(DT, 4)?
+        }
+        // Alone it would be at 10 m/s or 6 rad/s after a second.
+        assert if angular { w.body_angular_velocity(b)?.x > 5.0 } else { w.body_linear_velocity(b)?.y < -9.0 }
+    }
+}
+
+test "many joints to one kinematic body do not change how it moves (208)" {
+    let w = World.new(WorldDef {})?
+    let anchor = w.create_body(BodyDef { body_type: .Kinematic, linear_velocity: Vec3.AXIS_X })?
+    for i in 0..128 {
+        let p = Vec3.new((i % 16).to_f32(), 2.0 + (i / 16).to_f32(), 0.0)
+        let id = w.create_body(BodyDef { body_type: .Dynamic, position: Pos.from_vec3(p) })?
+        let _ = w.create_sphere(id, ShapeDef {}, Sphere { radius: 0.25 })?
+        let base = JointDef { body_a: anchor, body_b: id, local_frame_a: Transform { p: p } }
+        let _ = match i % 4 {
+            0 => w.create_motor_joint(MotorJointDef { base: base, linear_hertz: 4.0, linear_damping_ratio: 0.7, max_spring_force: 1000.0, max_velocity_force: 100.0 })?
+            1 => w.create_spherical_joint(SphericalJointDef { base: base })?
+            2 => w.create_weld_joint(WeldJointDef { base: base })?
+            _ => w.create_distance_joint(DistanceJointDef { base: base, length: 0.5, enable_spring: true, hertz: 2.0, damping_ratio: 0.5 })?
+        }
+    }
+    step_checked(mut w, 20)?
+    assert w.body_linear_velocity(anchor)? == Vec3.AXIS_X && w.body_angular_velocity(anchor)? == Vec3.ZERO
+}
+
+test "a tire is told where the ground is" {
+    let w = World.new(WorldDef {})?
+    let ground = w.create_body(BodyDef {})?
+    let _ = w.create_hull(ground, ShapeDef {}, Hull.from_offset_box(200.0, 1.0, 200.0, Vec3.new(0.0, -1.0, 0.0)))?
+    let body = box_body(mut w, .Dynamic, 0.0, 1.0, 0.0, Vec3.splat(0.5))?
+    let id = w.create_tire_joint(TireJointDef {
+        base: JointDef { body_a: ground, body_b: body, local_frame_b: Transform { q: Quat.from_axis_angle(Vec3.AXIS_Z, 0.5 * PI) }, collide_connected: true },
+    })?
+    check_any_joint(mut w, id, .Tire, ground, body)?
+    w.set_joint_collide_connected(id, true)?
+    let tilted = Vec3.new(0.1, 1.0, 0.0).normalize()
+    w.set_tire_contact(id, Vec3.new(0.2, 0.0, 0.0), tilted)?
+    assert w.tire_normal(id)?.distance(tilted) < 1.0e-6 && w.joint_local_frame_a(id)?.p.x == 0.2
+    w.set_tire_brake_force(id, 50.0)?
+    assert w.tire_brake_force(id)? == 50.0
+    step_checked(mut w, 60)?
+    assert w.joint_constraint_force(id)?.is_valid() && w.tire_normal_force(id)? >= 0.0
+    finish_joint(mut w, id)?
+}

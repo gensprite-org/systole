@@ -1,0 +1,45 @@
+/// Saving a world and going back to it.
+///
+/// A world that goes back to a snapshot is the one that was saved, to the last bit of all that follows, with the same ids. The bytes are those of Box3D, so
+/// they are not small: about 400 for each body and 500 for each contact.
+namespace bbox3d
+
+/// Appends the world as it is between two steps. What its shapes are made of goes to `shapes`, once: keep one table for all snapshots of a world, and
+/// `GeometryTable.write_bytes` with those that are to outlive the program.
+/// It has all that a step keeps, the names, the data of the user, what ended since the last step, and the counters. It has not the events of the last step.
+pub fn World.save_state(w: World, mut shapes: GeometryTable, mut out: std.bytes.Bytes) { write_image(w, mut shapes, mut out, true) }
+
+/// Makes the world the one that `save_state` wrote, whatever is in it now. The ids are those of then. It keeps its own number, `WorldDef.world`, its own user data,
+/// and its capacity hints. Its recording, if there is one, ends. Nonfinite simulation values give `.Broken`.
+/// If loading fails, the world is unchanged.
+pub fn World.load_state(mut w: World, mut shapes: GeometryTable, data: [u8]) fails { RecordingError } {
+    let new = read_image(data, mut shapes, w.world_id, true)?
+    take_over(mut w, move new)
+}
+
+/// Puts a world that was read in the place of another. The lists of a step stay, so that the next one need not ask for them again, and nothing in them is good.
+priv fn take_over(mut w: World, move new: World) {
+    let fresh = new
+    fresh.user_data = w.user_data
+    std.mem.swap(mut fresh.step, mut w.step)
+    forget_step(mut fresh)
+    fresh.capacity = w.capacity
+    reserve_slots(mut fresh)
+    // The counters are of the world.
+    fresh.step.toi = w.step.toi
+    fresh.step.recycled_contacts = w.step.recycled_contacts
+    fresh.step.sat_calls = w.step.sat_calls
+    fresh.step.sat_cache_hits = w.step.sat_cache_hits
+    w = move fresh
+}
+
+/// Leaves nothing in the lists of a step that the next one could take for its own.
+priv fn forget_step(mut w: World) {
+    w.step.outdated.reset(0)
+    for c in mut w.step.wide { c = WideContact.empty() }
+    for c in mut w.step.wide_rest { c = WideRest.empty() }
+    for c in mut w.step.runs.wide { c = WideContact.empty() }
+    for c in mut w.step.runs.rest { c = WideRest.empty() }
+    w.step.grown.reset(0)
+    w.step.blocks.forget()
+}

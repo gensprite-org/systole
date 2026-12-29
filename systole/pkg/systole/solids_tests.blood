@@ -1,0 +1,129 @@
+/// Colliders with the triangles of a model.
+namespace systole
+
+/// A computer with two models: `floor.glb`, a square of 10 by 10 meters that faces up, and `flat.glb`, which has no area.
+layer Outside.Models: Outside {
+    fn solid(file: str) -> str fails { Refusal } {
+        if file != "floor.glb" && file != "flat.glb" { fail Refusal { code: "no_model", at: file.clone(), message: "there is no model `assets/$file`", hint: "did you mean `floor.glb`?" } }
+        let wide: f64 = if file == "flat.glb" { 0.0 } else { 5.0 }
+        let (corners, order): (Vec<u8>, Vec<u8>) = ([], [])
+        let ends: [(f64, f64); 4] = [(-5.0, -wide), (-5.0, wide), (5.0, wide), (5.0, -wide)]
+        for (x, z) in ends { push_f(mut corners, x); push_f(mut corners, 0.0); push_f(mut corners, z) }
+        for n in [0u32, 1, 2, 0, 2, 3] { order.push_u32_le(n) }
+        std.json.encode(SolidText.of(corners, order))
+    }
+    fn open(path: str) -> str fails { Refusal } { "{}" }
+    fn save(path: str, text: str) fails { Refusal } {}
+    fn read(path: str) -> str fails { Refusal } { scene("{\"id\":\"other\",\"collider\":{\"shape\":\"mesh\",\"file\":\"floor.glb\"}}") }
+    fn remember(name: str, text: str) fails { Refusal } {}
+    fn recall(name: str) -> str fails { Refusal } { "null" }
+    fn peek(name: str) -> str fails { Refusal } { "null" }
+    fn wish(what: str) {}
+    fn reached(tick: u64) {}
+}
+
+const SHEET: str = "{\"id\":\"floor\",\"transform\":{\"pos\":{\"y\":1}},\"model\":{\"file\":\"floor.glb\"},\"collider\":{\"shape\":\"mesh\"}}"
+const MARBLE: str = "{\"id\":\"ball\",\"transform\":{\"pos\":{\"y\":2}},\"collider\":{\"shape\":\"sphere\"},\"body\":{}}"
+
+fn falls(mut w: World<TParts>, input: Input, mut cmd: Commands) {
+    for t in w.entities[0].tags.clone() {
+        if t == "spawn" { let _id = try w.spawn("step", .Some(vec3(3.0, 0.0, 0.0))) }
+        if t == "leave" { cmd.load_scene("other") }
+    }
+    w.entities[0].tags = []
+    let _hits = physics(mut w)
+}
+
+fn pass(mut w: World<TParts>, ticks: u64) fails { Refusal } {
+    let log: Vec<LogLine> = []
+    for _ in 0..ticks { provide { Outside.Models } { advance(mut w, mut log, 1280, 720, falls)? } }
+}
+fn height(w: World<TParts>, id: str) -> f64 { w.entities[w.index_of(id) ?? 0].pos().y }
+fn refusal_of(mut w: World<TParts>) -> str { match try pass(mut w, 1) { .Ok(_) => "", .Err(e) => "${e.code} ${e.at} ${e.message} ${e.hint}" } }
+
+test "things stand on the triangles of a model" {
+    let w = load<TParts>(scene("$SHEET,$MARBLE"))?
+    pass(mut w, 120)?
+    assert close(std.f64.round(height(w, "ball") * 100.0) / 100.0, 1.5)
+    // The next tick starts from how it pressed on them.
+    assert w.contacts.len() == 1 && w.contacts[0].triangles.len() == 1 && w.contacts[0].normal is .Some(n) && n.y > 0.99
+    // A world that was saved and loaded has to bring the triangles again, and goes on in the same way.
+    let other = load<TParts>(save(w)?)?
+    assert other.solids.files.len() == 0
+    pass(mut w, 30)?
+    pass(mut other, 30)?
+    assert fingerprint(w) == fingerprint(other) && !save(w)?.contains("solids")
+}
+
+test "size, place and rays" {
+    let w = load<TParts>(scene("{\"id\":\"floor\",\"transform\":{\"pos\":{\"x\":100,\"y\":2},\"scale\":{\"x\":2,\"y\":1,\"z\":1}},\"collider\":{\"shape\":\"mesh\",\"file\":\"floor.glb\",\"size\":{\"x\":3,\"y\":1,\"z\":1}}}"))?
+    pass(mut w, 1)?
+    // It is 60 meters long now.
+    let down = vec3(0.0, -1.0, 0.0)
+    let hit = w.raycast(Ray { from_: vec3(129.0, 10.0, 4.9), along: down }, 100.0)
+    assert hit is .Some(h) && h.id == "floor" && about(h.distance, 8.0, 0.0001) && close(h.normal.y, 1.0)
+    assert w.raycast(Ray { from_: vec3(131.0, 10.0, 0.0), along: down }, 100.0) is .None
+    assert w.raycast(Ray { from_: vec3(129.0, 10.0, 0.0), along: down }, 7.0) is .None
+    // From below there is nothing in the way.
+    assert w.raycast(Ray { from_: vec3(100.0, 0.0, 0.0), along: vec3(0.0, 1.0, 0.0) }, 100.0) is .None
+    assert w.box_of(0) is .Some((_, size)) && size == vec3(30.0, 0.0, 10.0)
+}
+
+test "only the meshes that are needed are there" {
+    let step = "\"prefabs\":{\"step\":{\"collider\":{\"shape\":\"mesh\",\"file\":\"floor.glb\"}}}"
+    let w = load<TParts>("{\"version\":1,$step,\"entities\":[{\"id\":\"a\"},{\"id\":\"b\",\"transform\":{\"pos\":{\"x\":3,\"y\":0.5}},\"collider\":{\"shape\":\"sphere\"},\"body\":{}}]}")?
+    // One that a prefab has is there before anything is spawned, so nothing falls through in the tick that spawns it.
+    assert w.solids.in_prefabs == ["floor.glb"]
+    w.entities[0].tags = ["spawn"]
+    pass(mut w, 60)?
+    assert height(w, "b") > 0.49
+
+    let w = load<TParts>(scene("{\"id\":\"a\"},$SHEET"))?
+    pass(mut w, 1)?
+    assert w.solids.files == ["floor.glb"] && w.solids.meshes.len() == 1
+    let _gone = w.delete("floor")
+    pass(mut w, 1)?
+    assert w.solids.files.len() == 0 && w.solids.meshes.len() == 0
+    // The next scene has it too.
+    w.entities[0].tags = ["leave"]
+    pass(mut w, 2)?
+    assert w.entities[0].id == "other" && w.solids.files == ["floor.glb"]
+}
+
+test "a collider without its triangles is refused" {
+    let w = load<TParts>(scene("{\"id\":\"a\",\"collider\":{\"shape\":\"mesh\",\"file\":\"flor.glb\"}}"))?
+    assert refusal_of(mut w) == "no_model a.collider the collider of `a` has no triangles: there is no model `assets/flor.glb` did you mean `floor.glb`?"
+    let w = load<TParts>(scene("{\"id\":\"a\",\"collider\":{\"shape\":\"mesh\",\"file\":\"flat.glb\"}}"))?
+    assert refusal_of(mut w).starts_with("bad_model flat.glb nothing can stand on")
+    let w = load<TParts>(scene("$SHEET"))?
+    w.entities[0].body = .Some(Body {})
+    assert refusal_of(mut w).starts_with("conflict floor.collider the game gave `floor` a `mesh` collider and a `body`")
+}
+
+test "what a mesh can't be" {
+    assert codes(scene("{\"id\":\"a\",\"collider\":{\"shape\":\"mesh\"}}")) == ["missing_field a.collider.file"]
+    assert codes(scene("{\"id\":\"a\",\"model\":{\"file\":\"floor.glb\"},\"collider\":{\"shape\":\"mesh\"},\"body\":{}}")) == ["conflict a.collider.shape"]
+    assert codes(scene("{\"id\":\"a\",\"collider\":{\"shape\":\"mesh\",\"file\":\"floor.glb\",\"trigger\":true}}")) == ["conflict a.collider.trigger"]
+    assert codes(scene("{\"id\":\"a\",\"transform_2d\":{},\"collider\":{\"shape\":\"mesh\",\"file\":\"floor.glb\"}}")) == ["conflict a.collider"]
+    assert codes(scene("{\"id\":\"a\",\"collider\":{\"shape\":\"box\",\"file\":\"floor.glb\"}}")) == ["conflict a.collider.file"]
+    assert codes(scene("{\"id\":\"a\",\"collider\":{\"shape\":\"mesh\",\"file\":\"floor.glb\",\"points\":[{\"x\":1}]}}")) == ["conflict a.collider.points"]
+}
+
+test "characters walk on a mesh, but aren't one" {
+    let w = load<TParts>(scene("{\"id\":\"hero\",\"transform\":{\"pos\":{\"y\":3}},$HERO,\"character\":{}},$SHEET"))?
+    pass(mut w, 60)?
+    assert w.entities[0].is_on_floor() && about(w.entities[0].pos().y, 1.902, 0.0001) && w.entities[0].character is .Some(c) && c.floor == "floor"
+    // It ends after 5 meters.
+    for i in 0..60 {
+        w.entities[0].set_vel(vec3(6.0, w.entities[0].vel().y, 0.0))
+        let _hits = physics(mut w)
+        if i < 45 { assert w.entities[0].is_on_floor() && about(w.entities[0].pos().y, 1.902, 0.0001) }
+    }
+    pass(mut w, 20)?
+    assert !w.entities[0].is_on_floor() && w.entities[0].pos().y < 1.5
+
+    assert codes(scene("{\"id\":\"a\",\"collider\":{\"shape\":\"mesh\",\"file\":\"floor.glb\"},\"character\":{}}")) == ["conflict a.collider.shape"]
+    let w = load<TParts>(scene("$SHEET"))?
+    w.entities[0].character = .Some(Character {})
+    assert refusal_of(mut w).starts_with("conflict floor.collider the game gave `floor` a `mesh` collider and a `character`")
+}

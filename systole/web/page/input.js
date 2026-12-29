@@ -87,12 +87,25 @@ export class Input {
     if (!wants && document.pointerLockElement) document.exitPointerLock()
   }
 
+  // How all gamepads are held, or nothing if there are none and were none the last time. Browsers tell of one only after somebody has
+  // pressed something on it, and only pages at `localhost` or with https.
+  pads() {
+    let all = []
+    // A page inside of another one may not be allowed to ask.
+    try { all = [...navigator.getGamepads?.() ?? []].filter(p => p?.connected && p.mapping === 'standard') } catch {}
+    const had = this.hadPads
+    this.hadPads = all.length > 0
+    if (!had && !this.hadPads) return
+    const list = (numbers, most) => Array.from(numbers).slice(0, most).map(x => Math.round(x * 1000) / 1000)
+    return all.map(p => ({ buttons: list(p.buttons.map(b => b.value), 17), axes: list(p.axes, 4) }))
+  }
+
   // All that has happened since the last time.
   take() {
-    const { pressed, released, typed } = this, point = this.moved ? { ...this.point } : null
+    const { pressed, released, typed } = this, point = this.moved ? { ...this.point } : null, pads = this.pads()
     this.pressed = []; this.released = []; this.typed = []; this.moved = this.rightPressed = false
     Object.assign(this.point, { press: false, release: false, scroll: 0, dx: 0, dy: 0 })
-    return { pressed, released, typed, point }
+    return { pressed, released, typed, point, pads }
   }
 
   // Leaves everything to the browser again.

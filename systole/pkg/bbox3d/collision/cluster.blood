@@ -1,0 +1,232 @@
+/// Chooses the few points that hold a shape best out of the many that it can have on several triangles.
+namespace bbox3d
+
+/// A point seen along the normal, with its place in the list that it is from.
+@derive(Copy)
+priv struct FlatPoint { p: Vec2 = Vec2 {}, separation: f32 = 0.0, index: u32 = 0 }
+
+/// Up to four places in a list.
+@derive(Copy)
+priv struct KeptPoints { index: [u32; 4] = [0; 4], count: u64 = 0 }
+
+/// The best so far. If two score nearly the same the deeper one is better, so that the choice does not flicker.
+@derive(Copy)
+priv struct BestPoint { score: f32 = 0.0, separation: f32 = std.f32.MAX, at: Option<u64> = .None }
+
+@inline(always)
+priv fn is_better(b: BestPoint, score: f32, separation: f32, tolerance: f32) -> bool {
+    if score > b.score + tolerance { return true }
+    if score < b.score - tolerance { return false }
+    separation < b.separation - LINEAR_SLOP
+}
+
+/// Two points nearer than this are one.
+priv const CULL_TOLERANCE: f32 = 0.25 * LINEAR_SLOP
+priv const SQUARED_CULL_TOLERANCE: f32 = CULL_TOLERANCE * CULL_TOLERANCE
+
+/// The point that is farthest from one.
+priv fn farthest_from(points: [FlatPoint], from: u64) -> Option<u64> {
+    let best = BestPoint {}
+    for i in 0..points.len {
+        if i == from { continue }
+        let score = points[from].p.distance_squared(points[i].p)
+        if is_better(best, score, points[i].separation, SQUARED_CULL_TOLERANCE) {
+            best = BestPoint { score: score, separation: points[i].separation, at: .Some(i) }
+        }
+    }
+    best.at
+}
+
+/// The two points that are farthest from each other, and the square of how far. With `sweep` two that are far, without looking at all pairs.
+priv fn farthest_pair(points: [FlatPoint], sweep: bool) -> (u64, u64, f32) {
+    if sweep {
+        // Along any direction there is a first point.
+        let axis = Vec2.new(0.92106099, 0.38941834)
+        let start = BestPoint { score: axis.dot(points[0].p), separation: points[0].separation, at: .Some(0) }
+        for i in 1..points.len {
+            let score = axis.dot(points[i].p)
+            if is_better(start, score, points[i].separation, CULL_TOLERANCE) {
+                start = BestPoint { score: score, separation: points[i].separation, at: .Some(i) }
+            }
+        }
+        let first = farthest_from(points, start.at ?? 0) ?? 0
+        let second = farthest_from(points, first) ?? 0
+        return (first, second, points[first].p.distance_squared(points[second].p))
+    }
+    let best = BestPoint {}
+    let other: u64 = 0
+    for i in 0..points.len {
+        for j in i + 1..points.len {
+            let score = points[i].p.distance_squared(points[j].p)
+            let separation = points[i].separation + points[j].separation
+            if is_better(best, score, separation, SQUARED_CULL_TOLERANCE) {
+                best = BestPoint { score: score, separation: separation, at: .Some(i) }
+                other = j
+            }
+        }
+    }
+    (best.at ?? 0, other, best.score)
+}
+
+/// Chooses two points that are far apart, the one that makes the largest triangle with them, and the one that adds the most area to that.
+priv fn cull_points(points: [FlatPoint], sweep: bool) -> KeptPoints {
+    let count = points.len
+    if count <= 1 { return KeptPoints { index: [if count == 0 { 0 } else { points[0].index }, 0, 0, 0], count: count } }
+    let (i1, i2, far) = farthest_pair(points, sweep)
+    if far < SQUARED_CULL_TOLERANCE {
+        // All in one place: the deepest.
+        let deepest: u64 = 0
+        for i in 1..count { if points[i].separation < points[deepest].separation { deepest = i } }
+        return KeptPoints { index: [points[deepest].index, 0, 0, 0], count: 1 }
+    }
+    let kept = KeptPoints { index: [points[i1].index, points[i2].index, 0, 0], count: 2 }
+    if count == 2 { return kept }
+
+    let a = points[i1].p
+    let b = points[i2].p
+    let ba = b.sub(a)
+    let best = BestPoint {}
+    let best_area: f32 = 0.0
+    for i in 0..count {
+        if i == i1 || i == i2 { continue }
+        let area = ba.cross(points[i].p.sub(a))
+        let score = abs_f32(area)
+        if is_better(best, score, points[i].separation, SQUARED_CULL_TOLERANCE) {
+            best = BestPoint { score: score, separation: points[i].separation, at: .Some(i) }
+            best_area = area
+        }
+    }
+    let .Some(i3) = best.at else { return kept }
+    kept.index[2] = points[i3].index
+    kept.count = 3
+    if count == 3 { return kept }
+
+    // Turning left.
+    let c = points[i3].p
+    if best_area < 0.0 {
+        c = b
+        b = points[i3].p
+        ba = b.sub(a)
+    }
+    let cb = c.sub(b)
+    let ac = a.sub(c)
+    best = BestPoint {}
+    for i in 0..count {
+        if i == i1 || i == i2 || i == i3 { continue }
+        let p = points[i].p
+        let score = max_f32(p.sub(a).cross(ba), max_f32(p.sub(b).cross(cb), p.sub(c).cross(ac)))
+        if is_better(best, score, points[i].separation, SQUARED_CULL_TOLERANCE) {
+            best = BestPoint { score: score, separation: points[i].separation, at: .Some(i) }
+        }
+    }
+    if best.at is .Some(i4) {
+        kept.index[3] = points[i4].index
+        kept.count = 4
+    }
+    kept
+}
+
+/// Up to this many points every pair is looked at.
+priv const FEW_POINTS: u64 = 64
+/// The same once those in the middle are gone.
+priv const FEW_OUTER_POINTS: u64 = 256
+
+/// Leaves out points that are inside of the octagon of those that are farthest in eight directions. Gives how many stay, in front.
+priv fn drop_inner_points(mut points: [FlatPoint], margin: f32) -> u64 {
+    let extremes: [u64; 8] = [0; 8]
+    let bests = octagon_offsets(points[0].p)
+    for i in 1..points.len {
+        let values = octagon_offsets(points[i].p)
+        for k in 0..8u64 {
+            if values[k] > bests[k] {
+                bests[k] = values[k]
+                extremes[k] = i
+            }
+        }
+    }
+
+    let normals: [Vec2; 8] = [Vec2 {}; 8]
+    let offsets: [f32; 8] = [0.0; 8]
+    let sides: u64 = 0
+    for k in 0..8u64 {
+        let a = points[extremes[k]].p
+        let b = points[extremes[(k + 1) & 7]].p
+        let normal = Vec2.new(a.y - b.y, b.x - a.x)
+        let length = normal.length()
+        if length == 0.0 { continue }
+        normals[sides] = normal
+        offsets[sides] = normal.dot(a) + margin * length
+        sides += 1
+    }
+    if sides < 3 { return points.len }
+
+    let kept: u64 = 0
+    for i in 0..points.len {
+        let inside = for k in 0..sides { if normals[k].dot(points[i].p) <= offsets[k] { break false } } else { true }
+        if !inside {
+            points[kept] = points[i]
+            kept += 1
+        }
+    }
+    kept
+}
+
+/// How far a point is along each eighth of a turn.
+@inline
+priv fn octagon_offsets(p: Vec2) -> [f32; 8] { [p.x, p.x + p.y, p.y, p.y - p.x, -p.x, -p.x - p.y, -p.y, p.x - p.y] }
+
+/// If all that was kept is apart and the deepest point is clearly deeper, it takes the place of the one that is missed least.
+priv fn keep_deepest(mut kept: KeptPoints, points: [LocalManifoldPoint], origin: Vec3, u: Vec3, v: Vec3) {
+    let deepest: u64 = 0
+    for i in 1..points.len { if points[i].separation < points[deepest].separation { deepest = i } }
+    let least = std.f32.MAX
+    for i in 0..kept.count {
+        if kept.index[i].to_u64() == deepest { return }
+        least = min_f32(least, points[kept.index[i].to_u64()].separation)
+    }
+    let separation = points[deepest].separation
+    if separation <= 0.0 || separation >= least - LINEAR_SLOP { return }
+
+    let replaced: u64 = 0
+    let best_area: f32 = -1.0
+    for candidate in 0..kept.count {
+        let ring: [Vec2; 4] = [Vec2 {}; 4]
+        for i in 0..kept.count {
+            let d = points[if i == candidate { deepest } else { kept.index[i].to_u64() }].point.sub(origin)
+            ring[i] = Vec2.new(d.dot(u), d.dot(v))
+        }
+        let area: f32 = 0.0
+        for i in 0..kept.count {
+            for j in i + 1..kept.count {
+                for k in j + 1..kept.count { area = max_f32(area, abs_f32(ring[j].sub(ring[i]).cross(ring[k].sub(ring[i])))) }
+            }
+        }
+        if area > best_area {
+            best_area = area
+            replaced = candidate
+        }
+    }
+    kept.index[replaced] = deepest.to_u32()
+}
+
+/// Leaves the four points, or fewer, that hold a shape best, in front. Gives how many. `flat` is room to work in.
+priv fn reduce_cluster(mut points: [LocalManifoldPoint], mut flat: Vec<FlatPoint>, normal: Vec3) -> u64 {
+    let count = points.len
+    if count <= 1 { return count }
+    let u = normal.perp()
+    let v = normal.cross(u)
+    let origin = points[0].point
+    grow_to(mut flat, count, FlatPoint {})
+    for i in 0..count {
+        let d = points[i].point.sub(origin)
+        flat[i] = FlatPoint { p: Vec2.new(d.dot(u), d.dot(v)), separation: points[i].separation, index: i.to_u32() }
+    }
+    let outer = if count <= FEW_POINTS { count } else { drop_inner_points(mut flat[0..count], CULL_TOLERANCE) }
+    let kept = cull_points(flat[0..outer], count > FEW_POINTS && outer > FEW_OUTER_POINTS)
+    keep_deepest(mut kept, points, origin, u, v)
+
+    let chosen: [LocalManifoldPoint; 4] = [LocalManifoldPoint {}; 4]
+    for i in 0..kept.count { chosen[i] = points[kept.index[i].to_u64()] }
+    for i in 0..kept.count { points[i] = chosen[i] }
+    kept.count
+}

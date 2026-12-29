@@ -1,0 +1,344 @@
+/// Contacts between spheres and capsules, eight at a time: where they touch, as `write_sphere_contact`, `write_capsule_sphere_contact` and
+/// `write_capsule_contact` say, and what `update_convex_contact` makes of that. To the bit.
+namespace bbox3d
+
+/// A sphere or a capsule in a register, in a list that goes with `World.shapes`: the first center and the radius, then the second center and 1 for
+/// a capsule. Both centers of a sphere are the same, and its last lane is -1 if they are at the origin, 0 otherwise.
+/// All zero for any other shape.
+@derive(Copy)
+pub struct RoundShape { pub row: simd<f32, 8> }
+
+@inline
+pub fn RoundShape.of(g: Geometry) -> RoundShape {
+    match g {
+        .Sphere { sphere } => {
+            let c = sphere.center
+            let at_origin = c.x.to_bits() | c.y.to_bits() | c.z.to_bits() == 0
+            RoundShape { row: std.simd.f32x8.from_array([c.x, c.y, c.z, sphere.radius, c.x, c.y, c.z, if at_origin { -1.0 } else { 0.0 }]) }
+        }
+        .Capsule { capsule } => {
+            let (a, b) = (capsule.center1, capsule.center2)
+            RoundShape { row: std.simd.f32x8.from_array([a.x, a.y, a.z, capsule.radius, b.x, b.y, b.z, 1.0]) }
+        }
+        .Hull { .. } | .Mesh { .. } | .HeightField { .. } | .Compound { .. } => RoundShape { row: splat_x8(0.0) },
+    }
+}
+
+/// Eight spheres or capsules.
+@derive(Copy)
+priv struct RoundShapex8 { c1: Vec3x8, c2: Vec3x8, radius: simd<f32, 8>, is_capsule: simd<bool, 8> }
+
+@inline(always)
+priv fn RoundShapex8.of(rows: [simd<f32, 8>; 8]) -> RoundShapex8 {
+    let c = transpose_x8(rows)
+    RoundShapex8 { c1: Vec3x8 { x: c[0], y: c[1], z: c[2] }, c2: Vec3x8 { x: c[4], y: c[5], z: c[6] }, radius: c[3], is_capsule: c[7] > splat_x8(0.0) }
+}
+
+/// What was found of eight contacts. A row is of one contact.
+@derive(Copy)
+pub struct RoundLanes {
+    /// A bit for each lane that was looked at. The others are for `collide_again`.
+    pub done: u32
+    /// Those of them that have a point.
+    touching: u32
+    /// Those that have none, and a plane between them for `ContactGap`.
+    parted: u32
+    /// Of the point: the normal and the separation, and then its anchor on the first body. In the world.
+    points: [simd<f32, 8>; 8]
+    /// Its anchor on the second.
+    others: [simd<f32, 8>; 8]
+    /// `ContactGap`, first the plane, the center and the radius, and then the rest.
+    gaps: [simd<f32, 8>; 8]
+    ends: [simd<f32, 8>; 8]
+    /// The impulse of the point from the last step, in the lanes of `persisted`, which had it.
+    impulses: [f32; 8]
+    persisted: u32
+    /// The lanes of which `are_materials_plain` is true.
+    plain: u32
+}
+
+/// None was looked at.
+@inline(always)
+pub fn RoundLanes.none() -> RoundLanes {
+    let rows = [splat_x8(0.0); 8]
+    RoundLanes { done: 0, touching: 0, parted: 0, points: rows, others: rows, gaps: rows, ends: rows, impulses: [0.0; 8], persisted: 0, plain: 0 }
+}
+
+/// Looks at the contacts in the lanes of `wanted`, of which `s` has to know where the bodies are. Capsules that are nearly parallel can touch in two
+/// points, and those that touch are left out. So are capsules that are hardly longer than a sphere.
+@inline(never)
+pub fn RoundLanes.of(w: World, ids: [i32; 8], wanted: u32, s: SortedOut) -> RoundLanes {
+    let zero = splat_x8(0.0)
+    let one = splat_x8(1.0)
+    let rows_a: [simd<f32, 8>; 8] = [zero; 8]
+    let rows_b: [simd<f32, 8>; 8] = [zero; 8]
+    let centers: [simd<f32, 8>; 8] = [zero; 8]
+    let impulses: [f32; 8] = [0.0; 8]
+    let persisted: u32 = 0
+    let plain: u32 = 0
+    let views = ShapeViews { shapes: w.shapes[..], solids: w.solids, materials: w.shape_materials[..], world_id: w.world_id }
+    let id = (FeaturePair {}).id()
+    let bits: u32 = wanted
+    while bits != 0 {
+        let lane = bits.trailing_zeros().to_u64()
+        bits = bits & (bits - 1)
+        let at = ids[lane].to_u64()
+        let c = w.contact_sims[at]
+        rows_a[lane] = w.round_shapes[c.shape_a.to_u64()].row
+        rows_b[lane] = w.round_shapes[c.shape_b.to_u64()].row
+        centers[lane] = join_x4(pose_of(w, c.sim_code_a, at, 0).local_center, pose_of(w, c.sim_code_b, at, 1).local_center)
+        plain = plain | (if are_materials_plain(views, c) { 1u32 << lane.to_u32() } else { 0 })
+        // Read for all of them here, where the computer does not have to wait for one before it goes for the next.
+        if c.flags & SIM_TOUCHING != 0 {
+            let old = w.contact_surfaces[at].manifold_start.to_u64()
+            // Two capsules can have had two points, of other features.
+            for j in 0..w.manifolds.all[old].point_count.to_u64() {
+                if w.manifolds.all[old].points[j].feature_id != id { continue }
+                impulses[lane] = w.manifolds.all[old].points[j].normal_impulse
+                persisted = persisted | 1u32 << lane.to_u32()
+                break
+            }
+        }
+    }
+    let a = RoundShapex8.of(rows_a)
+    let b = RoundShapex8.of(rows_b)
+    let too_short = lanes_of(0)
+    let side_by_side = lanes_of(0)
+
+    // The point of the first shape's segment that is nearest to the center of a sphere. A sphere has a segment of one point.
+    let b1 = s.rotation.rotate(b.c1).add(s.position)
+    let along = a.c2.sub(a.c1)
+    let alpha = along.dot(b1.sub(a.c1))
+    let length = along.dot(along)
+    let on_a = a.c1.mul_add(alpha / length, along)
+    on_a = blend3_x8(on_a, a.c2, alpha > length)
+    on_a = blend3_x8(on_a, a.c1, alpha <= zero)
+    let on_b = b1
+    if any_x8(b.is_capsule) {
+        // As `segment_distance`.
+        let b2 = s.rotation.rotate(b.c2).add(s.position)
+        let d2 = b2.sub(b1)
+        let r = a.c1.sub(b1)
+        let k = along.dot(d2)
+        let c = along.dot(r)
+        let e = d2.dot(d2)
+        let f = d2.dot(r)
+        let denom = length * e - k * k
+        let s1 = keep_x8(clamp_x8((k * f - c * e) / denom, zero, one), denom > splat_x8(TINY))
+        let s2 = (k * s1 + f) / e
+        let before = s2 < zero
+        let after = s2 > one
+        s1 = blend_x8(s1, clamp_x8((k - c) / length, zero, one), after)
+        s1 = blend_x8(s1, clamp_x8(-c / length, zero, one), before)
+        s2 = blend_x8(blend_x8(s2, one, after), zero, before)
+        on_a = blend3_x8(on_a, a.c1.mul_add(s1, along), b.is_capsule)
+        on_b = blend3_x8(on_b, b1.mul_add(s2, d2), b.is_capsule)
+
+        let long = splat_x8(1.01 * MIN_CAPSULE_LENGTH * MIN_CAPSULE_LENGTH)
+        too_short = b.is_capsule & !((length > long) & (e > long))
+        let across = along.scale(one / sqrt_x8(length)).cross(d2.scale(one / sqrt_x8(e)))
+        side_by_side = b.is_capsule & (across.dot(across) < splat_x8(0.05 * 0.05))
+    }
+
+    let offset = on_b.sub(on_a)
+    let distance_squared = offset.dot(offset)
+    let radius = a.radius + b.radius
+    let most = radius + splat_x8(SPECULATIVE_DISTANCE)
+    let is_apart = distance_squared > most * most
+    // Where the segments of two capsules cross there is no normal.
+    let least = splat_x8(0.01 * LINEAR_SLOP)
+    let crossing = b.is_capsule & (distance_squared < least * least)
+    let distance = sqrt_x8(distance_squared)
+    let normal = blend3_x8(Vec3x8.splat(Vec3.AXIS_Y), offset.scale(one / distance), distance * distance > splat_x8(TINY))
+
+    let done = wanted & (!too_short & (is_apart | !side_by_side)).bitmask()
+    let parted = done & is_apart.bitmask()
+    let touching = done & ~(parted | crossing.bitmask())
+    let out = RoundLanes.none()
+    out.done = done
+    out.touching = touching
+    out.parted = parted
+    out.impulses = impulses
+    out.persisted = persisted
+    out.plain = plain
+
+    if touching != 0 {
+        // The sums in the order that each pair of shapes has.
+        let from_a = on_a.mul_add(a.radius, normal).add(on_b).mul_sub(b.radius, normal)
+        let from_b = on_b.mul_sub(b.radius, normal).add(on_a).mul_add(a.radius, normal)
+        let point = blend3_x8(from_a, from_b, a.is_capsule & !b.is_capsule).scale(splat_x8(0.5))
+        let turn = Matrix3x8.from_quat(s.now_a)
+        let c = transpose_x8(centers)
+        let center_a = s.now_a.rotate(Vec3x8 { x: c[0], y: c[1], z: c[2] })
+        let center_b = s.now_b.rotate(Vec3x8 { x: c[4], y: c[5], z: c[6] })
+        let n = turn.mul_vec(normal)
+        let anchor = turn.mul_vec(point)
+        let p = anchor.sub(center_a)
+        let q = anchor.add(Vec3x8.zero().sub(s.between)).sub(center_b)
+        out.points = transpose_x8([n.x, n.y, n.z, distance - radius, p.x, p.y, p.z, zero])
+        out.others = transpose_x8([q.x, q.y, q.z, zero, zero, zero, zero, zero])
+    }
+    if parted != 0 {
+        // As `remember_round_gap`.
+        let top = max_x8(normal.dot(a.c1), normal.dot(a.c2)) + a.radius
+        let center = b.c1.add(b.c2).scale(splat_x8(0.5))
+        let half = b.c2.sub(center)
+        let far = center.abs().add(half.abs())
+        let slack = splat_x8(LINEAR_SLOP) + splat_x8(GAP_ROUNDING) * (abs_x8(top) + (far.x + far.y + far.z) + b.radius)
+        let offset = top + splat_x8(SPECULATIVE_DISTANCE) + slack
+        out.gaps = transpose_x8([normal.x, normal.y, normal.z, offset, center.x, center.y, center.z, half.length() + b.radius])
+        out.ends = transpose_x8([half.x, half.y, half.z, b.radius, zero, zero, zero, zero])
+    }
+    out
+}
+
+/// Does what `collide_again` does, for the contact in a lane that was looked at.
+pub fn finish_round_contact<H: StepHooks>(
+    w: ShapeViews, mut hooks: H, mut sim: ContactSim, mut surface: ContactSurface, mut gap: ContactGap, mut manifolds: ManifoldPool, r: RoundLanes,
+    s: SortedOut, lane: u64,
+) -> bool {
+    let bit = 1u32 << lane.to_u32()
+    let had_point = sim.flags & SIM_TOUCHING != 0
+    let flags = cache_round_pose(mut sim, s.turns[lane], s.position.lane(lane))
+    if r.touching & bit == 0 {
+        if r.parted & bit != 0 {
+            let g: [f32; 8] = std.simd.f32x8.to_array(r.gaps[lane])
+            let e: [f32; 8] = std.simd.f32x8.to_array(r.ends[lane])
+            gap = ContactGap {
+                normal: Vec3.new(g[0], g[1], g[2]), offset: g[3], center: Vec3.new(g[4], g[5], g[6]), radius: g[7], extents: Vec3.new(e[0], e[1], e[2]),
+                end_radius: e[3],
+            }
+            flags = flags | SIM_GAP_ROUND
+        }
+        if had_point { drop_manifold(mut manifolds, mut surface) }
+        sim.flags = if had_point { flags | SIM_STOPPED_TOUCHING } else { flags }
+        return had_point
+    }
+
+    write_round_point(w, mut hooks, mut sim, mut surface, mut manifolds, flags, had_point, r.points[lane], r.others[lane], r.impulses[lane],
+        r.persisted & bit != 0, r.plain & bit != 0)
+    !had_point
+}
+
+@inline(always)
+priv fn cache_round_pose(mut sim: ContactSim, turns: simd<f32, 8>, position: Vec3) -> u32 {
+    let t: [f32; 8] = std.simd.f32x8.to_array(turns)
+    sim.cached_rotation_a = Quat.new(t[0], t[1], t[2], t[3])
+    sim.cached_rotation_b = Quat.new(t[4], t[5], t[6], t[7])
+    sim.cached_position = position
+    (sim.flags & ~(SIM_RECYCLED | SIM_RECYCLE_HINT | SIM_TOUCHING | SIM_ANY_GAP)) | SIM_RELATIVE_TRANSFORM_VALID | SIM_BOXES_OVERLAP
+}
+
+@inline(always)
+priv fn write_round_point<H: StepHooks>(
+    w: ShapeViews, mut hooks: H, mut sim: ContactSim, mut surface: ContactSurface, mut manifolds: ManifoldPool, flags: u32, had_point: bool,
+    point: simd<f32, 8>, other: simd<f32, 8>, impulse: f32, persisted: bool, plain: bool,
+) {
+    if !had_point {
+        surface.manifold_start = manifolds.alloc(1)
+        surface.manifold_count = 1
+    }
+    let start = surface.manifold_start.to_u64()
+    let p: [f32; 8] = std.simd.f32x8.to_array(point)
+    let q: [f32; 8] = std.simd.f32x8.to_array(other)
+    manifolds.all[start].normal = Vec3.new(p[0], p[1], p[2])
+    manifolds.all[start].point_count = 1
+    manifolds.all[start].points[0] = ManifoldPoint {
+        anchor_a: Vec3.new(p[4], p[5], p[6]), anchor_b: Vec3.new(q[0], q[1], q[2]), separation: p[3], base_separation: p[3], feature_id: (FeaturePair {}).id(),
+        triangle_index: NONE, normal_impulse: impulse, persisted: persisted,
+    }
+    mix_two_materials(w, mut hooks, sim, mut surface, sim.cached_rotation_a, sim.cached_rotation_b, plain)
+    let with_hits = if has_hit_events(w, sim) { flags | SIM_ENABLE_HIT_EVENT } else { flags & ~SIM_ENABLE_HIT_EVENT }
+    sim.flags = with_hits | SIM_TOUCHING | (if had_point { 0 } else { SIM_STARTED_TOUCHING })
+}
+
+/// A full group of spheres at the origins of awake bodies, with one body of each pair too fast for recycling.
+/// The relative position already gives the distance, so there is no need to read or keep separating planes.
+@inline(never)
+priv fn update_fast_spheres<H: StepHooks>(mut w: World, mut hooks: H, ids: [i32; 8]) -> bool {
+    let zero = splat_x8(0.0)
+    let turns: [simd<f32, 8>; 8] = [zero; 8]
+    let origins: [simd<f32, 8>; 8] = [zero; 8]
+    let radii_a: [f32; 8] = [0.0; 8]
+    let radii_b: [f32; 8] = [0.0; 8]
+    let offsets = std.simd.u32x8.splat(0)
+    let overlap: u32 = 0
+    for lane in 0..8u64 {
+        let c = w.contact_sims[ids[lane].to_u64()]
+        if c.flags & (CONTACT_ROUND | SIM_ENABLE_PRE_SOLVE) != CONTACT_ROUND || c.sim_code_a < 0 || c.sim_code_b < 0 { return false }
+        let a = w.step.poses[c.sim_code_a.to_u64()]
+        let b = w.step.poses[c.sim_code_b.to_u64()]
+        let i = c.shape_a.to_u64()
+        let j = c.shape_b.to_u64()
+        let ra = w.round_shapes[i].row
+        let rb = w.round_shapes[j].row
+        if ra.lane(7) != -1.0 || rb.lane(7) != -1.0 { return false }
+        radii_a[lane] = ra.lane(3)
+        radii_b[lane] = rb.lane(3)
+        turns[lane] = join_x4(a.rotation, b.rotation)
+        origins[lane] = join_x4(a.origin, b.origin)
+        offsets = offsets | to_bits_x8(join_x4(a.local_center, b.local_center))
+        let hit = BoxV.from_aabb(w.fat_aabbs[i]).overlaps(BoxV.from_aabb(w.fat_aabbs[j]))
+        overlap = overlap | (if hit { 1u32 << lane.to_u32() } else { 0 })
+    }
+    let o = transpose_x8(origins)
+    let slow = ((to_bits_x8(o[3]) | to_bits_x8(o[7])) & std.simd.u32x8.splat(BODY_IS_FAST)) == std.simd.u32x8.splat(0)
+    if slow.bitmask() != 0 || (offsets == std.simd.u32x8.splat(0)).bitmask() != 255 { return false }
+
+    // Only now is the whole group known to qualify. Nothing in the world has changed yet.
+    let q = transpose_x8(turns)
+    let a = Quatx8 { v: Vec3x8 { x: q[0], y: q[1], z: q[2] }, s: q[3] }
+    let between = Vec3x8 { x: o[4] - o[0], y: o[5] - o[1], z: o[6] - o[2] }
+    let position = a.inv_rotate(between)
+    let rows = transpose_x8([position.x, position.y, position.z, zero, zero, zero, zero, zero])
+    let ra = std.simd.f32x8.from_array(radii_a)
+    let rb = std.simd.f32x8.from_array(radii_b)
+    let radius = ra + rb
+    let reach = radius + splat_x8(SPECULATIVE_DISTANCE)
+    // As in the full transform, adding a rotated positive zero fixes the sign of a zero coordinate.
+    let center = Vec3x8.zero().add(position)
+    let squared = center.dot(center)
+    let touching = overlap & ~(squared > reach * reach).bitmask()
+    let points = [zero; 8]
+    let others = [zero; 8]
+    if touching != 0 {
+        let distance = sqrt_x8(squared)
+        let normal = blend3_x8(Vec3x8.splat(Vec3.AXIS_Y), center.scale(splat_x8(1.0) / distance), distance * distance > splat_x8(TINY))
+        let point = Vec3x8.zero().mul_add(ra, normal).add(center).mul_sub(rb, normal).scale(splat_x8(0.5))
+        let turn = Matrix3x8.from_quat(a)
+        let n = turn.mul_vec(normal)
+        let anchor = turn.mul_vec(point)
+        let other = anchor.add(Vec3x8 { x: o[0] - o[4], y: o[1] - o[5], z: o[2] - o[6] })
+        points = transpose_x8([n.x, n.y, n.z, distance - radius, anchor.x, anchor.y, anchor.z, zero])
+        others = transpose_x8([other.x, other.y, other.z, zero, zero, zero, zero, zero])
+    }
+    let views = ShapeViews { shapes: w.shapes[..], solids: w.solids, materials: w.shape_materials[..], world_id: w.world_id }
+    for lane in 0..8u64 {
+        let id = ids[lane]
+        let at = id.to_u64()
+        let before = w.contact_sims[at].flags
+        let bit = 1u32 << lane.to_u32()
+        if overlap & bit == 0 {
+            w.contact_sims[at].flags = part_flags(before)
+            w.step.changed.set(id)
+            continue
+        }
+        let sim = w.contact_sims[at]
+        let had = before & SIM_TOUCHING != 0
+        let flags = cache_round_pose(mut sim, turns[lane], row_vec3(rows[lane], 0))
+        if touching & bit != 0 {
+            w.step.outdated.set_grow(id)
+            // A pair of spheres has only one feature pair, so an old point always persists.
+            let old = if had { w.manifolds.all[w.contact_surfaces[at].manifold_start.to_u64()].points[0].normal_impulse } else { 0.0 }
+            let plain = are_materials_plain(views, sim)
+            write_round_point(views, mut hooks, mut sim, mut w.contact_surfaces[at], mut w.manifolds, flags, had, points[lane], others[lane], old, had, plain)
+            if !had { w.step.changed.set(id) }
+        } else if had {
+            drop_manifold(mut w.manifolds, mut w.contact_surfaces[at])
+            sim.flags = flags | SIM_STOPPED_TOUCHING
+            w.step.changed.set(id)
+        } else { sim.flags = flags }
+        w.contact_sims[at] = sim
+    }
+    true
+}

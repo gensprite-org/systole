@@ -5,8 +5,10 @@ namespace systole
 pub service Outside {
     /// Tells it that a tick is about to run, so that it knows which one a crash was in.
     fn reached(tick: u64);
-    /// Reads one of the project's scene files, or a file of `assets/` that `copies` name.
+    /// Reads one of the project's scene files, or a file of `assets/` that `copies` or `tiles` name.
     fn read(path: str) -> str fails { Refusal };
+    /// Brings the triangles of a model in `assets/`, as a [[SolidText]].
+    fn solid(file: str) -> str fails { Refusal };
     /// Reads a data file of the game that is being edited, which is this game unless it was started with --edit.
     fn open(path: str) -> str fails { Refusal };
     /// Checks a data file of that game and saves it.
@@ -42,12 +44,15 @@ fn World.input_of<G: std.Json + Part>(mut w: World<G>, width: u64, height: u64, 
         typed: if used.typing { [] } else { w.players[me].typed.clone() }
         acts: used.acts.clone()
         on_ui: used.on_ui
+        partly: w.partly(player)
     }
 }
 
 /// Runs one tick: what was done to the interface, your function, then what it asked for, then the clock.
 pub fn advance<G: std.Json + Part + std.Clone + std.Storable>(mut w: World<G>, mut log: Vec<LogLine>, width: u64, height: u64, tick: (mut World<G>, Input, mut Commands) -> ()) needs { Outside } fails { Refusal } {
     w.read_copies()
+    w.bring_solids()?
+    w.bring_tiles()?
     let input = w.input_of(width, height, 1)
     for n in 2..w.players.len() + 1 { input.others.push(w.input_of(width, height, n)) }
     for n in 1..w.players.len() + 1 {
@@ -81,7 +86,7 @@ fn carry_out<G: std.Json + Part + std.Clone>(mut w: World<G>, mut log: Vec<LogLi
     match order {
         .Spawn { prefab, pos } => { let _id = w.spawn(prefab, .Some(pos))? }
         .Delete { id } => { let _gone = w.delete(id) }
-        .PlaySound { file, volume, pitch } => w.play_sound(file, volume, pitch)?
+        .PlaySound { file, volume, pitch, at, range } => w.play_sound(file, volume, pitch, at, range)?
         .Log { text } => log.push(LogLine { tick: w.tick, text: text.clone() })
         .OpenFile { path } => {
             let result = try Outside.open(path)
@@ -132,6 +137,8 @@ fn carry_out<G: std.Json + Part + std.Clone>(mut w: World<G>, mut log: Vec<LogLi
             next.asked = w.asked.clone()
             next.apart = w.apart
             next.usual = w.usual
+            // Those that the next scene needs too stay.
+            next.solids.take_from(mut w.solids)
             w = next
         }
     }
@@ -202,10 +209,17 @@ fn check_places<G>(w: World<G>) fails { Refusal } {
         if !e.scale().is_finite() { bad = "$kind.scale" }
         if e.collider is .Some(c) {
             if !c.points_are_finite() { bad = "collider.points" }
+            if c.shape is .Mesh && (e.body is .Some(_) || e.character is .Some(_) || c.trigger || e.is_flat()) {
+                fail Refusal { code: "conflict", at: "${e.id}.collider", message: "the game gave `${e.id}` a `mesh` collider and ${if c.trigger { "made it a trigger" } else if e.is_flat() { "a `transform_2d`" } else if e.body is .Some(_) { "a `body`" } else { "a `character`" }}, at tick ${w.tick}", hint: MESH_INSTEAD }
+            }
+            if c.shape is .Tiles && (e.body is .Some(_) || e.character is .Some(_) || !e.is_flat() || e.tiles is .None) {
+                fail Refusal { code: "conflict", at: "${e.id}.collider", message: "the game gave `${e.id}` a `tiles` collider and ${if e.body is .Some(_) { "a `body`" } else if e.character is .Some(_) { "a `character`" } else if e.tiles is .None { "no `tiles`" } else { "no `transform_2d`" }}, at tick ${w.tick}", hint: "it is for the ground of a flat game, which never moves by itself" }
+            }
             if c.shape is .Convex { if wrong_count(c.points.len(), e.is_flat()) is .Some(right) {
                 fail Refusal { code: "wrong_value", at: "${e.id}.collider.points", message: "the game gave `${e.id}` a `convex` collider with ${c.points.len()} points, at tick ${w.tick}", hint: "it needs $right" }
             } }
         }
+        if e.sound is .Some(s) { if !std.f64.is_finite(s.volume + s.pitch + s.time + s.low_pass + (s.range ?? 0.0)) { bad = "sound" } }
         if e.body is .Some(b) {
             if !b.vel.is_finite() { bad = "body.vel" } else if !b.spin.is_finite() { bad = "body.spin" }
             if e.character is .Some(_) { fail Refusal { code: "conflict", at: e.id.clone(), message: "the game gave `${e.id}` both a `body` and a `character`, at tick ${w.tick}", hint: "take one away: `body = .None`" } }

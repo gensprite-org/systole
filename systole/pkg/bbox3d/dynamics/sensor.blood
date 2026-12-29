@@ -1,0 +1,182 @@
+/// Sensors: shapes that touch nothing and tell what is in them. Every step ends by asking each of them who is there.
+namespace bbox3d
+
+/// What the world keeps of a shape that is a sensor. Dense, by `Shape.sensor_index`.
+pub struct Sensor {
+    pub shape: i32
+    /// What went through it in this step so fast that it may not be there at the end. See `Swept`.
+    priv hits: Vec<ShapeId>
+    /// Who was there after the last step, and who is now, by the places of the shapes. The generation of an id tells a new shape from the
+    /// one that had its place.
+    priv before: Vec<ShapeId>
+    priv now: Vec<ShapeId>
+}
+
+/// Makes a shape a sensor.
+pub fn add_sensor(mut w: World, shape: i32) {
+    let at = shape.to_u64()
+    w.shapes[at].flags = w.shapes[at].flags | SHAPE_SENSOR
+    w.shapes[at].sensor_index = count_of(w.sensors)
+    w.sensors.push(Sensor { shape: shape, hits: Vec.with_capacity<ShapeId>(4), before: Vec.with_capacity<ShapeId>(16), now: Vec.with_capacity<ShapeId>(16) })
+}
+
+/// Ends what a sensor sees, and takes it out, before its shape goes. Does nothing for other shapes.
+pub fn remove_sensor(mut w: World, shape: i32) {
+    let index = w.shapes[shape.to_u64()].sensor_index
+    if index == NONE { return }
+    let id = w.shape_id(shape)
+    let at = index.to_u64()
+    for visitor in w.sensors[at].now { w.sensor_end_events[w.end_event_index].push(SensorEndEvent { sensor: id, visitor: visitor }) }
+    w.sensors.swap(at, w.sensors.len() - 1)
+    w.sensors.truncate(w.sensors.len() - 1)
+    if at < w.sensors.len() { w.shapes[w.sensors[at].shape.to_u64()].sensor_index = index }
+    w.shapes[shape.to_u64()].sensor_index = NONE
+}
+
+/// The most sensors that a body can go through in one step without being in them at its end.
+priv const MAX_SWEPT_SENSORS: u64 = 8
+
+/// How many rounds of each kind a time of impact takes, at most.
+@derive(Copy, Eq)
+pub struct ToiIterations { pub distance: u32 = 0, pub push_back: u32 = 0, pub root: u32 = 0 }
+
+pub fn ToiIterations.max(a: ToiIterations, b: ToiIterations) -> ToiIterations {
+    ToiIterations { distance: std.num.max(a.distance, b.distance), push_back: std.num.max(a.push_back, b.push_back), root: std.num.max(a.root, b.root) }
+}
+
+/// What a fast body finds on its way: how much work it was, and the sensors that it goes through, until it is known where it stops.
+@derive(Copy)
+pub struct Swept {
+    pub toi: ToiIterations = ToiIterations {},
+    priv count: u64 = 0,
+    priv sensors: [i32; 8] = [NONE; 8],
+    priv visitors: [i32; 8] = [NONE; 8],
+    priv fractions: [f32; 8] = [0.0; 8],
+}
+
+/// Whether continuous collision looks at a sensor for a shape: both have to want it.
+@inline
+pub fn sensor_wants(sensor: Shape, visitor: Shape) -> bool { sensor.flags & visitor.flags & SHAPE_SENSOR_EVENTS != 0 }
+
+/// Remembers that a shape meets a sensor at `fraction`, when it is known to stop at `end` or before.
+@inline
+pub fn Swept.add(mut s: Swept, sensor: i32, visitor: i32, fraction: f32, end: f32) {
+    // With the fraction of the end it is not met, and `report_swept` leaves it out.
+    if !(fraction <= end) || s.count == MAX_SWEPT_SENSORS { return }
+    s.sensors[s.count] = sensor
+    s.visitors[s.count] = visitor
+    s.fractions[s.count] = fraction
+    s.count += 1
+}
+
+/// Keeps what a sweep found, and tells the sensors that the body met before the `end` of its way.
+pub fn report_swept(mut w: World, s: Swept, end: f32) {
+    w.step.toi = w.step.toi.max(s.toi)
+    for i in 0..s.count {
+        if !(s.fractions[i] < end) { continue }
+        let index = w.shapes[s.sensors[i].to_u64()].sensor_index.to_u64()
+        let visitor = w.shape_id(s.visitors[i])
+        w.sensors[index].hits.push(visitor)
+    }
+}
+
+/// The last part of a step: each sensor finds who is in it, and the events tell what changed.
+pub fn update_sensors<H: StepHooks>(mut w: World, mut hooks: H) {
+    if w.sensors.is_empty() { return }
+    // Apart from the world while they look at it. No sensor depends on another.
+    let sensors = std.mem.take(mut w.sensors)
+    let points = std.mem.take(mut w.step.visitor_points)
+    for sensor in mut sensors { find_visitors(w, mut hooks, mut points, mut sensor) }
+    for sensor in sensors { tell_changes(mut w, sensor) }
+    w.sensors = move sensors
+    w.step.visitor_points = move points
+}
+
+priv fn find_visitors<H: StepHooks>(w: World, mut hooks: H, mut points: Vec<Vec3>, mut sensor: Sensor) {
+    std.mem.swap(mut sensor.before, mut sensor.now)
+    sensor.now.clear()
+    sensor.now.append_copy(sensor.hits)
+    sensor.hits.clear()
+    let shape = w.shapes[sensor.shape.to_u64()]
+    if w.bodies[shape.body.to_u64()].set_index == DISABLED_SET || shape.flags & SHAPE_SENSOR_EVENTS == 0 { return }
+
+    let transform = w.sim_at(shape.body).transform.relative_to(Pos.ZERO)
+    for kind in 0..3u64 {
+        let _ = w.broad_phase.trees[kind].query(shape.aabb, shape.filter.mask_bits, false, { _proxy, user =>
+            let other = user.to_i32()
+            if is_visitor(w, mut hooks, mut points, sensor.shape, shape, transform, other) { sensor.now.push(w.shape_id(other)) }
+            true
+        })
+    }
+    sort_visitors(mut sensor.now)
+}
+
+/// Whether a shape whose box is near that of a sensor is one that it sees, and is in it.
+priv fn is_visitor<H: StepHooks>(
+    w: World, mut hooks: H, mut points: Vec<Vec3>, index: i32, sensor: Shape, transform: Transform, other: i32,
+) -> bool {
+    let visitor = w.shapes[other.to_u64()]
+    if !visitor.geometry.is_convex() { return false }
+    // The sensor is on its own body, so this leaves out itself too.
+    if visitor.flags & SHAPE_SENSOR_EVENTS == 0 || visitor.body == sensor.body || !sensor.filter.should_collide(visitor.filter) { return false }
+    if (sensor.flags | visitor.flags) & SHAPE_CUSTOM_FILTERING != 0 && !hooks.should_collide(w.shape_id(index), w.shape_id(other)) { return false }
+
+    let solids: Solids = w.solids
+    let to_sensor = transform.inv_mul(w.sim_at(visitor.body).transform.relative_to(Pos.ZERO))
+    let core = visitor.geometry.core_points()
+    points.clear()
+    for p in visitor.geometry.cloud(solids, core) { points.push(to_sensor.point(p)) }
+    sensor.geometry.overlaps(solids, Transform.IDENTITY, ShapeProxy.new(points, visitor.geometry.radius()))
+}
+
+/// Puts visitors in the order of their places, each once: one that went through can be there at the end as well.
+priv fn sort_visitors(mut visitors: Vec<ShapeId>) {
+    if visitors.len() < 2 { return }
+    visitors.sort_unstable_by { (a: ShapeId, b: ShapeId) -> Ordering => a.index1.cmp(b.index1) }
+    let count: u64 = 1
+    for i in 1..visitors.len() {
+        if visitors[i].index1 == visitors[count - 1].index1 { continue }
+        visitors[count] = visitors[i]
+        count += 1
+    }
+    visitors.truncate(count)
+}
+
+/// Writes who came and who left, by going through both lists at once.
+priv fn tell_changes(mut w: World, sensor: Sensor) {
+    if sensor.before.is_empty() && sensor.now.is_empty() { return }
+    let id = w.shape_id(sensor.shape)
+    let (i, j) = (0u64, 0u64)
+    while i < sensor.before.len() || j < sensor.now.len() {
+        let left = j == sensor.now.len() || (i < sensor.before.len() && is_earlier(sensor.before[i], sensor.now[j]))
+        if left {
+            w.sensor_end_events[w.end_event_index].push(SensorEndEvent { sensor: id, visitor: sensor.before[i] })
+            i += 1
+        } else if i == sensor.before.len() || is_earlier(sensor.now[j], sensor.before[i]) {
+            w.sensor_begin_events.push(SensorBeginEvent { sensor: id, visitor: sensor.now[j] })
+            j += 1
+        } else {
+            i += 1
+            j += 1
+        }
+    }
+}
+
+/// By the place of a shape, and then by which of those that had the place it is.
+@inline
+priv fn is_earlier(a: ShapeId, b: ShapeId) -> bool { a.index1 < b.index1 || (a.index1 == b.index1 && a.generation < b.generation) }
+
+pub fn World.is_sensor(w: World, id: ShapeId) -> bool fails { WorldError } { w.shapes[w.shape_index(id)?.to_u64()].sensor_index != NONE }
+
+/// The shapes that were in a sensor after the last step, in the order of their places. None if the shape is no sensor. A shape that was
+/// destroyed since then is still there, with an id that is stale.
+pub fn World.sensor_overlaps(w: World, id: ShapeId) -> [ShapeId] fails { WorldError } {
+    let index = w.shapes[w.shape_index(id)?.to_u64()].sensor_index
+    if index == NONE { w.nobody[..] } else { w.sensors[index.to_u64()].now[..] }
+}
+
+/// The shapes that began to be in a sensor in the last step. They come by sensors, and for each by the places of the shapes.
+pub fn World.sensor_begin_events(w: World) -> [SensorBeginEvent] { w.sensor_begin_events[..] }
+
+/// The shapes that are no longer in a sensor since the last step, or since the one before it. Some may have been destroyed, as may the sensor.
+pub fn World.sensor_end_events(w: World) -> [SensorEndEvent] { w.sensor_end_events[1 - w.end_event_index][..] }

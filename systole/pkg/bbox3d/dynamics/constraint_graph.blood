@@ -1,4 +1,4 @@
-/// Contacts that touch, sorted into colors so that no dynamic body is twice in one. Those of a color can be solved at once.
+/// Contacts that touch and joints, sorted into colors so that no dynamic body is twice in one. Those of a color can be solved at once.
 namespace bbox3d
 
 /// The color of the contacts that fit in no other. They are solved one after another.
@@ -15,6 +15,8 @@ pub struct GraphColor {
     pub convex: Vec<i32>
     /// Ids of the others: those of meshes, and all in the overflow.
     pub others: Vec<i32>
+    /// Ids of joints.
+    pub joints: Vec<i32>
 }
 
 pub struct ConstraintGraph { pub colors: Vec<GraphColor> }
@@ -24,7 +26,7 @@ pub fn ConstraintGraph.new(body_capacity: u64) -> ConstraintGraph {
     for i in 0..GRAPH_COLOR_COUNT.to_i32() {
         let bodies = BitSet.new(if i == OVERFLOW_COLOR { 0 } else { std.num.max(body_capacity, 8) })
         if i != OVERFLOW_COLOR { bodies.reset(std.num.max(body_capacity, 8)) }
-        colors.push(GraphColor { bodies: move bodies, convex: [], others: [] })
+        colors.push(GraphColor { bodies: move bodies, convex: [], others: [], joints: [] })
     }
     ConstraintGraph { colors: move colors }
 }
@@ -68,9 +70,12 @@ pub fn add_contact_to_graph(mut w: World, contact: i32) {
     let color = assign_color(mut w.graph, a, b, body_a.body_type == .Dynamic, body_b.body_type == .Dynamic)
     let k = color.to_u64()
     w.contacts[at].color_index = color
-    w.contacts[at].sim_code_a = body_a.sim_code()
-    w.contacts[at].sim_code_b = body_b.sim_code()
-    if is_other(w.contacts[at].flags, color) {
+    w.contact_sims[at].sim_code_a = body_a.sim_code()
+    w.contact_sims[at].sim_code_b = body_b.sim_code()
+    // One that wakes after the narrow phase is solved in this step with the separations that it went to sleep with.
+    w.contact_sims[at].flags = w.contact_sims[at].flags & ~SIM_RECYCLED
+    w.step.outdated.set_grow(contact)
+    if is_other(w.contact_sims[at].flags, color) {
         w.contacts[at].local_index = count_of(w.graph.colors[k].others)
         w.graph.colors[k].others.push(contact)
     } else {

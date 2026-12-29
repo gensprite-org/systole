@@ -1,0 +1,249 @@
+/// Questions to a mesh: which of its triangles are in a box, what a ray or a moving shape meets, and whether a shape overlaps it.
+///
+/// The tree is at the scale at which the mesh was made. So what is asked is brought to that scale to walk through the boxes, and the triangles
+/// are brought to the other to look at them.
+namespace bbox3d
+
+/// A box at the scale of the tree.
+@derive(Copy)
+priv struct UnscaledBox { bounds: BoxV, center: Vec3V, extent: Vec3V }
+
+@inline(always)
+priv fn unscale_box(box: AABB, scale: Vec3) -> UnscaledBox {
+    let inverse = Vec3V.splat(1.0).div(Vec3V.from_vec3(scale))
+    let a = inverse.mul(Vec3V.from_vec3(box.lower_bound))
+    let b = inverse.mul(Vec3V.from_vec3(box.upper_bound))
+    // A mirror turns them around.
+    let lower = a.min(b)
+    let upper = a.max(b)
+    let center = Vec3V.splat(0.5).mul(lower.add(upper))
+    UnscaledBox { bounds: BoxV { lower: lower.v, upper: upper.v }, center: center, extent: upper.sub(center) }
+}
+
+/// Tells `f` of each triangle that overlaps a box, in their order, until it says no. `turned` looks at them the other way around, which can
+/// round otherwise.
+@inline(always)
+priv fn visit_triangles(m: Mesh, box: UnscaledBox, turned: bool, f: |u64| -> bool) {
+    m.leaf_boxes.visit((Vec3V { v: box.bounds.lower }).to_vec3(), (Vec3V { v: box.bounds.upper }).to_vec3(), { leaf =>
+        let c = leaf.corners
+        let found = test_bounds_triangles_overlap(box.center, box.extent, if turned { [c[0], c[2], c[1]] } else { c }) & ((1u32 << leaf.count) - 1)
+        let more = true
+        while more && found != 0 {
+            more = f((leaf.first + found.trailing_zeros()).to_u64())
+            found = found & (found - 1)
+        }
+        more
+    })
+}
+
+/// Tells `f` of each triangle that overlaps a box, with its corners, until it says no. Some may only be near it. In the order that
+/// they have in the mesh.
+pub fn Mesh.query(m: Mesh, scale: Vec3, bounds: AABB, f: |Vec3, Vec3, Vec3, i32| -> bool) {
+    visit_triangles(m, unscale_box(bounds, scale), false, { t =>
+        let c = m.corners(scale, t)
+        f(c[0], c[1], c[2], t.to_i32())
+    })
+}
+
+/// Tells `f` of the triangles that overlap a box, up to four at once: their corners as `Mesh.corners` gives them, and a bit for each that does. In the
+/// order that they have in the mesh, until it says no.
+pub fn Mesh.query_four(m: Mesh, scale: Vec3, bounds: AABB, f: |[Vec3x4; 3], u32| -> bool) {
+    let box = unscale_box(bounds, scale)
+    let mirrored = is_mirrored(scale)
+    let by = Vec3x4.splat(scale)
+    m.leaf_boxes.visit((Vec3V { v: box.bounds.lower }).to_vec3(), (Vec3V { v: box.bounds.upper }).to_vec3(), { leaf =>
+        let c = leaf.corners
+        let found = test_bounds_triangles_overlap(box.center, box.extent, c) & ((1u32 << leaf.count) - 1)
+        if found == 0 { true } else {
+            let a = Vec3x4 { x: by.x * c[0].x, y: by.y * c[0].y, z: by.z * c[0].z }
+            let b = Vec3x4 { x: by.x * c[1].x, y: by.y * c[1].y, z: by.z * c[1].z }
+            let d = Vec3x4 { x: by.x * c[2].x, y: by.y * c[2].y, z: by.z * c[2].z }
+            f(if mirrored { [a, d, b] } else { [a, b, d] }, found)
+        }
+    })
+}
+
+/// Lists the triangles that overlap a box, as `Mesh.query` finds them.
+pub fn Mesh.triangles_in(m: Mesh, scale: Vec3, bounds: AABB, mut found: Vec<i32>) {
+    found.clear()
+    visit_triangles(m, unscale_box(bounds, scale), false, { t =>
+        found.push(t.to_i32())
+        true
+    })
+}
+
+/// Whether the mesh, at a transform, and a proxy overlap, or almost.
+pub fn Mesh.overlap(m: Mesh, scale: Vec3, transform: Transform, proxy: ShapeProxy) -> bool {
+    let inverse = transform.invert()
+    let r = Matrix3.from_quat(inverse.q)
+    let points: [Vec3; 128] = [Vec3.ZERO; 128]
+    let n = std.num.min(proxy.points[..].len(), 128)
+    for i in 0..n { points[i] = r.mul_vec(proxy.points[i]).add(inverse.p) }
+    let local: [Vec3] = points[0..n]
+    let found = false
+    visit_triangles(m, unscale_box(AABB.from_points(local, proxy.radius), scale), false, { t =>
+        // As they are in the mesh: which way around does not matter here.
+        let c = m.triangles[t].corners
+        let triangle: [Vec3; 3] = [scale.mul(m.vertices[c[0].to_u64()]), scale.mul(m.vertices[c[1].to_u64()]), scale.mul(m.vertices[c[2].to_u64()])]
+        let cache = SimplexCache {}
+        let d = shape_distance(ShapeProxy.new(triangle, 0.0), ShapeProxy.new(local, proxy.radius), Transform.IDENTITY, true, mut cache)
+        found = d.distance < 0.1 * LINEAR_SLOP
+        !found
+    })
+    found
+}
+
+/// What is moved through the tree along a line: a point, or a box around it. At the scale of the tree.
+@derive(Copy)
+priv struct Way {
+    start: Vec3V
+    delta: Vec3V
+    /// Half of the box.
+    extent: Vec3V
+    /// The box around the line as far as it is still looked at.
+    lower: Vec3V
+    upper: Vec3V
+}
+
+priv fn unscale_way(scale: Vec3, start: Vec3, delta: Vec3, extent: Vec3, fraction: f32) -> Way {
+    let inverse = Vec3V.splat(1.0).div(Vec3V.from_vec3(scale))
+    let zero = Vec3V.splat(0.0)
+    let way = Way {
+        start: inverse.mul(Vec3V.from_vec3(start)), delta: inverse.mul(Vec3V.from_vec3(delta)), extent: inverse.abs().mul(Vec3V.from_vec3(extent)),
+        lower: zero, upper: zero,
+    }
+    shorten(mut way, fraction)
+    way
+}
+
+/// Only as far as a part of the way is still looked at.
+@inline
+priv fn shorten(mut way: Way, fraction: f32) {
+    let end = way.start.add(Vec3V.splat(fraction).mul(way.delta))
+    way.lower = way.start.min(end)
+    way.upper = way.start.max(end)
+}
+
+/// Tells `f` of the triangles in boxes along a way, the nearer of two boxes first. `f` can shorten the way. It gets the first triangle of a leaf
+/// and the one after its last.
+@inline(always)
+priv fn visit_along(m: Mesh, mut way: Way, f: |mut Way, u64, u64|) {
+    let nodes: [MeshNode] = m.nodes
+    let stack: [u32; 256] = [0; 256]
+    let count: u64 = 0
+    let i: u64 = 0
+    loop {
+        let node = nodes[i]
+        let b = node.bounds()
+        let lower = (Vec3V { v: b.lower }).sub(way.extent)
+        let upper = (Vec3V { v: b.upper }).add(way.extent)
+        if test_bounds_overlap(lower, upper, way.lower, way.upper) && test_bounds_ray_overlap(lower, upper, way.start, way.delta) {
+            if !node.is_leaf() {
+                let second = i + node.count().to_u64()
+                let forward = way.delta.v.lane((node.data & 3).to_u64()) > 0.0
+                stack[count] = if forward { second.to_u32() } else { i.to_u32() + 1 }
+                count += 1
+                i = if forward { i + 1 } else { second }
+                continue
+            }
+            f(mut way, node.link.to_u64(), node.link.to_u64() + node.count().to_u64())
+        }
+        if count == 0 { return }
+        count -= 1
+        i = stack[count].to_u64()
+    }
+}
+
+/// Where a ray first meets the front of a triangle.
+pub fn Mesh.ray_cast(m: Mesh, scale: Vec3, input: RayCastInput) -> CastOutput {
+    let best = CastOutput { fraction: input.max_fraction, triangle_index: -1 }
+    let start = Vec3V.from_vec3(input.origin)
+    let delta = Vec3V.from_vec3(input.translation)
+    let way = unscale_way(scale, input.origin, input.translation, Vec3.ZERO, input.max_fraction)
+    let mirrored = is_mirrored(scale)
+    visit_along(m, mut way, { mut way, first, end =>
+        for t in first..end {
+            let c = m.triangles[t].corners
+            let v1 = scale.mul(m.vertices[c[0].to_u64()])
+            let v2 = scale.mul(m.vertices[c[if mirrored { 2 } else { 1 }].to_u64()])
+            let v3 = scale.mul(m.vertices[c[if mirrored { 1 } else { 2 }].to_u64()])
+            let alpha = intersect_ray_triangle(start, delta, Vec3V.from_vec3(v1), Vec3V.from_vec3(v2), Vec3V.from_vec3(v3))
+            if alpha < best.fraction {
+                best = CastOutput {
+                    normal: v2.sub(v1).cross(v3.sub(v1)).normalize(), point: input.origin.add(input.translation.scale(alpha)), fraction: alpha,
+                    triangle_index: t.to_i32(), material_index: m.material_indices[t].to_i32(), hit: true,
+                }
+                shorten(mut way, alpha)
+            }
+        }
+    })
+    best
+}
+
+/// Where a moving shape first meets the front of a triangle. One that it overlaps from the start is met there.
+pub fn Mesh.shape_cast(m: Mesh, scale: Vec3, input: ShapeCastInput) -> CastOutput {
+    let best = CastOutput { fraction: input.max_fraction, triangle_index: -1 }
+    let bounds = AABB.from_points(input.proxy.points[..], input.proxy.radius)
+    let center = bounds.center()
+    let way = unscale_way(scale, center, input.translation, bounds.extents(), input.max_fraction)
+    // The same at the scale of the triangles.
+    let scaled = unscale_way(Vec3.ONE, center, input.translation, bounds.extents(), input.max_fraction)
+    let mirrored = is_mirrored(scale)
+    visit_along(m, mut way, { mut way, first, end =>
+        for t in first..end {
+            let c = m.triangles[t].corners
+            let v1 = scale.mul(m.vertices[c[0].to_u64()])
+            let v2 = scale.mul(m.vertices[c[if mirrored { 2 } else { 1 }].to_u64()])
+            let v3 = scale.mul(m.vertices[c[if mirrored { 1 } else { 2 }].to_u64()])
+            let (p1, p2, p3) = (Vec3V.from_vec3(v1), Vec3V.from_vec3(v2), Vec3V.from_vec3(v3))
+            let lower = p1.min(p2.min(p3)).sub(scaled.extent)
+            let upper = p1.max(p2.max(p3)).add(scaled.extent)
+            if !test_bounds_overlap(lower, upper, scaled.lower, scaled.upper) { continue }
+            if signed_volume(v1, v2, v3, center) < 0.0 { continue }
+
+            // From its first corner, so that far from the origin there is precision left.
+            let triangle: [Vec3; 3] = [Vec3.ZERO, v2.sub(v1), v3.sub(v1)]
+            let out = shape_cast(ShapeCastPairInput {
+                proxy_a: ShapeProxy.new(triangle, 0.0), proxy_b: input.proxy, transform: Transform { p: v1.neg(), q: Quat.IDENTITY },
+                translation_b: input.translation, max_fraction: best.fraction, can_encroach: input.can_encroach,
+            })
+            if !out.hit { continue }
+            best = CastOutput { point: out.point.add(v1), triangle_index: t.to_i32(), material_index: m.material_indices[t].to_i32(), ..out }
+            shorten(mut way, out.fraction)
+            shorten(mut scaled, out.fraction)
+        }
+    })
+    best
+}
+
+/// Lists the planes between a character and the triangles whose front it touches, up to `capacity` of them.
+pub fn Mesh.collide_mover(m: Mesh, scale: Vec3, mover: Capsule, mut planes: Vec<PlaneResult>, capacity: u64) {
+    planes.clear()
+    if capacity == 0 { return }
+    visit_mesh_planes(m, scale, mover, { p =>
+        planes.push(p)
+        planes.len() < capacity
+    })
+}
+
+priv fn visit_mesh_planes(m: Mesh, scale: Vec3, mover: Capsule, f: |PlaneResult| -> bool) {
+    let r = Vec3.splat(mover.radius)
+    let box = AABB { lower_bound: mover.center1.min(mover.center2).sub(r), upper_bound: mover.center1.max(mover.center2).add(r) }
+    let center = mover.center1.lerp(mover.center2, 0.5)
+    let segment: [Vec3; 2] = [mover.center1, mover.center2]
+    visit_triangles(m, unscale_box(box, scale), is_mirrored(scale), { t =>
+        let triangle = m.corners(scale, t)
+        if !(signed_volume(triangle[0], triangle[1], triangle[2], center) < 0.0) {
+            let cache = SimplexCache {}
+            let d = shape_distance(ShapeProxy.new(triangle, 0.0), ShapeProxy.new(segment, 0.0), Transform.IDENTITY, false, mut cache)
+            // With none the character is deep inside, and there is no telling which way is out.
+            if d.distance != 0.0 && d.distance <= mover.radius {
+                return f(PlaneResult {
+                    plane: Plane { normal: d.normal, offset: mover.radius - d.distance }, point: d.point_a, triangle_index: t.to_i32(),
+                    material_index: m.material_indices[t].to_i32(),
+                })
+            }
+        }
+        true
+    })
+}

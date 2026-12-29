@@ -1,0 +1,195 @@
+/// Drives a body to a place and to a velocity, both seen from another body, with no more force than it has.
+namespace bbox3d
+
+@derive(Copy)
+pub struct MotorJointDef {
+    pub base: JointDef = JointDef {},
+    pub linear_velocity: Vec3 = Vec3 {},
+    /// How hard it may push for the velocity.
+    pub max_velocity_force: f32 = 0.0,
+    pub angular_velocity: Vec3 = Vec3 {},
+    pub max_velocity_torque: f32 = 0.0,
+    /// Of the spring that brings the frames together, in cycles per second.
+    pub linear_hertz: f32 = 0.0,
+    pub linear_damping_ratio: f32 = 0.0,
+    pub max_spring_force: f32 = 0.0,
+    pub angular_hertz: f32 = 0.0,
+    pub angular_damping_ratio: f32 = 0.0,
+    pub max_spring_torque: f32 = 0.0,
+}
+
+/// As `RevoluteJoint`.
+@derive(Copy)
+pub struct MotorJoint {
+    pub linear_velocity_impulse: Vec3 = Vec3 {}, pub angular_velocity_impulse: Vec3 = Vec3 {},
+    pub linear_spring_impulse: Vec3 = Vec3 {}, pub angular_spring_impulse: Vec3 = Vec3 {},
+    pub linear_velocity: Vec3 = Vec3 {}, pub angular_velocity: Vec3 = Vec3 {},
+    pub max_velocity_force: f32 = 0.0, pub max_velocity_torque: f32 = 0.0,
+    pub linear_hertz: f32 = 0.0, pub linear_damping_ratio: f32 = 0.0, pub max_spring_force: f32 = 0.0,
+    pub angular_hertz: f32 = 0.0, pub angular_damping_ratio: f32 = 0.0, pub max_spring_torque: f32 = 0.0,
+}
+
+/// Makes a motor between two bodies.
+pub fn World.create_motor_joint(mut w: World, def: MotorJointDef) -> JointId fails { WorldError } {
+    if !(def.linear_velocity.is_valid() && def.max_velocity_force.is_finite() && def.angular_velocity.is_valid() && def.max_velocity_torque.is_finite() &&
+        def.linear_hertz.is_finite() && def.linear_damping_ratio.is_finite() && def.max_spring_force.is_finite() && def.angular_hertz.is_finite() &&
+        def.angular_damping_ratio.is_finite() && def.max_spring_torque.is_finite()) { fail .InvalidInput }
+    let id = create_joint(mut w, def.base, .Motor)?
+    w.joints.sims[id.to_u64()].slot = w.joints.motors.add(MotorJoint {
+        linear_velocity: def.linear_velocity, max_velocity_force: def.max_velocity_force,
+        angular_velocity: def.angular_velocity, max_velocity_torque: def.max_velocity_torque,
+        linear_hertz: def.linear_hertz, linear_damping_ratio: def.linear_damping_ratio, max_spring_force: def.max_spring_force,
+        angular_hertz: def.angular_hertz, angular_damping_ratio: def.angular_damping_ratio, max_spring_torque: def.max_spring_torque,
+    })
+    note_joint(mut w, OP_CREATE_MOTOR_JOINT, id, { mut out => push_motor_def(mut out, def) })
+    joint_id(w, id)
+}
+
+priv fn World.motor(w: World, id: JointId) -> u64 fails { WorldError } { joint_slot(w, id, .Motor)? }
+
+pub fn World.motor_linear_velocity(w: World, id: JointId) -> Vec3 fails { WorldError } { w.joints.motors.items[w.motor(id)?].linear_velocity }
+pub fn World.set_motor_linear_velocity(mut w: World, id: JointId, velocity: Vec3) fails { WorldError } {
+    if !velocity.is_valid() { fail .InvalidInput }
+    w.joints.motors.items[w.motor(id)?].linear_velocity = velocity
+    w.note(OP_MOTOR_JOINT_SET_LINEAR_VELOCITY, id.to_u64(), { mut out => push_vec3(mut out, velocity) })
+}
+
+pub fn World.motor_angular_velocity(w: World, id: JointId) -> Vec3 fails { WorldError } { w.joints.motors.items[w.motor(id)?].angular_velocity }
+pub fn World.set_motor_angular_velocity(mut w: World, id: JointId, velocity: Vec3) fails { WorldError } {
+    if !velocity.is_valid() { fail .InvalidInput }
+    w.joints.motors.items[w.motor(id)?].angular_velocity = velocity
+    w.note(OP_MOTOR_JOINT_SET_ANGULAR_VELOCITY, id.to_u64(), { mut out => push_vec3(mut out, velocity) })
+}
+
+pub fn World.max_motor_velocity_force(w: World, id: JointId) -> f32 fails { WorldError } { w.joints.motors.items[w.motor(id)?].max_velocity_force }
+pub fn World.set_max_motor_velocity_force(mut w: World, id: JointId, force: f32) fails { WorldError } {
+    w.joints.motors.items[w.motor(id)?].max_velocity_force = finite(force)?
+    w.note_f32(OP_MOTOR_JOINT_SET_MAX_VELOCITY_FORCE, id.to_u64(), force)
+}
+
+pub fn World.max_motor_velocity_torque(w: World, id: JointId) -> f32 fails { WorldError } { w.joints.motors.items[w.motor(id)?].max_velocity_torque }
+pub fn World.set_max_motor_velocity_torque(mut w: World, id: JointId, torque: f32) fails { WorldError } {
+    w.joints.motors.items[w.motor(id)?].max_velocity_torque = finite(torque)?
+    w.note_f32(OP_MOTOR_JOINT_SET_MAX_VELOCITY_TORQUE, id.to_u64(), torque)
+}
+
+pub fn World.motor_linear_hertz(w: World, id: JointId) -> f32 fails { WorldError } { w.joints.motors.items[w.motor(id)?].linear_hertz }
+pub fn World.set_motor_linear_hertz(mut w: World, id: JointId, hertz: f32) fails { WorldError } {
+    w.joints.motors.items[w.motor(id)?].linear_hertz = finite(hertz)?
+    w.note_f32(OP_MOTOR_JOINT_SET_LINEAR_HERTZ, id.to_u64(), hertz)
+}
+
+pub fn World.motor_linear_damping_ratio(w: World, id: JointId) -> f32 fails { WorldError } { w.joints.motors.items[w.motor(id)?].linear_damping_ratio }
+pub fn World.set_motor_linear_damping_ratio(mut w: World, id: JointId, damping_ratio: f32) fails { WorldError } {
+    w.joints.motors.items[w.motor(id)?].linear_damping_ratio = finite(damping_ratio)?
+    w.note_f32(OP_MOTOR_JOINT_SET_LINEAR_DAMPING_RATIO, id.to_u64(), damping_ratio)
+}
+
+pub fn World.motor_angular_hertz(w: World, id: JointId) -> f32 fails { WorldError } { w.joints.motors.items[w.motor(id)?].angular_hertz }
+pub fn World.set_motor_angular_hertz(mut w: World, id: JointId, hertz: f32) fails { WorldError } {
+    w.joints.motors.items[w.motor(id)?].angular_hertz = finite(hertz)?
+    w.note_f32(OP_MOTOR_JOINT_SET_ANGULAR_HERTZ, id.to_u64(), hertz)
+}
+
+pub fn World.motor_angular_damping_ratio(w: World, id: JointId) -> f32 fails { WorldError } { w.joints.motors.items[w.motor(id)?].angular_damping_ratio }
+pub fn World.set_motor_angular_damping_ratio(mut w: World, id: JointId, damping_ratio: f32) fails { WorldError } {
+    w.joints.motors.items[w.motor(id)?].angular_damping_ratio = finite(damping_ratio)?
+    w.note_f32(OP_MOTOR_JOINT_SET_ANGULAR_DAMPING_RATIO, id.to_u64(), damping_ratio)
+}
+
+pub fn World.max_motor_spring_force(w: World, id: JointId) -> f32 fails { WorldError } { w.joints.motors.items[w.motor(id)?].max_spring_force }
+/// One below 0 is 0.
+pub fn World.set_max_motor_spring_force(mut w: World, id: JointId, force: f32) fails { WorldError } {
+    w.joints.motors.items[w.motor(id)?].max_spring_force = max_f32(0.0, finite(force)?)
+    w.note_f32(OP_MOTOR_JOINT_SET_MAX_SPRING_FORCE, id.to_u64(), force)
+}
+
+pub fn World.max_motor_spring_torque(w: World, id: JointId) -> f32 fails { WorldError } { w.joints.motors.items[w.motor(id)?].max_spring_torque }
+/// One below 0 is 0.
+pub fn World.set_max_motor_spring_torque(mut w: World, id: JointId, torque: f32) fails { WorldError } {
+    w.joints.motors.items[w.motor(id)?].max_spring_torque = max_f32(0.0, finite(torque)?)
+    w.note_f32(OP_MOTOR_JOINT_SET_MAX_SPRING_TORQUE, id.to_u64(), torque)
+}
+
+/// One in the solver.
+@derive(Copy)
+pub struct MotorSolver {
+    pub base: JointBase = JointBase {},
+    pub j: MotorJoint = MotorJoint {},
+    angular_mass: Matrix3 = Matrix3 {},
+    linear_spring: Softness = Softness {},
+    angular_spring: Softness = Softness {},
+}
+
+@inline
+pub fn MotorJoint.linear_impulse(j: MotorJoint) -> Vec3 { j.linear_velocity_impulse.add(j.linear_spring_impulse) }
+@inline
+pub fn MotorJoint.angular_impulse(j: MotorJoint) -> Vec3 { j.angular_velocity_impulse.add(j.angular_spring_impulse) }
+
+@inline
+priv fn has_linear_spring(j: MotorJoint) -> bool { j.max_spring_force > 0.0 && j.linear_hertz > 0.0 }
+@inline
+priv fn has_angular_spring(j: MotorJoint) -> bool { j.max_spring_torque > 0.0 && j.angular_hertz > 0.0 }
+
+pub fn MotorSolver.new(base: JointBase, joint: MotorJoint, step: JointStep) -> MotorSolver {
+    let j = joint
+    // What is turned off does not hold on to its last impulse.
+    let warm = step.warm_starting
+    if !(warm && has_linear_spring(j)) { j.linear_spring_impulse = Vec3.ZERO }
+    if !(warm && j.max_velocity_force > 0.0) { j.linear_velocity_impulse = Vec3.ZERO }
+    if !(warm && !base.fixed_rotation && has_angular_spring(j)) { j.angular_spring_impulse = Vec3.ZERO }
+    if !(warm && !base.fixed_rotation && j.max_velocity_torque > 0.0) { j.angular_velocity_impulse = Vec3.ZERO }
+    MotorSolver {
+        base: base, j: j, angular_mass: base.inv_i_a.add(base.inv_i_b).invert(),
+        linear_spring: Softness.new(j.linear_hertz, j.linear_damping_ratio, step.h),
+        angular_spring: Softness.new(j.angular_hertz, j.angular_damping_ratio, step.h),
+    }
+}
+
+pub fn MotorSolver.warm_start<B: MovingBodies>(s: MotorSolver, mut states: B, shared: [SharedState]) {
+    let p = JointPair.load(states, shared, s.base)
+    let r_a = p.dq_a.rotate(s.base.frame_a.p)
+    let r_b = p.dq_b.rotate(s.base.frame_b.p)
+    let push = s.j.linear_impulse()
+    let turn = s.j.angular_impulse()
+    p.push_turning(s.base, push, r_a.cross(push).add(turn), r_b.cross(push).add(turn))
+    p.store(mut states, shared, s.base)
+}
+
+/// Adds to what a row has given, up to `most` in all, and says how much that was.
+@inline
+priv fn give_up_to(mut given: Vec3, impulse: Vec3, most: f32) -> Vec3 {
+    let old = given
+    given = old.add(impulse)
+    if given.length_squared() > most * most { given = given.normalize().scale(most) }
+    given.sub(old)
+}
+
+pub fn MotorSolver.solve<B: MovingBodies>(mut s: MotorSolver, mut states: B, shared: [SharedState], step: JointStep) {
+    let p = JointPair.load(states, shared, s.base)
+    if has_angular_spring(s.j) {
+        let q_a = p.dq_a.mul(s.base.frame_a.q)
+        let rel_q = q_a.inv_mul(nearer(q_a, p.dq_b.mul(s.base.frame_b.q)))
+        let row = Row3.soft(s.angular_spring, turn_from_rest(q_a, rel_q))
+        let wanted = s.angular_mass.mul_vec(p.w_b.sub(p.w_a).add(row.bias)).scale(-row.mass_scale).mul_sub(row.impulse_scale, s.j.angular_spring_impulse)
+        p.turn(s.base, give_up_to(mut s.j.angular_spring_impulse, wanted, step.h * s.j.max_spring_torque))
+    }
+    if s.j.max_velocity_torque > 0.0 {
+        let wanted = s.angular_mass.mul_vec(p.w_b.sub(p.w_a).sub(s.j.angular_velocity)).neg()
+        p.turn(s.base, give_up_to(mut s.j.angular_velocity_impulse, wanted, step.h * s.j.max_velocity_torque))
+    }
+
+    let r_a = p.dq_a.rotate(s.base.frame_a.p)
+    let r_b = p.dq_b.rotate(s.base.frame_b.p)
+    if has_linear_spring(s.j) {
+        let row = Row3.soft(s.linear_spring, p.dp.add(r_b.sub(r_a)).add(s.base.delta_center))
+        let b = solve_point(s.base, r_a, r_b, point_speed(p, r_a, r_b).add(row.bias))
+        let wanted = b.scale(-row.mass_scale).mul_sub(row.impulse_scale, s.j.linear_spring_impulse)
+        p.push(s.base, r_a, r_b, give_up_to(mut s.j.linear_spring_impulse, wanted, step.h * s.j.max_spring_force))
+    }
+    if s.j.max_velocity_force > 0.0 {
+        let wanted = solve_point(s.base, r_a, r_b, point_speed(p, r_a, r_b).sub(s.j.linear_velocity)).neg()
+        p.push(s.base, r_a, r_b, give_up_to(mut s.j.linear_velocity_impulse, wanted, step.h * s.j.max_velocity_force))
+    }
+    p.store(mut states, shared, s.base)
+}

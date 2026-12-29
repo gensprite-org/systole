@@ -96,6 +96,15 @@ async function main() {
     const c = (await run()).held
     await pause(200)
     check('and not longer', (await run()).held === c)
+    // A gamepad, which this browser doesn't have.
+    const holdPad = (a, x) => page.evaluate(([a, x]) => { navigator.getGamepads = () => [null, { connected: true, mapping: 'standard', buttons: Array.from({ length: 17 }, (_, i) => ({ value: i ? 0 : a })), axes: [x, 0, 0, 0] }] }, [a, x])
+    const sofar = (await run()).presses
+    await holdPad(1, 0)
+    check('a button of a gamepad is a press', (await until(run, r => r.presses > sofar)).presses === sofar + 1)
+    await holdPad(0, 0.9)
+    check('and so is a stick', (await until(run, r => r.presses > sofar + 1)).presses === sofar + 2)
+    await holdPad(0, 0)
+    await settle()
     await page.keyboard.type('Hi!')
     const typed = (await until(run, r => r.words.endsWith('Hi!'))).words
     check('letters are typed', typed === 'cupHi!', typed)
@@ -195,13 +204,13 @@ async function main() {
     // While a game plays, the session only keeps its world now and then. What came after that must not get lost with the tab.
     await systole(['play'])
     await page.keyboard.press('c')
-    await until(run, r => r.presses > 2)
+    await until(run, r => r.presses > 4)
     await page.close()
     const cut = await systole(['status'])
     check('a tab that is closed stops the game', cut.data.state === 'paused' && cut.data.tab === false, cut)
     await show(['window'])
     const whole = await systole(['step'])
-    check('nothing is lost then', whole.tick === cut.tick + 1 && (await run()).presses === 3, [cut, whole])
+    check('nothing is lost then', whole.tick === cut.tick + 1 && (await run()).presses === 5, [cut, whole, await run()])
     await systole(['record', file])
     const twice = await systole(['replay', file])
     check('and all of it can be played again', twice.data?.same === true, twice)
@@ -362,7 +371,9 @@ async function main() {
     check('and then no more', !await until(hint, x => !x))
     await pause(1500)
     await page.keyboard.press('b')
-    await pause(1000)
+    await pause(600)
+    await page.keyboard.press('k')
+    await pause(700)
     await systole(['pause'])
     // The tab hears of it a little later, and on a busy computer that takes longer. The page itself looks at the last tenth of a
     // second: handing out all that was heard would keep it busy.
@@ -380,6 +391,8 @@ async function main() {
     const inside = hum.slice(2, -2), mean = list => inside.reduce((n, i) => n + list[i], 0) / inside.length
     check('each side has its own tone', mean(high) > 0.15 && mean(strength(left, 660)) < 0.03 && mean(strength(right, 440)) < 0.03, [mean(high), mean(strength(left, 660)), mean(strength(right, 440))])
     check('the beep is short, and twice as high as its file', beep.length >= 4 && beep.length <= 15, beep)
+    const knock = [strength(left, 3000), strength(right, 3000)], loud = knock[1].map((x, i) => x > 0.05 ? i : -1).filter(i => i >= 0)
+    check('what is on the right is heard there, and a little on the left', loud.length > 0 && loud.every(i => knock[0][i] < knock[1][i] * 0.35), knock)
     check('and then it is silent again', left.slice(-rate / 10).every(x => Math.abs(x) < 0.001))
     check('nothing went wrong in the tab with sounds', page.said.length === 0, page.said)
     await systole(['stop'])

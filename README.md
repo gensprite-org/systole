@@ -8,7 +8,7 @@ A small 2D and 3D game engine in [Blood](https://blood-lang.org), built for codi
 
 | Folder | What is in it |
 |---|---|
-| `systole/pkg` | The engine: `systole` (scenes, ticks, interfaces), `box` and `bbox3d` (physics), `view` (pictures), `type` (fonts), `sound`, `web` and `printed` (browsers), `cli` (the command) |
+| `systole/pkg` | The engine: `systole` (scenes, ticks, interfaces), `box` and `bbox3d` (physics), `view` (pictures), `type` (fonts), `sound`, `pad` (gamepads), `web` and `printed` (browsers), `cli` (the command) |
 | `systole/bgpu` | A fixed copy of [bgpu](https://github.com/Joseluk/bgpu), which draws |
 | `systole/web` | What makes a page for browsers out of a game |
 | `systole/demos` | The coin game, a flat game with meteors to shoot, a world of blocks to dig and build in, a small level editor, a course with stairs, slopes and a lift to climb, a courtyard with every effect on to start from, trees and grass in the wind with shaders of their own, and Intel's Sponza |
@@ -43,7 +43,7 @@ systole start my-game --window
 systole play
 ```
 
-It has a cube that moves with the arrow keys. The window opens paused, and `systole play` lets the game run. `systole stop` ends it, and `systole help` lists all commands.
+It has a cube that moves with the arrow keys or the left stick of a gamepad. The window opens paused, and `systole play` lets the game run. `systole stop` ends it, and `systole help` lists all commands.
 
 ## Your game
 

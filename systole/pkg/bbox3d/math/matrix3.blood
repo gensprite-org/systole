@@ -64,12 +64,29 @@ pub fn Matrix3.scale(a: Matrix3, s: f32) -> Matrix3 {
 }
 
 /// `a * b`
-@inline
+@inline(always)
 pub fn Matrix3.mul(a: Matrix3, b: Matrix3) -> Matrix3 {
-    Matrix3 { cx: a.mul_vec(b.cx), cy: a.mul_vec(b.cy), cz: a.mul_vec(b.cz) }
+    // Written out, so that it is a part of whoever calls it.
+    Matrix3 {
+        cx: Vec3 {
+            x: a.cx.x * b.cx.x + a.cy.x * b.cx.y + a.cz.x * b.cx.z
+            y: a.cx.y * b.cx.x + a.cy.y * b.cx.y + a.cz.y * b.cx.z
+            z: a.cx.z * b.cx.x + a.cy.z * b.cx.y + a.cz.z * b.cx.z
+        }
+        cy: Vec3 {
+            x: a.cx.x * b.cy.x + a.cy.x * b.cy.y + a.cz.x * b.cy.z
+            y: a.cx.y * b.cy.x + a.cy.y * b.cy.y + a.cz.y * b.cy.z
+            z: a.cx.z * b.cy.x + a.cy.z * b.cy.y + a.cz.z * b.cy.z
+        }
+        cz: Vec3 {
+            x: a.cx.x * b.cz.x + a.cy.x * b.cz.y + a.cz.x * b.cz.z
+            y: a.cx.y * b.cz.x + a.cy.y * b.cz.y + a.cz.y * b.cz.z
+            z: a.cx.z * b.cz.x + a.cy.z * b.cz.y + a.cz.z * b.cz.z
+        }
+    }
 }
 
-@inline
+@inline(always)
 pub fn Matrix3.transpose(m: Matrix3) -> Matrix3 {
     Matrix3 {
         cx: Vec3.new(m.cx.x, m.cy.x, m.cz.x)
@@ -113,7 +130,7 @@ pub fn Matrix3.solve(m: Matrix3, a: Vec3) -> Vec3 {
 }
 
 /// The absolute value of each component.
-@inline
+@inline(always)
 pub fn Matrix3.abs(m: Matrix3) -> Matrix3 { Matrix3 { cx: m.cx.abs(), cy: m.cy.abs(), cz: m.cz.abs() } }
 
 /// A bound for the eigenvalues of an inertia: the greatest sum of a row's absolute values.

@@ -184,11 +184,12 @@ pub fn Random.below(mut r: Random, n: u32) -> u32
 ## Input
 
 ```blood
-pub struct Input { held: Vec<str>, pressed: Vec<str>, released: Vec<str> = [], pointer: Pointer = Pointer {}, typed: Vec<str> = [], acts: Vec<Act> = [], on_ui: bool = false, joined: Vec<u64> = [], gone: Vec<u64> = [], others: Vec<Input> = [] }
+pub struct Input { held: Vec<str>, pressed: Vec<str>, released: Vec<str> = [], pointer: Pointer = Pointer {}, typed: Vec<str> = [], acts: Vec<Act> = [], on_ui: bool = false, partly: Vec<Lean> = [], joined: Vec<u64> = [], gone: Vec<u64> = [], others: Vec<Input> = [] }
 pub fn Input.is_held(i: Input, action: str) -> bool
 pub fn Input.was_pressed(i: Input, action: str) -> bool
 pub fn Input.was_released(i: Input, action: str) -> bool
 pub fn Input.axis(i: Input, negative: str, positive: str) -> f64
+pub fn Input.strength(i: Input, action: str) -> f64
 pub fn Input.vector(i: Input, left: str, right: str, down: str, up: str) -> Vec2
 pub fn Input.did(i: Input, id: str) -> bool
 pub fn Input.act(i: Input, id: str) -> Option<std.json.Value>
@@ -203,11 +204,22 @@ These take the names of actions from `project.json`. They are for those who know
 | `was_pressed("jump")` | `is_action_just_pressed` | Whether it went down for this very tick. Each key of an action that goes down is a new press. |
 | `was_released("jump")` | `is_action_just_released` | Whether it was down in the last tick and no longer is |
 | `axis("left", "right")` | `get_axis` | -1, 0 or 1. It is 0 if both are down. |
-| `vector("left", "right", "down", "up")` | `get_vector` | A direction that is never longer than 1, so going diagonally isn't faster. `y` points up here, so `down` comes before `up`. |
+| `strength("gas")` | `get_action_strength` | How far the action is down, from 0 to 1. A key is down or not, but a stick or a trigger can be in between. |
+| `vector("left", "right", "down", "up")` | `get_vector` | A direction that is never longer than 1, so going diagonally isn't faster. With a stick it is as long as that is pushed. `y` points up here, so `down` comes before `up`. |
 
 `did` tells whether a button or another control of the interface was used in this tick, and `act` the value it was given. A button's is `null`. `value.as_f64()`, `as_i64()`, `as_u64()`, `as_bool()` and `as_str()` read such a value, and answer `.None` if it is of another kind.
 
 `typed` has the letters typed since the last tick, and `enter`, `backspace`, `tab`, `escape`, `left`, `right`, `up` and `down` for those keys.
+
+### Gamepads
+
+The buttons of a gamepad are keys like any others, and so is each way that a stick can be pushed. So a game with these actions works with both, without a change to its code:
+
+```json
+"actions": { "left": ["a", "pad_left_stick_left"], "right": ["d", "pad_left_stick_right"], "up": ["w", "pad_left_stick_up"], "down": ["s", "pad_left_stick_down"], "jump": ["space", "pad_a"], "gas": ["e", "pad_right_trigger"] }
+```
+
+`input.vector("left", "right", "down", "up")` then says how far the stick is pushed, and `input.strength("gas")` how far the trigger is pulled. `is_held` and `was_pressed` count from half of the way on. [DESIGN.md](DESIGN.md#gamepads) lists the names and says what works where.
 
 ### Several players
 
@@ -252,7 +264,7 @@ pub fn World.actions_on<G>(w: World<G>, key: str, player: u64 = 1) -> Vec<str>
 pub fn key_label(key: str) -> str
 ```
 
-`cmd.listen("jump")` waits for the player: the next key, mouse button or turn of the wheel is the only one for `jump` from then on, and does nothing else. Escape changes nothing. The same tick hears the act `bound`, whose value is `{ "action": "jump", "key": "w" }`, with `null` after Escape.
+`cmd.listen("jump")` waits for the player: the next key, mouse button or turn of the wheel is the only one for `jump` from then on, and does nothing else. The buttons of a gamepad that `jump` has stay, unless the player presses one of those: then that takes their place, and the keys stay. Escape changes nothing. The same tick hears the act `bound`, whose value is `{ "action": "jump", "key": "w" }`, with `null` after Escape.
 
 A menu needs no code for that. An element of the kind `key` shows the keys of an `action`, and listens after a click:
 
@@ -406,11 +418,43 @@ fn height(w: systole.World<Parts>, i: u64) -> f64 {
 
 - With a `mask`, only colliders on one of these layers count. The `mask` of the collider itself doesn't matter to a ray.
 - Triggers only count if `triggers` is true.
+- A `mesh` collider only stops a ray that comes from the front of its triangles.
 - A collider that the ray begins in doesn't count, so a character can look out of itself.
 - `along` can have any length. For a line from `a` to `b`, take `b.sub(a)` as `along` and its length as `far`.
 - For what is under the mouse, use `s.ray(input.pointer.x, input.pointer.y)`. `pick` is something else: it goes by what is drawn, and needs no collider.
 
 Each ray looks at every collider once. Among 1,000 of them that takes about 0.1 milliseconds.
+
+## Tiles
+
+A level made of tiles is one entity with [`tiles`](DESIGN.md#optional-components). `i` is where it is in `w.entities`, as from `w.index_of("level")`. A tile is the letter that it has in the file.
+
+```blood
+pub fn World.cell_at<G>(w: World<G>, i: u64, pos: Vec3) -> Cell
+pub fn World.cell_middle<G>(w: World<G>, i: u64, cell: Cell) -> Vec3
+pub fn World.tile<G>(w: World<G>, i: u64, cell: Cell) -> str
+pub fn World.set_tile<G>(mut w: World<G>, i: u64, cell: Cell, to: str) fails { Refusal }
+pub fn World.cells_with<G>(w: World<G>, i: u64, letter: str) -> Vec<Cell>
+pub fn World.map_size<G>(w: World<G>, i: u64) -> Cell
+```
+
+A `Cell` has an `x` and a `y`: the column from the left and the row from the bottom, both counted from 0. `tile` answers an empty text where there is none, also beyond the edge of the map.
+
+```blood
+/// Collects the coin tile where the player's feet are.
+fn collect(mut w: systole.World<Parts>, player: u64, level: u64) -> bool {
+    let cell = w.cell_at(level, w.entities[player].pos().sub(systole.vec3(0.0, 0.7, 0.0)))
+    if w.tile(level, cell) != "o" { return false }
+    let _taken = try w.set_tile(level, cell, "")
+    true
+}
+```
+
+- `set_tile` puts a tile into a cell, and an empty text takes it away. It is solid, or not any more, from the next `physics_2d` on. It refuses cells beyond the edge of the map and letters that the file doesn't have.
+- `cells_with(level, "P")` finds the places that a letter marks, and `cell_middle` says where they are in the world.
+- `map_size` has the number of columns and rows, for example to keep the camera inside of the level.
+- A hit with the level says that something touched solid tiles, but not which. Look at the cells around it for that.
+- The file is read before the first tick, and before the tick after one that spawns a level or gives it another `file`. Until then there are no tiles.
 
 ## Interface
 
@@ -494,7 +538,7 @@ fn light() {
 }
 ```
 
-**There is one kind of material for everything that is drawn in the world.** In a scene, a `mesh`, `model`, `copies`, `sprite`, `particles` and `text` all get it with `material`, and one file can be used for all of them.
+**There is one kind of material for everything that is drawn in the world.** In a scene, a `mesh`, `model`, `copies`, `sprite`, `tiles`, `particles` and `text` all get it with `material`, and one file can be used for all of them.
 
 ```json
 { "id": "flag", "transform": {}, "mesh": { "shape": "cube", "material": { "shader": "materials/flag.wgsl", "uniforms": { "strength": 2, "tint": "gold", "gusts": "gusts.png" } } } }
@@ -558,7 +602,7 @@ What differs from Godot:
 - The language is WGSL: `let` can't be changed later, `var` can, and types come after names. `VERTEX.xz += ...` doesn't exist, only `VERTEX.x += ...` or a whole new `VERTEX`.
 - `fragment` and `light` work in the space of the world, not in that of the camera.
 - There is no `render_mode`. `unlit`, `glow`, `shadows` and `surface` are fields in the scene. On something `unlit` or with `glow`, `light()` isn't used.
-- Light doesn't fall on sprites, particles and words, unless their material has a `light()`. Then they also get shadows, but throw none.
+- Light doesn't fall on sprites, tiles, particles and words, unless their material has a `light()`. Then they also get shadows, but throw none.
 - There is no `extra_cull_margin`. Whatever a `vertex()` moves is always drawn, except for [`copies`](#copies), of which there can be thousands: those are left out when they are 2 meters outside of the picture. What moves farther than that needs entities with a `model`.
 
 A file can have 3 textures, 61 other uniforms and 8 `varying`. `systole check` reports a mistake with its file and line, and `systole reload` reads the files again while the game goes on. If one of them has a mistake, everything keeps running as before. `systole shot` reads the files each time, and draws in pink what has a shader that can't be used.
@@ -649,6 +693,7 @@ A mistake, such as a triangle that uses a corner that isn't there, refuses the p
 
 ```blood
 pub fn Commands.play_sound(mut c: Commands, file: str, volume: f64 = 1.0, pitch: f64 = 1.0)
+pub fn Commands.play_sound_at(mut c: Commands, file: str, pos: Vec3, range: f64, volume: f64 = 1.0, pitch: f64 = 1.0)
 pub fn World.sound_seconds<G>(w: World<G>, file: str) -> Option<f64>
 pub fn Entity.play<G>(mut e: Entity<G>, clip: str, fade: f64 = 0.2)
 pub fn Entity.play_once<G>(mut e: Entity<G>, clip: str, fade: f64 = 0.2)
@@ -656,7 +701,7 @@ pub fn World.clip_ended<G>(w: World<G>, i: u64) -> bool
 pub fn World.clip_seconds<G>(w: World<G>, i: u64) -> f64
 ```
 
-`cmd.play_sound("hit.wav")` plays a file from `assets/` once. For music, and for sounds that come from somewhere, use the `sound` component.
+`cmd.play_sound("hit.wav")` plays a file from `assets/` once, as loud everywhere. `cmd.play_sound_at("hit.wav", w.entities[i].pos(), 25.0)` plays it at a place in the world: it is softer the farther that is from the camera, comes from the side on which it is, and can't be heard from 25 meters on. For music, and for sounds that move along with something, use the `sound` component. With a `range` it comes from where its entity is.
 
 `w.entities[i].play("Walk")` goes over to a clip of the entity's model, and calling it in every tick is fine. `play_once` stays at the end of the clip, and starts over if it is called again.
 

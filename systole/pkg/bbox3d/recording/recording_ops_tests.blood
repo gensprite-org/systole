@@ -1,0 +1,329 @@
+/// `AllOps` of `test_recording.c`: everything that a recording can say, once.
+namespace bbox3d
+
+/// A dynamic body with a ball of 0.25 on it.
+priv fn small_ball(mut w: World, at: Pos) -> BodyId fails { WorldError } {
+    let body = w.create_body(BodyDef { body_type: .Dynamic, position: at })?
+    let _ = w.create_sphere(body, ShapeDef { density: 1.0 }, Sphere { radius: 0.25 })?
+    body
+}
+
+priv fn do_shapes(mut w: World, ball: ShapeId, pill: ShapeId, box: ShapeId, ground: ShapeId) fails { WorldError } {
+    let rough = SurfaceMaterial { friction: 0.7, restitution: 0.1 }
+    w.set_friction(box, 0.3)?
+    w.set_restitution(pill, 0.5)?
+    w.set_density(box, 3.0, true)?
+    w.set_material(pill, rough)?
+    w.set_filter(box, Filter { category_bits: 0x2 }, false)?
+    w.enable_sensor_events(pill, true)?
+    w.enable_contact_events(pill, true)?
+    w.enable_hit_events(box, true)?
+    w.enable_pre_solve_events(box, true)?
+    w.set_sphere(ball, Sphere { radius: 0.45 })?
+    w.set_capsule(pill, Capsule { center1: Vec3.new(0.0, -0.3, 0.0), center2: Vec3.new(0.0, 0.3, 0.0), radius: 0.3 })?
+    w.set_shape_name(box, "box")?
+    // The second time it is the same hull, and nothing is done.
+    w.set_hull(box, Hull.from_box(0.3, 0.7, 0.4))?
+    w.set_hull(box, Hull.from_box(0.3, 0.7, 0.4))?
+    if Mesh.from_grid(4, 4, 1.5, 0, false) is .Some(mesh) { w.set_mesh(ground, mesh, Vec3.ONE)? }
+    w.set_mesh_material(ground, 0, rough)?
+}
+
+priv fn do_body(mut w: World, body: BodyId, other: BodyId) fails { WorldError } {
+    w.set_transform(body, Pos.new(1.0, 6.0, 0.0), Quat.IDENTITY)?
+    w.set_linear_velocity(body, Vec3.new(0.5, 0.0, 0.0))?
+    w.set_angular_velocity(body, Vec3.new(0.0, 0.25, 0.0))?
+    w.set_body_name(body, "renamed")?
+    w.set_linear_damping(body, 0.1)?
+    w.set_angular_damping(body, 0.05)?
+    w.set_gravity_scale(body, 0.9)?
+    w.set_sleep_threshold(body, 0.02)?
+    w.enable_body_sleep(body, false)?
+    w.set_bullet(body, true)?
+    w.allow_fast_rotation(body, true)?
+    w.enable_contact_recycling(body, false)?
+    w.enable_body_hit_events(body, true)?
+    w.set_fixed_rotation(body, true)?
+    w.set_safety_factor(body, 0.25)?
+    w.set_mass_data(body, MassData { mass: 2.0, center: Vec3.ZERO, inertia: Matrix3.IDENTITY })?
+    w.apply_mass_from_shapes(body)?
+    w.set_body_type(other, .Kinematic)?
+    w.set_target_transform(other, WorldTransform { p: Pos.new(3.2, 5.0, 0.0), q: Quat.IDENTITY }, 1.0 / 60.0, true)?
+    w.set_body_type(other, .Dynamic)?
+    w.set_awake(body, true)?
+    w.disable_body(other)?
+    w.enable_body(other)?
+    let point = Pos.new(1.0, 6.0, 0.0)
+    w.apply_force(body, Vec3.new(0.0, 50.0, 0.0), point, true)?
+    w.apply_force_to_center(body, Vec3.new(5.0, 0.0, 0.0), true)?
+    w.apply_torque(body, Vec3.new(0.0, 1.0, 0.0), true)?
+    w.apply_linear_impulse(body, Vec3.new(0.1, 0.0, 0.0), point, true)?
+    w.apply_linear_impulse_to_center(body, Vec3.new(0.0, 0.1, 0.0), true)?
+    w.apply_angular_impulse(body, Vec3.new(0.0, 0.05, 0.0), true)?
+}
+
+priv fn do_hinge_and_rod(mut w: World, b: [BodyId]) fails { WorldError } {
+    let frame_a = Transform { p: Vec3.new(1.0, 0.0, 0.0), q: Quat.IDENTITY }
+    let frame_b = Transform { p: Vec3.new(-1.0, 0.0, 0.0), q: Quat.IDENTITY }
+    let hinge = w.create_revolute_joint(RevoluteJointDef { base: JointDef { body_a: b[0], body_b: b[1], local_frame_a: frame_a, local_frame_b: frame_b }, max_spring_torque: 20.0 })?
+    w.enable_revolute_limit(hinge, true)?
+    w.set_revolute_limits(hinge, -1.0, 1.0)?
+    w.enable_revolute_motor(hinge, true)?
+    w.set_revolute_motor_speed(hinge, 0.5)?
+    w.set_max_revolute_motor_torque(hinge, 10.0)?
+    w.enable_revolute_spring(hinge, true)?
+    w.set_revolute_spring_hertz(hinge, 2.0)?
+    w.set_revolute_spring_damping_ratio(hinge, 0.5)?
+    w.set_revolute_target_angle(hinge, 0.25)?
+    w.set_max_revolute_spring_torque(hinge, 5.0)?
+    w.set_joint_local_frame_a(hinge, frame_a)?
+    w.set_joint_local_frame_b(hinge, frame_b)?
+    w.set_joint_constraint_tuning(hinge, 60.0, 2.0)?
+    w.set_joint_force_threshold(hinge, 100.0)?
+    w.set_joint_torque_threshold(hinge, 50.0)?
+    w.set_joint_collide_connected(hinge, true)?
+    w.wake_joint_bodies(hinge)?
+
+    let rod = w.create_distance_joint(DistanceJointDef { base: JointDef { body_a: b[1], body_b: b[2] }, length: 2.0 })?
+    w.set_distance_length(rod, 2.2)?
+    w.enable_distance_spring(rod, true)?
+    w.set_distance_spring_hertz(rod, 3.0)?
+    w.set_distance_spring_damping_ratio(rod, 0.4)?
+    w.set_distance_spring_force_range(rod, -50.0, 50.0)?
+    w.enable_distance_limit(rod, true)?
+    w.set_distance_length_range(rod, 1.0, 4.0)?
+    w.enable_distance_motor(rod, true)?
+    w.set_distance_motor_speed(rod, 0.3)?
+    w.set_max_distance_motor_force(rod, 5.0)?
+
+    let _ = w.create_filter_joint(FilterJointDef { base: JointDef { body_a: b[2], body_b: b[3] } })?
+    let gone = w.create_distance_joint(DistanceJointDef { base: JointDef { body_a: b[0], body_b: b[8] }, length: 5.0 })?
+    w.destroy_joint(gone, true)?
+}
+
+priv fn do_motor_and_slider(mut w: World, b: [BodyId]) fails { WorldError } {
+    let motor = w.create_motor_joint(MotorJointDef { base: JointDef { body_a: b[3], body_b: b[4] } })?
+    w.set_motor_linear_velocity(motor, Vec3.new(0.1, 0.0, 0.0))?
+    w.set_motor_angular_velocity(motor, Vec3.new(0.0, 0.2, 0.0))?
+    w.set_max_motor_velocity_force(motor, 10.0)?
+    w.set_max_motor_velocity_torque(motor, 10.0)?
+    w.set_motor_linear_hertz(motor, 2.0)?
+    w.set_motor_linear_damping_ratio(motor, 0.5)?
+    w.set_motor_angular_hertz(motor, 2.0)?
+    w.set_motor_angular_damping_ratio(motor, 0.5)?
+    w.set_max_motor_spring_force(motor, 20.0)?
+    w.set_max_motor_spring_torque(motor, 20.0)?
+
+    let slider = w.create_prismatic_joint(PrismaticJointDef { base: JointDef { body_a: b[4], body_b: b[5] } })?
+    w.enable_prismatic_spring(slider, true)?
+    w.set_prismatic_spring_hertz(slider, 2.0)?
+    w.set_prismatic_spring_damping_ratio(slider, 0.5)?
+    w.set_prismatic_target_translation(slider, 0.1)?
+    w.enable_prismatic_limit(slider, true)?
+    w.set_prismatic_limits(slider, -1.0, 1.0)?
+    w.enable_prismatic_motor(slider, true)?
+    w.set_prismatic_motor_speed(slider, 0.2)?
+    w.set_max_prismatic_motor_force(slider, 8.0)?
+}
+
+priv fn do_socket_and_weld(mut w: World, b: [BodyId]) fails { WorldError } {
+    let socket = w.create_spherical_joint(SphericalJointDef { base: JointDef { body_a: b[5], body_b: b[6] } })?
+    w.enable_spherical_cone_limit(socket, true)?
+    w.set_spherical_cone_limit(socket, 0.5)?
+    w.enable_spherical_twist_limit(socket, true)?
+    w.set_spherical_twist_limits(socket, -0.3, 0.3)?
+    w.enable_spherical_spring(socket, true)?
+    w.set_spherical_spring_hertz(socket, 3.0)?
+    w.set_spherical_spring_damping_ratio(socket, 0.5)?
+    w.set_spherical_target_rotation(socket, Quat.IDENTITY)?
+    w.enable_spherical_motor(socket, true)?
+    w.set_spherical_motor_velocity(socket, Vec3.new(0.0, 0.1, 0.0))?
+    w.set_max_spherical_motor_torque(socket, 5.0)?
+
+    let weld = w.create_weld_joint(WeldJointDef { base: JointDef { body_a: b[6], body_b: b[7] } })?
+    w.set_weld_linear_hertz(weld, 5.0)?
+    w.set_weld_linear_damping_ratio(weld, 0.6)?
+    w.set_weld_angular_hertz(weld, 5.0)?
+    w.set_weld_angular_damping_ratio(weld, 0.6)?
+}
+
+priv fn do_wheel_and_locks(mut w: World, b: [BodyId], ground: BodyId, body: BodyId) fails { WorldError } {
+    let wheel = w.create_wheel_joint(WheelJointDef { base: JointDef { body_a: b[7], body_b: b[8] } })?
+    w.enable_wheel_suspension(wheel, true)?
+    w.set_wheel_suspension_hertz(wheel, 4.0)?
+    w.set_wheel_suspension_damping_ratio(wheel, 0.7)?
+    w.enable_wheel_suspension_limit(wheel, true)?
+    w.set_wheel_suspension_limits(wheel, -0.5, 0.5)?
+    w.enable_wheel_spin_motor(wheel, true)?
+    w.set_wheel_spin_motor_speed(wheel, 1.0)?
+    w.set_max_wheel_spin_torque(wheel, 6.0)?
+    w.enable_wheel_steering(wheel, true)?
+    w.set_wheel_steering_hertz(wheel, 2.0)?
+    w.set_wheel_steering_damping_ratio(wheel, 0.5)?
+    w.set_max_wheel_steering_torque(wheel, 3.0)?
+    w.enable_wheel_steering_limit(wheel, true)?
+    w.set_wheel_steering_limits(wheel, -0.5, 0.5)?
+    w.set_wheel_target_steering_angle(wheel, 0.1)?
+
+    let parallel = w.create_parallel_joint(ParallelJointDef { base: JointDef { body_a: ground, body_b: body } })?
+    w.set_parallel_spring_hertz(parallel, 2.0)?
+    w.set_parallel_spring_damping_ratio(parallel, 0.5)?
+    w.set_max_parallel_torque(parallel, 20.0)?
+
+    let lock = w.create_motion_lock_joint(MotionLockJointDef { base: JointDef { body_a: ground, body_b: b[0] }, lock_linear_z: true, lock_angular_xy: true })?
+    w.enable_motion_lock_linear(lock, 0, true)?
+    w.enable_motion_lock_angular(lock, false)?
+    w.enable_motion_lock_angular(lock, true)?
+}
+
+priv fn do_settings(mut w: World) fails { WorldError } {
+    w.set_gravity(Vec3.new(0.0, -9.8, 0.0))?
+    w.enable_sleeping(false)
+    w.enable_sleeping(true)
+    w.set_continuous(false)
+    w.set_warm_starting(true)
+    w.set_restitution_threshold(1.5)?
+    w.set_restitution_iterations(3)
+    w.set_restitution_propagation(true)
+    w.set_hit_event_threshold(2.0)?
+    w.set_contact_tuning(30.0, 10.0, 3.0)?
+    w.set_contact_recycle_distance(0.05)?
+    w.set_maximum_linear_speed(100.0)?
+    w.rebuild_static_tree()
+    w.set_isotropic_inertia_tolerance(1.0)?
+    // It has effect only on a mass that is computed after it.
+    let rod = w.create_body(BodyDef { body_type: .Dynamic, position: Pos.new(40.0, 10.0, 0.0), gravity_scale: 0.0, angular_velocity: Vec3.new(1.0, 5.0, 0.5) })?
+    let _ = w.create_hull(rod, ShapeDef {}, Hull.from_box(0.1, 1.0, 0.1))?
+    w.explode(ExplosionDef { position: Pos.new(0.0, 5.0, 0.0), radius: 3.0, falloff: 1.0, impulse_per_area: 2.0 })?
+}
+
+/// How many kinds of records there are.
+priv fn kinds_in(records: [u8]) -> u64 {
+    let seen: [bool; 256] = [false; 256]
+    let at: u64 = 0
+    while at < records.len {
+        seen[records[at].to_u64()] = true
+        at += 4 + std.bytes.load_u24_le(records, at + 1).to_u64()
+    }
+    let n: u64 = 0
+    for s in seen { if s { n += 1 } }
+    n
+}
+
+test "all that can be done to a world is in its recording, and done again" {
+    let w = World.new(WorldDef {})?
+    w.start_recording()
+    let ground = w.create_body(BodyDef {})?
+    let _ = w.create_hull(ground, ShapeDef {}, Hull.from_box(50.0, 1.0, 50.0))?
+    let body = w.create_body(BodyDef { body_type: .Dynamic, position: Pos.new(0.0, 5.0, 0.0), name: "a body with a very long name that is a very long name" })?
+    let ball = w.create_sphere(body, ShapeDef { density: 1.0, name: "ball" }, Sphere { radius: 0.5 })?
+    let second = w.create_body(BodyDef { body_type: .Dynamic, position: Pos.new(3.0, 5.0, 0.0) })?
+    let pill = w.create_capsule(second, ShapeDef { density: 1.0 }, Capsule { center1: Vec3.new(0.0, -0.4, 0.0), center2: Vec3.new(0.0, 0.4, 0.0), radius: 0.25 })?
+    let third = w.create_body(BodyDef { body_type: .Dynamic, position: Pos.new(6.0, 5.0, 0.0) })?
+    let box = w.create_hull(third, ShapeDef { density: 2.0 }, Hull.from_box(0.5, 0.5, 0.5))?
+    let fourth = w.create_body(BodyDef { body_type: .Dynamic, position: Pos.new(12.0, 5.0, 0.0) })?
+    let turn = Transform { p: Vec3.new(0.1, 0.2, -0.1), q: Quat.from_axis_angle(Vec3.AXIS_Y, 0.4) }
+    let _ = w.create_transformed_hull(fourth, ShapeDef {}, Hull.from_box(0.5, 0.5, 0.5), turn, Vec3.new(1.25, 0.75, 1.5))?
+    // One that is nearly a sphere becomes one.
+    let _ = w.create_capsule(fourth, ShapeDef {}, Capsule { center1: Vec3.ZERO, center2: Vec3.new(0.0, 1.0e-4, 0.0), radius: 0.5 })?
+    let .Some(grid) = Mesh.from_grid(3, 3, 2.0, 0, false) else { return assert(false) }
+    let hills = w.create_mesh(w.create_body(BodyDef { position: Pos.new(20.0, 0.0, 0.0) })?, ShapeDef {}, grid, Vec3.ONE)?
+    let (.Some(field), .Some(compound)) = (HeightField.from_grid(4, 4, Vec3.ONE, false), some_compound()) else { return assert(false) }
+    let far = w.create_body(BodyDef { position: Pos.new(40.0, 0.0, 0.0) })?
+    let _ = w.create_height_field(far, ShapeDef {}, field)?
+    let _ = w.create_compound(far, ShapeDef {}, compound)?
+    // What is refused is not written down.
+    assert((try { w.set_body_type(far, .Dynamic)? }).is_err())
+    w.destroy_shape(w.create_sphere(second, ShapeDef {}, Sphere { radius: 0.1 })?, true)?
+    do_shapes(mut w, ball, pill, box, hills)?
+    do_body(mut w, body, second)?
+    let balls: Vec<BodyId> = []
+    for i in 0..9 { balls.push(small_ball(mut w, Pos.new(-8.0 + i.to_f32() * 2.0, 10.0, 0.0))?) }
+    do_hinge_and_rod(mut w, balls)?
+    do_motor_and_slider(mut w, balls)?
+    do_socket_and_weld(mut w, balls)?
+    do_wheel_and_locks(mut w, balls, ground, body)?
+
+    let walker = w.create_body(BodyDef { body_type: .Dynamic, position: Pos.new(-20.0, 3.0, 0.0), fixed_rotation: true })?
+    let _ = w.create_capsule(walker, ShapeDef { density: 1.0 }, Capsule { center1: Vec3.new(0.0, -0.5, 0.0), center2: Vec3.new(0.0, 0.5, 0.0), radius: 0.3 })?
+    let mover = w.create_mover_joint(MoverJointDef { base: JointDef { body_a: ground, body_b: walker, collide_connected: true }, linear_velocity: Vec3.new(1.0, 0.0, 0.5), max_force: 0.5 })?
+    let pogo_def = PogoJointDef {
+        base: JointDef {
+            body_a: ground, body_b: walker, collide_connected: true, local_frame_a: Transform { p: Vec3.new(-20.0, 1.0, 0.0), q: Quat.IDENTITY },
+            local_frame_b: Transform { p: Vec3.new(0.0, -0.5, 0.0), q: Quat.IDENTITY },
+        },
+        rest_length: 1.0, hertz: 5.0, damping_ratio: 0.8, max_compression_force: 1000.0, max_tension_force: 1000.0,
+    }
+    let pogo = w.create_pogo_joint(pogo_def)?
+    w.set_pogo_rest_length(pogo, 0.9)?
+    w.set_pogo_spring_hertz(pogo, 4.0)?
+    w.set_pogo_spring_damping_ratio(pogo, 0.7)?
+    w.set_pogo_normal(pogo, Vec3.new(0.2, 1.0, 0.0).normalize())?
+    w.set_max_pogo_tension_force(pogo, 800.0)?
+    w.set_max_pogo_compression_force(pogo, 900.0)?
+    let car = small_ball(mut w, Pos.new(-30.0, 1.6, 0.0))?
+    let tire = w.create_tire_joint(TireJointDef { base: JointDef { body_a: ground, body_b: car, local_frame_a: Transform { p: Vec3.new(-30.0, 1.0, 0.0), q: Quat.IDENTITY } } })?
+    do_settings(mut w)?
+    for i in 0..12 {
+        if i == 6 {
+            w.set_max_mover_velocity_force(mover, 60.0)?
+            w.apply_wind(pill, Vec3.new(1.0, 0.0, 0.0), 0.1, 0.0, true)?
+            w.apply_buoyancy(pill, Water { position: Pos.new(0.0, 100.0, 0.0), density: 2.0, velocity: Vec3.new(0.5, 0.0, 0.0), linear_drag: 1.0, angular_drag: 0.5 }, true)?
+        }
+        if i >= 6 {
+            pogo_def.impulse = w.pogo_impulse(pogo)?
+            w.destroy_joint(pogo, false)?
+            pogo = w.create_pogo_joint(pogo_def)?
+            w.set_mover_linear_velocity(mover, Vec3.new(-0.5, 0.0, 1.0))?
+            w.set_tire_contact(tire, Vec3.new(-30.0 + 0.01 * i.to_f32(), 1.0, 0.0), Vec3.AXIS_Y)?
+            w.set_tire_brake_force(tire, i.to_f32())?
+        }
+        if i == 8 { w.destroy_body(third)? }
+        if i % 3 == 0 { ask_all(mut w, 1)? } else { w.step(1.0 / 60.0, 4)? }
+    }
+    let .Some(data) = w.stop_recording() else { return assert(false) }
+    // Of the 186 kinds that there are, what is not here is a setting that no step reads.
+    assert(kinds_in(records_of(data)) == 185)
+    assert(is_good(data)?)
+
+    let p = Replay.new(move data)?
+    p.set_keyframe_policy(0, 4)
+    while p.step_frame()? {}
+    assert(p.frame() == 12 && p.is_at_end() && !p.has_diverged() && p.keyframe_bytes() > 0 && hash_world(p.world) == hash_world(w))
+    for frame in [6u64, 9, 3, 12] {
+        p.seek(frame)?
+        assert(p.frame() == frame && !p.has_diverged() && p.world.find_fault().is_none())
+    }
+    assert(hash_world(p.world) == hash_world(w))
+}
+
+/// A box that slides over a mesh. With `changes` both get another shape on the way, and the floor another material.
+priv fn slide(records: bool, changes: bool) -> (u64, Vec<u8>) fails { WorldError } {
+    let w = World.new(WorldDef {})?
+    if records { w.start_recording() }
+    let (.Some(first), .Some(second)) = (Mesh.from_grid(8, 8, 2.0, 2, false), Mesh.from_grid(12, 12, 1.5, 2, false)) else { return (0, []) }
+    let floor = w.create_mesh(w.create_body(BodyDef {})?, ShapeDef { materials: [SurfaceMaterial {}, SurfaceMaterial { friction: 0.05 }] }, first, Vec3.ONE)?
+    let body = w.create_body(BodyDef { body_type: .Dynamic, position: Pos.new(-2.0, 2.0, 0.0), linear_velocity: Vec3.new(4.0, 0.0, 0.0) })?
+    let box = w.create_hull(body, ShapeDef { density: 1.0 }, Hull.from_box(0.5, 0.5, 0.5))?
+    run_steps(mut w, 10)?
+    if changes {
+        w.set_hull(box, Hull.from_box(0.25, 1.5, 0.25))?
+        w.set_mesh(floor, second, Vec3.ONE)?
+        w.set_mesh_material(floor, 1, SurfaceMaterial { friction: 0.95 })?
+    }
+    run_steps(mut w, 30)?
+    (hash_world(w), w.stop_recording() ?? [])
+}
+
+test "shapes that change on the way are recorded" {
+    let (plain, _) = slide(false, false)?
+    let (changed, data) = slide(true, true)?
+    assert(plain != changed && plain != 0 && is_good(data)?)
+    let p = Replay.new(move data)?
+    p.seek(40)?
+    let floor = p.world.shapes_of(p.bodies()[0])?[0]
+    let box = p.world.shapes_of(p.bodies()[1])?[0]
+    assert(hash_world(p.world) == changed && p.world.mesh_material(floor, 1)?.friction == 0.95)
+    if p.world.shape_hull(box)? is .Some(hull) { assert(hull.hash == Hull.from_box(0.25, 1.5, 0.25).hash) } else { assert(false) }
+    if p.world.shape_mesh(floor)? is .Some(mesh) { assert(mesh.triangle_count() == 288) } else { assert(false) }
+}

@@ -1,0 +1,215 @@
+/// The definitions of joints in a record, both ways.
+namespace bbox3d
+
+/// Ids in a recording are those of the world that was recorded, but for the number of that world.
+priv fn next_body_id(mut r: ByteReader, world: u16) -> BodyId fails { RecordingError } { BodyId { world: world, ..BodyId.from_u64(r.u64()?) } }
+priv fn next_shape_id(mut r: ByteReader, world: u16) -> ShapeId fails { RecordingError } { ShapeId { world: world, ..ShapeId.from_u64(r.u64()?) } }
+priv fn next_joint_id(mut r: ByteReader, world: u16) -> JointId fails { RecordingError } { JointId { world: world, ..JointId.from_u64(r.u64()?) } }
+
+@inline
+priv fn push_f32s(mut out: std.bytes.Bytes, values: [f32]) { for x in values { push_f32(mut out, x) } }
+
+priv fn push_joint_def(mut out: std.bytes.Bytes, d: JointDef) {
+    out.push_u64_le(0)
+    out.push_u64_le(d.body_a.to_u64())
+    out.push_u64_le(d.body_b.to_u64())
+    push_transform(mut out, d.local_frame_a)
+    push_transform(mut out, d.local_frame_b)
+    push_f32s(mut out, [d.force_threshold, d.torque_threshold, d.constraint_hertz, d.constraint_damping_ratio, d.draw_scale])
+    push_bool(mut out, d.collide_connected)
+}
+priv fn next_joint_def(mut r: ByteReader, world: u16) -> JointDef fails { RecordingError } {
+    let _ = r.u64()?
+    JointDef {
+        body_a: next_body_id(mut r, world)?, body_b: next_body_id(mut r, world)?, local_frame_a: next_transform(mut r)?, local_frame_b: next_transform(mut r)?,
+        force_threshold: next_f32(mut r)?, torque_threshold: next_f32(mut r)?, constraint_hertz: next_f32(mut r)?, constraint_damping_ratio: next_f32(mut r)?,
+        draw_scale: next_f32(mut r)?, collide_connected: next_bool(mut r)?,
+    }
+}
+
+priv fn push_parallel_def(mut out: std.bytes.Bytes, d: ParallelJointDef) {
+    push_joint_def(mut out, d.base)
+    push_f32s(mut out, [d.hertz, d.damping_ratio, d.max_torque])
+}
+priv fn next_parallel_def(mut r: ByteReader, world: u16) -> ParallelJointDef fails { RecordingError } {
+    ParallelJointDef { base: next_joint_def(mut r, world)?, hertz: next_f32(mut r)?, damping_ratio: next_f32(mut r)?, max_torque: next_f32(mut r)? }
+}
+
+priv fn push_motion_lock_def(mut out: std.bytes.Bytes, d: MotionLockJointDef) {
+    push_joint_def(mut out, d.base)
+    for x in [d.lock_linear_x, d.lock_linear_y, d.lock_linear_z, d.lock_angular_xy] { push_bool(mut out, x) }
+}
+priv fn next_motion_lock_def(mut r: ByteReader, world: u16) -> MotionLockJointDef fails { RecordingError } {
+    MotionLockJointDef {
+        base: next_joint_def(mut r, world)?, lock_linear_x: next_bool(mut r)?, lock_linear_y: next_bool(mut r)?, lock_linear_z: next_bool(mut r)?,
+        lock_angular_xy: next_bool(mut r)?,
+    }
+}
+
+priv fn push_distance_def(mut out: std.bytes.Bytes, d: DistanceJointDef) {
+    push_joint_def(mut out, d.base)
+    push_f32(mut out, d.length)
+    push_bool(mut out, d.enable_spring)
+    push_f32s(mut out, [d.lower_spring_force, d.upper_spring_force, d.hertz, d.damping_ratio])
+    push_bool(mut out, d.enable_limit)
+    push_f32s(mut out, [d.min_length, d.max_length])
+    push_bool(mut out, d.enable_motor)
+    push_f32s(mut out, [d.max_motor_force, d.motor_speed])
+}
+priv fn next_distance_def(mut r: ByteReader, world: u16) -> DistanceJointDef fails { RecordingError } {
+    DistanceJointDef {
+        base: next_joint_def(mut r, world)?, length: next_f32(mut r)?, enable_spring: next_bool(mut r)?, lower_spring_force: next_f32(mut r)?,
+        upper_spring_force: next_f32(mut r)?, hertz: next_f32(mut r)?, damping_ratio: next_f32(mut r)?, enable_limit: next_bool(mut r)?,
+        min_length: next_f32(mut r)?, max_length: next_f32(mut r)?, enable_motor: next_bool(mut r)?, max_motor_force: next_f32(mut r)?, motor_speed: next_f32(mut r)?,
+    }
+}
+
+priv fn push_motor_def(mut out: std.bytes.Bytes, d: MotorJointDef) {
+    push_joint_def(mut out, d.base)
+    push_vec3(mut out, d.linear_velocity)
+    push_f32(mut out, d.max_velocity_force)
+    push_vec3(mut out, d.angular_velocity)
+    push_f32s(mut out, [
+        d.max_velocity_torque, d.linear_hertz, d.linear_damping_ratio, d.max_spring_force, d.angular_hertz, d.angular_damping_ratio, d.max_spring_torque,
+    ])
+}
+priv fn next_motor_def(mut r: ByteReader, world: u16) -> MotorJointDef fails { RecordingError } {
+    MotorJointDef {
+        base: next_joint_def(mut r, world)?, linear_velocity: next_vec3(mut r)?, max_velocity_force: next_f32(mut r)?, angular_velocity: next_vec3(mut r)?,
+        max_velocity_torque: next_f32(mut r)?, linear_hertz: next_f32(mut r)?, linear_damping_ratio: next_f32(mut r)?, max_spring_force: next_f32(mut r)?,
+        angular_hertz: next_f32(mut r)?, angular_damping_ratio: next_f32(mut r)?, max_spring_torque: next_f32(mut r)?,
+    }
+}
+
+priv fn push_prismatic_def(mut out: std.bytes.Bytes, d: PrismaticJointDef) {
+    push_joint_def(mut out, d.base)
+    push_bool(mut out, d.enable_spring)
+    push_f32s(mut out, [d.hertz, d.damping_ratio, d.target_translation])
+    push_bool(mut out, d.enable_limit)
+    push_f32s(mut out, [d.lower_translation, d.upper_translation])
+    push_bool(mut out, d.enable_motor)
+    push_f32s(mut out, [d.max_motor_force, d.motor_speed])
+}
+priv fn next_prismatic_def(mut r: ByteReader, world: u16) -> PrismaticJointDef fails { RecordingError } {
+    PrismaticJointDef {
+        base: next_joint_def(mut r, world)?, enable_spring: next_bool(mut r)?, hertz: next_f32(mut r)?, damping_ratio: next_f32(mut r)?,
+        target_translation: next_f32(mut r)?, enable_limit: next_bool(mut r)?, lower_translation: next_f32(mut r)?, upper_translation: next_f32(mut r)?,
+        enable_motor: next_bool(mut r)?, max_motor_force: next_f32(mut r)?, motor_speed: next_f32(mut r)?,
+    }
+}
+
+priv fn push_revolute_def(mut out: std.bytes.Bytes, d: RevoluteJointDef) {
+    push_joint_def(mut out, d.base)
+    push_f32(mut out, d.target_angle)
+    push_bool(mut out, d.enable_spring)
+    push_f32s(mut out, [d.hertz, d.damping_ratio, d.max_spring_torque])
+    push_bool(mut out, d.enable_limit)
+    push_f32s(mut out, [d.lower_angle, d.upper_angle])
+    push_bool(mut out, d.enable_motor)
+    push_f32s(mut out, [d.max_motor_torque, d.motor_speed])
+}
+priv fn next_revolute_def(mut r: ByteReader, world: u16) -> RevoluteJointDef fails { RecordingError } {
+    RevoluteJointDef {
+        base: next_joint_def(mut r, world)?, target_angle: next_f32(mut r)?, enable_spring: next_bool(mut r)?, hertz: next_f32(mut r)?,
+        damping_ratio: next_f32(mut r)?, max_spring_torque: next_f32(mut r)?, enable_limit: next_bool(mut r)?, lower_angle: next_f32(mut r)?,
+        upper_angle: next_f32(mut r)?, enable_motor: next_bool(mut r)?, max_motor_torque: next_f32(mut r)?, motor_speed: next_f32(mut r)?,
+    }
+}
+
+priv fn push_spherical_def(mut out: std.bytes.Bytes, d: SphericalJointDef) {
+    push_joint_def(mut out, d.base)
+    push_bool(mut out, d.enable_spring)
+    push_f32s(mut out, [d.hertz, d.damping_ratio])
+    push_quat(mut out, d.target_rotation)
+    push_bool(mut out, d.enable_cone_limit)
+    push_f32(mut out, d.cone_angle)
+    push_bool(mut out, d.enable_twist_limit)
+    push_f32s(mut out, [d.lower_twist_angle, d.upper_twist_angle])
+    push_bool(mut out, d.enable_motor)
+    push_f32(mut out, d.max_motor_torque)
+    push_vec3(mut out, d.motor_velocity)
+}
+priv fn next_spherical_def(mut r: ByteReader, world: u16) -> SphericalJointDef fails { RecordingError } {
+    SphericalJointDef {
+        base: next_joint_def(mut r, world)?, enable_spring: next_bool(mut r)?, hertz: next_f32(mut r)?, damping_ratio: next_f32(mut r)?,
+        target_rotation: next_rotation(mut r)?, enable_cone_limit: next_bool(mut r)?, cone_angle: next_f32(mut r)?, enable_twist_limit: next_bool(mut r)?,
+        lower_twist_angle: next_f32(mut r)?, upper_twist_angle: next_f32(mut r)?, enable_motor: next_bool(mut r)?, max_motor_torque: next_f32(mut r)?,
+        motor_velocity: next_vec3(mut r)?,
+    }
+}
+
+priv fn push_weld_def(mut out: std.bytes.Bytes, d: WeldJointDef) {
+    push_joint_def(mut out, d.base)
+    push_f32s(mut out, [d.linear_hertz, d.angular_hertz, d.linear_damping_ratio, d.angular_damping_ratio])
+}
+priv fn next_weld_def(mut r: ByteReader, world: u16) -> WeldJointDef fails { RecordingError } {
+    WeldJointDef {
+        base: next_joint_def(mut r, world)?, linear_hertz: next_f32(mut r)?, angular_hertz: next_f32(mut r)?, linear_damping_ratio: next_f32(mut r)?,
+        angular_damping_ratio: next_f32(mut r)?,
+    }
+}
+
+priv fn push_wheel_def(mut out: std.bytes.Bytes, d: WheelJointDef) {
+    push_joint_def(mut out, d.base)
+    push_bool(mut out, d.enable_suspension_spring)
+    push_f32s(mut out, [d.suspension_hertz, d.suspension_damping_ratio])
+    push_bool(mut out, d.enable_suspension_limit)
+    push_f32s(mut out, [d.lower_suspension_limit, d.upper_suspension_limit])
+    push_bool(mut out, d.enable_spin_motor)
+    push_f32s(mut out, [d.max_spin_torque, d.spin_speed])
+    push_bool(mut out, d.enable_steering)
+    push_f32s(mut out, [d.steering_hertz, d.steering_damping_ratio, d.target_steering_angle, d.max_steering_torque])
+    push_bool(mut out, d.enable_steering_limit)
+    push_f32s(mut out, [d.lower_steering_limit, d.upper_steering_limit])
+}
+priv fn next_wheel_def(mut r: ByteReader, world: u16) -> WheelJointDef fails { RecordingError } {
+    WheelJointDef {
+        base: next_joint_def(mut r, world)?, enable_suspension_spring: next_bool(mut r)?, suspension_hertz: next_f32(mut r)?,
+        suspension_damping_ratio: next_f32(mut r)?, enable_suspension_limit: next_bool(mut r)?, lower_suspension_limit: next_f32(mut r)?,
+        upper_suspension_limit: next_f32(mut r)?, enable_spin_motor: next_bool(mut r)?, max_spin_torque: next_f32(mut r)?, spin_speed: next_f32(mut r)?,
+        enable_steering: next_bool(mut r)?, steering_hertz: next_f32(mut r)?, steering_damping_ratio: next_f32(mut r)?, target_steering_angle: next_f32(mut r)?,
+        max_steering_torque: next_f32(mut r)?, enable_steering_limit: next_bool(mut r)?, lower_steering_limit: next_f32(mut r)?,
+        upper_steering_limit: next_f32(mut r)?,
+    }
+}
+
+priv fn push_mover_def(mut out: std.bytes.Bytes, d: MoverJointDef) {
+    push_joint_def(mut out, d.base)
+    push_vec3(mut out, d.linear_velocity)
+    push_f32(mut out, d.max_force)
+}
+priv fn next_mover_def(mut r: ByteReader, world: u16) -> MoverJointDef fails { RecordingError } {
+    MoverJointDef { base: next_joint_def(mut r, world)?, linear_velocity: next_vec3(mut r)?, max_force: next_f32(mut r)? }
+}
+
+priv fn push_pogo_def(mut out: std.bytes.Bytes, d: PogoJointDef) {
+    push_joint_def(mut out, d.base)
+    push_vec3(mut out, d.normal)
+    push_f32s(mut out, [d.hertz, d.damping_ratio, d.rest_length, d.max_tension_force, d.max_compression_force, d.impulse, d.velocity])
+}
+priv fn next_pogo_def(mut r: ByteReader, world: u16) -> PogoJointDef fails { RecordingError } {
+    PogoJointDef {
+        base: next_joint_def(mut r, world)?, normal: next_vec3(mut r)?, hertz: next_f32(mut r)?, damping_ratio: next_f32(mut r)?, rest_length: next_f32(mut r)?,
+        max_tension_force: next_f32(mut r)?, max_compression_force: next_f32(mut r)?, impulse: next_f32(mut r)?, velocity: next_f32(mut r)?,
+    }
+}
+
+priv fn push_tire_def(mut out: std.bytes.Bytes, d: TireJointDef) {
+    push_joint_def(mut out, d.base)
+    push_vec3(mut out, d.normal)
+    push_f32s(mut out, [
+        d.radius, d.half_width, d.max_suspension_length, d.rest_length, d.suspension_hertz, d.suspension_damping_ratio, d.bump_damping_ratio,
+        d.max_suspension_force, d.bump_stop_hertz, d.bump_stop_damping_ratio, d.lateral_friction, d.rolling_friction, d.rolling_resistance, d.brake_force,
+        d.tire_force_height, d.suspension_impulse, d.stop_impulse, d.lateral_impulse, d.rolling_impulse,
+    ])
+}
+priv fn next_tire_def(mut r: ByteReader, world: u16) -> TireJointDef fails { RecordingError } {
+    TireJointDef {
+        base: next_joint_def(mut r, world)?, normal: next_vec3(mut r)?, radius: next_f32(mut r)?, half_width: next_f32(mut r)?,
+        max_suspension_length: next_f32(mut r)?, rest_length: next_f32(mut r)?, suspension_hertz: next_f32(mut r)?, suspension_damping_ratio: next_f32(mut r)?,
+        bump_damping_ratio: next_f32(mut r)?, max_suspension_force: next_f32(mut r)?, bump_stop_hertz: next_f32(mut r)?, bump_stop_damping_ratio: next_f32(mut r)?,
+        lateral_friction: next_f32(mut r)?, rolling_friction: next_f32(mut r)?, rolling_resistance: next_f32(mut r)?, brake_force: next_f32(mut r)?,
+        tire_force_height: next_f32(mut r)?, suspension_impulse: next_f32(mut r)?, stop_impulse: next_f32(mut r)?, lateral_impulse: next_f32(mut r)?,
+        rolling_impulse: next_f32(mut r)?,
+    }
+}

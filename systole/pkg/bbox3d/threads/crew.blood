@@ -1,0 +1,95 @@
+/// How several threads go through the stages of one piece of work together. A stage begins when the one before it is over, and there are hundreds
+/// of them in a step, each of some microseconds. So the threads are asked for once, and stay until the last stage.
+///
+/// Nobody leads. A thread takes the next part of the stage by adding one to a ticket, and whoever ends the last part opens the next stage. A
+/// thread that comes late, or never, holds nobody up, and one alone does it all: nothing waits for a thread that has not taken a part.
+namespace bbox3d
+
+/// What a crew does.
+pub trait Stages {
+    fn stage_count(work: Self) -> u64
+
+    /// How many parts a stage has. One of none is left out. It is asked once all stages before it are over.
+    fn part_count(work: Self, stage: u64) -> u64
+
+    /// Does one part. The parts of a stage are done in any order and at the same time.
+    fn run(work: Self, stage: u64, part: u64)
+}
+
+/// How often a thread looks for more to do before it goes to sleep. Waking up takes about as long as a stage.
+priv const LOOKS: u32 = 20_000
+
+/// Where the threads meet. The words are apart in memory, since each is written by all of them.
+pub struct Crew {
+    /// The stage in the upper half, and in the lower one how many asked for a part of it.
+    ticket: std.sync.CachePadded<std.sync.Atomic<u64>>
+    /// How many parts of the stage are over.
+    over: std.sync.CachePadded<std.sync.Atomic<u64>>
+    /// How many threads sleep, or are about to.
+    asleep: std.sync.CachePadded<std.sync.Atomic<u64>>
+    bell: std.sync.Semaphore
+}
+
+priv const PART_BITS: u32 = 32
+priv const PART_MASK: u64 = 0xffff_ffff
+
+/// Ready for the first stage of `work`.
+pub fn Crew.new<S: Stages>(work: S) -> Crew {
+    Crew {
+        ticket: std.sync.CachePadded.new(std.sync.Atomic.new<u64>(next_stage(work, 0) << PART_BITS)),
+        over: std.sync.CachePadded.new(std.sync.Atomic.new<u64>(0)),
+        asleep: std.sync.CachePadded.new(std.sync.Atomic.new<u64>(0)),
+        bell: std.sync.Semaphore.new(0),
+    }
+}
+
+/// The first stage from `stage` on that has something to do.
+priv fn next_stage<S: Stages>(work: S, stage: u64) -> u64 {
+    let next = stage
+    while next < work.stage_count() && work.part_count(next) == 0 { next += 1 }
+    next
+}
+
+/// Works until all stages are over. Every thread of the crew calls it.
+pub fn Crew.work<S: Stages>(crew: Crew, work: S) {
+    let end = work.stage_count()
+    let looks: u32 = 0
+    loop {
+        let seen = crew.ticket.value.load(.SeqCst)
+        if seen >> PART_BITS >= end { return }
+        if seen & PART_MASK < work.part_count(seen >> PART_BITS) {
+            // By now this can be the ticket of a later stage, which is as good.
+            let ticket = crew.ticket.value.fetch_add(1, .AcqRel)
+            crew.take_part(work, ticket >> PART_BITS, ticket & PART_MASK, end)
+            looks = 0
+            continue
+        }
+        looks += 1
+        if looks == LOOKS {
+            crew.sleep(seen >> PART_BITS)
+            looks = 0
+        }
+    }
+}
+
+@inline
+priv fn Crew.take_part<S: Stages>(crew: Crew, work: S, stage: u64, part: u64, end: u64) {
+    if stage >= end { return }
+    let count = work.part_count(stage)
+    if part >= count { return }
+    work.run(stage, part)
+    if crew.over.value.fetch_add(1, .AcqRel) + 1 < count { return }
+    // The last one. Nobody else has a part now, so nobody else writes here.
+    crew.over.value.store(0, .Relaxed)
+    crew.ticket.value.store(next_stage(work, stage + 1) << PART_BITS, .SeqCst)
+    let sleepers = crew.asleep.value.swap(0, .SeqCst)
+    if sleepers > 0 { crew.bell.release(sleepers) }
+}
+
+/// Sleeps until another stage than `stage` begins.
+@cold
+priv fn Crew.sleep(crew: Crew, stage: u64) {
+    let _ = crew.asleep.value.fetch_add(1, .SeqCst)
+    // Either the stage is seen to have changed here, or who changes it sees that somebody sleeps. If both, somebody wakes once for nothing.
+    if crew.ticket.value.load(.SeqCst) >> PART_BITS == stage { crew.bell.acquire(1) }
+}

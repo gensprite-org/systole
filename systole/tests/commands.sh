@@ -6,7 +6,7 @@ cd "$(dirname "$0")/.." || exit 1
 S="${SYSTOLE_UNDER_TEST:-$PWD/bin/systole}"; HOME_DIR="$PWD"
 if [ -z "$1" ]; then
   mkdir -p bin && blood build systole_cli.main -o bin/systole || exit 1
-  pids=""; for part in coins meteors climb particles pictures made blocks models copies materials trouble files reload parts menu keys graphite words sounds prefabs players editor busy; do "$0" $part & pids="$pids $!"; done
+  pids=""; for part in coins meteors climb particles pictures made blocks solid tiles models copies materials trouble files reload parts menu keys graphite words sounds prefabs players editor busy; do "$0" $part & pids="$pids $!"; done
   wrong=0; for p in $pids; do wait $p || wrong=1; done
   exit $wrong
 fi
@@ -14,7 +14,7 @@ fi
 T=$(mktemp -d); export TMPDIR="$T"; unset XDG_RUNTIME_DIR; bad=0; n=0
 # Without this, `ln -s` makes copies on Windows.
 export MSYS=winsymlinks:nativestrict
-trap 'for s in coins meteors climb particles trouble models materials looks beams forest grove made blocks menu keys graphite mouse words sounds prefabs places players trio; do "$S" stop --session $s >/dev/null 2>&1; done; rm -rf "$T"' EXIT
+trap 'for s in solid tiles coins meteors climb particles trouble models materials looks beams forest grove made blocks menu keys graphite mouse words sounds prefabs places players trio; do "$S" stop --session $s >/dev/null 2>&1; done; rm -rf "$T"' EXIT
 # The saved pictures were made on a Mac. Drivers on Linux smooth textures a little differently, so there 1 pixel in 100 may
 # differ, instead of 1 in 1000. MOST says how many in 100 may differ on every system: 1 for pictures that were made on Linux, because
 # another version of the same driver draws edges differently too, and more for one that is harder than others.
@@ -1230,6 +1230,31 @@ want 0 '' step
 want 0 '' act reset
 want 0 '' step 2
 want 0 '{"actions":["jump"]}' press enter
+want 0 '' step 2
+# Gamepads: a trigger presses from half of its way on, and a stick moves the ship as fast as it is pushed.
+want 2 'did you mean `pad_left_trigger`' press pad_lef_trigger
+want 2 'a strength must be from 0 to 1' press pad_left_trigger --strength 1.5
+want 0 '' act key-jump pad_left_trigger
+want 0 '' step
+want 0 '' act key-right pad_left_stick_right
+want 0 '' step 2
+want 0 '"rebound":[{"name":"jump","keys":["enter","pad_left_trigger"]},{"name":"right","keys":["right","d","pad_left_stick_right"]}]' status
+want 0 '' patch ship '{"transform_2d":{"pos":{"x":0,"y":0}},"play":{"jumps":0,"is_open":false}}'
+want 0 '{"actions":["jump"]}' press pad_left_trigger --ticks 2 --strength 0.3
+want 0 '' step 2
+want 0 '"jumps":0' get ship.play
+want 0 '' press pad_left_trigger --ticks 9 --strength 0.8
+want 0 '' step 2
+want 0 '' press pad_left_trigger --ticks 9 --strength 0.6
+want 0 '' step 2
+want 0 '"jumps":1' get ship.play
+want 0 '"met":true' expect 'ship.transform_2d.pos.x == 0'
+want 0 '' press pad_left_stick_right --ticks 10 --strength 0.5
+want 0 '' step 10
+want 0 '"met":true' expect 'ship.transform_2d.pos.x > 0.499'
+want 0 '"met":true' expect 'ship.transform_2d.pos.x < 0.501'
+want 0 '' record "$T/pads.json"
+want 0 '"same":true' replay "$T/pads.json"
 want 0 '' stop
 want 0 '' start $K
 want 0 '' step
@@ -1404,9 +1429,169 @@ want 0 '' step 60
 want 0 '"entities":2' status
 want 0 '' patch music '{"sound":{"playing":false}}'
 want 0 '"items":[],"off_screen"' frame
+# One that comes from a place: on the right of the camera, and then too far away.
+want 0 '' input knock
+want 0 '"tick":64' step 2
+want 0 '"pitch":3.0,"loops":false,"time":0.1,"low_pass":0.0,"left":0.2,"right":1.0' frame
+want 0 '' patch eye '{"transform":{"pos":{"x":3,"z":10}}}'
+want 0 '"left":0.556,"right":0.556' frame
+want 0 '' patch eye '{"transform":{"pos":{"x":3,"z":40}}}'
+want 0 '"items":[],"off_screen"' frame
+want 2 '"at":"music.sound.range"' patch music '{"sound":{"range":0}}'
 want 0 '' input wrong
 want 2 'did you mean `beep.wav`' step
 want 0 '' stop
+}
+
+solid() {
+# Colliders with the triangles of a model: a hill to walk over, a wall, and bowls that come while the game runs.
+want 0 '"warnings":[]' check tests/solid/scenes/main.json
+want 0 '"entities":6' start tests/solid
+WRONG=tests/solid/.systole/wrong-$$.json
+echo '{"version":1,"entities":[{"id":"a","collider":{"shape":"mesh","file":"lnd.glb"},"body":{}},{"id":"b","collider":{"shape":"mesh"}}]}' > $WRONG
+want 2 '"code":"missing_field","at":"b.collider.file"' check $WRONG
+want 2 'never moves by itself' check $WRONG
+rm -f $WRONG
+want 0 '"tick":60' step 60
+want 0 '"met":true' expect 'player.walker.on_ground == true'
+MOST=1; want 0 '"met":true' shot tests/solid/checks/start.png --compare; MOST=0
+want 0 '"met":true' expect 'crate.transform.pos.y > 0.49'
+want 0 '' input right --ticks 160
+want 0 '' step 160
+want 0 '"met":true' expect 'player.walker.ground > 1.9'
+want 0 '"met":true' expect 'player.transform.pos.y > 2.8'
+MOST=1; want 0 '"met":true' shot tests/solid/checks/hill.png --compare; MOST=0
+want 0 '' snapshot hill
+want 0 '' input back --ticks 400
+want 0 '' step 400
+want 0 '"met":true' expect 'player.walker.walls > 100'
+want 0 '"met":true' expect 'player.transform.pos.z > -8.71'
+want 0 '"met":true' expect 'player.transform.pos.y > 0.88'
+want 0 '' input drop
+want 0 '' step 200
+want 0 '"met":true' expect 'marble-2.transform.pos.y > 1.14'
+HASH=$("$S" hash)
+want 0 '' record "$T/solid.json"
+want 0 '"same":true' replay "$T/solid.json"
+want 0 '"hash"' reload
+[ "$HASH" = "$("$S" hash)" ] || { bad=$((bad+1)); echo "WRONG: reloading changed the world"; }
+want 0 '' step 30
+want 0 '"met":true' expect 'marble-2.transform.pos.y > 1.14'
+want 0 '' restore hill
+want 0 '' input wrong
+want 2 'the game gave `player` a `mesh` collider and a `body`' step
+want 0 '' restore hill
+want 0 '' patch land '{"collider":{"file":"lnd.glb"}}'
+want 2 'did you mean `land.glb`' step
+# A character climbs the same hill and stops at the same wall.
+want 0 '' restore hill
+want 0 '' patch player '{"body":null,"character":{}}'
+want 0 '' input right --ticks 40
+want 0 '' step 40
+want 0 '"on_floor":true,"on_wall":false' get player.character
+want 0 '"floor":"land"' get player.character
+want 0 '"met":true' expect 'player.transform.pos.y > 2.9'
+want 0 '' input back --ticks 300
+want 0 '' step 300
+want 0 '"on_floor":true,"on_wall":true' get player.character
+want 0 '"met":true' expect 'player.transform.pos.z < -8.69'
+want 0 '"met":true' expect 'player.transform.pos.z > -8.71'
+want 0 '' record "$T/hike.json"
+want 0 '"same":true' replay "$T/hike.json"
+want 0 '' restore hill
+want 0 '' patch land '{"collider":null}'
+want 0 '' step 60
+want 0 '"met":true' expect 'crate.transform.pos.y < -3'
+want 0 '' stop
+}
+
+tiles() {
+# Levels made of tiles: walking over them, collecting and digging, another map, and files with mistakes.
+want 0 '"warnings":[]' check tests/tiles/scenes/main.json
+want 0 '"entities":3' start tests/tiles
+want 0 '' step 40
+MOST=1; want 0 '"met":true' shot tests/tiles/checks/start.png --compare; MOST=0
+want 0 '"draws":"tiles level.json"' frame
+# The whole level from its side, and what is around the player.
+want 0 '"width":720,"height":120,"pixels_per_meter":9.091' shot "$T/side.png" --view front --window 720x120
+MOST=1; want 0 '"met":true' shot tests/tiles/checks/side.png --view front --window 720x120 --compare; MOST=0
+want 0 '"pixels_per_meter":' shot "$T/near.png" --view front --around player
+want 0 '"met":true' expect 'player.hero.on_ground == true'
+want 0 '' input right --ticks 500
+want 0 '' step 100
+want 0 '"changed":[{"x":6,"y":3,"to":""},{"x":7,"y":3,"to":""},{"x":8,"y":3,"to":""}]' get level.tiles
+want 0 '"met":true' expect 'player.hero.coins == 3'
+want 0 '' step 200
+want 0 '"met":true' expect 'player.transform_2d.pos.x < 19.61'
+want 0 '"met":true' expect 'player.hero.stuck > 50'
+MOST=1; want 0 '"met":true' shot tests/tiles/checks/wall.png --compare; MOST=0
+want 0 '' snapshot wall
+# A material goes on from one block of tiles to the next.
+want 0 '' patch player '{"transform_2d":{"pos":{"x":31,"y":3.8}}}'
+want 0 '' input left
+want 0 '' step
+want 0 '' patch level '{"tiles":{"material":{"shader":"materials/hills.wgsl"}}}'
+MOST=1; want 0 '"met":true' shot tests/tiles/checks/hills.png --compare; MOST=0
+want 2 'did you mean `materials/hills.wgsl`' patch level '{"tiles":{"material":{"shader":"materials/hill.wgsl"}}}'
+want 2 'did you mean `high`' patch level '{"tiles":{"material":{"uniforms":{"hihg":1}}}}'
+want 0 '' restore wall
+# Over the wall, from the first block of tiles into the second, and into the pit.
+want 0 '' input jump
+want 0 '' step 200
+want 0 '' input jump
+want 0 '' input right --ticks 600
+want 0 '"met":true' until 'player.hero.hurt == true' --max 600
+want 0 '"met":true' expect 'player.transform_2d.pos.x > 43'
+want 0 '"met":true' expect 'player.hero.coins == 4'
+want 0 '' record "$T/tiles.json"
+want 0 '"same":true' replay "$T/tiles.json"
+want 0 '' restore wall
+want 0 '' input dig
+want 0 '' step 60
+want 0 '"met":true' expect 'player.transform_2d.pos.y < 2.81'
+# The same with a character: up to the wall, over it and on into the next block of tiles, and into a hole that it digs.
+want 0 '' restore wall
+want 0 '' patch player '{"body":null,"character":{}}'
+want 0 '' step 2
+want 0 '"on_floor":true,"on_wall":true' get player.character
+want 0 '' input right --ticks 600
+want 0 '' input jump
+want 0 '"met":true' until 'player.transform_2d.pos.x > 33' --max 400
+want 0 '"on_floor":true,"on_wall":false' get player.character
+want 0 '' restore wall
+want 0 '' patch player '{"body":null,"character":{}}'
+want 0 '' step 2
+want 0 '' input dig
+want 0 '' step 60
+want 0 '"met":true' expect 'player.transform_2d.pos.y < 2.81'
+want 0 '' restore wall
+want 0 '' input cave
+want 0 '' step 30
+want 0 '"met":true' expect 'player.transform_2d.pos.y < 1.81'
+want 0 '' input wrong
+want 2 'did you mean `cave`' step 2
+want 0 '' restore wall
+want 0 '' stop
+# A level that changes while the game runs is there after a reload. That is done to a copy of the game.
+mkdir -p "$T/w/pkg" "$T/w/demos/tiles" && cp -R pkg/systole pkg/box pkg/bbox3d "$T/w/pkg/" && cp -R tests/tiles/* "$T/w/demos/tiles/"
+cd "$T/w" || exit 1
+echo 'Workspace { members: ["pkg/*", "demos/*"] }' > workspace.blood; P=demos/tiles
+want 0 '' start $P
+want 0 '' step 60
+want 0 '"met":true' expect 'player.transform_2d.pos.y > 3.79'
+sed -i.old 's/"frame": 0, "solid": true/"frame": 0, "solid": false/' $P/assets/level.json
+want 0 '' reload
+want 0 '' step 60
+want 0 '"met":true' expect 'player.transform_2d.pos.y < 2.81'
+want 0 '' stop
+# Mistakes in such files.
+echo '{"version":1,"entities":[{"id":"a","transform_2d":{},"tiles":{"file":"bad.json","map":"man"}},{"id":"b","tiles":{"file":"levl.json"}}]}' > $P/scenes/wrong.json
+echo '{ "image": "tils.png", "kinds": { "#": {} }, "maps": { "main": ["#"] } }' > $P/assets/bad.json
+want 2 'in `assets/bad.json`, `image`: there is no picture `assets/tils.png`' check $P/scenes/wrong.json
+want 2 '"at":"a.tiles.map","message":"there is no map `man`' check $P/scenes/wrong.json
+want 2 'there are no tiles `assets/levl.json`' check $P/scenes/wrong.json
+echo '{ "image": "tiles.png", "kinds": { "#": {} }, "maps": { "main": ["#?"] } }' > $P/assets/bad.json
+want 2 '`maps.main.0`: `?` isn' check $P/scenes/wrong.json
 }
 
 prefabs() {
@@ -1521,6 +1706,6 @@ want 0 '"same":true' replay "$T/places.json" --session places
 want 0 '' stop --session places
 }
 
-case "$1" in coins|meteors|climb|particles|pictures|made|blocks|models|copies|materials|trouble|files|reload|parts|menu|keys|graphite|words|sounds|prefabs|players|editor) "$1";; busy) exec tests/busy.sh;; *) echo "parts: coins, meteors, climb, particles, pictures, made, blocks, models, copies, materials, trouble, files, reload, parts, menu, keys, graphite, words, sounds, prefabs, players, editor, busy"; exit 2;; esac
+case "$1" in coins|meteors|climb|particles|pictures|made|blocks|solid|tiles|models|copies|materials|trouble|files|reload|parts|menu|keys|graphite|words|sounds|prefabs|players|editor) "$1";; busy) exec tests/busy.sh;; *) echo "parts: coins, meteors, climb, particles, pictures, made, blocks, solid, tiles, models, copies, materials, trouble, files, reload, parts, menu, keys, graphite, words, sounds, prefabs, players, editor, busy"; exit 2;; esac
 echo "$1: $n commands, $bad wrong"
 [ $bad = 0 ]

@@ -1,0 +1,86 @@
+/// Eight rotations at once, one in each lane, with the operations in the order of `Quat`.
+namespace bbox3d
+
+@derive(Copy)
+pub struct Quatx8 { pub v: Vec3x8, pub s: simd<f32, 8> }
+
+/// As `Quat.rotate`.
+@inline(always)
+pub fn Quatx8.rotate(q: Quatx8, a: Vec3x8) -> Vec3x8 {
+    let t = q.v.cross(q.v.cross(a).mul_add(q.s, a))
+    a.mul_add(std.simd.f32x8.splat(2.0), t)
+}
+
+/// As `Quat.inv_rotate`.
+@inline(always)
+pub fn Quatx8.inv_rotate(q: Quatx8, a: Vec3x8) -> Vec3x8 {
+    let t = q.v.cross(q.v.cross(a).mul_sub(q.s, a))
+    a.mul_add(std.simd.f32x8.splat(2.0), t)
+}
+
+/// As `Quat.dot`.
+@inline(always)
+pub fn Quatx8.dot(a: Quatx8, b: Quatx8) -> simd<f32, 8> { a.v.x * b.v.x + a.v.y * b.v.y + a.v.z * b.v.z + a.s * b.s }
+
+/// As `Quat.mul`.
+@inline(always)
+pub fn Quatx8.mul(a: Quatx8, b: Quatx8) -> Quatx8 {
+    Quatx8 { v: a.v.cross(b.v).mul_add(a.s, b.v).mul_add(b.s, a.v), s: a.s * b.s - a.v.dot(b.v) }
+}
+
+/// As `Quat.inv_mul`.
+@inline(always)
+pub fn Quatx8.inv_mul(a: Quatx8, b: Quatx8) -> Quatx8 {
+    Quatx8 { v: b.v.cross(a.v).mul_add(a.s, b.v).mul_sub(b.s, a.v), s: a.s * b.s + a.v.dot(b.v) }
+}
+
+/// As `Quat.normalize`: the identity where there is almost no length.
+@inline(always)
+pub fn Quatx8.normalize(q: Quatx8) -> Quatx8 {
+    let one = std.simd.f32x8.splat(1.0)
+    let length_sq = q.dot(q)
+    let long = length_sq > std.simd.f32x8.splat(TINY)
+    let s = one / sqrt_x8(length_sq)
+    let v = q.v.scale(s)
+    Quatx8 { v: Vec3x8 { x: keep_x8(v.x, long), y: keep_x8(v.y, long), z: keep_x8(v.z, long) }, s: blend_x8(one, s * q.s, long) }
+}
+
+/// As `Quat.integrate`.
+@inline(always)
+pub fn Quatx8.integrate(q1: Quatx8, delta_rotation: Vec3x8) -> Quatx8 {
+    let qd = Quatx8 { v: delta_rotation.scale(std.simd.f32x8.splat(0.5)), s: std.simd.f32x8.splat(0.0) }.mul(q1)
+    Quatx8 { v: q1.v.add(qd.v), s: qd.s + q1.s }.normalize()
+}
+
+/// As `nearer`: `other`, or the same rotation from the side of the sphere where `q` is.
+@inline(always)
+pub fn Quatx8.nearer(q: Quatx8, other: Quatx8) -> Quatx8 {
+    let far = q.dot(other) < std.simd.f32x8.splat(0.0)
+    Quatx8 {
+        v: Vec3x8 { x: blend_x8(other.v.x, -other.v.x, far), y: blend_x8(other.v.y, -other.v.y, far), z: blend_x8(other.v.z, -other.v.z, far) },
+        s: blend_x8(other.s, -other.s, far),
+    }
+}
+
+/// As `Quat.delta_rotation`.
+@inline(always)
+pub fn Quatx8.delta_rotation(q: Quatx8, target: Quatx8) -> Vec3x8 {
+    let s = target.nearer(q)
+    let diff = Quatx8 { v: target.v.sub(s.v), s: target.s - s.s }
+    diff.mul(Quatx8 { v: s.v.neg(), s: s.s }).v.scale(std.simd.f32x8.splat(2.0))
+}
+
+/// As `Quat.twist_angle`.
+@inline(always)
+pub fn Quatx8.twist_angle(q: Quatx8) -> simd<f32, 8> {
+    let far = q.s < std.simd.f32x8.splat(0.0)
+    atan2_x8(blend_x8(q.v.z, -q.v.z, far), blend_x8(q.s, -q.s, far)) * std.simd.f32x8.splat(2.0)
+}
+
+/// As `Quat.swing_angle`.
+@inline(always)
+pub fn Quatx8.swing_angle(q: Quatx8) -> simd<f32, 8> {
+    let x = sqrt_x8(q.v.z * q.v.z + q.s * q.s)
+    let y = sqrt_x8(q.v.x * q.v.x + q.v.y * q.v.y)
+    std.simd.f32x8.splat(2.0) * atan2_x8(y, x)
+}

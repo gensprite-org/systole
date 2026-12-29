@@ -15,7 +15,7 @@ pub fn Entity.is_on_ceiling<G>(e: Entity<G>) -> bool { if e.character is .Some(c
 fn World.near<G>(w: World<G>, index: u64, c: Collider) -> Near {
     let p = w.place(index)
     if w.entities[index].is_flat() { p.at.z = 0.0 }
-    Near { index, at: p.at, reach: c.reach(p) }
+    Near { index, at: p.at, reach: w.reach_of(index, c, p) }
 }
 
 /// Whether the entity at `index` hangs on the one called `id`, however far down.
@@ -59,7 +59,7 @@ fn World.walk_one<G>(mut w: World<G>, me: u64, flat: bool, names: Vec<str>, soli
     // The tick stops with a message that names them, once the game's code is done.
     if !from.is_finite() || !c.vel.is_finite() { return }
     let ghost = true
-    if w.entities[me].collider is .Some(x) { ghost = x.trigger || !x.points_are_finite() }
+    if w.entities[me].collider is .Some(x) { ghost = x.trigger || !x.points_are_finite() || x.shape is .Mesh | .Tiles }
     if ghost {
         // Like a body that is a trigger, it goes through everything.
         c.vel.y -= GRAVITY * c.gravity * TICK
@@ -95,6 +95,11 @@ fn World.walk_one<G>(mut w: World<G>, me: u64, flat: bool, names: Vec<str>, soli
         let .Some(x) = w.entities[n.index].collider.clone() else { continue }
         let (layers, mask) = x.bits(names)
         if layers & mine.mask == 0 || mine.layers & mask == 0 || w.hangs_on(n.index, w.entities[me].id) { continue }
+        if x.shape is .Tiles {
+            if flat { for (_, t) in w.solid_tiles(n.index, x, [NearTiles { at: here.at, reach: far, moves: true }], here.at) { if t.is_finite() { around.push(t); who.push(n.index) } } }
+            continue
+        }
+        if x.shape is .Mesh && (flat || w.solids.find(w.entities[n.index].solid_file()) is .None) { continue }
         let t = w.thing(n.index, x, flat, mut corners)
         if !t.is_finite() { continue }
         t.pos = [to.x.to_f32(), to.y.to_f32(), to.z.to_f32()]
@@ -109,7 +114,7 @@ fn World.walk_one<G>(mut w: World<G>, me: u64, flat: bool, names: Vec<str>, soli
         vel: wants, carried: [carried.x.to_f32(), carried.y.to_f32(), carried.z.to_f32()], gravity: narrow(c.gravity)
         flattest: std.f64.cos(std.f64.clamp(c.slope, 0.0, 89.0) / DEGREES).to_f32(), step: narrow(std.f64.max(c.step, 0.0)), on_floor: c.on_floor, floor
         slides_on: if c.on_floor { [0.0, 0.0, 0.0] } else { [narrow(c.floor_normal.x), narrow(c.floor_normal.y), narrow(c.floor_normal.z)] }
-    }, TICK.to_f32(), GRAVITY.to_f32())
+    }, TICK.to_f32(), GRAVITY.to_f32(), w.solids.meshes)
 
     // What stays the same keeps the number that it had.
     let to = from

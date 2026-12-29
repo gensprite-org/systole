@@ -1,0 +1,352 @@
+/// Compounds: many spheres, capsules, hulls and meshes baked into one shape for what does not move, like a village. The broad phase sees one shape, and
+/// the compound has a tree of its own over its children.
+///
+/// For something that moves, put several shapes on its body instead.
+namespace bbox3d
+
+/// The materials of the children are places in `Compound.materials`.
+@derive(Copy)
+pub struct CompoundCapsule { pub capsule: Capsule = Capsule {}, pub material_index: u16 = 0 }
+
+@derive(Copy)
+pub struct CompoundSphere { pub sphere: Sphere = Sphere {}, pub material_index: u16 = 0 }
+
+@derive(Copy)
+pub struct CompoundHull {
+    /// A place in `Compound.shared_hulls`.
+    pub hull: u32 = 0
+    /// From the hull to the compound.
+    pub transform: Transform = Transform {}
+    pub material_index: u16 = 0
+}
+
+@derive(Copy)
+pub struct CompoundMesh {
+    /// A place in `Compound.shared_meshes`.
+    pub mesh: u32 = 0
+    pub transform: Transform = Transform {}
+    pub scale: Vec3 = Vec3 { x: 1.0, y: 1.0, z: 1.0 }
+    /// For each material of the mesh there is a place in `Compound.mesh_materials`, and this is the first.
+    pub first_material: u32 = 0
+    pub material_count: u32 = 0
+}
+
+/// Children in one shape. Make one with a `CompoundBuilder`, and do not change it.
+///
+/// A child has a number: first come the capsules, then the hulls, the meshes and the spheres.
+pub struct Compound {
+    /// Tells compounds apart. Two that are alike have the same one.
+    pub hash: u64 = 0
+    pub aabb: AABB = AABB {}
+    pub tree_height: i32 = 0
+    /// Of the tree over the children. A leaf has the number of its child in `height`.
+    pub nodes: Vec<TreeNode> = []
+    /// All that are different.
+    pub materials: Vec<SurfaceMaterial> = []
+    pub capsules: Vec<CompoundCapsule> = []
+    pub hulls: Vec<CompoundHull> = []
+    pub meshes: Vec<CompoundMesh> = []
+    pub spheres: Vec<CompoundSphere> = []
+    pub mesh_materials: Vec<u16> = []
+    /// The hulls and the meshes, those that are alike only once.
+    pub shared_hulls: Vec<Hull> = []
+    pub shared_meshes: Vec<Mesh> = []
+}
+
+/// What a child is. A hull and a mesh are places in `Compound.shared_hulls` and `Compound.shared_meshes`.
+@derive(Copy)
+pub enum ChildKind {
+    Capsule { capsule: Capsule }
+    Hull { hull: u32 }
+    Mesh { mesh: u32, scale: Vec3 }
+    Sphere { sphere: Sphere }
+}
+
+@derive(Copy)
+pub struct CompoundChild {
+    pub kind: ChildKind
+    /// From the child to the compound. A capsule and a sphere are where they are by themselves.
+    pub transform: Transform
+    /// In `Compound.materials`. Of a mesh, the first one in `Compound.mesh_materials`.
+    pub material: u32
+}
+
+/// How many children there are.
+@inline
+pub fn Compound.child_count(c: Compound) -> u64 { c.capsules.len() + c.hulls.len() + c.meshes.len() + c.spheres.len() }
+
+/// A child by its number.
+@inline
+pub fn Compound.child(c: Compound, index: u64) -> CompoundChild {
+    if index < c.capsules.len() {
+        let one = c.capsules[index]
+        return CompoundChild { kind: .Capsule { capsule: one.capsule }, transform: Transform.IDENTITY, material: one.material_index.to_u32() }
+    }
+    let i = index - c.capsules.len()
+    if i < c.hulls.len() {
+        let one = c.hulls[i]
+        return CompoundChild { kind: .Hull { hull: one.hull }, transform: one.transform, material: one.material_index.to_u32() }
+    }
+    i -= c.hulls.len()
+    if i < c.meshes.len() {
+        let one = c.meshes[i]
+        return CompoundChild { kind: .Mesh { mesh: one.mesh, scale: one.scale }, transform: one.transform, material: one.first_material }
+    }
+    let one = c.spheres[i - c.meshes.len()]
+    CompoundChild { kind: .Sphere { sphere: one.sphere }, transform: Transform.IDENTITY, material: one.material_index.to_u32() }
+}
+
+/// Whether a child is a mesh.
+@inline
+pub fn Compound.is_mesh(c: Compound, child: u64) -> bool {
+    let first = c.capsules.len() + c.hulls.len()
+    child >= first && child - first < c.meshes.len()
+}
+
+/// The place in `materials` of the material that a child has at a triangle, which counts only if it is a mesh.
+pub fn Compound.material_at(c: Compound, child: u64, triangle: i32) -> i32 {
+    let one = c.child(child)
+    if one.kind is .Mesh { mesh, .. } {
+        let index = if triangle < 0 { 0u8 } else { c.shared_meshes[mesh.to_u64()].material_indices[triangle.to_u64()] }
+        return c.mesh_materials[one.material.to_u64() + index.to_u64()].to_i32()
+    }
+    one.material.to_i32()
+}
+
+/// The box around the compound at a transform. It can be larger than one made from the children.
+@inline
+pub fn Compound.world_aabb(c: Compound, transform: Transform) -> AABB { c.aabb.transform(transform) }
+
+/// How far the box around the compound reaches from `origin`: along each axis at most, and to the nearer of two opposite corners.
+pub fn Compound.extent(c: Compound, origin: Vec3) -> ShapeExtent {
+    let box = c.world_aabb(Transform.IDENTITY)
+    let r1 = box.lower_bound.sub(origin).length()
+    let r2 = box.upper_bound.sub(origin).length()
+    ShapeExtent { min_extent: min_f32(r1, r2), max_extent: box.farthest_point(origin).sub(origin).abs() }
+}
+
+/// Gathers the children of a compound. Hulls and meshes are copied, those that are alike only once.
+pub struct CompoundBuilder {
+    priv capsules: Vec<(Capsule, SurfaceMaterial)> = []
+    priv hulls: Vec<(CompoundHull, SurfaceMaterial)> = []
+    priv meshes: Vec<CompoundMesh> = []
+    priv spheres: Vec<(Sphere, SurfaceMaterial)> = []
+    /// Of all meshes, one after another.
+    priv mesh_materials: Vec<SurfaceMaterial> = []
+    priv shared_hulls: Vec<Hull> = []
+    priv shared_meshes: Vec<Mesh> = []
+    /// Where they are, by their hashes.
+    priv hull_places: Map<u64, u32>
+    priv mesh_places: Map<u64, u32>
+    /// Somebody added what is no shape.
+    priv is_wrong: bool = false
+}
+
+pub fn CompoundBuilder.new() -> CompoundBuilder { CompoundBuilder { hull_places: Map.new(), mesh_places: Map.new() } }
+
+/// The place of a hull or a mesh among those that are shared, where it is copied to if it is new.
+priv fn find_shared<T: Shareable + std.Clone>(mut places: Map<u64, u32>, mut items: Vec<T>, item: T) -> u32 {
+    let first = places.get_cloned(item.content_hash()) ?? NULL_INDEX
+    if first != NULL_INDEX {
+        if items[first.to_u64()].is_alike(item) { return first }
+        // Another one with the same hash, which may never happen.
+        for i in 0..items.len() { if items[i].is_alike(item) { return i.to_u32() } }
+    }
+    let new = items.len().to_u32()
+    items.push(item.clone())
+    if first == NULL_INDEX { let _ = places.insert(item.content_hash(), new) }
+    new
+}
+
+pub fn CompoundBuilder.add_capsule(mut b: CompoundBuilder, capsule: Capsule, material: SurfaceMaterial) {
+    b.is_wrong = b.is_wrong || !capsule.center1.is_valid() || !capsule.center2.is_valid() || !capsule.radius.is_finite() || capsule.radius < 0.0 || !material.is_valid()
+    b.capsules.push((capsule, material))
+}
+
+pub fn CompoundBuilder.add_sphere(mut b: CompoundBuilder, sphere: Sphere, material: SurfaceMaterial) {
+    b.is_wrong = b.is_wrong || !sphere.center.is_valid() || !sphere.radius.is_finite() || sphere.radius < 0.0 || !material.is_valid()
+    b.spheres.push((sphere, material))
+}
+
+pub fn CompoundBuilder.add_hull(mut b: CompoundBuilder, hull: Hull, transform: Transform, material: SurfaceMaterial) {
+    b.is_wrong = b.is_wrong || hull.vertex_count() == 0 || !transform.is_valid() || !material.is_valid()
+    let place = find_shared(mut b.hull_places, mut b.shared_hulls, hull)
+    b.hulls.push((CompoundHull { hull: place, transform: transform }, material))
+}
+
+/// With as many materials as `mesh.material_count` says, and a scale as in `World.create_mesh`.
+pub fn CompoundBuilder.add_mesh(mut b: CompoundBuilder, mesh: Mesh, transform: Transform, scale: Vec3, materials: [SurfaceMaterial]) {
+    b.is_wrong = b.is_wrong || mesh.triangle_count() == 0 || !transform.is_valid() || !scale.is_valid() || materials.len.to_i64() != mesh.material_count.to_i64()
+    for m in materials { b.is_wrong = b.is_wrong || !m.is_valid() }
+    let place = find_shared(mut b.mesh_places, mut b.shared_meshes, mesh)
+    b.meshes.push(CompoundMesh {
+        mesh: place, transform: transform, scale: scale.safe_scale(), first_material: b.mesh_materials.len().to_u32(), material_count: materials.len.to_u32(),
+    })
+    for m in materials { b.mesh_materials.push(m) }
+}
+
+/// Finds materials that are alike, by all their bits.
+priv struct MaterialFinder { places: Map<u64, u32> }
+
+@inline
+priv fn two_words(a: f32, b: f32) -> u64 { a.to_bits().to_u64() | (b.to_bits().to_u64() << 32) }
+
+priv fn material_words(m: SurfaceMaterial) -> [u64; 5] {
+    let v = m.tangent_velocity
+    [two_words(m.friction, m.restitution), two_words(m.rolling_resistance, v.x), two_words(v.y, v.z), m.user_material_id, m.custom_color.bits.to_u64()]
+}
+
+/// The place of a material in `materials`, where it is added if it is new.
+priv fn find_material(mut finder: MaterialFinder, mut materials: Vec<SurfaceMaterial>, material: SurfaceMaterial) -> u32 {
+    let words = material_words(material)
+    let key = SECRET[0]
+    for word in words { key = mix(key ^ word, SECRET[1]) }
+    let place = finder.places.get_cloned(key) ?? NULL_INDEX
+    if place != NULL_INDEX {
+        if material_words(materials[place.to_u64()]) == words { return place }
+        // Another one with the same key, which may never happen.
+        for i in 0..materials.len() { if material_words(materials[i]) == words { return i.to_u32() } }
+    }
+    let new = materials.len().to_u32()
+    materials.push(material)
+    if place == NULL_INDEX { let _ = finder.places.insert(key, new) }
+    new
+}
+
+/// The compound of all that was added. `.None` if that was nothing, if something of it was no shape, or if it is too much.
+pub fn CompoundBuilder.build(move b: CompoundBuilder) -> Option<Compound> {
+    let count = b.capsules.len() + b.hulls.len() + b.meshes.len() + b.spheres.len()
+    if b.is_wrong || count == 0 || count >= MAX_CHILD_SHAPES.to_u64() { return .None }
+    let c = Compound {}
+    let tree = DynamicTree.new(count)
+    let finder = MaterialFinder { places: Map.new() }
+    let next: u64 = 0
+    for (capsule, material) in b.capsules {
+        c.capsules.push(CompoundCapsule { capsule: capsule, material_index: find_material(mut finder, mut c.materials, material).to_u16() })
+        add_child_box(mut tree, mut next, capsule.aabb(Transform.IDENTITY))
+    }
+    for (hull, material) in b.hulls {
+        c.hulls.push(CompoundHull { material_index: find_material(mut finder, mut c.materials, material).to_u16(), ..hull })
+        add_child_box(mut tree, mut next, b.shared_hulls[hull.hull.to_u64()].world_aabb(hull.transform))
+    }
+    for mesh in b.meshes {
+        c.meshes.push(mesh)
+        add_child_box(mut tree, mut next, b.shared_meshes[mesh.mesh.to_u64()].world_aabb(mesh.scale, mesh.transform))
+    }
+    for material in b.mesh_materials { c.mesh_materials.push(find_material(mut finder, mut c.materials, material).to_u16()) }
+    for (sphere, material) in b.spheres {
+        c.spheres.push(CompoundSphere { sphere: sphere, material_index: find_material(mut finder, mut c.materials, material).to_u16() })
+        add_child_box(mut tree, mut next, sphere.aabb(Transform.IDENTITY))
+    }
+    if c.materials.len() > std.u16.MAX.to_u64() { return .None }
+
+    let _ = tree.rebuild(true)
+    c.aabb = tree.root_bounds()
+    if !c.aabb.is_sane() { return .None }
+    c.tree_height = tree.height()
+    c.nodes = tree.nodes[0..tree.node_end().to_u64()].to_vec()
+    c.shared_hulls = move b.shared_hulls
+    c.shared_meshes = move b.shared_meshes
+    if compound_places(c).size > std.i32.MAX.to_u64() { return .None }
+    set_compound_hash(mut c)
+    .Some(move c)
+}
+
+/// Puts the box of the next child in the tree.
+priv fn add_child_box(mut tree: DynamicTree, mut next: u64, box: AABB) {
+    let _ = tree.create_proxy(box, DEFAULT_CATEGORY_BITS, next, false)
+    next += 1
+}
+
+/// Whether the parts fit together: every index has something at it, and every child is in the tree once.
+pub fn Compound.is_valid(c: Compound) -> bool {
+    let count = c.child_count()
+    if count == 0 || c.nodes.len() < 2 || c.materials.is_empty() || !c.aabb.is_sane() { return false }
+    let materials = c.materials.len()
+    for m in c.materials { if !m.is_valid() { return false } }
+    for i in c.mesh_materials { if i.to_u64() >= materials { return false } }
+    for one in c.capsules {
+        let s = one.capsule
+        if one.material_index.to_u64() >= materials || !s.center1.is_valid() || !s.center2.is_valid() || !s.radius.is_finite() || s.radius < 0.0 { return false }
+    }
+    for one in c.spheres {
+        if one.material_index.to_u64() >= materials || !one.sphere.center.is_valid() || !one.sphere.radius.is_finite() || one.sphere.radius < 0.0 { return false }
+    }
+    for one in c.hulls { if one.material_index.to_u64() >= materials || one.hull.to_u64() >= c.shared_hulls.len() || !one.transform.is_valid() { return false } }
+    for one in c.meshes {
+        if one.mesh.to_u64() >= c.shared_meshes.len() || !one.transform.is_valid() || !one.scale.is_valid() || one.scale != one.scale.safe_scale() { return false }
+        if one.material_count.to_i64() != c.shared_meshes[one.mesh.to_u64()].material_count.to_i64() { return false }
+        if one.first_material.to_u64() + one.material_count.to_u64() > c.mesh_materials.len() { return false }
+    }
+    is_child_tree(c.nodes, count)
+}
+
+/// Whether nodes are a tree in which every node is in the one around it, comes after it, and every one of `count` children is once.
+priv fn is_child_tree(nodes: [TreeNode], count: u64) -> bool {
+    if nodes.len & 1 != 0 || !nodes[1].is_empty() || nodes[0].is_empty() { return false }
+    let seen: Vec<bool> = Vec.filled(count, false)
+    let inside: Vec<bool> = Vec.filled(nodes.len, false)
+    inside[0] = true
+    let leaves: u64 = 0
+    for i in 0..nodes.len {
+        if i == 1 { continue }
+        let node = nodes[i]
+        if !inside[i] || node.is_empty() || !node.aabb.is_valid() { return false }
+        if node.is_leaf() {
+            let child = node.height.to_u32().to_u64()
+            if child >= count || seen[child] { return false }
+            seen[child] = true
+            leaves += 1
+            continue
+        }
+        let first = node.index().to_u64()
+        if first & 1 != 0 || first <= i || first + 1 >= nodes.len || inside[first] { return false }
+        if !node.aabb.contains(nodes[first].aabb) || !node.aabb.contains(nodes[first + 1].aabb) { return false }
+        inside[first] = true
+        inside[first + 1] = true
+    }
+    leaves == count
+}
+
+/// Whether two compounds are the same, bit for bit, in all that `write_bytes` writes.
+pub fn Compound.same(a: Compound, b: Compound) -> bool {
+    if a.hash != b.hash || a.tree_height != b.tree_height || a.nodes.len() != b.nodes.len() || a.materials.len() != b.materials.len() ||
+        a.capsules.len() != b.capsules.len() || a.hulls.len() != b.hulls.len() || a.shared_hulls.len() != b.shared_hulls.len() ||
+        a.meshes.len() != b.meshes.len() || a.mesh_materials.len() != b.mesh_materials.len() || a.shared_meshes.len() != b.shared_meshes.len() ||
+        a.spheres.len() != b.spheres.len() || !same_aabb(a.aabb, b.aabb) {
+        return false
+    }
+    for i in 0..a.nodes.len() {
+        let (x, y) = (a.nodes[i], b.nodes[i])
+        if x.flag_index != y.flag_index || x.height != y.height || !same_aabb(x.aabb, y.aabb) { return false }
+    }
+    for i in 0..a.materials.len() { if material_words(a.materials[i]) != material_words(b.materials[i]) { return false } }
+    for i in 0..a.capsules.len() {
+        let (x, y) = (a.capsules[i], b.capsules[i])
+        if x.material_index != y.material_index || !same_vec3(x.capsule.center1, y.capsule.center1) ||
+            !same_vec3(x.capsule.center2, y.capsule.center2) || !same_f32(x.capsule.radius, y.capsule.radius) {
+            return false
+        }
+    }
+    for i in 0..a.hulls.len() {
+        let (x, y) = (a.hulls[i], b.hulls[i])
+        if x.hull != y.hull || x.material_index != y.material_index || !same_transform(x.transform, y.transform) { return false }
+    }
+    for i in 0..a.meshes.len() {
+        let (x, y) = (a.meshes[i], b.meshes[i])
+        if x.mesh != y.mesh || x.first_material != y.first_material || x.material_count != y.material_count ||
+            !same_transform(x.transform, y.transform) || !same_vec3(x.scale, y.scale) {
+            return false
+        }
+    }
+    if a.mesh_materials != b.mesh_materials { return false }
+    for i in 0..a.spheres.len() {
+        let (x, y) = (a.spheres[i], b.spheres[i])
+        if x.material_index != y.material_index || !same_vec3(x.sphere.center, y.sphere.center) || !same_f32(x.sphere.radius, y.sphere.radius) {
+            return false
+        }
+    }
+    for i in 0..a.shared_hulls.len() { if !a.shared_hulls[i].same(b.shared_hulls[i]) { return false } }
+    for i in 0..a.shared_meshes.len() { if !a.shared_meshes[i].same(b.shared_meshes[i]) { return false } }
+    true
+}

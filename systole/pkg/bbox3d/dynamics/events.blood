@@ -30,6 +30,14 @@ pub struct ContactHitEvent {
     pub user_material_id_b: u64 = 0,
 }
 
+/// A shape is in a sensor since this step.
+@derive(Copy, Eq)
+pub struct SensorBeginEvent { pub sensor: ShapeId = ShapeId {}, pub visitor: ShapeId = ShapeId {} }
+
+/// A shape is no longer in a sensor. Either can have been destroyed, and then its id is stale.
+@derive(Copy, Eq)
+pub struct SensorEndEvent { pub sensor: ShapeId = ShapeId {}, pub visitor: ShapeId = ShapeId {} }
+
 /// A body was awake in the step, and this is where it is now.
 @derive(Copy)
 pub struct BodyMoveEvent {
@@ -37,6 +45,32 @@ pub struct BodyMoveEvent {
     pub transform: WorldTransform = WorldTransform {},
     pub body: BodyId = BodyId {},
     pub fell_asleep: bool = false,
+}
+
+/// The parts of a step, in their order. Those from `IntegrateVelocities` to `Relax` come again in each sub-step.
+@derive(Copy, Eq)
+pub enum StepPhase {
+    Pairs,
+    Collide,
+    SplitIslands,
+    Prepare,
+    IntegrateVelocities,
+    WarmStart,
+    Solve,
+    IntegratePositions,
+    Relax,
+    Restitution,
+    StoreImpulses,
+    /// New places of bodies, and continuous collision but for bullets.
+    Transforms,
+    JointEvents,
+    HitEvents,
+    Refit,
+    Bullets,
+    SleepIslands,
+    Sensors,
+    /// The step is over.
+    Done,
 }
 
 /// What a user can decide in a step. Give one to `World.step_with`. The ones that are not written do what a world does by itself.
@@ -49,7 +83,8 @@ pub trait StepHooks {
         max_f32(restitution_a, restitution_b)
     }
 
-    /// Whether two shapes can have a contact, if one of them asks for custom filtering.
+    /// Whether two shapes can have a contact, or a sensor sees a shape, if one of them asks for custom filtering. For the new pairs of a step it is asked in the order of
+    /// the shapes. The answer must not depend on what was asked before.
     fn should_collide(mut self_: Self, shape_a: ShapeId, shape_b: ShapeId) -> bool { true }
 
     /// Whether a contact that touches is solved in this step, if one of its shapes asks for it.
@@ -60,6 +95,9 @@ pub trait StepHooks {
     fn pre_stop(mut self_: Self, shape_a: ShapeId, shape_b: ShapeId, point: Pos, normal: Vec3, at: WorldTransform) -> bool {
         self_.pre_solve(shape_a, shape_b, point, normal)
     }
+
+    /// A part of the step begins, and the one before it is over. Read a clock here to know what takes how long: a world has none.
+    fn phase(mut self_: Self, phase: StepPhase) {}
 }
 
 /// Decides nothing: what `World.step` uses.

@@ -52,7 +52,10 @@ fn World.simulate<G: Part>(mut w: World<G>, flat: bool) -> Vec<Hit> {
     let things: Vec<systole_box.Thing> = []
     // Which entity each thing is, and the other way around.
     let who: Vec<u64> = []
+    // Where in a map the tiles begin that a thing stands for.
+    let parts: Vec<Option<u32>> = []
     let others = false
+    let near: Option<Vec<NearTiles>> = .None
     w.settle()
     let corners: Vec<[f32; 3]> = []
     let names = w.masked(flat)
@@ -62,6 +65,25 @@ fn World.simulate<G: Part>(mut w: World<G>, flat: bool) -> Vec<Hit> {
     for i in 0..w.entities.len() {
         if w.entities[i].is_flat() != flat { others = true; continue }
         if w.entities[i].collider is .Some(c) {
+            if c.shape is .Tiles {
+                if !flat { continue }
+                let around = near.clone() ?? w.near_tiles()
+                near = .Some(around.clone())
+                let (layers, mask) = c.bits(names)
+                for (part, t) in w.solid_tiles(i, c, around, Vec3 {}) {
+                    if !t.is_finite() { continue }
+                    let own = t
+                    own.layers = layers
+                    own.mask = mask
+                    things.push(own)
+                    who.push(i)
+                    parts.push(.Some(part))
+                }
+                continue
+            }
+            let is_mesh = c.shape is .Mesh
+            // One that has just been made has no triangles before the next tick.
+            if is_mesh && (flat || w.solids.find(w.entities[i].solid_file()) is .None) { continue }
             // Infinity stops the tick with a message that names it, once the game's code is done.
             let t = w.thing(i, c, flat, mut corners)
             if !t.is_finite() || !c.points_are_finite() { continue }
@@ -71,6 +93,7 @@ fn World.simulate<G: Part>(mut w: World<G>, flat: bool) -> Vec<Hit> {
             for m in moved { if m.index == i { let by = w.entities[i].pos().sub(m.from); t.came = [by.x.to_f32(), by.y.to_f32(), if flat { 0.0 } else { by.z.to_f32() }] } }
             things.push(t)
             who.push(i)
+            parts.push(.None)
         } else if w.entities[i].body is .Some(b) {
             // Without a collider there is nothing to run into.
             let v = b.vel.sub(vec3(0.0, GRAVITY * b.gravity * TICK, 0.0))
@@ -79,9 +102,12 @@ fn World.simulate<G: Part>(mut w: World<G>, flat: bool) -> Vec<Hit> {
         }
     }
     let before = things.clone()
-    let old = w.old_touches(who)
+    let old = w.old_touches(who, parts)
     let touches: Vec<systole_box.Touch> = []
-    match try systole_box.step(mut things, corners, old, flat, TICK.to_f32(), GRAVITY.to_f32()) {
+    let meshes = std.mem.replace(mut w.solids.meshes, [])
+    let stepped = try systole_box.step_on(mut things, corners, mut meshes, old, flat, TICK.to_f32(), GRAVITY.to_f32())
+    w.solids.meshes = meshes
+    match stepped {
         .Ok(found) => { touches = found.clone() }
         .Err(_) => {
             stop_tick<G>("there are too many things for physics in 3D; use fewer colliders")
@@ -108,7 +134,10 @@ fn World.simulate<G: Part>(mut w: World<G>, flat: bool) -> Vec<Hit> {
             for p in 0..t.count.to_u64() {
                 c.points.push(t.point[p])
                 c.push.push(tidy(t.push[p]))
+                if t.triangle[p] >= 0 { c.triangles.push(t.triangle[p].to_u32()) }
             }
+            if c.triangles.len() > 0 { c.normal = .Some(normal) }
+            c.part = if parts[t.a.to_u64()] is .Some(n) { .Some(n) } else { parts[t.b.to_u64()] }
             w.contacts.push(c)
         }
     }
@@ -172,6 +201,8 @@ fn Collider.points_are_finite(c: Collider) -> bool {
 /// The middle of the box around it, and the size of that.
 fn Collider.room(c: Collider) -> (Vec3, Vec3) {
     match c.shape {
+        // Only the world knows how large it is: see [[World.solid_room]].
+        .Mesh | .Tiles => (Vec3 {}, Vec3 {})
         .Capsule => (Vec3 {}, vec3(c.size.x, std.f64.max(std.f64.abs(c.size.x), std.f64.abs(c.size.y)), c.size.x))
         .Convex => {
             if c.points.len() == 0 { return (Vec3 {}, Vec3 {}) }
@@ -216,12 +247,21 @@ fn World.thing<G>(w: World<G>, index: u64, c: Collider, flat: bool, mut corners:
             corners.push([narrow(x.dot(d)), narrow(y.dot(d)), if flat { 0.0 } else { narrow(z.dot(d)) }])
         }
     }
+    let which: u64 = 0
+    let halves = [half(size.x), half(if round { size.x } else { size.y }), half(if round || flat || c.shape is .Capsule { size.x } else { size.z })]
+    if c.shape is .Mesh { if w.solids.find(w.entities[index].solid_file()) is .Some(k) {
+        flags = systole_box.MESH
+        which = k
+        halves = [half(size.x * 2.0), half(size.y * 2.0), half(size.z * 2.0)]
+        let (low, high) = w.solids.meshes[k].ends()
+        for end in [low, high] { corners.push([end[0] * halves[0], end[1] * halves[1], end[2] * halves[2]]) }
+    } }
     systole_box.Thing {
         pos: [narrow(p.at.x), narrow(p.at.y), if flat { 0.0 } else { narrow(p.at.z) }]
         rot: if flat { flat_turn(p) } else { turn_of(p) }
         vel: [narrow(b.vel.x), narrow(b.vel.y), if flat { 0.0 } else { narrow(b.vel.z) }]
         spin: [if flat { 0.0 } else { narrow(b.spin.x / DEGREES) }, if flat { 0.0 } else { narrow(b.spin.y / DEGREES) }, narrow(b.spin.z / DEGREES)]
-        half: [half(size.x), half(if round { size.x } else { size.y }), half(if round || flat || c.shape is .Capsule { size.x } else { size.z })]
+        half: halves
         gravity: narrow(b.gravity)
         bounce: narrow(std.f64.max(b.bounce, 0.0))
         friction: narrow(std.f64.max(b.friction, 0.0))
@@ -229,6 +269,7 @@ fn World.thing<G>(w: World<G>, index: u64, c: Collider, flat: bool, mut corners:
         flags
         first
         count: corners.len().to_u32() - first
+        mesh: which.to_u32()
     }
 }
 
@@ -291,20 +332,24 @@ fn angles_of(q: [f64; 4]) -> Vec3 {
 }
 
 /// The last tick's contacts, for things that are still there, in the order that the libraries look them up in.
-fn World.old_touches<G>(w: World<G>, who: Vec<u64>) -> Vec<systole_box.Touch> {
+fn World.old_touches<G>(w: World<G>, who: Vec<u64>, parts: Vec<Option<u32>>) -> Vec<systole_box.Touch> {
     let found: Vec<systole_box.Touch> = []
     if w.contacts.len() == 0 { return found }
     let thing: Map<str, u32> = Map.new()
-    for k in 0..who.len() { thing.insert(w.entities[who[k]].id.clone(), k.to_u32()) }
+    for k in 0..who.len() { thing.insert(if parts[k] is .Some(n) { "${w.entities[who[k]].id}\n$n" } else { w.entities[who[k]].id.clone() }, k.to_u32()) }
     for c in w.contacts {
-        let .Ok(a) = try thing.get_str(c.a) else { continue }
-        let .Ok(b) = try thing.get_str(c.b) else { continue }
+        let (first, second) = (thing.lookup(c.a), thing.lookup(c.b))
+        if c.part is .Some(n) { if first is .None { first = thing.lookup("${c.a}\n$n") } else if second is .None { second = thing.lookup("${c.b}\n$n") } }
+        let .Some(a) = first else { continue }
+        let .Some(b) = second else { continue }
         if a >= b || c.points.len() > 4 || c.push.len() != c.points.len() { continue }
         let t = systole_box.Touch { a, b, trigger: 0, count: c.points.len().to_u32(), rub: [c.rub.x.to_f32(), c.rub.y.to_f32(), c.rub.z.to_f32()], twist: c.twist.to_f32() }
         for p in 0..c.points.len() {
             t.point[p] = c.points[p]
             t.push[p] = c.push[p].to_f32()
+            if c.triangles.len() == c.points.len() { t.triangle[p] = c.triangles[p].to_i32() }
         }
+        if c.normal is .Some(n) { t.normal = [n.x.to_f32(), n.y.to_f32(), n.z.to_f32()] }
         found.push(t)
     }
     found.sort_by { l, r => if l.a != r.a { l.a.cmp(r.a) } else { l.b.cmp(r.b) } }

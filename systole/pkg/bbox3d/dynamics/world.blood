@@ -1,7 +1,8 @@
 /// The world: all that is simulated together, and the settings of how.
 namespace bbox3d
 
-/// A world is a value that its owner holds. Make one with `World.new`, step it with `World.step`, and drop it when done.
+/// A world is a value that its owner holds. Make one with `World.new`, step it with `World.step`, and drop it when done. A `clone()` of it goes on with
+/// the same bits, and has shapes and events of its own.
 pub struct World {
     priv broad_phase: BroadPhase
     priv graph: ConstraintGraph
@@ -13,14 +14,28 @@ pub struct World {
     priv shapes: Vec<Shape>
     priv shape_ids: IdPool
     priv shape_names: Vec<str>
+    /// All the materials of the shapes that have more than one.
+    priv shape_materials: Vec<Vec<SurfaceMaterial>>
     /// The boxes of the shapes in the trees. Apart, for the narrow phase.
     priv fat_aabbs: Vec<AABB>
-    priv hulls: HullTable
+    /// What contacts between round shapes read of them.
+    priv round_shapes: Vec<RoundShape>
+    priv solids: Solids
+    /// Of the shapes that are sensors.
+    priv sensors: Vec<Sensor>
+    /// Always empty: what `World.sensor_overlaps` gives of a shape that is no sensor.
+    priv nobody: Vec<ShapeId>
     priv contacts: Vec<Contact>
+    /// By the same ids. Apart, for the narrow phase and the solver.
+    priv contact_sims: Vec<ContactSim>
+    priv contact_surfaces: Vec<ContactSurface>
+    priv contact_gaps: Vec<ContactGap>
     priv contact_ids: IdPool
     priv manifolds: ManifoldPool
+    priv patches: PatchPool
     priv islands: Vec<Island>
     priv island_ids: IdPool
+    priv joints: JointStore
 
     priv body_events: Vec<BodyMoveEvent>
     priv begin_events: Vec<ContactBeginEvent>
@@ -28,6 +43,9 @@ pub struct World {
     priv end_events: [Vec<ContactEndEvent>; 2]
     priv end_event_index: u64
     priv hit_events: Vec<ContactHitEvent>
+    priv sensor_begin_events: Vec<SensorBeginEvent>
+    /// Two lists, by the same index as those of contacts.
+    priv sensor_end_events: [Vec<SensorEndEvent>; 2]
 
     priv step: StepBuffers
     /// The island to split in the next step, or `NONE`: one whose bodies want to sleep but that lost contacts.
@@ -54,13 +72,24 @@ pub struct World {
     priv inv_dt: f32
     priv inv_h: f32
     priv max_capacity: Capacity
+    /// Reserved slots without ids. They are not part of a snapshot.
+    priv capacity: Capacity
+    priv spare_islands: Vec<Island>
+    priv spare_sets: Vec<SolverSet>
     priv world_id: u16
+    priv user_data: u64
+    /// One while the world is recorded, and otherwise none.
+    priv recorder: Vec<WorldRecorder>
 }
 
 /// The lists that a step fills and nobody keeps. They grow to what a step needs and stay.
 pub struct StepBuffers {
+    /// Where the bodies of the awake set are. See `BodyPose`.
+    pub poses: Vec<BodyPose>
+    /// The shapes that got a new fat box since the last narrow phase.
+    pub grown: BitSet
     /// Ids of all contacts that are awake.
-    pub contacts: Vec<i32>
+    pub awake: BitSet
     /// The contacts whose state changed, by id.
     pub changed: BitSet
     /// The contacts that met fast, by id, and whether there are any.
@@ -70,18 +99,43 @@ pub struct StepBuffers {
     pub awake_islands: BitSet
     /// The contacts of each color in groups of eight, one color after another.
     pub wide: Vec<WideContact>
+    pub wide_rest: Vec<WideRest>
+    pub warm_starts: Vec<WarmStart>
     pub colors: Vec<ColorRange>
+    /// Which groups each color can have.
+    pub places: Vec<ColorRange>
+    /// The contacts with surfaces, which can have several manifolds, and which runs of them each color has.
+    pub runs: RunBuffers
+    pub run_ranges: Vec<RunRange>
+    /// Contacts of which the solver has to read the points again, by id: since it last ran, their points were computed anew, or they
+    /// came into the graph, or one of their bodies changed its place in the awake set.
+    pub outdated: BitSet
+    pub joints: JointBuffers
+    /// What the solver has instead of all these when it works with threads.
+    pub blocks: SolverBlocks
     pub overflow: Vec<OverflowContact>
     pub overflow_manifolds: Vec<OverflowManifold>
     /// Places in the awake set of fast bullets.
     pub bullets: Vec<i32>
+    /// Places in the awake set of other fast bodies, for several threads to sweep.
+    pub sweeps: Vec<i32>
+    /// The awake bodies as contacts see them.
+    pub solver_bodies: Vec<SolverBody>
+    /// What gravity, forces and damping do to each awake body.
+    pub motions: Vec<BodyMotion>
+    pub gyroscopes: Vec<WideGyroscope>
     /// The velocities before the step, for hit events.
     pub velocities: Vec<simd<f32, 8>>
     pub pairs: PairBuffers
+    pub pair_shares: PairShares
     pub masses: Vec<MassData>
-    /// What finding the points of two hulls needs, for each thread. There is one thread. It is large, and here a world stays small to move.
-    pub collide: Vec<CollideScratch>
+    /// What the narrow phase needs of one thread. A list of one, since it is large, and here a world stays small to move.
+    pub narrow: Vec<NarrowScratch>
+    /// The same for each of several threads, and what they find.
+    pub findings: Vec<NarrowFindings>
     pub shapes: Vec<i32>
+    /// The points of a shape that may be in a sensor, in the frame of the sensor.
+    pub visitor_points: Vec<Vec3>
     pub split: SplitBuffers
     /// The best island to split so far, and how long its stillest body has been still.
     pub split_island: i32
@@ -90,17 +144,20 @@ pub struct StepBuffers {
     pub recycled_contacts: i32
     pub sat_calls: i32
     pub sat_cache_hits: i32
+    pub toi: ToiIterations
 }
 
-/// Which groups of `StepBuffers.wide` have a color.
+/// Which groups of `StepBuffers.wide` have a color, and which runs of joints and of contacts with surfaces.
 @derive(Copy)
-pub struct ColorRange { pub color: i32 = NONE, pub start: u64 = 0, pub end: u64 = 0 }
+pub struct ColorRange { pub color: i32 = NONE, pub start: u64 = 0, pub end: u64 = 0, pub first_run: u64 = 0, pub last_run: u64 = 0, pub contact_runs: RunRange = RunRange {} }
 
 pub fn StepBuffers.new() -> StepBuffers {
     StepBuffers {
-        contacts: [], changed: BitSet.new(1024), hits: BitSet.new(1024), any_hits: false, awake_islands: BitSet.new(256),
-        wide: [], colors: [], overflow: [], overflow_manifolds: [], bullets: [], velocities: [], pairs: PairBuffers {},
-        masses: [], collide: [CollideScratch.new()], shapes: [], split: SplitBuffers.new(), split_island: NONE, split_sleep_time: 0.0,
-        recycled_contacts: 0, sat_calls: 0, sat_cache_hits: 0,
+        poses: [], grown: BitSet.new(1024), awake: BitSet.new(1024), changed: BitSet.new(1024), hits: BitSet.new(1024), any_hits: false,
+        awake_islands: BitSet.new(256),
+        wide: [], wide_rest: [], warm_starts: [], colors: [], places: [], runs: RunBuffers {}, run_ranges: [], outdated: BitSet.new(1024), joints: JointBuffers.new(), blocks: SolverBlocks {}, overflow: [],
+        overflow_manifolds: [], bullets: [], sweeps: [], solver_bodies: [], motions: [], gyroscopes: [], velocities: [], pairs: PairBuffers {}, pair_shares: PairShares {},
+        masses: [], narrow: [NarrowScratch.new()], findings: [], shapes: [], visitor_points: [], split: SplitBuffers.new(), split_island: NONE, split_sleep_time: 0.0,
+        recycled_contacts: 0, sat_calls: 0, sat_cache_hits: 0, toi: ToiIterations {},
     }
 }

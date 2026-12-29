@@ -1,0 +1,90 @@
+/// Keeps the z axes of two bodies parallel with a spring, as for a body that should stay upright.
+namespace bbox3d
+
+@derive(Copy)
+pub struct ParallelJointDef {
+    pub base: JointDef = JointDef {},
+    /// In cycles per second.
+    pub hertz: f32 = 1.0,
+    pub damping_ratio: f32 = 1.0,
+    pub max_torque: f32 = std.f32.MAX,
+}
+
+/// As `RevoluteJoint`.
+@derive(Copy)
+pub struct ParallelJoint {
+    pub perp_impulse: Vec2 = Vec2 {}, pub perp_x: Vec3 = Vec3 {}, pub perp_y: Vec3 = Vec3 {},
+    pub hertz: f32 = 0.0, pub damping_ratio: f32 = 0.0, pub max_torque: f32 = 0.0,
+}
+
+/// Keeps the z axes of the frames of two bodies parallel.
+pub fn World.create_parallel_joint(mut w: World, def: ParallelJointDef) -> JointId fails { WorldError } {
+    if !(is_not_negative(def.hertz) && is_not_negative(def.damping_ratio) && is_not_negative(def.max_torque)) { fail .InvalidInput }
+    let id = create_joint(mut w, def.base, .Parallel)?
+    w.joints.sims[id.to_u64()].slot = w.joints.parallels.add(ParallelJoint { hertz: def.hertz, damping_ratio: def.damping_ratio, max_torque: def.max_torque })
+    note_joint(mut w, OP_CREATE_PARALLEL_JOINT, id, { mut out => push_parallel_def(mut out, def) })
+    joint_id(w, id)
+}
+
+priv fn World.parallel(w: World, id: JointId) -> u64 fails { WorldError } { joint_slot(w, id, .Parallel)? }
+
+pub fn World.parallel_spring_hertz(w: World, id: JointId) -> f32 fails { WorldError } { w.joints.parallels.items[w.parallel(id)?].hertz }
+pub fn World.set_parallel_spring_hertz(mut w: World, id: JointId, hertz: f32) fails { WorldError } {
+    w.joints.parallels.items[w.parallel(id)?].hertz = zero_or_more(hertz)?
+    w.note_f32(OP_PARALLEL_JOINT_SET_SPRING_HERTZ, id.to_u64(), hertz)
+}
+
+pub fn World.parallel_spring_damping_ratio(w: World, id: JointId) -> f32 fails { WorldError } { w.joints.parallels.items[w.parallel(id)?].damping_ratio }
+pub fn World.set_parallel_spring_damping_ratio(mut w: World, id: JointId, damping_ratio: f32) fails { WorldError } {
+    w.joints.parallels.items[w.parallel(id)?].damping_ratio = zero_or_more(damping_ratio)?
+    w.note_f32(OP_PARALLEL_JOINT_SET_SPRING_DAMPING_RATIO, id.to_u64(), damping_ratio)
+}
+
+pub fn World.max_parallel_torque(w: World, id: JointId) -> f32 fails { WorldError } { w.joints.parallels.items[w.parallel(id)?].max_torque }
+pub fn World.set_max_parallel_torque(mut w: World, id: JointId, torque: f32) fails { WorldError } {
+    w.joints.parallels.items[w.parallel(id)?].max_torque = zero_or_more(torque)?
+    w.note_f32(OP_PARALLEL_JOINT_SET_MAX_TORQUE, id.to_u64(), torque)
+}
+
+/// One in the solver.
+@derive(Copy)
+pub struct ParallelSolver { pub base: JointBase = JointBase {}, pub j: ParallelJoint = ParallelJoint {}, spring: Softness = Softness {} }
+
+@inline
+pub fn ParallelJoint.angular_impulse(j: ParallelJoint) -> Vec3 { blend2(j.perp_impulse.x, j.perp_x, j.perp_impulse.y, j.perp_y) }
+
+pub fn ParallelSolver.new(base: JointBase, joint: ParallelJoint, step: JointStep) -> ParallelSolver {
+    let j = joint
+    let q_a = base.frame_a.q
+    let (x, y) = lean_axes(q_a, q_a.inv_mul(nearer(q_a, base.frame_b.q)))
+    j.perp_x = x
+    j.perp_y = y
+    if !step.warm_starting || base.fixed_rotation || !(j.max_torque > 0.0) { j.perp_impulse = Vec2 {} }
+    ParallelSolver { base: base, j: j, spring: Softness.new(j.hertz, j.damping_ratio, step.h) }
+}
+
+pub fn ParallelSolver.warm_start<B: MovingBodies>(s: ParallelSolver, mut states: B, shared: [SharedState]) {
+    let p = JointPair.load(states, shared, s.base)
+    p.turn(s.base, s.j.angular_impulse())
+    p.store(mut states, shared, s.base)
+}
+
+pub fn ParallelSolver.solve<B: MovingBodies>(mut s: ParallelSolver, mut states: B, shared: [SharedState], step: JointStep) {
+    if s.base.fixed_rotation || !(s.j.max_torque > 0.0) { return }
+    let p = JointPair.load(states, shared, s.base)
+    let q_a = p.dq_a.mul(s.base.frame_a.q)
+    let rel_q = q_a.inv_mul(nearer(q_a, p.dq_b.mul(s.base.frame_b.q)))
+    let (x, y) = lean_axes(q_a, rel_q)
+    s.j.perp_x = x
+    s.j.perp_y = y
+    let speed = p.w_b.sub(p.w_a)
+    let old = s.j.perp_impulse
+    let row = Row2.soft(s.spring, Vec2.new(rel_q.v.x, rel_q.v.y))
+    let new = old.add(row.impulse(turning_inverse_mass(s.base, x, y), Vec2.new(speed.dot(x), speed.dot(y)), old))
+    let most = step.h * s.j.max_torque
+    if new.length_squared() > most * most { new = new.scale(most / new.length()) }
+    s.j.perp_impulse = new
+    let impulse = new.sub(old)
+    p.turn(s.base, blend2(impulse.x, x, impulse.y, y))
+    p.store(mut states, shared, s.base)
+}

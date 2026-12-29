@@ -168,9 +168,11 @@ pub fn World.views<G: std.Json + Part>(w: World<G>, sides: Vec<ViewSide>, around
     let sight = Sight { camera: "", eye: ViewSide.Front.eye(), flat: true, width: wide, height: high, half_wide: 1.0, half_high: 1.0, near: 0.0, far: 1.0, background }
 
     // How large everything is shows only once it is drawn.
-    let first = w.drawn(sight.clone(), width, height, [], draw)?
+    let ruler = sight.clone()
+    ruler.measures = true
+    let first = w.drawn(ruler.clone(), width, height, [], draw)?
     let boxes = first.boxes(w)
-    let middle: Option<Extent> = if around == "" { worth_seeing(boxes) } else { .Some(w.room_around(around, sight.clone())?) }
+    let middle: Option<Extent> = if around == "" { worth_seeing(boxes) } else { .Some(w.room_around(around, ruler)?) }
     let .Some(room) = middle else { fail Refusal { code: "nothing_there", message: "nothing in the world can be seen, so it has no sides to look at", hint: "leave out --view for a picture with the interface" } }
     let whole = room_with(room_of_all(boxes), room) ?? room
 
@@ -204,8 +206,13 @@ pub fn World.views<G: std.Json + Part>(w: World<G>, sides: Vec<ViewSide>, around
         if s.full.len() > 6 { s.full[6] = 0.0 }
         s.sounds = []
         s.holds_mouse = false
-        // The first picture brings along the shapes for all of them.
-        if pictures.len() == 0 { s.models = std.mem.take(mut first.models) }
+        // The first picture brings along the shapes for all of them, and each those that only show from its side, such as some tiles.
+        for m in s.models { known.push(m.key.clone()) }
+        if pictures.len() == 0 {
+            let all = std.mem.take(mut first.models)
+            for m in s.models { all.push(m.clone()) }
+            s.models = all
+        }
         pictures.push(move s)
     }
     ViewsData { pixels_per_meter: std.f64.round(high * 0.5 / half_high * 1000.0) / 1000.0, pictures }

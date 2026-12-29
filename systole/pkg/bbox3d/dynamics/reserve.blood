@@ -1,0 +1,140 @@
+/// Optional room for islands that split and merge, and sets that wake and go back to sleep.
+namespace bbox3d
+
+/// Vec.reserve takes an additional count. A world read from a snapshot can already have more.
+priv fn reserve_total<T>(mut list: Vec<T>, n: u64) {
+    if n > list.cap() { list.reserve(n - list.len()) }
+}
+
+priv fn reserve_island(mut slot: Island, bodies: u64, contacts: u64, joints: u64) {
+    reserve_total(mut slot.bodies, bodies)
+    reserve_total(mut slot.contacts, contacts)
+    reserve_total(mut slot.joints, joints)
+}
+
+priv fn reserve_sleeping_set(mut slot: SolverSet, bodies: u64, contacts: u64, joints: u64) {
+    reserve_total(mut slot.sims, bodies)
+    reserve_total(mut slot.contacts, contacts)
+    reserve_total(mut slot.joints, joints)
+    reserve_total(mut slot.islands, bodies)
+}
+
+priv fn has_slot_reserves(c: Capacity) -> bool { c.island_count > 0 || c.sleeping_set_count > 0 || c.joint_count > 0 }
+
+/// Called on a new world and after reading one. Keep unused slots separate so ids and their free lists stay the same.
+priv fn reserve_slots(mut w: World) {
+    let c = w.capacity
+    if !has_slot_reserves(c) { return }
+    let islands = at_least(0, c.island_count)
+    let first = FIRST_SLEEPING_SET.to_u64()
+    let sets = first + at_least(0, c.sleeping_set_count)
+    let bodies = at_least(0, c.dynamic_body_count)
+    let contacts = at_least(0, c.contact_count)
+    let joints = at_least(0, c.joint_count)
+    reserve_total(mut w.islands, islands)
+    reserve_total(mut w.island_ids.free, islands)
+    for i in 0..std.num.min(islands, w.islands.len()) { reserve_island(mut w.islands[i], bodies, contacts, joints) }
+    while w.islands.len() + w.spare_islands.len() < islands {
+        let slot = Island { bodies: [], contacts: [], joints: [] }
+        reserve_island(mut slot, bodies, contacts, joints)
+        w.spare_islands.push(move slot)
+    }
+    reserve_total(mut w.sets, sets)
+    reserve_total(mut w.set_ids.free, sets - first)
+    for i in first..std.num.min(sets, w.sets.len()) { reserve_sleeping_set(mut w.sets[i], bodies, contacts, joints) }
+    while w.sets.len() + w.spare_sets.len() < sets {
+        let slot = SolverSet.new(NONE)
+        reserve_sleeping_set(mut slot, bodies, contacts, joints)
+        w.spare_sets.push(move slot)
+    }
+
+    reserve_moves(mut w, bodies, contacts, joints, islands)
+    reserve_colors(mut w, bodies, contacts, joints)
+    reserve_pairs(mut w, contacts)
+}
+
+priv fn reserve_moves(mut w: World, bodies: u64, contacts: u64, joints: u64, islands: u64) {
+    let awake = AWAKE_SET.to_u64()
+    reserve_total(mut w.sets[awake].islands, islands)
+    reserve_total(mut w.sets[awake].sims, bodies)
+    reserve_total(mut w.sets[awake].states, bodies)
+    reserve_total(mut w.sets[awake].contacts, contacts)
+    reserve_total(mut w.sets[DISABLED_SET.to_u64()].contacts, contacts)
+    reserve_total(mut w.body_events, bodies)
+    reserve_total(mut w.step.poses, bodies)
+    reserve_total(mut w.step.solver_bodies, bodies)
+    reserve_total(mut w.step.motions, bodies)
+    reserve_total(mut w.step.gyroscopes, (bodies + 7) / 8)
+    reserve_total(mut w.step.velocities, bodies)
+    reserve_total(mut w.step.bullets, bodies)
+    reserve_total(mut w.manifolds.all, contacts)
+    reserve_total(mut w.manifolds.free[0], contacts)
+    reserve_total(mut w.step.joints.runs, joints)
+    reserve_total(mut w.step.joints.spherical_ids, joints)
+    reserve_total(mut w.step.joints.revolute_ids, joints)
+    reserve_total(mut w.joints.events, joints)
+    reserve_total(mut w.contacts, contacts)
+    reserve_total(mut w.contact_sims, contacts)
+    reserve_total(mut w.contact_surfaces, contacts)
+    reserve_total(mut w.contact_gaps, contacts)
+    reserve_total(mut w.contact_ids.free, contacts)
+    reserve_total(mut w.step.split.parents, bodies)
+    reserve_total(mut w.step.split.ranks, bodies)
+    reserve_total(mut w.step.split.root_map, bodies)
+    reserve_total(mut w.step.split.contact_places, contacts)
+    reserve_total(mut w.step.split.joint_places, joints)
+    reserve_total(mut w.step.split.body_totals, bodies)
+    reserve_total(mut w.step.split.contact_totals, bodies)
+    reserve_total(mut w.step.split.islands, bodies)
+
+    let words = (contacts + 63) / 64
+    grow_to(mut w.step.awake.words, words, 0)
+    grow_to(mut w.step.changed.words, words, 0)
+    grow_to(mut w.step.hits.words, words, 0)
+    grow_to(mut w.step.outdated.words, words, 0)
+    grow_to(mut w.step.awake_islands.words, (islands + 63) / 64, 0)
+    grow_to(mut w.step.joints.loud.words, (joints + 63) / 64, 0)
+}
+
+/// Each regular color uses a dynamic body at most once.
+priv fn reserve_colors(mut w: World, bodies: u64, contacts: u64, joints: u64) {
+    let c = w.capacity
+    let words = (at_least(0, c.static_body_count) + bodies + 63) / 64
+    for i in 0..w.graph.colors.len() {
+        if i != OVERFLOW_COLOR.to_u64() { grow_to(mut w.graph.colors[i].bodies.words, words, 0) }
+        let limit = if i == OVERFLOW_COLOR.to_u64() { contacts + joints } else { bodies }
+        reserve_total(mut w.graph.colors[i].convex, std.num.min(bodies, contacts))
+        reserve_total(mut w.graph.colors[i].others, std.num.min(limit, contacts))
+        reserve_total(mut w.graph.colors[i].joints, std.num.min(limit, joints))
+    }
+    let colors = GRAPH_COLOR_COUNT.to_u64()
+    reserve_total(mut w.step.run_ranges, colors)
+    reserve_total(mut w.step.colors, colors)
+    reserve_total(mut w.step.places, colors)
+    // Each color may end with a partial group of eight.
+    let groups = std.num.min(contacts, (contacts + 7 * colors) / 8)
+    reserve_total(mut w.step.wide, groups)
+    reserve_total(mut w.step.wide_rest, groups)
+    reserve_total(mut w.step.warm_starts, groups)
+}
+
+priv fn reserve_pairs(mut w: World, contacts: u64) {
+    let c = w.capacity
+    let shapes = at_least(0, c.static_shape_count) + at_least(0, c.dynamic_shape_count)
+    grow_to(mut w.step.grown.words, (shapes + 63) / 64, 0)
+    reserve_total(mut w.step.pairs.keys, contacts)
+    reserve_total(mut w.step.pairs.candidates, 4 * BLOCK)
+    reserve_total(mut w.step.pairs.meetings, 8 * BLOCK)
+    reserve_total(mut w.broad_phase.pairs.lines, shapes)
+
+    // The trees in an image have no scratch space for the next rebuild.
+    for i in 1..3u64 {
+        let n = std.num.max(at_least(0, c.dynamic_shape_count), w.broad_phase.trees[i].proxies.len())
+        if n == 0 { continue }
+        reserve_total(mut w.broad_phase.trees[i].swap_nodes, std.num.max(2 * n, w.broad_phase.trees[i].nodes.len()))
+        reserve_total(mut w.broad_phase.trees[i].rebuild_buffers.items, n)
+        reserve_total(mut w.broad_phase.trees[i].rebuild_buffers.below, n / 64 + 1)
+        reserve_total(mut w.broad_phase.trees[i].rebuild_buffers.built, n)
+        reserve_total(mut w.broad_phase.trees[i].rebuild_buffers.ranges, n)
+    }
+}

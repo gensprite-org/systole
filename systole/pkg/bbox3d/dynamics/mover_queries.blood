@@ -1,0 +1,66 @@
+/// What a character meets in a world. A mover is a capsule whose points are from an `origin`, and so are the planes that come back.
+/// See `solve_planes`.
+namespace bbox3d
+
+/// How much of `translation` a mover can go before it touches something: 1 if nothing is in its way. What it touches from the start does
+/// not hold it. `f` says whether a shape counts.
+pub fn World.cast_mover(w: World, origin: Pos, mover: Capsule, translation: Vec3, filter: QueryFilter, f: |ShapeId| -> bool) -> f32 fails { WorldError } {
+    if !origin.is_valid() || !translation.is_valid() { fail .InvalidInput }
+    let centers: [Vec3; 2] = [mover.center1, mover.center2]
+    let input = BoxCastInput { box: AABB.from_points(centers, mover.radius).offset(origin), translation: translation, max_fraction: 1.0 }
+    let least: f32 = 1.0
+    for kind in 0..3u64 {
+        let _ = w.broad_phase.trees[kind].box_cast(input, filter.mask_bits, false, { at, _proxy, user =>
+            let index = user.to_i32()
+            let shape = w.shapes[index.to_u64()]
+            if shape.filter.accepts(filter) && f(w.shape_id(index)) {
+                let local = ShapeCastInput {
+                    proxy: ShapeProxy.new(centers, mover.radius), translation: translation, max_fraction: at.max_fraction, can_encroach: mover.radius > 0.0,
+                }
+                let out = shape.geometry.shape_cast(w.solids, w.sim_at(shape.body).transform.relative_to(origin), local)
+                // Also of one that is not met.
+                if out.fraction != 0.0 { least = out.fraction }
+            }
+            least
+        })
+        if least == 0.0 { break }
+        input.max_fraction = least
+    }
+    least
+}
+
+/// Tells `f` of each shape that a mover touches, with the planes between them. `f` says whether to go on.
+pub fn World.collide_mover(w: World, origin: Pos, mover: Capsule, filter: QueryFilter, f: |ShapeId, [PlaneResult]| -> bool) fails { WorldError } {
+    if !origin.is_valid() { fail .InvalidInput }
+    let r = Vec3.splat(mover.radius)
+    let box = AABB { lower_bound: mover.center1.min(mover.center2).sub(r), upper_bound: mover.center1.max(mover.center2).add(r) }.offset(origin)
+    for kind in 0..3u64 {
+        let _ = w.broad_phase.trees[kind].query(box, filter.mask_bits, false, { _proxy, user =>
+            let index = user.to_i32()
+            let shape = w.shapes[index.to_u64()]
+            if !shape.filter.accepts(filter) { true } else {
+                let transform = w.sim_at(shape.body).transform.relative_to(origin)
+                if !shape.geometry.is_convex() {
+                    let many: [PlaneResult; 64] = [PlaneResult {}; 64]
+                    let count = collect_mover_planes(shape, w.solids, transform, mover, mut many)
+                    count == 0 || f(w.shape_id(index), many[0..count])
+                } else if shape.geometry.collide_mover(w.solids, transform, mover) is .Some(plane) {
+                    let planes: [PlaneResult; 1] = [plane]
+                    f(w.shape_id(index), planes)
+                } else { true }
+            }
+        })
+    }
+}
+
+priv fn collect_mover_planes(shape: Shape, solids: Solids, transform: Transform, mover: Capsule, mut planes: [PlaneResult]) -> u64 {
+    let count: u64 = 0
+    visit_local_planes(shape.geometry, solids, transform, mover, { p =>
+        let plane = place_plane(transform, p)
+        plane.material_index = std.num.clamp(plane.material_index, 0, shape.material_count - 1)
+        planes[count] = plane
+        count += 1
+        count < planes.len
+    })
+    count
+}

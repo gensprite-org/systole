@@ -181,9 +181,13 @@ async function main() {
     const after = (await run()).held
     check('a key is held until it goes up', after - before === 12, [before, after])
     await page.keyboard.up('ArrowUp')
+    const pad = a => page.evaluate(a => { navigator.getGamepads = () => [{ connected: true, mapping: 'standard', buttons: Array.from({ length: 17 }, (_, i) => ({ value: i ? 0 : a })), axes: [0, 0, 0, 0] }] }, a)
+    await pass(page, 1)
+    await pad(1); await pass(page, 2); await pad(0); await pass(page, 2)
+    check('a button of a gamepad is a press', (await run()).presses === 3, await run())
     await page.keyboard.type('Hi!')
     const typed = (await run()).words
-    check('letters are typed', typed === 'ctupttHi!t', typed)
+    check('letters are typed', typed === 'ctupttttHi!t', typed)
 
     // The game is 800 by 600 pixels, and the page has room for 240 by 180 of them in its middle.
     await page.mouse.move(100, 60)
@@ -221,7 +225,7 @@ async function main() {
     check('but not a scene with mistakes', last('refused: ').includes('scenes/notes.json'), page.told)
     await tap('r')
     await pass(page, 2)
-    check('and open them', /opened: .*"value":2\b/.test(last('opened: ')), last('opened: '))
+    check('and open them', /opened: .*"value":3\b/.test(last('opened: ')), last('opened: '))
     check('nothing went wrong', page.said.length === 0 && await trouble(page) === '', [page.said, await trouble(page)])
 
     await tap('F11')
@@ -235,7 +239,7 @@ async function main() {
     await pass(page, 1)
     await tap('r')
     await pass(page, 2)
-    check('what it saved is there on the next visit', /opened: .*"value":2\b/.test(last('opened: ')), page.told)
+    check('what it saved is there on the next visit', /opened: .*"value":3\b/.test(last('opened: ')), page.told)
     // Another export may have other files.
     await page.route('**/game.json', async route => { const a = await (await route.fetch()).json(); await route.fulfill({ json: { ...a, build: 'newer' } }) })
     page.told.length = 0
@@ -339,6 +343,30 @@ async function main() {
     // As many ticks as in `tests/commands.sh`.
     await pass(page, 70)
     await looksLike(page, 'tests/materials/checks/all.png', [960, 540])
+    check('nothing went wrong', page.said.length === 0 && await trouble(page) === '', [page.said, await trouble(page)])
+    await page.close()
+  }
+
+  // A page has to read the triangles for its colliders out of the models by itself.
+  async function solid() {
+    const address = await exported('tests/solid')
+    const page = await open(address)
+    await pass(page, 60)
+    await looksLike(page, 'tests/solid/checks/start.png', [640, 360])
+    await page.keyboard.down('KeyD'); await pass(page, 160); await page.keyboard.up('KeyD')
+    await looksLike(page, 'tests/solid/checks/hill.png', [640, 360])
+    check('nothing went wrong', page.said.length === 0 && await trouble(page) === '', [page.said, await trouble(page)])
+    await page.close()
+  }
+
+  // The file with the tiles comes with the page, and what is drawn from it goes from one block of them to the next.
+  async function tiles() {
+    const address = await exported('tests/tiles')
+    const page = await open(address)
+    await pass(page, 40)
+    await looksLike(page, 'tests/tiles/checks/start.png', [640, 360])
+    await page.keyboard.down('KeyD'); await pass(page, 300); await page.keyboard.up('KeyD')
+    await looksLike(page, 'tests/tiles/checks/wall.png', [640, 360])
     check('nothing went wrong', page.said.length === 0 && await trouble(page) === '', [page.said, await trouble(page)])
     await page.close()
   }
@@ -459,7 +487,7 @@ async function main() {
     } finally { await run('stop'); await one.close() }
   }
 
-  const parts = { rooms, coins, trouble: troubled, exported: twice, stretched, courtyard, forest, materials, keys }
+  const parts = { rooms, coins, trouble: troubled, exported: twice, stretched, courtyard, forest, materials, solid, tiles, keys }
   const wanted = process.argv.length > 2 ? process.argv.slice(2) : Object.keys(parts)
   const alone = wanted.indexOf('rooms')
   if (alone >= 0) { wanted.splice(alone, 1); await rooms().catch(e => { wrong++; console.log('WRONG: rooms stopped:', e) }) }

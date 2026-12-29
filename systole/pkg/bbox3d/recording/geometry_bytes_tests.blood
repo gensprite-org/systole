@@ -1,0 +1,199 @@
+/// Hulls and meshes that go to bytes and back, and bytes that lie.
+namespace bbox3d
+
+priv fn hull_bytes(h: Hull) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    h.write_bytes(mut out)
+    out
+}
+
+priv fn mesh_bytes(m: Mesh) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    m.write_bytes(mut out)
+    out
+}
+
+/// A hull of each kind.
+priv fn some_hulls() -> Vec<Hull> {
+    let hulls: Vec<Hull> = [Hull.from_box(1.0, 2.0, 0.5), Hull.from_transformed_box(0.5, 0.5, 0.5, Transform { p: Vec3.new(1.0, 0.0, 2.0), q: Quat.from_axis_angle(Vec3.new(0.0, 1.0, 0.0), 0.7) })]
+    for made in [Hull.from_rock(0.5), Hull.from_complex(0.5), Hull.from_cylinder(0.8, 0.4, 0.0, 8), Hull.from_cone(0.8, 0.5, 0.2, 7)] {
+        if made is .Some(h) { hulls.push(h.clone()) }
+    }
+    hulls
+}
+
+priv fn some_meshes() -> Vec<Mesh> {
+    let meshes: Vec<Mesh> = []
+    for made in [Mesh.from_grid(6, 5, 1.0, 3, true), Mesh.from_grid(3, 3, 1.0, 0, false), Mesh.from_torus(8, 6, 2.0, 0.5), Mesh.from_box(Vec3.ZERO, Vec3.new(1.0, 2.0, 3.0), true)] {
+        if made is .Some(m) { meshes.push(m.clone()) }
+    }
+    meshes
+}
+
+/// Whether bytes are a hull or a mesh that a recording can have.
+priv fn is_taken(kind: u8, bytes: [u8]) -> bool {
+    let t = GeometryTable.new()
+    let copy = std.bytes.Bytes.new()
+    copy.push_bytes(bytes)
+    let id = push_entry(mut t, kind, 1, move copy)
+    (try { read_solid(mut t, id, kind)? }).is_ok()
+}
+
+/// Whether it is no longer with any byte changed, or without its end.
+priv fn is_every_byte_needed(kind: u8, move bytes: std.bytes.Bytes) -> bool {
+    for i in 0..bytes.len() {
+        let was = bytes.byte(i)
+        for flip in [1u8, 128u8, 255u8] {
+            bytes.set(i, was ^ flip)
+            if is_taken(kind, bytes.view_of()) { return false }
+        }
+        bytes.set(i, was)
+        if is_taken(kind, bytes.view_of()[0..i]) { return false }
+    }
+    is_taken(kind, bytes.view_of())
+}
+
+test "a table gives back the hulls and meshes that it was given" {
+    let t = GeometryTable.new()
+    let hulls = some_hulls()
+    let meshes = some_meshes()
+    assert(hulls.len() == 6 && meshes.len() == 4)
+    for h in hulls { assert(intern_hull(mut t, h) == intern_hull(mut t, h)) }
+    for m in meshes { assert(intern_mesh(mut t, m) == intern_mesh(mut t, m)) }
+    assert(t.len() == 10)
+    for i in 0..hulls.len() {
+        let at = read_solid(mut t, i.to_u32(), HULL_BYTES)?
+        if t.entries[at].solid is .Hull { hull } { assert(hull.same(hulls[i]) && hull.outer_radius == hulls[i].outer_radius) } else { assert(false) }
+    }
+    for i in 0..meshes.len() {
+        let at = read_solid(mut t, i.to_u32() + 6, MESH_BYTES)?
+        if t.entries[at].solid is .Mesh { mesh } { assert(mesh.same(meshes[i])) } else { assert(false) }
+    }
+    assert((try { read_solid(mut t, 0, MESH_BYTES)? }).is_err() && (try { read_solid(mut t, 10, HULL_BYTES)? }).is_err())
+}
+
+test "a hull with one byte changed is none for a recording" { assert(is_every_byte_needed(HULL_BYTES, hull_bytes(Hull.from_box(1.0, 1.0, 1.0)))) }
+
+test "a mesh with one byte changed is none for a recording" {
+    let .Some(m) = Mesh.from_grid(3, 3, 1.0, 2, true) else { return assert(false) }
+    assert(is_every_byte_needed(MESH_BYTES, mesh_bytes(m)))
+}
+
+priv fn field_bytes(f: HeightField) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    f.write_bytes(mut out)
+    out
+}
+
+priv fn compound_bytes(c: Compound) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    c.write_bytes(mut out)
+    out
+}
+
+test "a table gives back height fields and compounds" {
+    let (.Some(field), .Some(compound)) = (HeightField.from_wave(5, 7, Vec3.ONE, 0.1, 0.2, true), some_compound()) else { return assert(false) }
+    let t = GeometryTable.new()
+    assert(intern_field(mut t, field) == 0 && intern_compound(mut t, compound) == 1 && intern_field(mut t, field) == 0 && intern_compound(mut t, compound) == 1)
+    if t.entries[read_solid(mut t, 0, HEIGHT_BYTES)?].solid is .Field { field: f } { assert(f.same(field)) } else { assert(false) }
+    if t.entries[read_solid(mut t, 1, COMPOUND_BYTES)?].solid is .Compound { compound: c } { assert(c.same(compound)) } else { assert(false) }
+    assert((try { read_solid(mut t, 0, COMPOUND_BYTES)? }).is_err() && (try { read_solid(mut t, 1, HEIGHT_BYTES)? }).is_err())
+    let out = std.bytes.Bytes.new()
+    t.write_bytes(mut out)
+    let again = GeometryTable.from_bytes(out.view_of())?
+    assert(intern_field(mut again, field) == 0 && intern_compound(mut again, compound) == 1 && again.len() == 2)
+}
+
+test "a height field with one byte changed is none for a recording" {
+    let .Some(f) = HeightField.from_wave(3, 3, Vec3.ONE, 0.1, 0.2, false) else { return assert(false) }
+    assert(is_every_byte_needed(HEIGHT_BYTES, field_bytes(f)))
+}
+
+/// Drops a ball, a pill and a box on one thing, and asks a little.
+priv fn fall_on(solid: Solid) fails { WorldError } {
+    let w = World.new(WorldDef {})?
+    let floor = w.create_body(BodyDef {})?
+    let _ = match solid {
+        .Field { field } => w.create_height_field(floor, ShapeDef {}, field)?,
+        .Compound { compound } => w.create_compound(floor, ShapeDef {}, compound)?,
+        .Mesh { mesh } => w.create_mesh(floor, ShapeDef {}, mesh, Vec3.ONE)?,
+        .Hull { hull } => w.create_hull(floor, ShapeDef {}, hull)?,
+        .Unread => return,
+    }
+    for i in 0..3 {
+        let body = w.create_body(BodyDef { body_type: .Dynamic, position: Pos.new(i.to_f32() - 1.0, 1.0, i.to_f32() - 1.0), linear_velocity: Vec3.new(0.0, -20.0, 0.0) })?
+        let _ = match i {
+            0 => w.create_sphere(body, ShapeDef {}, Sphere { radius: 0.6 })?,
+            1 => w.create_capsule(body, ShapeDef {}, Capsule { center1: Vec3.new(-0.5, 0.0, 0.0), center2: Vec3.new(0.5, 0.0, 0.0), radius: 0.5 })?,
+            _ => w.create_hull(body, ShapeDef {}, Hull.from_box(0.6, 0.6, 0.6))?,
+        }
+    }
+    for _i in 0..3 { w.step(1.0 / 60.0, 2)? }
+    let _ = w.cast_ray_closest(Pos.new(0.3, 5.0, 0.2), Vec3.new(0.0, -10.0, 0.0), QueryFilter {})?
+}
+
+/// Changes one byte after another, sets the hash right again, and uses all that is still taken. Gives how many were.
+priv fn use_forged(kind: u8, move bytes: std.bytes.Bytes) -> u64 fails { WorldError } {
+    let taken: u64 = 0
+    for i in 8..bytes.len() {
+        let was = bytes.byte(i)
+        for flip in [1u8, 64u8, 255u8] {
+            bytes.set(i, was ^ flip)
+            let copy = std.bytes.Bytes.new()
+            match kind {
+                HEIGHT_BYTES => if HeightField.from_bytes(bytes.view_of()) is .Some(f) {
+                    set_height_field_hash(mut f)
+                    f.write_bytes(mut copy)
+                }
+                MESH_BYTES => if Mesh.from_bytes(bytes.view_of()) is .Some(m) {
+                    set_mesh_hash(mut m)
+                    m.write_bytes(mut copy)
+                }
+                _ => copy.push_bytes(bytes.view_of()),
+            }
+            let t = GeometryTable.new()
+            let id = push_entry(mut t, kind, 1, move copy)
+            if (try { read_solid(mut t, id, kind)? }).is_err() { continue }
+            taken += 1
+            fall_on(t.entries[id.to_u64()].solid)?
+        }
+        bytes.set(i, was)
+    }
+    taken
+}
+
+test "whatever is taken for a height field can be used" {
+    let .Some(f) = HeightField.from_wave(3, 3, Vec3.ONE, 0.1, 0.2, false) else { return assert(false) }
+    assert(use_forged(HEIGHT_BYTES, field_bytes(f))? > 50)
+}
+
+test "whatever is taken for a mesh can be used" {
+    let .Some(m) = Mesh.from_grid(2, 2, 1.0, 2, true) else { return assert(false) }
+    assert(use_forged(MESH_BYTES, mesh_bytes(m))? > 50)
+}
+
+test "whatever is taken for a compound can be used" {
+    let b = CompoundBuilder.new()
+    b.add_capsule(Capsule { center1: Vec3.new(-1.0, 0.0, -1.0), center2: Vec3.new(1.0, 0.0, -1.0), radius: 0.5 }, SurfaceMaterial {})
+    b.add_sphere(Sphere { radius: 0.5 }, SurfaceMaterial { friction: 0.1 })
+    b.add_hull(Hull.from_box(1.0, 0.5, 1.0), Transform { p: Vec3.new(1.0, 0.0, 1.0), q: Quat.IDENTITY }, SurfaceMaterial {})
+    if Mesh.from_grid(1, 1, 2.0, 1, false) is .Some(mesh) { b.add_mesh(mesh, Transform.IDENTITY, Vec3.ONE, [SurfaceMaterial {}]) }
+    let .Some(c) = b.build() else { return assert(false) }
+    assert(use_forged(COMPOUND_BYTES, compound_bytes(c))? > 50)
+}
+
+test "things with the same hash that are not the same get two numbers" {
+    let first = hull_bytes(Hull.from_box(1.0, 1.0, 1.0))
+    let second = hull_bytes(Hull.from_box(1.0, 1.0, 2.0))
+    let t = GeometryTable.new()
+    for _i in 0..2 {
+        assert(intern(mut t, HULL_BYTES, 7, first.clone()) == 0)
+        assert(intern(mut t, HULL_BYTES, 7, second.clone()) == 1)
+        assert(intern(mut t, MESH_BYTES, 7, first.clone()) == 2)
+    }
+    assert(t.len() == 3)
+    // One that is in a table twice is found, whichever it is, and never comes a third time.
+    let _ = push_entry(mut t, HULL_BYTES, 7, first.clone())
+    let found = intern(mut t, HULL_BYTES, 7, first.clone())
+    assert(t.len() == 4 && (found == 0 || found == 3))
+}

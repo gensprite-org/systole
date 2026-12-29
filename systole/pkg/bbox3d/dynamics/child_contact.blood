@@ -1,0 +1,205 @@
+/// The narrow phase for a shape that touches a child of a compound.
+namespace bbox3d
+
+/// A convex shape by itself, as `ToucherKind` has it, and where it is.
+@derive(Copy)
+priv struct PlacedShape { shape: Toucher, xf: WorldTransform, material: SurfaceMaterial }
+
+/// Updates the contact of a compound with a convex shape. Says whether they touch.
+priv fn update_child_contact<H: StepHooks>(
+    w: ShapeViews, mut hooks: H, mut contact: Contact, mut sim: ContactSim, mut record: ContactSurface, mut manifolds: ManifoldPool, mut patches: PatchPool, patch: i32,
+    mut s: NarrowScratch, sides: SurfaceSides, is_fast: bool,
+) -> bool {
+    let c = sim
+    let shape_a = w.shapes[c.shape_a.to_u64()]
+    let shape_b = w.shapes[c.shape_b.to_u64()]
+    let .Compound { compound: place } = shape_a.geometry else { return false }
+    let compound: Compound = w.solids.compounds.items[place.to_u64()]
+    let child = compound.child(contact.child_index.to_u64())
+    let none: Hull = w.solids.no_hull
+    let toucher: Toucher = match shape_b.geometry {
+        .Sphere { sphere } => Toucher { kind: .Sphere { sphere: sphere }, hull: none },
+        .Capsule { capsule } => Toucher { kind: .Capsule { capsule: capsule }, hull: none },
+        .Hull { hull } => Toucher { kind: .Hull, hull: w.solids.hulls.items[hull.to_u64()] },
+        .Mesh { .. } | .HeightField { .. } | .Compound { .. } => return false,
+    }
+    let one: [SurfaceMaterial; 1] = [shape_a.material]
+    let materials: [SurfaceMaterial] = if shape_a.material_count > 1 { w.materials[c.shape_a.to_u64()][..] } else { one[..] }
+    let either = shape_a.flags | shape_b.flags
+    let offset = sides.xf_a.q.rotate(child.transform.p)
+
+    if child.kind is .Mesh { mesh, scale } {
+        let options = SurfaceOptions { speculative: c.flags & SIM_SPECULATIVE != 0, is_fast: is_fast }
+        let mesh_sides = SurfaceSides { xf_a: sides.xf_a.mul(child.transform), offset: .Some(offset), ..sides }
+        let touching = touch_surface(mut hooks, mut s.surfaces, mut patches, mut manifolds, mut record, patch,
+            MeshSurface.of(compound.shared_meshes[mesh.to_u64()], scale), materials, compound.mesh_materials[child.material.to_u64()..], shape_b, toucher, mesh_sides,
+            options)
+        count_surface_calls(mut s, mut sim, touching && either & SHAPE_HIT_EVENTS != 0)
+        return touching
+    }
+
+    // A capsule and a sphere are where they are in the compound.
+    let part: Toucher = match child.kind {
+        .Sphere { sphere } => Toucher { kind: .Sphere { sphere: sphere }, hull: none },
+        .Capsule { capsule } => Toucher { kind: .Capsule { capsule: capsule }, hull: none },
+        .Hull { hull } => Toucher { kind: .Hull, hull: compound.shared_hulls[hull.to_u64()] },
+        .Mesh { .. } => return false,
+    }
+    let xf_child = if child.kind is .Hull { .. } { sides.xf_a.mul(child.transform) } else { sides.xf_a }
+    let a = PlacedShape { shape: part, xf: xf_child, material: materials[child.material.to_u64()] }
+    let b = PlacedShape { shape: toucher, xf: sides.xf_b, material: shape_b.material }
+    // The one that is less round goes first when points are looked for, and then all is turned around again.
+    let turned = toucher_rank(part.kind) < toucher_rank(toucher.kind)
+    let first = if turned { b } else { a }
+    let second = if turned { a } else { b }
+    let looked = collide_touchers(mut s.local, mut contact, mut s.hulls, first.shape, second.shape, first.xf.inv_mul(second.xf))
+    if looked {
+        s.sat_calls += 1
+        if contact.sat_cache.hit { s.sat_cache_hits += 1 }
+    }
+    let had_points = c.flags & SIM_TOUCHING != 0
+    if s.local.point_count == 0 {
+        if had_points { drop_manifold(mut manifolds, mut record) }
+        return false
+    }
+
+    let point = write_child_manifold(mut manifolds, mut record, s.local, had_points, first.xf, second.xf, sides, offset, turned)
+    mix_convex_materials(mut hooks, mut record, first, second)
+    if c.flags & SIM_ENABLE_PRE_SOLVE != 0 {
+        let (id1, id2) = if turned { (c.shape_b, c.shape_a) } else { (c.shape_a, c.shape_b) }
+        let normal = manifolds.all[record.manifold_start.to_u64()].normal
+        if !hooks.pre_solve(w.id(id1), w.id(id2), first.xf.p.offset(point), normal) {
+            drop_manifold(mut manifolds, mut record)
+            sim.flags = sim.flags & ~SIM_RELATIVE_TRANSFORM_VALID
+            return false
+        }
+    }
+    let flags = sim.flags
+    sim.flags = if either & SHAPE_HIT_EVENTS != 0 { flags | SIM_ENABLE_HIT_EVENT } else { flags & ~SIM_ENABLE_HIT_EVENT }
+    true
+}
+
+@inline
+priv fn toucher_rank(kind: ToucherKind) -> i32 {
+    match kind {
+        .Sphere { .. } => 0,
+        .Capsule { .. } => 1,
+        .Hull => 2,
+    }
+}
+
+/// Computes where two convex shapes touch, in the frame of the first, which is not rounder than the second. Says whether both are hulls.
+priv fn collide_touchers(mut local: LocalManifold, mut contact: Contact, mut scratch: CollideScratch, first: Toucher, second: Toucher, xf: Transform) -> bool {
+    match first.kind {
+        .Hull => match second.kind {
+            .Hull => {
+                write_hull_contact(mut local, mut contact.sat_cache, mut scratch, first.hull, second.hull, xf)
+                return true
+            }
+            .Capsule { capsule } => write_hull_capsule_contact(mut local, mut contact.simplex_cache, first.hull, capsule, xf)
+            .Sphere { sphere } => write_hull_sphere_contact(mut local, mut contact.simplex_cache, first.hull, sphere, xf)
+        }
+        .Capsule { capsule } => match second.kind {
+            .Capsule { capsule: other } => write_capsule_contact(mut local, capsule, other, xf)
+            .Sphere { sphere } => write_capsule_sphere_contact(mut local, capsule, sphere, xf)
+            .Hull => local.point_count = 0
+        }
+        .Sphere { sphere } => if second.kind is .Sphere { sphere: other } { write_sphere_contact(mut local, sphere, other, xf) } else { local.point_count = 0 }
+    }
+    false
+}
+
+/// Gives a contact the points of `local`, keeping the impulses of those that were there. Gives the first point from the first of the two bodies, before it is
+/// brought from the child to the compound.
+priv fn write_child_manifold(
+    mut pool: ManifoldPool, mut record: ContactSurface, local: LocalManifold, had_points: bool, first: WorldTransform, second: WorldTransform, sides: SurfaceSides,
+    offset: Vec3, turned: bool,
+) -> Vec3 {
+    let old_ids: [u32; 4] = [0; 4]
+    let old_impulses: [f32; 4] = [0.0; 4]
+    let old_count: u64 = 0
+    if !had_points {
+        record.manifold_start = pool.alloc(1)
+        record.manifold_count = 1
+    }
+    let start = record.manifold_start.to_u64()
+    if had_points {
+        old_count = pool.all[start].point_count.to_u64()
+        for j in 0..old_count {
+            old_ids[j] = pool.all[start].points[j].feature_id
+            old_impulses[j] = pool.all[start].points[j].normal_impulse
+        }
+    }
+
+    let matrix = Matrix3.from_quat(first.q)
+    let normal = matrix.mul_vec(local.normal)
+    let between = first.p.sub(second.p)
+    pool.all[start].normal = if turned { normal.neg() } else { normal }
+    pool.all[start].point_count = local.point_count
+    let first_point = Vec3.ZERO
+    for j in 0..local.point_count.to_u64() {
+        let source = local.points[j]
+        let near = matrix.mul_vec(source.point)
+        let far = near.add(between)
+        let (from_a, from_b) = if turned { (far, near) } else { (near, far) }
+        if j == 0 { first_point = from_a }
+        let point = ManifoldPoint {
+            anchor_a: from_a.add(offset).sub(sides.center_a), anchor_b: from_b.sub(sides.center_b), separation: source.separation,
+            base_separation: source.separation, feature_id: source.pair.id(), triangle_index: NONE,
+        }
+        for k in 0..old_count {
+            if old_ids[k] != point.feature_id { continue }
+            point.normal_impulse = old_impulses[k]
+            point.persisted = true
+            // Each old point is found once.
+            old_ids[k] = std.u32.MAX
+            break
+        }
+        pool.all[start].points[j] = point
+    }
+    first_point
+}
+
+/// How the surfaces of two convex shapes meet.
+priv fn mix_convex_materials<H: StepHooks>(mut hooks: H, mut record: ContactSurface, first: PlacedShape, second: PlacedShape) {
+    let (ma, mb) = (first.material, second.material)
+    record.friction = hooks.mix_friction(ma.friction, ma.user_material_id, mb.friction, mb.user_material_id)
+    record.restitution = hooks.mix_restitution(ma.restitution, ma.user_material_id, mb.restitution, mb.user_material_id)
+    record.rolling_resistance = if ma.rolling_resistance > 0.0 || mb.rolling_resistance > 0.0 {
+        max_f32(ma.rolling_resistance, mb.rolling_resistance) * max_f32(first.shape.roundness(), second.shape.roundness())
+    } else { 0.0 }
+    record.tangent_velocity = first.xf.q.rotate(ma.tangent_velocity).sub(second.xf.q.rotate(mb.tangent_velocity))
+}
+
+/// The radius that rolling resistance is a part of. A hull has a little of it.
+@inline
+priv fn Toucher.roundness(t: Toucher) -> f32 {
+    match t.kind {
+        .Sphere { sphere } => sphere.radius,
+        .Capsule { capsule } => capsule.radius,
+        .Hull => 0.25 * t.hull.inner_radius,
+    }
+}
+
+/// What `remember_gap` does, for a hull that is a child of a compound. The face or the center of the child is kept in the frame of the compound.
+priv fn remember_child_gap(w: ShapeViews, contact: Contact, c: ContactSim, mut gap: ContactGap) -> u32 {
+    let cache = contact.sat_cache
+    let .Compound { compound } = w.shapes[c.shape_a.to_u64()].geometry else { return 0 }
+    let .Hull { hull } = w.shapes[c.shape_b.to_u64()].geometry else { return 0 }
+    let whole: Compound = w.solids.compounds.items[compound.to_u64()]
+    let child = whole.child(contact.child_index.to_u64())
+    let .Hull { hull: part } = child.kind else { return 0 }
+    let a: Hull = whole.shared_hulls[part.to_u64()]
+    let b: Hull = w.solids.hulls.items[hull.to_u64()]
+
+    let on_a = cache.kind == .FaceA
+    let plane = if on_a { a.planes[cache.index_a.to_u64()].transform(child.transform) } else { b.planes[cache.index_b.to_u64()] }
+    let box = if on_a { b.aabb } else { a.aabb.transform(child.transform) }
+    let (center, extents) = (box.center(), box.extents())
+    let radius = if on_a { b.outer_radius } else { a.outer_radius }
+    // As there, and also for what bringing the child to the compound can do.
+    let sizes = abs_f32(plane.offset) + center.abs().add(extents).dot(Vec3.ONE) + 10.0 * (radius + child.transform.p.abs().dot(Vec3.ONE) + a.outer_radius + a.center.abs().dot(Vec3.ONE))
+    let slack = LINEAR_SLOP + 2.0 * GAP_ROUNDING * sizes
+    gap = ContactGap { normal: plane.normal, offset: plane.offset + SPECULATIVE_DISTANCE + slack, center: center, radius: radius, extents: extents }
+    if on_a { SIM_GAP_A } else { SIM_GAP_B }
+}

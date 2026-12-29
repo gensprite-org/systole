@@ -1,0 +1,76 @@
+/// Types of the step with several threads, which a world has room for. The step itself is left out: see the README.
+namespace bbox3d
+
+pub struct PairShares {
+    /// For each thread.
+    buffers: Vec<PairBuffers> = []
+    /// Where the tree of dynamic bodies meets another one, some way down from the roots.
+    meetings: Vec<Meeting> = []
+    parts: Vec<PairPart> = []
+}
+
+/// What one thread found. The lists of ids go up.
+pub struct NarrowFindings {
+    /// One, or none before its first step.
+    scratch: Vec<NarrowScratch> = []
+    /// Contacts of which only the flags change.
+    marked: Vec<i32> = []
+    flags: Vec<u32> = []
+    /// Contacts of hulls that are known to be still apart.
+    apart: Vec<i32> = []
+    apart_sims: Vec<ContactSim> = []
+    renewed: Vec<i32> = []
+    renewals: Vec<Renewal> = []
+    /// The points of the renewed contacts, and their places in the pool.
+    manifolds: Vec<Manifold> = []
+    places: Vec<i32> = []
+    patches: Vec<FoundPatch> = []
+    caches: TriangleCaches = TriangleCaches {}
+    /// Contacts whose state changed.
+    changed: Vec<i32> = []
+    recycled: i32 = 0
+    /// The pools for the contact that is being updated.
+    own_manifolds: Vec<ManifoldPool> = []
+    own_patches: PatchPool = PatchPool {}
+}
+
+/// A part of the work: some pairs of nodes of the tree of dynamic bodies against each other, or some of `PairShares.meetings`.
+@derive(Copy)
+struct PairPart {
+    /// The other tree, or 2 for the tree of dynamic bodies itself.
+    tree: u64
+    start: u64
+    end: u64
+}
+
+/// What was found for a contact that could not be used again.
+@derive(Copy)
+struct Renewal {
+    sim: ContactSim
+    surface: ContactSurface
+    gap: ContactGap
+    sat_cache: SatCache
+    simplex_cache: SimplexCache
+    /// Which of `NarrowFindings.manifolds` are its own. How many is in `surface`.
+    first_manifold: u32
+    /// The run that it had in the pool, and how long the one is that it takes, if it takes one.
+    old_start: i32
+    old_count: i32
+    taken: i32
+    /// Whether the old run and the new one are given back.
+    gives_old: bool
+    gives_new: bool
+    /// Which of `NarrowFindings.patches` is its own, or `NONE`.
+    patch: i32
+}
+
+/// The triangles near a contact with a surface, after it was updated.
+@derive(Copy)
+struct FoundPatch {
+    bounds: AABB
+    /// Its run in the pool, or `NONE` until it gets one.
+    start: i32
+    /// Its run in `NarrowFindings.caches`.
+    first: u64
+    count: u64
+}

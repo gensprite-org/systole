@@ -1,0 +1,41 @@
+/// What joints that slide along an axis have in common. They push the first body where the second one is, and not at their point on it.
+namespace bbox3d
+
+/// The points of a joint in a sub-step, from the centers of the bodies.
+@derive(Copy)
+pub struct Slide {
+    /// From the center of the first body to the point of the second.
+    pub reach_a: Vec3,
+    pub r_b: Vec3,
+    /// From the point of the first body to that of the second.
+    pub d: Vec3,
+}
+
+@inline
+pub fn Slide.of(p: JointPair, c: JointBase) -> Slide {
+    let r_a = p.dq_a.rotate(c.frame_a.p)
+    let r_b = p.dq_b.rotate(c.frame_b.p)
+    let d = p.dp.add(c.delta_center).add(r_b.sub(r_a))
+    Slide { reach_a: r_a.add(d), r_b: r_b, d: d }
+}
+
+/// How fast the second point moves against the first body.
+@inline
+pub fn Slide.speed(s: Slide, p: JointPair) -> Vec3 { p.v_b.add(p.w_b.cross(s.r_b)).sub(p.v_a).sub(p.w_a.cross(s.reach_a)) }
+
+/// Holds the second point on the line through the first, whose other axes are `y` and `z`.
+@inline
+pub fn hold_on_line(mut p: JointPair, mut given: Vec2, s: Slide, y: Vec3, z: Vec3, c: JointBase, use_bias: bool) {
+    let row = Row2 {}
+    if use_bias { row = Row2.soft(c.softness, Vec2.new(y.dot(s.d), z.dot(s.d))) }
+    let v = s.speed(p)
+    let (ya, yb) = (s.reach_a.cross(y), s.r_b.cross(y))
+    let (za, zb) = (s.reach_a.cross(z), s.r_b.cross(z))
+    let kyy = axial_inverse_mass(c, ya, yb)
+    let kyz = ya.dot(c.inv_i_a.mul_vec(za)) + yb.dot(c.inv_i_b.mul_vec(zb))
+    let kzz = axial_inverse_mass(c, za, zb)
+    let inv_mass = Matrix2 { cx: Vec2.new(kyy, kyz), cy: Vec2.new(kyz, kzz) }
+    let impulse = row.impulse(inv_mass, Vec2.new(y.dot(v), z.dot(v)), given)
+    given = given.add(impulse)
+    p.push_turning(c, blend2(impulse.x, y, impulse.y, z), blend2(impulse.x, ya, impulse.y, za), blend2(impulse.x, yb, impulse.y, zb))
+}

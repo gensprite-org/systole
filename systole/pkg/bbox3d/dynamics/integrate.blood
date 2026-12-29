@@ -1,41 +1,142 @@
 /// Moves awake bodies by their velocities, and changes these by gravity, forces and damping, in each sub-step.
 namespace bbox3d
 
-/// Adds gravity, forces, torques and damping to the velocities.
-pub fn integrate_velocities(mut states: [BodyState], sims: [BodySim], gravity: Vec3, h: f32) {
-    for i in 0..std.num.min(states.len, sims.len) {
-        let sim = sims[i]
-        let v = states[i].linear_velocity()
-        let w = states[i].angular_velocity()
+/// What the velocities of a body become in every sub-step of a step: `add + scale * velocity`, laid out as `BodyState.velocity`. One
+/// line of memory, where `BodySim` has four.
+@derive(Copy)
+pub struct BodyMotion { pub scale: simd<f32, 8>, pub add: simd<f32, 8> }
 
-        let linear_damping = 1.0 / (1.0 + h * sim.linear_damping)
-        let angular_damping = 1.0 / (1.0 + h * sim.angular_damping)
-        // A kinematic body does not fall.
-        let gravity_scale = if sim.inv_mass > 0.0 { sim.gravity_scale } else { 0.0 }
+/// What contacts need to know of a body, in one line of memory: `BodySim` has it in four.
+@derive(Copy)
+pub struct SolverBody {
+    /// The upper triangle of the inverse inertia, row by row, then the inverse mass and the flags.
+    pub mass: simd<f32, 8>,
+    /// The rotation, and the center of mass.
+    pub pose: simd<f32, 8>,
+}
 
-        let dv = blend2(h * sim.inv_mass, sim.force, h * gravity_scale, gravity)
-        v = dv.mul_add(linear_damping, v)
-        let dw = sim.inv_inertia_world.mul_vec(sim.torque).scale(h)
-        w = dw.mul_add(angular_damping, w)
+/// A body that does not move for the solver, whatever its mass.
+@inline
+pub fn SolverBody.fixed(sim: BodySim) -> SolverBody { SolverBody { mass: splat_x8(0.0), pose: pose_row(sim) } }
 
-        if sim.flags & BODY_GYROSCOPIC_TORQUE != 0 {
-            w = turn_gyroscope(sim.inertia, states[i].delta_rotation().mul(sim.transform.q), w, h)
-        }
-        states[i].set_velocities(v, w)
+@inline(always)
+priv fn pose_row(sim: BodySim) -> simd<f32, 8> {
+    let q = sim.transform.q
+    std.simd.f32x8.from_array([q.v.x, q.v.y, q.v.z, q.s, sim.center.x, sim.center.y, sim.center.z, 0.0])
+}
+
+/// Eight bodies that are not the same about every axis.
+@derive(Copy)
+pub struct WideGyroscope {
+    /// As `WideBase.index_a`.
+    pub index: [u32; 8],
+    /// At the start of the step.
+    pub rotation: Quatx8,
+    pub inertia: SymMatrix3x8,
+}
+
+/// What contacts need of a body that is awake.
+@inline(always)
+pub fn SolverBody.of(sim: BodySim) -> SolverBody {
+    let m = sim.inv_inertia_world
+    SolverBody {
+        mass: std.simd.f32x8.from_array([m.cx.x, m.cx.y, m.cx.z, m.cy.y, m.cy.z, m.cz.z, sim.inv_mass, std.f32.from_bits(sim.flags)]),
+        pose: pose_row(sim),
     }
+}
+
+@inline(always)
+pub fn BodyMotion.of(sim: BodySim, gravity: Vec3, h: f32) -> BodyMotion {
+    let linear_damping = 1.0 / (1.0 + h * sim.linear_damping)
+    let angular_damping = 1.0 / (1.0 + h * sim.angular_damping)
+    // A kinematic body does not fall.
+    let gravity_scale = if sim.inv_mass > 0.0 { sim.gravity_scale } else { 0.0 }
+    let dv = blend2(h * sim.inv_mass, sim.force, h * gravity_scale, gravity)
+    let dw = sim.inv_inertia_world.mul_vec(sim.torque).scale(h)
+    BodyMotion {
+        scale: std.simd.f32x8.from_array([
+            linear_damping, linear_damping, linear_damping, 1.0, angular_damping, angular_damping, angular_damping, 1.0,
+        ]),
+        add: std.simd.f32x8.from_array([dv.x, dv.y, dv.z, 0.0, dw.x, dw.y, dw.z, 0.0]),
+    }
+}
+
+/// Puts the bodies that turn by themselves together, eight in each `WideGyroscope`.
+@derive(Copy)
+pub struct Turning { index: [u32; 8] = [0; 8], count: u64 = 0 }
+
+/// The body at `i`, if it is one of those.
+@inline(always)
+pub fn Turning.add(mut t: Turning, mut gyroscopes: Vec<WideGyroscope>, sims: [BodySim], i: u64) {
+    if sims[i].flags & BODY_GYROSCOPIC_TORQUE == 0 { return }
+    t.index[t.count] = (i + 1).to_u32()
+    t.count += 1
+    if t.count == 8 { t.close(mut gyroscopes, sims) }
+}
+
+/// Puts away those that are left, after the last body.
+pub fn Turning.close(mut t: Turning, mut gyroscopes: Vec<WideGyroscope>, sims: [BodySim]) {
+    if t.count > 0 { gyroscopes.push(gather_gyroscopes(sims, t.index)) }
+    t = Turning {}
+}
+
+/// Gathers what the contacts and `integrate_velocities` need of the bodies, once in each step.
+pub fn prepare_bodies(mut bodies: Vec<SolverBody>, mut motions: Vec<BodyMotion>, mut gyroscopes: Vec<WideGyroscope>, sims: [BodySim], gravity: Vec3, h: f32) {
+    bodies.clear()
+    motions.clear()
+    gyroscopes.clear()
+    let turning = Turning {}
+    for i in 0..sims.len {
+        bodies.push(SolverBody.of(sims[i]))
+        motions.push(BodyMotion.of(sims[i], gravity, h))
+        turning.add(mut gyroscopes, sims, i)
+    }
+    turning.close(mut gyroscopes, sims)
+}
+
+/// Index 0 gives a body without inertia, which has no torque.
+priv fn gather_gyroscopes(sims: [BodySim], index: [u32; 8]) -> WideGyroscope {
+    let rows: [simd<f32, 8>; 8] = [splat_x8(0.0); 8]
+    let cyz: [f32; 8] = [0.0; 8]
+    let czz: [f32; 8] = [0.0; 8]
+    for lane in 0..8u64 {
+        if index[lane] == 0 { continue }
+        let sim = sims[(index[lane] - 1).to_u64()]
+        let q = sim.transform.q
+        let m = sim.inertia
+        rows[lane] = std.simd.f32x8.from_array([q.v.x, q.v.y, q.v.z, q.s, m.cx.x, m.cy.x, m.cz.x, m.cy.y])
+        cyz[lane] = m.cz.y
+        czz[lane] = m.cz.z
+    }
+    let c = transpose_x8(rows)
+    WideGyroscope {
+        index: index,
+        rotation: Quatx8 { v: Vec3x8 { x: c[0], y: c[1], z: c[2] }, s: c[3] },
+        inertia: SymMatrix3x8 { cxx: c[4], cxy: c[5], cxz: c[6], cyy: c[7], cyz: std.simd.f32x8.from_array(cyz), czz: std.simd.f32x8.from_array(czz) },
+    }
+}
+
+/// Adds gravity, forces, torques and damping to the velocities.
+pub fn integrate_velocities(mut states: [BodyState], motions: [BodyMotion], gyroscopes: [WideGyroscope], h: f32) {
+    for i in 0..std.num.min(states.len, motions.len) { states[i].velocity = motions[i].add + motions[i].scale * states[i].velocity }
+    let wide_h = splat_x8(h)
+    for i in 0..gyroscopes.len { turn_gyroscopes(mut states, [], gyroscopes[i], wide_h) }
 }
 
 /// How a body that is not the same about every axis turns by itself: solves `I * (w2 - w1) + h * cross(w2, I * w2) = 0` for `w2`
 /// by Newton's method, in the frame of the body.
-priv fn turn_gyroscope(inertia: Matrix3, q: Quat, w: Vec3, h: f32) -> Vec3 {
-    let omega1 = q.inv_rotate(w)
+@inline
+priv fn turn_gyroscopes<B: MovingBodies>(mut states: B, shared: [SharedState], g: WideGyroscope, h: simd<f32, 8>) {
+    let body = states.gather_velocities(shared, g.index)
+    let q = states.gather_deltas(shared, g.index).dq.mul(g.rotation)
+    let omega1 = q.inv_rotate(body.w)
     let omega2 = omega1
-    let i00 = inertia.cx.x
-    let i01 = inertia.cy.x
-    let i02 = inertia.cz.x
-    let i11 = inertia.cy.y
-    let i12 = inertia.cz.y
-    let i22 = inertia.cz.z
+    let i00 = g.inertia.cxx
+    let i01 = g.inertia.cxy
+    let i02 = g.inertia.cxz
+    let i11 = g.inertia.cyy
+    let i12 = g.inertia.cyz
+    let i22 = g.inertia.czz
 
     for _i in 0..GYROSCOPIC_ITERATIONS {
         let w1 = omega2.x
@@ -46,40 +147,94 @@ priv fn turn_gyroscope(inertia: Matrix3, q: Quat, w: Vec3, h: f32) -> Vec3 {
         let iw3 = i02 * w1 + i12 * w2 + i22 * w3
 
         let dw = omega2.sub(omega1)
-        let b = Vec3 {
+        let b = Vec3x8 {
             x: i00 * dw.x + i01 * dw.y + i02 * dw.z + h * (w2 * iw3 - w3 * iw2),
             y: i01 * dw.x + i11 * dw.y + i12 * dw.z + h * (w3 * iw1 - w1 * iw3),
             z: i02 * dw.x + i12 * dw.y + i22 * dw.z + h * (w1 * iw2 - w2 * iw1),
         }
         // I + h * (skew(w) * I - skew(I * w))
-        let j = Matrix3 {
-            cx: Vec3 { x: i00 + h * (w2 * i02 - w3 * i01), y: i01 + h * (w3 * i00 - w1 * i02 - iw3), z: i02 + h * (w1 * i01 - w2 * i00 + iw2) },
-            cy: Vec3 { x: i01 + h * (w2 * i12 - w3 * i11 + iw3), y: i11 + h * (w3 * i01 - w1 * i12), z: i12 + h * (w1 * i11 - w2 * i01 - iw1) },
-            cz: Vec3 { x: i02 + h * (w2 * i22 - w3 * i12 - iw2), y: i12 + h * (w3 * i02 - w1 * i22 + iw1), z: i22 + h * (w1 * i12 - w2 * i02) },
-        }
-        omega2 = omega2.sub(j.solve(b))
+        let cx = Vec3x8 { x: i00 + h * (w2 * i02 - w3 * i01), y: i01 + h * (w3 * i00 - w1 * i02 - iw3), z: i02 + h * (w1 * i01 - w2 * i00 + iw2) }
+        let cy = Vec3x8 { x: i01 + h * (w2 * i12 - w3 * i11 + iw3), y: i11 + h * (w3 * i01 - w1 * i12), z: i12 + h * (w1 * i11 - w2 * i01 - iw1) }
+        let cz = Vec3x8 { x: i02 + h * (w2 * i22 - w3 * i12 - iw2), y: i12 + h * (w3 * i02 - w1 * i22 + iw1), z: i22 + h * (w1 * i12 - w2 * i02) }
+        omega2 = omega2.sub(solve3_x8(cx, cy, cz, b))
     }
-    q.rotate(omega2)
+
+    let w = q.rotate(omega2)
+    states.scatter_velocities(shared, g.index, body.v, w)
+}
+
+/// As `Matrix3.solve`, for the matrix with these columns.
+@inline(always)
+priv fn solve3_x8(cx: Vec3x8, cy: Vec3x8, cz: Vec3x8, a: Vec3x8) -> Vec3x8 {
+    let yz = cy.cross(cz)
+    let det = cx.dot(yz)
+    let has_inverse = abs_x8(det) > splat_x8(MIN_DETERMINANT)
+    let inv_det = splat_x8(1.0) / det
+    Vec3x8 {
+        x: keep_x8(inv_det * yz.dot(a), has_inverse),
+        y: keep_x8(inv_det * cz.cross(cx).dot(a), has_inverse),
+        z: keep_x8(inv_det * cx.cross(cy).dot(a), has_inverse),
+    }
+}
+
+/// The limits of the speeds, and what cuts a speed to them.
+@derive(Copy)
+priv struct SpeedLimits {
+    h: simd<f32, 8>,
+    linear: simd<f32, 8>, linear_squared: simd<f32, 8>,
+    angular: simd<f32, 8>, angular_squared: simd<f32, 8>,
+}
+
+@inline
+pub fn SpeedLimits.new(h: f32, max_linear_speed: f32, inv_dt: f32) -> SpeedLimits {
+    let max_angular_speed = MAX_ROTATION * inv_dt
+    SpeedLimits {
+        h: splat_x8(h),
+        linear: splat_x8(max_linear_speed), linear_squared: splat_x8(max_linear_speed * max_linear_speed),
+        angular: splat_x8(max_angular_speed), angular_squared: splat_x8(max_angular_speed * max_angular_speed),
+    }
 }
 
 /// Adds the velocities to the deltas, and cuts those that are too fast.
 pub fn integrate_positions(mut states: [BodyState], h: f32, max_linear_speed: f32, inv_dt: f32) {
-    let max_angular_speed = MAX_ROTATION * inv_dt
-    let max_linear_squared = max_linear_speed * max_linear_speed
-    let max_angular_squared = max_angular_speed * max_angular_speed
-    for state in mut states {
-        let v = state.linear_velocity()
-        let w = state.angular_velocity()
-        let flags = state.flags()
-        if v.dot(v) > max_linear_squared {
-            v = v.scale(max_linear_speed / v.length())
-            flags = flags | BODY_IS_SPEED_CAPPED
-        }
-        if w.dot(w) > max_angular_squared && flags & BODY_ALLOW_FAST_ROTATION == 0 {
-            w = w.scale(max_angular_speed / w.length())
-            flags = flags | BODY_IS_SPEED_CAPPED
-        }
-        state.set_velocities(v, w)
-        state.set_deltas(state.delta_position().mul_add(h, v), state.delta_rotation().integrate(w.scale(h)), flags)
+    let limits = SpeedLimits.new(h, max_linear_speed, inv_dt)
+    let whole = states.len / 8 * 8
+    for i in 0..states.len / 8 { move_eight(mut states[8 * i..8 * i + 8], limits) }
+    if whole < states.len {
+        let rest: [BodyState; 8] = [BodyState.identity(0); 8]
+        for i in whole..states.len { rest[i - whole] = states[i] }
+        move_eight(mut rest, limits)
+        for i in whole..states.len { states[i] = rest[i - whole] }
     }
+}
+
+/// Moves a slice of eight.
+@inline
+priv fn move_eight(mut s: [BodyState], limits: SpeedLimits) {
+    let v = transpose_x8([s[0].velocity, s[1].velocity, s[2].velocity, s[3].velocity, s[4].velocity, s[5].velocity, s[6].velocity, s[7].velocity])
+    let d = transpose_x8([s[0].delta, s[1].delta, s[2].delta, s[3].delta, s[4].delta, s[5].delta, s[6].delta, s[7].delta])
+    let linear = Vec3x8 { x: v[0], y: v[1], z: v[2] }
+    let angular = Vec3x8 { x: v[4], y: v[5], z: v[6] }
+    let flags = d[3]
+
+    let linear_squared = linear.dot(linear)
+    let angular_squared = angular.dot(angular)
+    let too_fast = linear_squared > limits.linear_squared
+    let turns_too_fast = angular_squared > limits.angular_squared
+    if any_x8(too_fast | turns_too_fast) {
+        let one = splat_x8(1.0)
+        let bits = to_bits_x8(flags)
+        let may_turn_fast = (bits & std.simd.u32x8.splat(BODY_ALLOW_FAST_ROTATION)) != std.simd.u32x8.splat(0)
+        turns_too_fast = turns_too_fast & !may_turn_fast
+        linear = linear.scale(blend_x8(one, limits.linear / sqrt_x8(linear_squared), too_fast))
+        angular = angular.scale(blend_x8(one, limits.angular / sqrt_x8(angular_squared), turns_too_fast))
+        flags = from_bits_x8(std.simd.u32x8.select(too_fast | turns_too_fast, bits | std.simd.u32x8.splat(BODY_IS_SPEED_CAPPED), bits))
+        let rows = transpose_x8([linear.x, linear.y, linear.z, splat_x8(0.0), angular.x, angular.y, angular.z, splat_x8(0.0)])
+        for i in 0..8u64 { s[i].velocity = rows[i] }
+    }
+
+    let p = Vec3x8 { x: d[0], y: d[1], z: d[2] }.mul_add(limits.h, linear)
+    let q = Quatx8 { v: Vec3x8 { x: d[4], y: d[5], z: d[6] }, s: d[7] }.integrate(angular.scale(limits.h))
+    let rows = transpose_x8([p.x, p.y, p.z, flags, q.v.x, q.v.y, q.v.z, q.s])
+    for i in 0..8u64 { s[i].delta = rows[i] }
 }

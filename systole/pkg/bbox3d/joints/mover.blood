@@ -1,0 +1,82 @@
+/// Moves a character over the ground: gives it a velocity in the xz plane of the second frame, and leaves its height and its turning alone.
+namespace bbox3d
+
+@derive(Copy)
+pub struct MoverJointDef {
+    pub base: JointDef = JointDef {},
+    pub linear_velocity: Vec3 = Vec3 {},
+    pub max_force: f32 = 0.0,
+}
+
+/// As `RevoluteJoint`.
+@derive(Copy)
+pub struct MoverJoint {
+    pub impulse: Vec2 = Vec2 {}, pub axis_x: Vec3 = Vec3 {}, pub axis_z: Vec3 = Vec3 {},
+    pub linear_velocity: Vec3 = Vec3 {}, pub max_force: f32 = 0.0,
+}
+
+/// Moves the second body over the first.
+pub fn World.create_mover_joint(mut w: World, def: MoverJointDef) -> JointId fails { WorldError } {
+    if !def.linear_velocity.is_valid() || !is_not_negative(def.max_force) { fail .InvalidInput }
+    let id = create_joint(mut w, def.base, .Mover)?
+    w.joints.sims[id.to_u64()].slot = w.joints.movers.add(MoverJoint { linear_velocity: def.linear_velocity, max_force: def.max_force })
+    note_joint(mut w, OP_CREATE_MOVER_JOINT, id, { mut out => push_mover_def(mut out, def) })
+    joint_id(w, id)
+}
+
+priv fn World.mover(w: World, id: JointId) -> u64 fails { WorldError } { joint_slot(w, id, .Mover)? }
+
+pub fn World.mover_linear_velocity(w: World, id: JointId) -> Vec3 fails { WorldError } { w.joints.movers.items[w.mover(id)?].linear_velocity }
+pub fn World.set_mover_linear_velocity(mut w: World, id: JointId, velocity: Vec3) fails { WorldError } {
+    if !velocity.is_valid() { fail .InvalidInput }
+    w.joints.movers.items[w.mover(id)?].linear_velocity = velocity
+    w.note(OP_MOVER_JOINT_SET_LINEAR_VELOCITY, id.to_u64(), { mut out => push_vec3(mut out, velocity) })
+}
+
+pub fn World.max_mover_velocity_force(w: World, id: JointId) -> f32 fails { WorldError } { w.joints.movers.items[w.mover(id)?].max_force }
+pub fn World.set_max_mover_velocity_force(mut w: World, id: JointId, force: f32) fails { WorldError } {
+    w.joints.movers.items[w.mover(id)?].max_force = zero_or_more(force)?
+    w.note_f32(OP_MOVER_JOINT_SET_MAX_VELOCITY_FORCE, id.to_u64(), force)
+}
+
+/// One in the solver.
+@derive(Copy)
+pub struct MoverSolver { pub base: JointBase = JointBase {}, pub j: MoverJoint = MoverJoint {}, mass: f32 = 0.0 }
+
+@inline
+pub fn MoverJoint.linear_impulse(j: MoverJoint) -> Vec3 { blend2(j.impulse.x, j.axis_x, j.impulse.y, j.axis_z) }
+
+pub fn MoverSolver.new(base: JointBase, joint: MoverJoint, step: JointStep) -> MoverSolver {
+    let j = joint
+    let axes = Matrix3.from_quat(base.frame_b.q)
+    j.axis_x = axes.cx
+    j.axis_z = axes.cz
+    if !step.warm_starting { j.impulse = Vec2 {} }
+    MoverSolver { base: base, j: j, mass: inverse_or_zero(base.inv_mass_a + base.inv_mass_b) }
+}
+
+/// Pushes at the centers, where nothing turns.
+@inline
+priv fn push_centers(mut p: JointPair, c: JointBase, impulse: Vec3) {
+    p.v_a = p.v_a.mul_sub(c.inv_mass_a, impulse)
+    p.v_b = p.v_b.mul_add(c.inv_mass_b, impulse)
+}
+
+pub fn MoverSolver.warm_start<B: MovingBodies>(s: MoverSolver, mut states: B, shared: [SharedState]) {
+    let p = JointPair.load(states, shared, s.base)
+    push_centers(mut p, s.base, s.j.linear_impulse())
+    p.store(mut states, shared, s.base)
+}
+
+pub fn MoverSolver.solve<B: MovingBodies>(mut s: MoverSolver, mut states: B, shared: [SharedState], step: JointStep) {
+    let p = JointPair.load(states, shared, s.base)
+    let speed = p.v_b.sub(p.v_a).sub(s.j.linear_velocity)
+    let new = s.j.impulse.add(Vec2.new(speed.dot(s.j.axis_x), speed.dot(s.j.axis_z)).scale(-s.mass))
+    let most = step.h * s.j.max_force
+    let length_squared = new.dot(new)
+    if length_squared > most * most { new = new.scale(most / length_squared.sqrt()) }
+    let impulse = new.sub(s.j.impulse)
+    s.j.impulse = new
+    push_centers(mut p, s.base, blend2(impulse.x, s.j.axis_x, impulse.y, s.j.axis_z))
+    p.store(mut states, shared, s.base)
+}

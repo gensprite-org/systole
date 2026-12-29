@@ -1,0 +1,205 @@
+/// Triangle meshes: what they are made of, and what can be asked of one of their triangles.
+///
+/// A mesh can be used at any scale, also a different one along each axis, and mirrored. What depends on the scale takes it, and it
+/// has to be one that `Vec3.safe_scale` gave.
+namespace bbox3d
+
+/// The places of three vertices. They turn left seen from the front, which is the side that collides.
+@derive(Copy, Eq)
+pub struct MeshTriangle { pub corners: [u32; 3] = [0; 3] }
+
+/// A box around some triangles, or around two other boxes. The first of the two is the next node of the list, and after all that is in it
+/// comes the second.
+@derive(Copy)
+pub struct MeshNode {
+    pub lower_bound: Vec3 = Vec3 {}
+    /// In the lowest two bits, the axis along which the two boxes were parted, or 3 for triangles. Above them, how far on the second
+    /// box is, or how many triangles there are.
+    pub data: u32 = 0
+    pub upper_bound: Vec3 = Vec3 {}
+    /// The first of the triangles, or how many nodes there are from this one to the end of what is in it.
+    pub link: u32 = 0
+}
+
+/// The angle of an edge that has no neighbor. It counts as a cliff.
+pub const BOUNDARY_EDGE_ANGLE: i8 = -128
+
+/// Bits of `Mesh.flags`. An edge that is nearly flat has both of its bits.
+pub const MESH_CONCAVE_EDGE1: u8 = 0x01
+pub const MESH_CONCAVE_EDGE2: u8 = 0x02
+pub const MESH_CONCAVE_EDGE3: u8 = 0x04
+/// Concave seen from behind.
+pub const MESH_INVERSE_CONCAVE_EDGE1: u8 = 0x10
+pub const MESH_INVERSE_CONCAVE_EDGE2: u8 = 0x20
+pub const MESH_INVERSE_CONCAVE_EDGE3: u8 = 0x40
+
+/// Bits of `Mesh.vertex_flags`. All the edges of the vertex are flat.
+pub const MESH_FLAT_VERTEX: u8 = 0x01
+/// Some edge of it is concave.
+pub const MESH_CONCAVE_VERTEX: u8 = 0x02
+
+/// Triangles with a tree of boxes over them. Make one with `Mesh.from_triangles`, and do not change it.
+pub struct Mesh {
+    /// Tells meshes apart. Two that are alike have the same one.
+    pub hash: u64 = 0
+    pub aabb: AABB = AABB {}
+    /// Of one side of all triangles.
+    pub surface_area: f32 = 0.0
+    pub tree_height: i32 = 0
+    /// How many triangles were left out because they had almost no area.
+    pub degenerate_count: i32 = 0
+    /// One more than the greatest of `material_indices`.
+    pub material_count: i32 = 0
+    /// The root is the first.
+    pub nodes: Vec<MeshNode> = []
+    /// Made from the nodes and the triangles.
+    pub leaf_boxes: LeafBoxes = LeafBoxes {}
+    pub vertices: Vec<Vec3> = []
+    /// In the order of the tree.
+    pub triangles: Vec<MeshTriangle> = []
+    /// For each triangle, its place in the materials of the shape.
+    pub material_indices: Vec<u8> = []
+    pub flags: Vec<u8> = []
+    /// For the three edges of each triangle, how far the neighbor is folded back: 127 is half a turn, and below zero it is folded to the
+    /// front. Empty if the edges were not looked at.
+    pub edge_angles: Vec<i8> = []
+    pub vertex_flags: Vec<u8> = []
+    /// For each vertex that is not flat, the directions of its edges, and then down each cliff beside it. Those of vertex `v` are from
+    /// `ring_starts[v]` to `ring_starts[v + 1]`, of which the last `ring_cliffs[v]` are cliffs.
+    pub ring_starts: Vec<u32> = []
+    pub ring_cliffs: Vec<u16> = []
+    /// Each a unit vector in 16 bits.
+    pub ring_codes: Vec<u16> = []
+}
+
+@inline(always)
+pub fn MeshNode.is_leaf(n: MeshNode) -> bool { n.data & 3 == 3 }
+
+/// How many triangles a leaf has, or how far on the second box is.
+@inline(always)
+pub fn MeshNode.count(n: MeshNode) -> u32 { n.data >> 2 }
+
+/// The box in two registers.
+@inline(always)
+pub fn MeshNode.bounds(n: MeshNode) -> BoxV { BoxV { lower: Vec3V.from_vec3(n.lower_bound).v, upper: Vec3V.from_vec3(n.upper_bound).v } }
+
+@inline(always)
+pub fn Mesh.triangle_count(m: Mesh) -> u64 { m.triangles.len() }
+
+@inline(always)
+pub fn Mesh.vertex_count(m: Mesh) -> u64 { m.vertices.len() }
+
+/// Whether a scale turns the mesh inside out. Then its triangles go around the other way: their second and third corners change places.
+@inline(always)
+pub fn is_mirrored(scale: Vec3) -> bool { scale.x * scale.y * scale.z < 0.0 }
+
+/// The places of the vertices of a triangle, in the order that they have at a scale.
+@inline(always)
+pub fn Mesh.corner_indices(m: Mesh, scale: Vec3, triangle: u64) -> [u32; 3] {
+    let c = m.triangles[triangle].corners
+    if is_mirrored(scale) { [c[0], c[2], c[1]] } else { c }
+}
+
+/// The corners of a triangle at a scale.
+@inline
+pub fn Mesh.corners(m: Mesh, scale: Vec3, triangle: u64) -> [Vec3; 3] {
+    let c = m.corner_indices(scale, triangle)
+    [scale.mul(m.vertices[c[0].to_u64()]), scale.mul(m.vertices[c[1].to_u64()]), scale.mul(m.vertices[c[2].to_u64()])]
+}
+
+/// The box around the mesh at a scale and a transform. It can be larger than one made from the vertices.
+@inline
+pub fn Mesh.world_aabb(m: Mesh, scale: Vec3, transform: Transform) -> AABB { m.scaled_aabb(scale).transform(transform) }
+
+@inline
+pub fn Mesh.scaled_aabb(m: Mesh, scale: Vec3) -> AABB {
+    let a = scale.mul(m.aabb.lower_bound)
+    let b = scale.mul(m.aabb.upper_bound)
+    AABB { lower_bound: a.min(b), upper_bound: a.max(b) }
+}
+
+/// How far the box around the mesh reaches from `origin`: along each axis at most, and to the nearer of two opposite corners.
+pub fn Mesh.extent(m: Mesh, scale: Vec3, origin: Vec3) -> ShapeExtent {
+    let box = m.world_aabb(scale, Transform.IDENTITY)
+    let r1 = box.lower_bound.sub(origin).length()
+    let r2 = box.upper_bound.sub(origin).length()
+    ShapeExtent { min_extent: min_f32(r1, r2), max_extent: box.farthest_point(origin).sub(origin).abs() }
+}
+
+/// The height of the tree: 0 for a single leaf.
+pub fn Mesh.height(m: Mesh) -> i32 {
+    // From the last node back, since what is in a box follows it.
+    let heights: Vec<i32> = Vec.filled(m.nodes.len(), 0i32)
+    for back in 0..m.nodes.len() {
+        let i = m.nodes.len() - 1 - back
+        if m.nodes[i].is_leaf() { continue }
+        heights[i] = 1 + std.num.max(heights[i + 1], heights[i + m.nodes[i].count().to_u64()])
+    }
+    if heights.is_empty() { 0 } else { heights[0] }
+}
+
+/// Whether the parts fit together: every index has something at it, no triangle is thinner than `Mesh.from_triangles` lets them be, and each
+/// box holds what is in it.
+pub fn Mesh.is_valid(m: Mesh) -> bool {
+    let n = m.triangles.len()
+    if n == 0 || m.nodes.is_empty() || m.material_indices.len() != n || m.flags.len() != n { return false }
+    for t in m.triangles {
+        for c in t.corners { if c.to_u64() >= m.vertices.len() { return false } }
+        if t.corners[0] == t.corners[1] || t.corners[0] == t.corners[2] || t.corners[1] == t.corners[2] { return false }
+        let a = m.vertices[t.corners[0].to_u64()]
+        let normal = m.vertices[t.corners[1].to_u64()].sub(a).cross(m.vertices[t.corners[2].to_u64()].sub(a))
+        if normal.length_squared() < MIN_TRIANGLE_AREA * MIN_TRIANGLE_AREA { return false }
+    }
+    for i in 0..m.nodes.len() {
+        let node = m.nodes[i]
+        let outer = AABB { lower_bound: node.lower_bound, upper_bound: node.upper_bound }
+        if node.is_leaf() {
+            let first = node.link.to_u64()
+            if first + node.count().to_u64() > n { return false }
+            for t in m.triangles[first..first + node.count().to_u64()] {
+                for c in t.corners {
+                    let p = m.vertices[c.to_u64()]
+                    if !outer.contains(AABB { lower_bound: p, upper_bound: p }) { return false }
+                }
+            }
+        } else {
+            for k in [i + 1, i + node.count().to_u64()] {
+                if k <= i || k >= m.nodes.len() { return false }
+                if !outer.contains(AABB { lower_bound: m.nodes[k].lower_bound, upper_bound: m.nodes[k].upper_bound }) { return false }
+            }
+        }
+    }
+    let edges = m.edge_angles.len()
+    edges == 0 || (edges == 3 * n && m.vertex_flags.len() == m.vertices.len() && m.ring_starts.len() == m.vertices.len() + 1)
+}
+
+/// Whether two meshes are the same, bit for bit, in all that `write_bytes` writes.
+pub fn Mesh.same(a: Mesh, b: Mesh) -> bool {
+    if a.hash != b.hash || a.vertices.len() != b.vertices.len() || a.triangles.len() != b.triangles.len() || a.nodes.len() != b.nodes.len() ||
+        a.edge_angles.len() != b.edge_angles.len() {
+        return false
+    }
+    if !same_aabb(a.aabb, b.aabb) || !same_f32(a.surface_area, b.surface_area) || a.tree_height != b.tree_height ||
+        a.degenerate_count != b.degenerate_count || a.material_count != b.material_count {
+        return false
+    }
+    for i in 0..a.nodes.len() {
+        let (x, y) = (a.nodes[i], b.nodes[i])
+        let (lx, ly) = (if x.is_leaf() { x.link } else { 0 }, if y.is_leaf() { y.link } else { 0 })
+        if x.data != y.data || lx != ly || !same_vec3(x.lower_bound, y.lower_bound) || !same_vec3(x.upper_bound, y.upper_bound) { return false }
+    }
+    if !same_vec3s(a.vertices, b.vertices) { return false }
+    for i in 0..a.triangles.len() { if a.triangles[i].corners != b.triangles[i].corners { return false } }
+    if a.material_indices != b.material_indices || a.flags != b.flags { return false }
+    if a.edge_angles.is_empty() { return true }
+    if a.edge_angles != b.edge_angles || a.vertex_flags != b.vertex_flags || a.ring_codes.len() != b.ring_codes.len() { return false }
+    for v in 0..a.vertices.len() {
+        let (sa, ea) = (a.ring_starts[v].to_u64(), a.ring_starts[v + 1].to_u64())
+        let (sb, eb) = (b.ring_starts[v].to_u64(), b.ring_starts[v + 1].to_u64())
+        if ea - sa != eb - sb { return false }
+        if ea == sa { continue }
+        if a.ring_cliffs[v] != b.ring_cliffs[v] { return false }
+        for k in 0..ea - sa { if a.ring_codes[sa + k] != b.ring_codes[sb + k] { return false } }
+    }
+    true
+}

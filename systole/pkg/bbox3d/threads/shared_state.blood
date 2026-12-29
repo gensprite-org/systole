@@ -1,0 +1,211 @@
+/// The awake bodies while several threads solve. No two contacts or joints of a color have the same dynamic body, so no two threads ever write
+/// the same one at a time, but the compiler cannot know that. So the numbers are atomic, two in each word. With relaxed loads and stores that
+/// is the same machine code as plain numbers, and there are only more of them than for whole registers.
+namespace bbox3d
+
+/// One line of memory. See `BodyState`.
+@align(64)
+pub struct SharedState {
+    /// Both velocities without the lanes between them, which are always zero.
+    v_xy: std.sync.Atomic<u64>, v_z_w_x: std.sync.Atomic<u64>, w_yz: std.sync.Atomic<u64>,
+    /// The four pairs of `BodyState.delta`.
+    delta0: std.sync.Atomic<u64>, delta1: std.sync.Atomic<u64>, delta2: std.sync.Atomic<u64>, delta3: std.sync.Atomic<u64>,
+}
+
+pub fn SharedState.new() -> SharedState {
+    SharedState {
+        v_xy: std.sync.Atomic.new<u64>(0), v_z_w_x: std.sync.Atomic.new<u64>(0), w_yz: std.sync.Atomic.new<u64>(0),
+        delta0: std.sync.Atomic.new<u64>(0), delta1: std.sync.Atomic.new<u64>(0), delta2: std.sync.Atomic.new<u64>(0), delta3: std.sync.Atomic.new<u64>(0),
+    }
+}
+
+/// States for `n` bodies, made anew for each step like `shared_words`.
+pub fn SharedState.many(n: u64) -> Vec<SharedState> {
+    let states: Vec<SharedState> = []
+    grow_with(mut states, n) { SharedState.new() }
+    states
+}
+
+/// Two numbers that lie in one word, as a register sees them.
+@inline(always)
+priv fn pair(word: std.sync.Atomic<u64>) -> f64 { std.f64.from_bits(word.load(.Relaxed)) }
+
+@inline(always)
+priv fn put_pair(word: std.sync.Atomic<u64>, pair: f64) { word.store(pair.to_bits(), .Relaxed) }
+
+@inline(always)
+priv fn floats_of(pairs: [f64; 4]) -> simd<f32, 8> {
+    let b: [u8; 32] = [0; 32]
+    std.simd.f64x4.store(std.simd.f64x4.from_array(pairs), mut b, 0)
+    std.simd.f32x8.load(b, 0)
+}
+
+@inline(always)
+priv fn pairs_of(v: simd<f32, 8>) -> [f64; 4] {
+    let b: [u8; 32] = [0; 32]
+    std.simd.f32x8.store(v, mut b, 0)
+    std.simd.f64x4.to_array(std.simd.f64x4.load(b, 0))
+}
+
+/// What a stage gets for `states` when all threads share the bodies.
+@derive(Copy)
+pub struct Elsewhere {}
+
+/// Writes a whole body.
+@inline(always)
+pub fn SharedState.put(s: SharedState, state: BodyState) {
+    s.put_velocity(state.velocity)
+    let d = pairs_of(state.delta)
+    put_pair(s.delta0, d[0])
+    put_pair(s.delta1, d[1])
+    put_pair(s.delta2, d[2])
+    put_pair(s.delta3, d[3])
+}
+
+/// Reads a whole body.
+@inline(always)
+pub fn SharedState.get(s: SharedState) -> BodyState { BodyState { velocity: s.velocity(), delta: s.delta() } }
+
+/// Reads only the body's flags (lane 3 of `BodyState.delta`), without unpacking the rest of the state.
+@inline(always)
+pub fn SharedState.flags(s: SharedState) -> u32 { (s.delta1.load(.Relaxed) >> 32).to_u32() }
+
+@inline(always)
+priv fn SharedState.delta(s: SharedState) -> simd<f32, 8> { floats_of([pair(s.delta0), pair(s.delta1), pair(s.delta2), pair(s.delta3)]) }
+
+@inline(always)
+priv fn SharedState.velocity(s: SharedState) -> simd<f32, 8> {
+    let xy = s.v_xy.load(.Relaxed)
+    let middle = s.v_z_w_x.load(.Relaxed)
+    let yz = s.w_yz.load(.Relaxed)
+    floats_of([std.f64.from_bits(xy), std.f64.from_bits(middle & 0xffff_ffff), std.f64.from_bits((middle >> 32) | (yz << 32)), std.f64.from_bits(yz >> 32)])
+}
+
+@inline(always)
+priv fn SharedState.put_velocity(s: SharedState, velocity: simd<f32, 8>) {
+    let v: [f32; 8] = std.simd.f32x8.to_array(velocity)
+    s.v_xy.store(v[0].to_bits().to_u64() | (v[1].to_bits().to_u64() << 32), .Relaxed)
+    s.v_z_w_x.store(v[2].to_bits().to_u64() | (v[4].to_bits().to_u64() << 32), .Relaxed)
+    s.w_yz.store(v[5].to_bits().to_u64() | (v[6].to_bits().to_u64() << 32), .Relaxed)
+}
+
+/// What takes the even and the odd numbers of two registers, in each half first those of the first one.
+priv const EVEN_A: [u8; 32] = [
+    0, 1, 2, 3, 8, 9, 10, 11, 255, 255, 255, 255, 255, 255, 255, 255, 0, 1, 2, 3, 8, 9, 10, 11, 255, 255, 255, 255, 255, 255, 255, 255,
+]
+priv const EVEN_B: [u8; 32] = [
+    255, 255, 255, 255, 255, 255, 255, 255, 0, 1, 2, 3, 8, 9, 10, 11, 255, 255, 255, 255, 255, 255, 255, 255, 0, 1, 2, 3, 8, 9, 10, 11,
+]
+priv const ODD_A: [u8; 32] = [
+    4, 5, 6, 7, 12, 13, 14, 15, 255, 255, 255, 255, 255, 255, 255, 255, 4, 5, 6, 7, 12, 13, 14, 15, 255, 255, 255, 255, 255, 255, 255, 255,
+]
+priv const ODD_B: [u8; 32] = [
+    255, 255, 255, 255, 255, 255, 255, 255, 4, 5, 6, 7, 12, 13, 14, 15, 255, 255, 255, 255, 255, 255, 255, 255, 4, 5, 6, 7, 12, 13, 14, 15,
+]
+
+/// The first and the second number of each of eight pairs. That is all of a transposition that is left, since each pair is loaded by itself.
+@inline(always)
+priv fn part_pairs(p: [f64; 8]) -> (simd<f32, 8>, simd<f32, 8>) {
+    let a = bytes_x8(floats_of([p[0], p[1], p[4], p[5]]))
+    let b = bytes_x8(floats_of([p[2], p[3], p[6], p[7]]))
+    (floats_x8(weave(a, b, EVEN_A, EVEN_B)), floats_x8(weave(a, b, ODD_A, ODD_B)))
+}
+
+/// The reverse: a pair for each lane.
+@inline(always)
+priv fn join_pairs(x: simd<f32, 8>, y: simd<f32, 8>) -> [f64; 8] {
+    let a = bytes_x8(x)
+    let b = bytes_x8(y)
+    let low = pairs_of(floats_x8(weave(a, b, LO_A, LO_B)))
+    let high = pairs_of(floats_x8(weave(a, b, HI_A, HI_B)))
+    [low[0], low[1], high[0], high[1], low[2], low[3], high[2], high[3]]
+}
+
+impl MovingBodies for Elsewhere {
+    @inline(always)
+    fn state(b: Elsewhere, shared: [SharedState], i: u64) -> BodyState { shared[i].get() }
+
+    @inline(always)
+    fn velocity(b: Elsewhere, shared: [SharedState], i: u64) -> simd<f32, 8> { shared[i].velocity() }
+
+    @inline(always)
+    fn set_velocity(mut b: Elsewhere, shared: [SharedState], i: u64, velocity: simd<f32, 8>) { shared[i].put_velocity(velocity) }
+
+    @inline(always)
+    fn gather_velocities(b: Elsewhere, shared: [SharedState], index: [u32; 8]) -> Velocityx8 { gather_shared_velocities(shared, index) }
+
+    @inline(always)
+    fn gather_deltas(b: Elsewhere, shared: [SharedState], index: [u32; 8]) -> Deltax8 { gather_shared_deltas(shared, index) }
+
+    @inline(always)
+    fn scatter_velocities(mut b: Elsewhere, shared: [SharedState], index: [u32; 8], v: Vec3x8, w: Vec3x8) { scatter_shared_velocities(shared, index, v, w) }
+
+    @inline(always)
+    fn add_velocities(mut b: Elsewhere, shared: [SharedState], index: [u32; 8], add: [simd<f32, 8>; 8]) { add_shared_velocities(shared, index, add) }
+}
+
+@inline(always)
+priv fn gather_shared_velocities(states: [SharedState], index: [u32; 8]) -> Velocityx8 {
+    let p: [f64; 8] = [0.0; 8]
+    let q: [f64; 8] = [0.0; 8]
+    let r: [f64; 8] = [0.0; 8]
+    for i in 0..8u64 {
+        // For index 0 this is beyond the end.
+        let at = (index[i] & ~INDEX_READ_ONLY).to_u64().wrapping_sub(1)
+        if at < states.len {
+            p[i] = pair(states[at].v_xy)
+            q[i] = pair(states[at].v_z_w_x)
+            r[i] = pair(states[at].w_yz)
+        }
+    }
+    let (v_x, v_y) = part_pairs(p)
+    let (v_z, w_x) = part_pairs(q)
+    let (w_y, w_z) = part_pairs(r)
+    Velocityx8 { v: Vec3x8 { x: v_x, y: v_y, z: v_z }, w: Vec3x8 { x: w_x, y: w_y, z: w_z } }
+}
+
+@inline(always)
+priv fn gather_shared_deltas(states: [SharedState], index: [u32; 8]) -> Deltax8 {
+    let d0: [f64; 8] = [0.0; 8]
+    let d1: [f64; 8] = [0.0; 8]
+    let d2: [f64; 8] = [0.0; 8]
+    // Identity quaternion has `s = 1.0` in the high half of `delta3`.
+    let d3: [f64; 8] = [std.f64.from_bits((1.0f32).to_bits().to_u64() << 32); 8]
+    for i in 0..8u64 {
+        let at = (index[i] & ~INDEX_READ_ONLY).to_u64().wrapping_sub(1)
+        if at < states.len {
+            d0[i] = pair(states[at].delta0)
+            d1[i] = pair(states[at].delta1)
+            d2[i] = pair(states[at].delta2)
+            d3[i] = pair(states[at].delta3)
+        }
+    }
+    let (dp_x, dp_y) = part_pairs(d0)
+    let (dp_z, _) = part_pairs(d1)
+    let (dq_x, dq_y) = part_pairs(d2)
+    let (dq_z, dq_s) = part_pairs(d3)
+    Deltax8 { dp: Vec3x8 { x: dp_x, y: dp_y, z: dp_z }, dq: Quatx8 { v: Vec3x8 { x: dq_x, y: dq_y, z: dq_z }, s: dq_s } }
+}
+
+@inline(always)
+priv fn scatter_shared_velocities(states: [SharedState], index: [u32; 8], v: Vec3x8, w: Vec3x8) {
+    let p = join_pairs(v.x, v.y)
+    let q = join_pairs(v.z, w.x)
+    let r = join_pairs(w.y, w.z)
+    for i in 0..8u64 {
+        let at = index[i].to_u64().wrapping_sub(1)
+        if at < states.len {
+            put_pair(states[at].v_xy, p[i])
+            put_pair(states[at].v_z_w_x, q[i])
+            put_pair(states[at].w_yz, r[i])
+        }
+    }
+}
+
+@inline(always)
+priv fn add_shared_velocities(states: [SharedState], index: [u32; 8], add: [simd<f32, 8>; 8]) {
+    for i in 0..8u64 {
+        let at = index[i].to_u64().wrapping_sub(1)
+        if at < states.len { states[at].put_velocity(states[at].velocity() + add[i]) }
+    }
+}

@@ -343,7 +343,7 @@ fn Draw.world<G>(mut d: Draw, w: World<G>, only: str = "") {
     let asked = w.light_tags()
     for i in 0..w.entities.len() {
         if only != "" && w.entities[i].id != only && !w.is_held(i, only) { continue }
-        let has_any = w.entities[i].mesh is .Some(_) || w.entities[i].model is .Some(_) || w.entities[i].copies is .Some(_) || w.entities[i].sprite is .Some(_) || w.entities[i].text is .Some(_) || w.entities[i].particles is .Some(_)
+        let has_any = w.entities[i].mesh is .Some(_) || w.entities[i].model is .Some(_) || w.entities[i].copies is .Some(_) || w.entities[i].sprite is .Some(_) || w.entities[i].tiles is .Some(_) || w.entities[i].text is .Some(_) || w.entities[i].particles is .Some(_)
         if !has_any || !w.is_shown(i) { continue }
         let p = w.place(i)
         let tags = tag_bits(asked, w.entities[i].tags)
@@ -371,6 +371,7 @@ fn Draw.world<G>(mut d: Draw, w: World<G>, only: str = "") {
             if look.lit { look.tags = tags }
             d.put(look, sized(if s.faces_camera { d.sight.facing(p) } else { p }, vec3(s.width, s.height, 1.0), false), color_of(s.color), sprite_part(s), true)
         }
+        if w.entities[i].tiles is .Some(t) { d.tiles(w, i, t, p, tags) }
         if w.entities[i].text is .Some(t) {
             let look = Look.board("")
             let _see_through = d.dress(mut look, t.material)
@@ -568,7 +569,7 @@ fn World.described<G: std.Json + Part>(w: World<G>, move d: Draw, width: u64, he
     for m in d.copies { if m.material is .Some(_) || m.materials.len() > 0 { has_own = true } }
     Scenery {
         width, height, background: [b.r, b.g, b.b, 1.0], eye: d.sight.rows(), lights: w.lights(), surroundings: w.air(), look: w.effects(), full: w.full(), bounced: w.bounces(), effects: w.camera_effects(d.sight.camera)
-        shown: d.shown, copies: d.copies, groups, models: d.models, fonts: [FontFiles { name: d.fonts[i].name.clone(), files: d.fonts[i].files.clone() } for i in d.used_fonts], sounds: w.heard()
+        shown: d.shown, copies: d.copies, groups, models: d.models, fonts: [FontFiles { name: d.fonts[i].name.clone(), files: d.fonts[i].files.clone() } for i in d.used_fonts], sounds: w.heard(.Some(d.sight))
         holds_mouse: if w.players[d.player - 1].pointer is .Some(p) { p.held is .Some(_) } else { false }
         time: if has_own { .Some((w.tick % (TICKS_PER_SECOND * 3600)).to_f64() / TICKS_PER_SECOND.to_f64()) } else { .None }
         function_keys: w.function_keys()

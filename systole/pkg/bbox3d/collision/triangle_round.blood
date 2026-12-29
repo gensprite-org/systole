@@ -1,0 +1,200 @@
+/// Contact points of a triangle with a sphere or a capsule, all in the frame of the latter. The back of a triangle touches nothing.
+namespace bbox3d
+
+/// Where a shape touches a triangle. The points go in a list apart, since a hull can have many of them.
+@derive(Copy)
+pub struct TriangleManifold {
+    /// From the triangle to the shape.
+    pub normal: Vec3 = Vec3 {}
+    pub point_count: u64 = 0
+    /// What the normal comes from.
+    pub feature: TriangleFeature = .None
+}
+
+/// The edge that starts at each corner.
+priv const EDGE_FEATURES: [TriangleFeature; 3] = [.Edge1, .Edge2, .Edge3]
+priv const VERTEX_FEATURES: [TriangleFeature; 3] = [.Vertex1, .Vertex2, .Vertex3]
+
+/// By a bit for each corner of which something is a mean.
+priv const FEATURE_OF_CORNERS: [TriangleFeature; 8] = [.None, .Vertex1, .Vertex2, .Edge1, .Vertex3, .Edge3, .Edge2, .TriangleFace]
+
+/// The part of the triangle, as the first shape, where a search for the nearest points ended.
+@inline
+priv fn feature_of_simplex(cache: SimplexCache) -> TriangleFeature {
+    let corners: u64 = 0
+    for i in 0..std.num.min(cache.count, 4).to_u64() { corners = corners | (1u64 << cache.index_a[i].to_u32()) }
+    FEATURE_OF_CORNERS[corners & 7]
+}
+
+/// What `collide_triangle_and_sphere` gives for eight triangles, to the bit.
+@derive(Copy)
+pub struct SphereTouches {
+    /// A bit for each triangle that has a point. The rest is only right for those.
+    pub near: u32
+    /// A row for each triangle: the normal and the separation, and then the point and a place in `FEATURES_IN_LANES`.
+    pub touches: [simd<f32, 8>; 8]
+    /// The normal of the triangle.
+    pub faces: [simd<f32, 8>; 8]
+}
+
+/// By itself, so that the small functions that it uses are a part of it.
+@inline(never)
+pub fn collide_triangles_and_sphere(triangle: [Vec3x8; 3], sphere: Sphere) -> SphereTouches {
+    let zero = splat_x8(0.0)
+    let none = SphereTouches { near: 0, touches: [zero; 8], faces: [zero; 8] }
+    let (a, b, c) = (triangle[0], triangle[1], triangle[2])
+    let center = Vec3x8.splat(sphere.center)
+    let face = b.sub(a).cross(c.sub(a)).normalize()
+    let behind = face.dot(center) - face.dot(a) < zero
+    if all_x8(behind) { return none }
+    let closest = closest_points_on_triangles(a, b, c, center)
+    let way = center.sub(closest.point)
+    let most = sphere.radius + SPECULATIVE_DISTANCE
+    let distance_squared = way.dot(way)
+    let near = (behind | (distance_squared > splat_x8(most * most))).bitmask() ^ 255
+    if near == 0 { return none }
+
+    let distance = sqrt_x8(distance_squared)
+    let normal = blend3_x8(face, way.scale(splat_x8(1.0) / distance), distance * distance > splat_x8(TINY))
+    let radius = splat_x8(sphere.radius)
+    let point = center.sub(normal.scale(radius)).add(closest.point).scale(splat_x8(0.5))
+    SphereTouches {
+        near: near, touches: transpose_x8([normal.x, normal.y, normal.z, distance - radius, point.x, point.y, point.z, closest.feature]),
+        faces: transpose_x8([face.x, face.y, face.z, zero, zero, zero, zero, zero]),
+    }
+}
+
+pub fn collide_triangle_and_sphere(mut points: [LocalManifoldPoint], triangle: [Vec3; 3], sphere: Sphere) -> TriangleManifold {
+    if points.len == 0 { return TriangleManifold {} }
+    let plane = Plane.from_points(triangle[0], triangle[1], triangle[2])
+    let center = sphere.center
+    if plane.separation(center) < 0.0 { return TriangleManifold {} }
+    let closest = closest_point_on_triangle(triangle[0], triangle[1], triangle[2], center)
+    let distance_squared = closest.point.distance_squared(center)
+    let most = sphere.radius + SPECULATIVE_DISTANCE
+    if distance_squared > most * most { return TriangleManifold {} }
+    let distance = distance_squared.sqrt()
+    let normal = if distance * distance > TINY { center.sub(closest.point).scale(1.0 / distance) } else {
+        triangle[1].sub(triangle[0]).cross(triangle[2].sub(triangle[0])).normalize()
+    }
+    points[0] = LocalManifoldPoint {
+        point: center.sub(normal.scale(sphere.radius)).add(closest.point).scale(0.5), separation: distance - sphere.radius,
+    }
+    TriangleManifold { normal: normal, point_count: 1, feature: closest.feature }
+}
+
+/// Cuts off what of a segment is not over a triangle. False if nothing is.
+priv fn clip_segment_to_triangle(mut segment: [ClipVertex; 2], triangle: [Vec3; 3], normal: Vec3) -> bool {
+    let vertex1 = triangle[2]
+    for vertex2 in triangle {
+        let side = Plane.from_normal_and_point(vertex2.sub(vertex1).normalize().cross(normal), vertex1)
+        let p1 = segment[0]
+        let p2 = segment[1]
+        let distance1 = side.separation(p1.position)
+        let distance2 = side.separation(p2.position)
+        if distance1 > 0.0 && distance2 > 0.0 { return false }
+        if (distance1 > 0.0) != (distance2 > 0.0) {
+            let t = distance1 / (distance1 - distance2)
+            let cut = ClipVertex { position: p1.position.lerp(p2.position, t), pair: if distance1 > 0.0 { p1.pair } else { p2.pair } }
+            // The end that stays goes first.
+            segment[0] = if distance1 <= 0.0 { p1 } else { p2 }
+            segment[1] = cut
+        }
+        vertex1 = vertex2
+    }
+    true
+}
+
+/// Two points where the segment of a capsule is over the face of a triangle.
+@inline
+priv fn face_points(mut points: [LocalManifoldPoint], segment: [ClipVertex; 2], plane: Plane, radius: f32) -> TriangleManifold {
+    for i in 0..2u64 {
+        let distance = plane.separation(segment[i].position)
+        points[i] = LocalManifoldPoint {
+            point: segment[i].position.mul_sub(0.5 * (distance + radius), plane.normal), separation: distance - radius, pair: segment[i].pair,
+        }
+    }
+    TriangleManifold { normal: plane.normal, point_count: 2, feature: .TriangleFace }
+}
+
+/// The contact of a capsule with the face of a triangle, whatever part of it is nearer. No points if it is not over it, or not near.
+priv fn capsule_on_triangle_face(mut points: [LocalManifoldPoint], triangle: [Vec3; 3], plane: Plane, capsule: Capsule) -> TriangleManifold {
+    let segment = capsule_segment(capsule.center1, capsule.center2)
+    if !clip_segment_to_triangle(mut segment, triangle, plane.normal) { return TriangleManifold {} }
+    let reach = SPECULATIVE_DISTANCE + capsule.radius
+    if plane.separation(segment[0].position) > reach && plane.separation(segment[1].position) > reach { return TriangleManifold {} }
+    face_points(mut points, segment, plane, capsule.radius)
+}
+
+/// Below this, relative to its length, an edge counts as parallel to what it crosses, and the face does better.
+priv const SQUARED_PARALLEL_TOL: f32 = PARALLEL_EDGE_TOL * PARALLEL_EDGE_TOL
+
+/// The edge of a triangle that, crossed with the segment of a capsule, parts them most. The first index is the edge, or -1. The edge
+/// counts as if a face stood on it, so that the normal goes out of the triangle.
+priv fn capsule_edge_axis(triangle: [Vec3; 3], plane: Plane, capsule: Capsule) -> SeparatingAxis {
+    let along = capsule.center2.sub(capsule.center1)
+    let best = SeparatingAxis { separation: -std.f32.MAX }
+    let a = along.dot(plane.normal)
+    for i in [2u64, 0, 1] {
+        let vertex = triangle[i]
+        let side = triangle[next_corner(i)].sub(vertex).cross(plane.normal).normalize()
+        let b = along.dot(side)
+        if a * a + b * b < SQUARED_PARALLEL_TOL * along.length_squared() { continue }
+        let axis = if a * b <= 0.0 { side.lerp(plane.normal, b / (b - a)) } else { side.lerp(plane.normal.neg(), b / (a + b)) }
+        axis = axis.normalize()
+        let separation = axis.dot(capsule.center1.sub(vertex))
+        if separation > best.separation { best = SeparatingAxis { normal: axis, separation: separation, index_a: i.to_i32(), index_b: 0 } }
+    }
+    best
+}
+
+/// One point where the segment of a capsule and an edge of a triangle are nearest. False if that is not on both.
+priv fn capsule_on_triangle_edge(
+    mut m: TriangleManifold, mut points: [LocalManifoldPoint], triangle: [Vec3; 3], capsule: Capsule, axis: SeparatingAxis,
+) {
+    let edge = axis.index_a.to_u64()
+    let vertex = triangle[edge]
+    let along = capsule.center2.sub(capsule.center1)
+    let nearest = line_distance(vertex, triangle[next_corner(edge)].sub(vertex), capsule.center1, along)
+    if nearest.fraction1 < 0.0 || 1.0 < nearest.fraction1 || nearest.fraction2 < 0.0 || 1.0 < nearest.fraction2 { return }
+    points[0] = LocalManifoldPoint {
+        point: nearest.point1.lerp(nearest.point2.mul_sub(capsule.radius, axis.normal), 0.5),
+        separation: axis.normal.dot(capsule.center1.sub(vertex)) - capsule.radius,
+        pair: FeaturePair { index1: axis.index_a.to_u8(), owner2: 1, index2: axis.index_b.to_u8() },
+    }
+    m = TriangleManifold { normal: axis.normal, point_count: 1, feature: EDGE_FEATURES[edge] }
+}
+
+/// The cache is that of the last step for the same two shapes.
+pub fn collide_triangle_and_capsule(mut points: [LocalManifoldPoint], mut cache: SimplexCache, triangle: [Vec3; 3], capsule: Capsule) -> TriangleManifold {
+    if points.len < 2 { return TriangleManifold {} }
+    let plane = Plane.from_points(triangle[0], triangle[1], triangle[2])
+    if plane.separation(capsule.center1.lerp(capsule.center2, 0.5)) < 0.0 { return TriangleManifold {} }
+
+    let radius = capsule.radius
+    let centers: [Vec3; 2] = [capsule.center1, capsule.center2]
+    let d = shape_distance(ShapeProxy.new(triangle, 0.0), ShapeProxy.new(centers, 0.0), Transform.IDENTITY, false, mut cache)
+    if d.distance > radius + SPECULATIVE_DISTANCE { return TriangleManifold {} }
+    if d.distance > 100.0 * std.f32.EPSILON {
+        let normal = d.point_b.sub(d.point_a).normalize()
+        // Two points if it lies along the face, and one otherwise.
+        if abs_f32(plane.normal.dot(normal)) > 0.2 {
+            let segment = capsule_segment(capsule.center1, capsule.center2)
+            if clip_segment_to_triangle(mut segment, triangle, plane.normal) { return face_points(mut points, segment, plane, radius) }
+        }
+        points[0] = LocalManifoldPoint { point: d.point_a.lerp(d.point_b.mul_sub(radius, normal), 0.5), separation: d.distance - radius }
+        return TriangleManifold { normal: normal, point_count: 1, feature: feature_of_simplex(cache) }
+    }
+
+    // The segment itself goes through the triangle.
+    let separation = min_f32(plane.separation(capsule.center1), plane.separation(capsule.center2))
+    if separation > radius { return TriangleManifold {} }
+    let axis = capsule_edge_axis(triangle, plane, capsule)
+    if axis.separation > radius { return TriangleManifold {} }
+    let m = capsule_on_triangle_face(mut points, triangle, plane, capsule)
+    let face_separation = if m.point_count == 2 { min_f32(points[0].separation, points[1].separation) } else { separation - radius }
+    if axis.index_a != -1 && (m.point_count == 0 || axis.separation - radius > face_separation + LINEAR_SLOP) {
+        capsule_on_triangle_edge(mut m, mut points, triangle, capsule, axis)
+    }
+    m
+}

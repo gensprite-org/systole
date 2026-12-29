@@ -35,8 +35,38 @@ pub struct Met { index: u64, normal: [f32; 3], into: [f32; 3], speed: f32, is_fl
 /// `on_floor`, it slides down that.
 pub struct Walked { by: [f32; 3], vel: [f32; 3], feet: f32, on_floor: bool = false, on_wall: bool = false, on_ceiling: bool = false, floor: Option<u64> = .None, normal: [f32; 3] = [0.0, 0.0, 0.0], met: Vec<Met> = [] }
 
-/// A shape as corners, all around which it is `radius` thick, turned as it is in the world.
-struct Figure { points: Vec<bbox3d.Vec3>, radius: f32, sides: Vec<Side>, low: bbox3d.Vec3, high: bbox3d.Vec3, shape: Shape, is_body: bool }
+/// A shape as corners, all around which it is `radius` thick, turned as it is in the world. `whose` tells which of the things it is of. A
+/// triangle of a mesh is `thin`: only what is in front of its one side can get to it.
+struct Figure { points: Vec<bbox3d.Vec3>, radius: f32, sides: Vec<Side>, low: bbox3d.Vec3, high: bbox3d.Vec3, shape: Shape, is_body: bool, whose: u64 = 0, thin: bool = false }
+
+/// The triangles of a mesh between `low` and `high`, each as a figure of its own.
+fn triangles(t: Thing, m: SolidMesh, low: bbox3d.Vec3, high: bbox3d.Vec3, whose: u64, mut out: Vec<Figure>) {
+    let (q, at) = (quat_of(t.rot), vec_of(t.pos))
+    // The same box as the mesh sees it.
+    let (first, last) = (bbox3d.Vec3 { x: std.f32.MAX, y: std.f32.MAX, z: std.f32.MAX }, bbox3d.Vec3 { x: std.f32.MIN, y: std.f32.MIN, z: std.f32.MIN })
+    for i in 0..8u64 {
+        let c = q.inv_rotate(bbox3d.Vec3 { x: if i & 1 != 0 { high.x } else { low.x }, y: if i & 2 != 0 { high.y } else { low.y }, z: if i & 4 != 0 { high.z } else { low.z } }.sub(at))
+        first = bbox3d.Vec3 { x: least(first.x, c.x), y: least(first.y, c.y), z: least(first.z, c.z) }
+        last = bbox3d.Vec3 { x: most(last.x, c.x), y: most(last.y, c.y), z: most(last.z, c.z) }
+    }
+    let found: Vec<[bbox3d.Vec3; 3]> = []
+    m.mesh.query(vec_of(t.half), bbox3d.AABB { lower_bound: first, upper_bound: last }) { a, b, c, _n =>
+        found.push([a, b, c])
+        true
+    }
+    for f in found {
+        let points: Vec<bbox3d.Vec3> = [q.rotate(p).add(at) for p in f]
+        let facing = points[1].sub(points[0]).cross(points[2].sub(points[0]))
+        if !(facing.length_squared() > 0.0) { continue }
+        facing = facing.normalize()
+        let (a, b, c) = (points[0], points[1], points[2])
+        out.push(Figure {
+            points, radius: 0.0, sides: [Side { facing, far: facing.dot(a) }], shape: circle(ZERO, 0.0), is_body: false, whose, thin: true
+            low: bbox3d.Vec3 { x: least(a.x, least(b.x, c.x)), y: least(a.y, least(b.y, c.y)), z: least(a.z, least(b.z, c.z)) }
+            high: bbox3d.Vec3 { x: most(a.x, most(b.x, c.x)), y: most(a.y, most(b.y, c.y)), z: most(a.z, most(b.z, c.z)) }
+        })
+    }
+}
 
 fn figure(t: Thing, corners: Vec<[f32; 3]>, flat: bool) -> Figure {
     let at = vec_of(t.pos)
@@ -81,6 +111,8 @@ struct Gap { far: f32, normal: bbox3d.Vec3, edge: bool = false }
 
 /// How far the figure `m` is from `o` after it has moved `by`.
 fn Figure.gap(o: Figure, m: Figure, by: bbox3d.Vec3, flat: bool) -> Gap {
+    // What has its middle behind a triangle goes through it from there, as bodies do.
+    if o.thin && o.sides[0].facing.dot(m.low.add(m.high).scale(0.5).add(by)) < o.sides[0].far { return Gap { far: std.f32.MAX, normal: o.sides[0].facing } }
     let (d, n) = (0.0f32, NO_WAY)
     if flat {
         let near = Nearest {}
@@ -142,7 +174,7 @@ fn Mover.look_with(m: Mover, who: Figure, from: bbox3d.Vec3, way: bbox3d.Vec3, s
     let high = who.high.add(bbox3d.Vec3 { x: most(from.x, end.x) + room, y: most(from.y, end.y) + room, z: most(from.z, end.z) + room })
     let best: f32 = 1.0
     for i in 0..m.all.len() {
-        if i == skipped { continue }
+        if m.all[i].whose == skipped { continue }
         let (a, b) = (m.all[i].low, m.all[i].high)
         if a.x > high.x || b.x < low.x || a.y > high.y || b.y < low.y || a.z > high.z || b.z < low.z { continue }
         let part: f32 = 0.0
@@ -153,7 +185,7 @@ fn Mover.look_with(m: Mover, who: Figure, from: bbox3d.Vec3, way: bbox3d.Vec3, s
             if closing <= long * 0.00001 { break }
             if g.far <= NEAR + NEARLY || round == 31 {
                 best = part
-                first = .Some(Stop { index: i, part, gap: g.far, normal: g.normal, edge: g.edge })
+                first = .Some(Stop { index: m.all[i].whose, part, gap: g.far, normal: g.normal, edge: g.edge })
                 break
             }
             part += (g.far - NEAR) / closing
@@ -328,15 +360,25 @@ fn Mover.step_up(mut m: Mover, way: bbox3d.Vec3, ground: bbox3d.Vec3) -> Option<
 }
 
 /// Moves a character by one tick. The places of `around`, which is everything that could be in its way, are as seen from its own.
-/// Triggers and what it doesn't touch shouldn't be among them.
-pub fn Thing.walk(t: Thing, around: Vec<Thing>, corners: Vec<[f32; 3]>, flat: bool, w: Walk, dt: f32, gravity: f32) -> Walked {
+/// Triggers and what it doesn't touch shouldn't be among them. `meshes` are those that some of them have the shape of.
+pub fn Thing.walk(t: Thing, around: Vec<Thing>, corners: Vec<[f32; 3]>, flat: bool, w: Walk, dt: f32, gravity: f32, meshes: Vec<SolidMesh> = []) -> Walked {
     let here = t
     here.pos = [0.0, 0.0, 0.0]
     let who = figure(here, corners, flat)
     // A point below its middle, as low as it reaches, to look at the ground there.
     let below = bbox3d.Vec3 { x: 0.5 * (who.low.x + who.high.x), y: who.low.y, z: 0.5 * (who.low.z + who.high.z) }
     let foot = Figure { points: [below], radius: 0.0, sides: [], low: below, high: below, shape: circle(vec2(below.x, below.y), 0.0), is_body: false }
-    let m = Mover { who, foot, all: [figure(o, corners, flat) for o in around], flat, flattest: w.flattest, step: w.step, by: NO_WAY, met: [], on_wall: false, on_ceiling: false, slides: .None }
+    // It can't get farther than this in a tick, with what it looks for ahead and below.
+    let room = 2.0 * (least(vec_of(w.vel).length(), FASTEST) + gravity * size(w.gravity) * dt) * dt + 2.0 * vec_of(w.carried).length() + w.step + 1.0
+    let more = bbox3d.Vec3 { x: room, y: room, z: room }
+    let all: Vec<Figure> = []
+    for i in 0..around.len() {
+        if around[i].is(MESH) { triangles(around[i], meshes[around[i].mesh.to_u64()], who.low.sub(more), who.high.add(more), i, mut all); continue }
+        let f = figure(around[i], corners, flat)
+        f.whose = i
+        all.push(f)
+    }
+    let m = Mover { who, foot, all, flat, flattest: w.flattest, step: w.step, by: NO_WAY, met: [], on_wall: false, on_ceiling: false, slides: .None }
     let vel = vec_of(w.vel)
     if vel.length() > FASTEST { vel = vel.scale(FASTEST / vel.length()) }
     let falls = w.gravity > 0.0

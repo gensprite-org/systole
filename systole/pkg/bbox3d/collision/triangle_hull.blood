@@ -1,0 +1,462 @@
+/// Contact points of a triangle with a hull, in the frame of the hull. The back of a triangle touches nothing.
+namespace bbox3d
+
+/// A triangle with what is asked of it more than once.
+@derive(Copy)
+priv struct TriangleSides { corners: [Vec3; 3], edges: [Vec3; 3], plane: Plane }
+
+@inline
+priv fn triangle_sides(t: [Vec3; 3]) -> TriangleSides {
+    TriangleSides { corners: t, edges: [t[1].sub(t[0]), t[2].sub(t[1]), t[0].sub(t[2])], plane: Plane.from_points(t[0], t[1], t[2]) }
+}
+
+/// Points that are farther than this are not made.
+@inline(always)
+priv fn triangle_reach(speculative: bool) -> f32 { if speculative { SPECULATIVE_DISTANCE } else { MESH_REST_OFFSET } }
+
+/// How far the hull is in front of the triangle, and its vertex that is nearest.
+@inline
+priv fn triangle_face_axis(t: TriangleSides, hull: Hull) -> SeparatingAxis {
+    let vertex = hull.support_vertex(t.plane.normal.neg())
+    SeparatingAxis { normal: t.plane.normal, separation: t.plane.separation(hull.points[vertex]), index_a: 0, index_b: vertex.to_i32() }
+}
+
+/// The corner of a triangle that is farthest behind a face. The first one wins.
+@inline
+priv fn lowest_corner(t: TriangleSides, normal: Vec3) -> u64 {
+    let down = normal.neg()
+    let best: u64 = 0
+    let most = t.corners[0].dot(down)
+    for i in 1..3u64 {
+        let d = t.corners[i].dot(down)
+        if d > most {
+            best = i
+            most = d
+        }
+    }
+    best
+}
+
+/// The face of a hull that the triangle is farthest in front of, eight faces at a time.
+priv fn hull_face_axis(t: TriangleSides, hull: Hull) -> SeparatingAxis {
+    let stride = hull.soa_offsets.len()
+    let xs = hull.soa_normals[0..stride]
+    let ys = hull.soa_normals[stride..2 * stride]
+    let zs = hull.soa_normals[2 * stride..3 * stride]
+    let (c0, c1, c2) = (Vec3x8.splat(t.corners[0]), Vec3x8.splat(t.corners[1]), Vec3x8.splat(t.corners[2]))
+    let most = std.simd.f32x8.splat(std.f32.NEG_INFINITY)
+    let best = std.simd.f32x8.splat(0.0)
+    let index = std.simd.f32x8.from_array([0.0, 1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0])
+    let i: u64 = 0
+    while i < stride {
+        let n = Vec3x8.load(xs, ys, zs, i)
+        let lowest = min_x8(n.dot(c2), min_x8(n.dot(c1), n.dot(c0)))
+        let separation = lowest - std.simd.f32x8.load_slice(hull.soa_offsets, i)
+        let better = separation > most
+        most = blend_x8(most, separation, better)
+        best = blend_x8(best, index, better)
+        index = index + std.simd.f32x8.splat(8.0)
+        i = i + 8
+    }
+    let face = first_of_most_x8(most, best)
+    let plane = hull.planes[face]
+    let corner = lowest_corner(t, plane.normal)
+    SeparatingAxis { normal: plane.normal.neg(), separation: plane.separation(t.corners[corner]), index_a: corner.to_i32(), index_b: face.to_i32() }
+}
+
+/// The direction across an edge of the triangle and one of the hull, whose faces have the normals `n1` and `n2`. Out of the hull.
+/// `cab` and `dab` say how far each of these goes along the edge of the triangle.
+@inline
+priv fn axis_across(n1: Vec3, n2: Vec3, cab: f32, dab: f32) -> Vec3 { n1.lerp(n2, cab / (cab - dab)).normalize() }
+
+/// The edges, one of each, whose direction across parts them most, eight edges of the hull at a time. The indices are the edge of the triangle and
+/// the first half of that of the hull, or -1. Only edges whose normals cross on a ball can be the ones, and none that are nearly parallel.
+priv fn edge_pair_axis(t: TriangleSides, hull: Hull) -> SeparatingAxis {
+    let zero = std.simd.f32x8.splat(0.0)
+    let one = std.simd.f32x8.splat(1.0)
+    let least = std.simd.f32x8.splat(std.f32.NEG_INFINITY)
+    let face_normal = Vec3x8.splat(t.plane.normal)
+    let edges: [Vec3x8; 3] = [Vec3x8.splat(t.edges[0]), Vec3x8.splat(t.edges[1]), Vec3x8.splat(t.edges[2])]
+    let corners: [Vec3x8; 3] = [Vec3x8.splat(t.corners[0]), Vec3x8.splat(t.corners[1]), Vec3x8.splat(t.corners[2])]
+    let tolerances: [f32; 3] = [0.0; 3]
+    for j in 0..3u64 { tolerances[j] = SQUARED_PARALLEL_TOL * t.edges[j].length_squared() }
+
+    let most = std.f32.NEG_INFINITY
+    let best_edge: u64 = 0
+    let best_side: u64 = 0
+    let groups: [EdgeGroup] = hull.edge_groups
+    let lines: [EdgeLines] = hull.edge_lines[0..groups.len]
+    for group in 0..groups.len {
+        let n1 = groups[group].normal1
+        let n2 = groups[group].normal2
+        let bcd = face_normal.dot(lines[group].along)
+        // The best of each lane. In a tie the first edge of the hull wins, and then the first of the triangle.
+        let separations = least
+        let sides = zero
+        for j in 0..3u64 {
+            let cab = n1.dot(edges[j])
+            let dab = n2.dot(edges[j])
+            let crossing = (cab * dab < zero) & (cab * bcd > zero)
+            let across = max_x8(cab * cab, dab * dab) >= std.simd.f32x8.splat(tolerances[j])
+            let valid = crossing & across
+            if !any_x8(valid) { continue }
+            let u = cab / (cab - dab)
+            let axis = n1.scale(one - u).mul_add(u, n2)
+            let length_squared = axis.x * axis.x + axis.y * axis.y + axis.z * axis.z
+            let inverse = keep_x8(one / sqrt_x8(length_squared), length_squared > std.simd.f32x8.splat(TINY))
+            let separation = axis.scale(inverse).dot(corners[j].sub(lines[group].start))
+            let better = valid & (separation > separations)
+            separations = blend_x8(separations, separation, better)
+            sides = blend_x8(sides, std.simd.f32x8.splat(j.to_f32()), better)
+        }
+        if !any_x8(separations > std.simd.f32x8.splat(most)) { continue }
+        let lane = (separations == max_lane_x8(separations)).bitmask().trailing_zeros().to_u64()
+        most = separations.lane(lane)
+        best_edge = 2 * (8 * group + lane)
+        best_side = sides.lane(lane).to_u64()
+    }
+    if most == std.f32.NEG_INFINITY { return SeparatingAxis {} }
+
+    let n1 = hull.planes[hull.edges[best_edge].face.to_u64()].normal
+    let n2 = hull.planes[hull.edges[best_edge + 1].face.to_u64()].normal
+    let axis = axis_across(n1, n2, n1.dot(t.edges[best_side]), n2.dot(t.edges[best_side]))
+    SeparatingAxis { normal: axis.neg(), separation: most, index_a: best_side.to_i32(), index_b: best_edge.to_i32() }
+}
+
+/// Cuts off what of the polygon in `s.clip1` is beyond the sides of a face, until less than `fewest` corners are left. Gives how many
+/// there are, and whether they are in `s.clip1` or in `s.clip2`.
+priv fn clip_by_sides(mut s: CollideScratch, total: u64, groups: [SideGroup], ref_plane: Plane, fewest: u64) -> (u64, bool) {
+    let count = total
+    let in_first = true
+    for sides in groups {
+        // Only the sides that a corner is beyond cut anything off.
+        let beyond: u32 = 0
+        for i in 0..count {
+            if in_first { measure_corner(mut s.clip1[i], sides) } else { measure_corner(mut s.clip2[i], sides) }
+            beyond = beyond | (if in_first { s.clip1[i].beyond } else { s.clip2[i].beyond })
+        }
+        while beyond != 0 {
+            let k = beyond.trailing_zeros()
+            let (left, still_beyond) = if in_first {
+                clip_corners(mut s.clip2, s.clip1, count, sides, k.to_u64(), ref_plane)
+            } else {
+                clip_corners(mut s.clip1, s.clip2, count, sides, k.to_u64(), ref_plane)
+            }
+            in_first = !in_first
+            count = left
+            if count < fewest { return (count, in_first) }
+            // Those before it are done.
+            beyond = still_beyond & ~((2u32 << k) - 1)
+        }
+    }
+    (count, in_first)
+}
+
+/// The sides of a triangle, as those of a face of a hull.
+@inline
+priv fn triangle_side_group(t: TriangleSides) -> SideGroup {
+    let (xs, ys, zs) = ([0.0f32; 8], [0.0f32; 8], [0.0f32; 8])
+    let offsets: [f32; 8] = [std.f32.INFINITY; 8]
+    for i in 0..3u64 {
+        let normal = t.edges[i].cross(t.plane.normal).normalize()
+        xs[i] = normal.x
+        ys[i] = normal.y
+        zs[i] = normal.z
+        offsets[i] = normal.dot(t.corners[i])
+    }
+    SideGroup { normal: Vec3x8.load(xs, ys, zs, 0), offset: std.simd.f32x8.from_array(offsets), edges: [0, 1, 2, 0, 0, 0, 0, 0] }
+}
+
+/// The most corners of a face of a hull that are looked at.
+priv const MOST_FACE_CORNERS: u64 = 128
+
+/// The face of the hull that lies most against the triangle, clipped by the sides of that. Gives the least separation of the points. Without points the
+/// cache is emptied.
+priv fn hull_on_triangle_face(
+    mut m: TriangleManifold, mut points: [LocalManifoldPoint], mut cache: SatCache, mut s: CollideScratch, t: TriangleSides, hull: Hull,
+    vertex: u64, speculative: bool,
+) -> f32 {
+    m.point_count = 0
+    let incident = find_incident_face(hull, t.plane.normal, vertex)
+    let first = hull.face_edges[incident]
+    let at = first
+    let count: u64 = 0
+    loop {
+        let next = hull.edges[at.to_u64()].next
+        let position = hull.points[hull.edges[next.to_u64()].origin.to_u64()]
+        s.clip1[count].position = position
+        s.clip1[count].separation = t.plane.separation(position)
+        s.clip1[count].pair = FeaturePair { owner1: 1, index1: at, owner2: 1, index2: next }
+        count = count + 1
+        at = next
+        if at == first || count == MOST_FACE_CORNERS { break }
+    }
+    let sides: [SideGroup; 1] = [triangle_side_group(t)]
+    let (left, in_first) = clip_by_sides(mut s, count, sides, t.plane, 1)
+    if left == 0 {
+        cache = SatCache {}
+        return std.f32.MAX
+    }
+
+    let least = std.f32.MAX
+    let made: u64 = 0
+    for i in 0..std.num.min(left, points.len) {
+        let (position, separation, pair) = corner_at(s, in_first, i)
+        least = min_f32(least, separation)
+        if !speculative && separation > MESH_REST_OFFSET { continue }
+        points[made] = LocalManifoldPoint { point: position, separation: separation, pair: pair }
+        made = made + 1
+    }
+    if least >= triangle_reach(speculative) {
+        cache = SatCache {}
+        return least
+    }
+    m = TriangleManifold { normal: t.plane.normal, point_count: made, feature: .TriangleFace }
+    cache = SatCache { separation: least, kind: .FaceA, index_a: 0, index_b: vertex.to_u8(), hit: cache.hit }
+    least
+}
+
+@inline(always)
+priv fn corner_at(s: CollideScratch, in_first: bool, i: u64) -> (Vec3, f32, FeaturePair) {
+    if in_first { (s.clip1[i].position, s.clip1[i].separation, s.clip1[i].pair) } else { (s.clip2[i].position, s.clip2[i].separation, s.clip2[i].pair) }
+}
+
+/// The triangle clipped by the sides of a face of the hull. As `hull_on_triangle_face`.
+priv fn triangle_on_hull_face(
+    mut m: TriangleManifold, mut points: [LocalManifoldPoint], mut cache: SatCache, mut s: CollideScratch, t: TriangleSides, hull: Hull,
+    axis: SeparatingAxis, speculative: bool,
+) -> f32 {
+    m.point_count = 0
+    let face = axis.index_b.to_u64()
+    let ref_plane = hull.planes[face]
+    for i in 0..3u64 {
+        s.clip1[i].position = t.corners[i]
+        s.clip1[i].separation = ref_plane.separation(t.corners[i])
+        s.clip1[i].pair = FeaturePair { owner1: 1, index1: previous_corner(i).to_u8(), owner2: 1, index2: i.to_u8() }
+    }
+    let groups: [SideGroup] = hull.side_groups[hull.face_sides[face].to_u64()..hull.face_sides[face + 1].to_u64()]
+    let (count, in_first) = clip_by_sides(mut s, 3, groups, ref_plane, 3)
+    if count < 3 {
+        cache = SatCache {}
+        return axis.separation
+    }
+
+    let least = std.f32.MAX
+    let made: u64 = 0
+    for i in 0..std.num.min(count, points.len) {
+        let (position, separation, pair) = corner_at(s, in_first, i)
+        least = min_f32(least, separation)
+        if !speculative && separation > MESH_REST_OFFSET { continue }
+        // On the face of the hull, which tells better which triangles have the same contact.
+        points[made] = LocalManifoldPoint { point: position.mul_sub(separation, ref_plane.normal), separation: separation, pair: flip_pair(pair) }
+        made = made + 1
+    }
+    if least > triangle_reach(speculative) {
+        cache = SatCache {}
+        return least
+    }
+    m = TriangleManifold { normal: ref_plane.normal.neg(), point_count: made, feature: .HullFace }
+    cache = SatCache { separation: least, kind: .FaceB, index_a: axis.index_a.to_u8(), index_b: axis.index_b.to_u8(), hit: cache.hit }
+    least
+}
+
+/// One point where two edges are nearest. Without one, since that is not on both, the cache is emptied.
+priv fn hull_on_triangle_edge(
+    mut m: TriangleManifold, mut points: [LocalManifoldPoint], mut cache: SatCache, t: TriangleSides, hull: Hull, axis: SeparatingAxis,
+) {
+    m.point_count = 0
+    let side = axis.index_a.to_u64()
+    let edge = hull.edges[axis.index_b.to_u64()]
+    let start = hull.points[edge.origin.to_u64()]
+    let end = hull.points[hull.edges[edge.twin.to_u64()].origin.to_u64()]
+    let nearest = line_distance(t.corners[side], t.edges[side], start, end.sub(start))
+    if points.len == 0 || nearest.fraction1 < 0.0 || 1.0 < nearest.fraction1 || nearest.fraction2 < 0.0 || 1.0 < nearest.fraction2 {
+        cache = SatCache {}
+        return
+    }
+    let separation = axis.normal.dot(start.sub(t.corners[side]))
+    points[0] = LocalManifoldPoint {
+        point: nearest.point1.add(nearest.point2).scale(0.5), separation: separation,
+        pair: FeaturePair { index1: side.to_u8(), owner2: 1, index2: axis.index_b.to_u8() },
+    }
+    m = TriangleManifold { normal: axis.normal, point_count: 1, feature: EDGE_FEATURES[side] }
+    cache = SatCache { separation: separation, kind: .EdgePair, index_a: side.to_u8(), index_b: axis.index_b.to_u8(), hit: cache.hit }
+}
+
+/// The contact of a hull with the face of a triangle, whatever part of it is nearer. The cache only changes if there are points.
+priv fn snap_hull_to_triangle(
+    mut points: [LocalManifoldPoint], mut cache: SatCache, mut s: CollideScratch, triangle: [Vec3; 3], hull: Hull, speculative: bool,
+) -> TriangleManifold {
+    let t = triangle_sides(triangle)
+    let m = TriangleManifold {}
+    let own = SatCache {}
+    let vertex = hull.support_vertex(t.plane.normal.neg())
+    let _ = hull_on_triangle_face(mut m, mut points, mut own, mut s, t, hull, vertex, speculative)
+    if m.point_count > 0 { cache = own }
+    m
+}
+
+/// Tries the axis of the last step. True if it is all that is needed: it still parts them, or its contact is much as it was.
+priv fn try_cached_triangle_axis(
+    mut m: TriangleManifold, mut points: [LocalManifoldPoint], mut s: CollideScratch, cache: SatCache, t: TriangleSides, hull: Hull, speculative: bool,
+) -> bool {
+    let reach = triangle_reach(speculative)
+    // What is made of it now is not kept, so that the separation cannot creep away a little in each step.
+    let own = cache
+    match cache.kind {
+        .FaceA => {
+            let axis = triangle_face_axis(t, hull)
+            if axis.separation > reach { return true }
+            let clipped = hull_on_triangle_face(mut m, mut points, mut own, mut s, t, hull, axis.index_b.to_u64(), speculative)
+            m.point_count > 0 && abs_f32(cache.separation - clipped) < LINEAR_SLOP
+        }
+        .FaceB => {
+            let plane = hull.planes[cache.index_b.to_u64()]
+            let corner = lowest_corner(t, plane.normal)
+            let separation = plane.separation(t.corners[corner])
+            if separation > reach { return true }
+            // Deep inside, another face may be the way out.
+            if separation < -2.0 * LINEAR_SLOP { return false }
+            let axis = SeparatingAxis { normal: plane.normal.neg(), separation: separation, index_a: corner.to_i32(), index_b: cache.index_b.to_i32() }
+            let clipped = triangle_on_hull_face(mut m, mut points, mut own, mut s, t, hull, axis, speculative)
+            m.point_count > 0 && abs_f32(cache.separation - clipped) < LINEAR_SLOP
+        }
+        .EdgePair => {
+            let side = cache.index_a.to_u64()
+            let at = cache.index_b.to_u64()
+            let edge = hull.edges[at]
+            let twin = hull.edges[at + 1]
+            let start = hull.points[edge.origin.to_u64()]
+            let n1 = hull.planes[edge.face.to_u64()].normal
+            let n2 = hull.planes[twin.face.to_u64()].normal
+            let cab = n1.dot(t.edges[side])
+            let dab = n2.dot(t.edges[side])
+            let bcd = t.plane.normal.dot(hull.points[twin.origin.to_u64()].sub(start))
+            if !(cab * dab < 0.0 && cab * bcd > 0.0) { return false }
+            if !(max_f32(cab * cab, dab * dab) >= SQUARED_PARALLEL_TOL * t.edges[side].length_squared()) { return false }
+            let axis = axis_across(n1, n2, cab, dab)
+            let separation = axis.dot(t.corners[side].sub(start))
+            if separation > reach { return true }
+            if !(abs_f32(cache.separation - separation) < LINEAR_SLOP) { return false }
+            hull_on_triangle_edge(mut m, mut points, mut own, t, hull, SeparatingAxis {
+                normal: axis.neg(), separation: separation, index_a: cache.index_a.to_i32(), index_b: cache.index_b.to_i32(),
+            })
+            m.point_count > 0
+        }
+        _ => false
+    }
+}
+
+/// Uses the best axis of one kind, whatever the others are.
+@cold
+priv fn collide_triangle_by_hand(
+    mut points: [LocalManifoldPoint], mut cache: SatCache, mut s: CollideScratch, t: TriangleSides, hull: Hull, speculative: bool,
+) -> TriangleManifold {
+    let m = TriangleManifold {}
+    match cache.kind {
+        .ManualFaceA => {
+            let vertex = triangle_face_axis(t, hull).index_b.to_u64()
+            let _ = hull_on_triangle_face(mut m, mut points, mut cache, mut s, t, hull, vertex, speculative)
+        }
+        .ManualFaceB => {
+            let _ = triangle_on_hull_face(mut m, mut points, mut cache, mut s, t, hull, hull_face_axis(t, hull), speculative)
+        }
+        _ => {
+            let axis = edge_pair_axis(t, hull)
+            if axis.index_a != -1 { hull_on_triangle_edge(mut m, mut points, mut cache, t, hull, axis) }
+        }
+    }
+    m
+}
+
+/// How much a face of the hull has to go along an edge of the triangle for that edge to matter more: the cosine of 84 degrees.
+priv const CROSSING_TOLERANCE: f32 = 0.1
+
+/// The cache is that of the last step for the same two shapes, or an empty one. Without `speculative` there are no points before they touch, but
+/// for a little distance.
+pub fn collide_triangle_and_hull(
+    mut points: [LocalManifoldPoint], mut cache: SatCache, mut scratch: CollideScratch, triangle: [Vec3; 3], hull: Hull, speculative: bool,
+) -> TriangleManifold {
+    if points.len < 4 { return TriangleManifold {} }
+    let t = triangle_sides(triangle)
+    let offset = t.plane.separation(hull.center)
+    if cache.kind == .Backside {
+        // It has to move some way to come to the front again, or it would tremble on a wavy mesh.
+        if abs_f32(cache.separation - offset) < LINEAR_SLOP { return TriangleManifold {} }
+        cache.kind = .Invalid
+    }
+    if offset < -LINEAR_SLOP {
+        cache.kind = .Backside
+        cache.separation = offset
+        return TriangleManifold {}
+    }
+
+    let m = TriangleManifold {}
+    match cache.kind {
+        .FaceA | .FaceB | .EdgePair => {
+            if try_cached_triangle_axis(mut m, mut points, mut scratch, cache, t, hull, speculative) {
+                cache.hit = true
+                return m
+            }
+            cache = SatCache {}
+        }
+        .ManualFaceA | .ManualFaceB | .ManualEdgePair => {
+            cache.hit = true
+            return collide_triangle_by_hand(mut points, mut cache, mut scratch, t, hull, speculative)
+        }
+        .Invalid | .Backside | .ClosestPoints => ()
+    }
+    m = TriangleManifold {}
+    cache.hit = false
+
+    let reach = triangle_reach(speculative)
+    let face_a = triangle_face_axis(t, hull)
+    if face_a.separation > reach {
+        cache = axis_cache(.FaceA, face_a)
+        return m
+    }
+    let face_b = hull_face_axis(t, hull)
+    if face_b.separation > reach {
+        cache = axis_cache(.FaceB, face_b)
+        return m
+    }
+    let edge = edge_pair_axis(t, hull)
+    if edge.separation > reach {
+        cache = axis_cache(.EdgePair, edge)
+        return m
+    }
+
+    // Not a face of the hull that looks away from the triangle, or it would feel edges that are not there.
+    let pushes_down = face_b.normal.dot(t.plane.normal) < -0.25
+    let clipped = if face_b.separation >= face_a.separation && !pushes_down {
+        triangle_on_hull_face(mut m, mut points, mut cache, mut scratch, t, hull, face_b, speculative)
+    } else {
+        hull_on_triangle_face(mut m, mut points, mut cache, mut scratch, t, hull, face_a.index_b.to_u64(), speculative)
+    }
+
+    if edge.index_a != -1 {
+        // Edges when the faces gave nothing, when they are clearly better, or when the face of the hull goes along the edge.
+        let crosses = m.point_count >= 1 && m.feature == .HullFace && edge.separation > clipped &&
+            abs_f32(face_b.normal.dot(t.edges[edge.index_a.to_u64()].normalize())) > CROSSING_TOLERANCE
+        if (m.point_count == 0 && edge.separation > max_f32(face_a.separation, face_b.separation)) ||
+            (m.point_count == 1 && edge.separation > clipped + LINEAR_SLOP) || crosses {
+            hull_on_triangle_edge(mut m, mut points, mut cache, t, hull, edge)
+            if crosses && m.point_count == 0 { let _ = triangle_on_hull_face(mut m, mut points, mut cache, mut scratch, t, hull, face_b, speculative) }
+        }
+    }
+    if m.point_count == 0 {
+        // The axes can say that they are near and no features do. The nearest points are the last word, or something could fall through.
+        m = nearest_triangle_point(mut points, triangle, hull, reach)
+        cache = SatCache {}
+    }
+    m
+}
+
+@cold
+priv fn nearest_triangle_point(mut points: [LocalManifoldPoint], triangle: [Vec3; 3], hull: Hull, reach: f32) -> TriangleManifold {
+    let cache = SimplexCache {}
+    let d = shape_distance(ShapeProxy.new(triangle, 0.0), ShapeProxy.new(hull.points, 0.0), Transform.IDENTITY, false, mut cache)
+    if !(0.0 < d.distance && d.distance <= reach) { return TriangleManifold {} }
+    points[0] = LocalManifoldPoint { point: d.point_b, separation: d.distance }
+    TriangleManifold { normal: d.normal, point_count: 1, feature: feature_of_simplex(cache) }
+}

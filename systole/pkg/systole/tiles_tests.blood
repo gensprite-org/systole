@@ -1,0 +1,305 @@
+/// Levels made of tiles.
+namespace systole
+
+/// `level.json` has a floor of 70 tiles with a gap at 40, and `small.json` is a single block that is half as large.
+layer Outside.Tiled: Outside {
+    fn solid(file: str) -> str fails { Refusal } {
+        let (corners, order): (Vec<u8>, Vec<u8>) = ([], [])
+        let ends: [(f64, f64); 4] = [(-50.0, -50.0), (-50.0, 50.0), (50.0, 50.0), (50.0, -50.0)]
+        for (x, z) in ends { push_f(mut corners, x); push_f(mut corners, 0.0); push_f(mut corners, z) }
+        for n in [0u32, 1, 2, 0, 2, 3] { order.push_u32_le(n) }
+        std.json.encode(SolidText.of(corners, order))
+    }
+    fn open(path: str) -> str fails { Refusal } { "{}" }
+    fn save(path: str, text: str) fails { Refusal } {}
+    fn read(path: str) -> str fails { Refusal } {
+        match path {
+            "assets/level.json" => tiles_text(LONG)
+            "assets/small.json" => "{\"image\":\"t.png\",\"size\":0.5,\"kinds\":{\"é\":{\"solid\":true}},\"maps\":{\"only\":[\"é\"]}}"
+            "assets/broken.json" => "{\"image\":\"t.png\",\"kinds\":{\"#\":{\"frame\":1}},\"maps\":{\"main\":[\"#x\"]}}"
+            "other" => scene("{\"id\":\"other\",\"transform_2d\":{},\"tiles\":{\"file\":\"level.json\"}}")
+            _ => fail Refusal { code: "no_file", at: path.clone(), message: "there is no file `$path`" }
+        }
+    }
+    fn remember(name: str, text: str) fails { Refusal } {}
+    fn recall(name: str) -> str fails { Refusal } { "null" }
+    fn peek(name: str) -> str fails { Refusal } { "null" }
+    fn wish(what: str) {}
+    fn reached(tick: u64) {}
+}
+
+const LONG: str = "\"...o\",\"\",\"....##\",\"########################################.#############################\""
+fn tiles_text(rows: str) -> str { "{\"image\":\"tiles.png\",\"columns\":2,\"rows\":2,\"kinds\":{\"#\":{\"frame\":0,\"solid\":true},\"o\":{\"frame\":3},\"P\":{}},\"maps\":{\"main\":[$rows],\"cave\":[\"P#\"]}}" }
+const LEVEL: str = "{\"id\":\"level\",\"transform_2d\":{},\"tiles\":{\"file\":\"level.json\"},\"collider\":{\"shape\":\"tiles\"}}"
+
+fn rolls(mut w: World<TParts>, input: Input, mut cmd: Commands) {
+    if w.index_of("box") is .Some(i) { if w.entities[i].tags.contains("walks") { let v = w.entities[i].vel(); v.x = 3.0; w.entities[i].set_vel(v) } }
+    if w.entities[0].tags.contains("leave") { cmd.load_scene("other") }
+    let _hits = physics_2d(mut w)
+}
+fn goes(mut w: World<TParts>, ticks: u64) fails { Refusal } {
+    let log: Vec<LogLine> = []
+    for _ in 0..ticks { provide { Outside.Tiled } { advance(mut w, mut log, 1280, 720, rolls)? } }
+}
+fn at_of(w: World<TParts>, id: str) -> Vec3 { w.entities[w.index_of(id) ?? 0].pos() }
+fn cell(x: i64, y: i64) -> Cell { Cell { x, y } }
+fn why_not(mut w: World<TParts>) -> str { match try goes(mut w, 1) { .Ok(_) => "", .Err(e) => "${e.code} ${e.at} ${e.message}" } }
+
+test "a file with tiles is read, and its mistakes are named" {
+    let f = read_tiles(tiles_text(LONG))?
+    assert f.letters == ["#", "o", "P"] && f.size == 1.0 && [m.name.clone() for m in f.maps] == ["main", "cave"]
+    // The last row of text is the lowest, and short rows are filled up.
+    assert f.maps[0].wide == 70 && f.maps[0].high == 4
+    assert f.maps[0].at(f.letters, [], 0, 0) == 1 && f.maps[0].at(f.letters, [], 40, 0) == 0 && f.maps[0].at(f.letters, [], 3, 3) == 2 && f.maps[0].at(f.letters, [], -1, 0) == 0
+    let wrong: Vec<(str, str)> = [
+        ("[", "not_json line 1, column 2"), ("[]", "wrong_type ")
+        ("{\"kinds\":{\"#\":{}},\"maps\":{\"a\":[\"#\"]}}", "missing_field image")
+        ("{\"image\":\"t.png\",\"colums\":3,\"kinds\":{\"#\":{}},\"maps\":{\"a\":[\"#\"]}}", "unknown_field colums")
+        ("{\"image\":\"t.png\",\"kinds\":{\"ab\":{}},\"maps\":{\"a\":[\"#\"]}}", "wrong_value kinds.ab")
+        ("{\"image\":\"t.png\",\"kinds\":{\"#\":{\"frame\":1}},\"maps\":{\"a\":[\"#\"]}}", "wrong_value kinds.#.frame")
+        ("{\"image\":\"t.png\",\"kinds\":{\"#\":{\"sold\":true}},\"maps\":{\"a\":[\"#\"]}}", "unknown_field kinds.#.sold")
+        ("{\"image\":\"t.png\",\"kinds\":{\"#\":{}},\"maps\":{\"a\":[\"#\",\"#x\"]}}", "unknown_tile maps.a.1")
+        ("{\"image\":\"t.png\",\"kinds\":{\"#\":{}},\"maps\":{\"a\":[]}}", "wrong_type maps.a")
+        ("{\"image\":\"t.png\",\"size\":0,\"kinds\":{\"#\":{}},\"maps\":{\"a\":[\"#\"]}}", "wrong_value size")
+        ("{\"image\":\"t.png\",\"kinds\":{\"#\":{}}}", "missing_field maps")
+    ]
+    for (text, expected) in wrong {
+        let got = match try read_tiles(text) { .Ok(_) => "", .Err(e) => if e.problems.len() > 0 { "${e.problems[0].code} ${e.problems[0].at}" } else { "${e.code} ${e.at}" } }
+        assert got == expected
+    }
+}
+
+test "things stand on tiles and fall through gaps" {
+    let w = load<TParts>(scene("$LEVEL,{\"id\":\"box\",\"transform_2d\":{\"pos\":{\"x\":10.5,\"y\":2}},\"collider\":{},\"body\":{}},{\"id\":\"ball\",\"transform_2d\":{\"pos\":{\"x\":40.5,\"y\":2}},\"collider\":{\"shape\":\"sphere\",\"size\":{\"x\":0.8}},\"body\":{}}"))?
+    goes(mut w, 90)?
+    assert about(at_of(w, "box").y, 1.5, 0.02) && at_of(w, "ball").y < -3.0
+    // It stands on one piece of ground, which begins at the same tile in every tick.
+    assert w.contacts.len() == 1 && w.contacts[0].part == .Some(0)
+    // Saved and loaded, it goes on in the same way.
+    let other = load<TParts>(save(w)?)?
+    goes(mut w, 30)?
+    goes(mut other, 30)?
+    assert fingerprint(w) == fingerprint(other) && !save(w)?.contains("frame")
+}
+
+test "walking over many tiles is like walking over one" {
+    let w = load<TParts>(scene("$LEVEL,{\"id\":\"box\",\"tags\":[\"walks\"],\"transform_2d\":{\"pos\":{\"x\":8,\"y\":1.5}},\"collider\":{},\"body\":{\"friction\":0}}"))?
+    // From the first block of tiles into the second, whose first column is 32.
+    goes(mut w, 560)?
+    let at = at_of(w, "box")
+    assert about(at.x, 36.0, 0.1) && about(at.y, 1.5, 0.02) && std.f64.abs(w.entities[1].rot().z) < 0.5
+}
+
+test "a map can be moved, turned and stretched" {
+    let w = load<TParts>(scene("{\"id\":\"level\",\"transform_2d\":{\"pos\":{\"x\":100,\"y\":5},\"rot\":90,\"scale\":{\"x\":2,\"y\":1}},\"tiles\":{\"file\":\"level.json\"},\"collider\":{\"shape\":\"tiles\"}}"))?
+    goes(mut w, 1)?
+    // Its columns go up now, two meters each, and its rows to the left.
+    let middle = w.cell_middle(0, cell(4, 1))
+    assert about(middle.x, 98.5, 0.000001) && about(middle.y, 14.0, 0.000001)
+    assert w.cell_at(0, middle) == cell(4, 1) && w.tile(0, cell(4, 1)) == "#"
+    let hit = w.raycast_2d(Ray { from_: vec3(90.0, 14.0, 0.0), along: vec3(1.0, 0.0, 0.0) }, 50.0)
+    assert hit is .Some(h) && about(h.distance, 8.0, 0.000001) && about(h.normal.x, -1.0, 0.000001)
+    assert w.map_size(0) == cell(70, 4) && w.box_of(0) is .Some((_, size)) && size == vec3(70.0, 4.0, 0.0)
+}
+
+fn cast(w: World<TParts>, x: f64, y: f64, dx: f64, dy: f64, far: f64) -> (f64, Vec3) {
+    if w.raycast_2d(Ray { from_: vec3(x, y, 0.0), along: vec3(dx, dy, 0.0) }, far) is .Some(h) { (h.distance, h.normal) } else { (-1.0, Vec3 {}) }
+}
+
+test "rays end at tiles" {
+    let w = load<TParts>(scene("$LEVEL"))?
+    goes(mut w, 1)?
+    assert cast(w, 10.5, 3.0, 0.0, -1.0, 9.0) == (2.0, vec3(0.0, 1.0, 0.0))
+    assert cast(w, 0.5, 1.5, 1.0, 0.0, 9.0) == (3.5, vec3(-1.0, 0.0, 0.0))
+    // From outside of the map, through the gap, not far enough, and past it.
+    assert cast(w, -5.0, 0.5, 2.0, 0.0, 9.0) == (5.0, vec3(-1.0, 0.0, 0.0))
+    assert cast(w, 40.5, 3.0, 0.0, -1.0, 90.0).0 == -1.0
+    assert cast(w, 10.5, 3.0, 0.0, -1.0, 1.9).0 == -1.0
+    assert cast(w, -5.0, 9.0, 1.0, 0.0, 90.0).0 == -1.0
+    // What it begins in doesn't count, but what comes after a gap does. A tile that isn't solid is no obstacle.
+    assert cast(w, 39.5, 0.5, 1.0, 0.0, 9.0) == (1.5, vec3(-1.0, 0.0, 0.0))
+    assert cast(w, 3.5, 3.9, 0.0, -1.0, 9.0).0 > 2.8
+    // On top of the ground, it is right there.
+    assert cast(w, 10.5, 1.0, 0.0, -1.0, 9.0) == (0.0, vec3(0.0, 1.0, 0.0))
+}
+
+test "a game can change tiles" {
+    let w = load<TParts>(scene("$LEVEL,{\"id\":\"box\",\"transform_2d\":{\"pos\":{\"x\":10.5,\"y\":1.5}},\"collider\":{\"size\":{\"x\":0.8}},\"body\":{}}"))?
+    goes(mut w, 5)?
+    let before = fingerprint(w)
+    assert w.cells_with(0, "o") == [cell(3, 3)] && w.cells_with(0, "#").len() == 71
+    w.set_tile(0, cell(3, 3), "")?
+    w.set_tile(0, cell(10, 0), "")?
+    w.set_tile(0, cell(0, 2), "o")?
+    // They are kept in the order of the rows, and only they are.
+    assert w.entities[0].tiles is .Some(t) && t.changed == [TileChange { x: 10, y: 0, to: "" }, TileChange { x: 0, y: 2, to: "o" }, TileChange { x: 3, y: 3, to: "" }]
+    assert w.tile(0, cell(10, 0)) == "" && w.cells_with(0, "o") == [cell(0, 2)] && w.cells_with(0, "#").len() == 70
+    // As it is in the file again, there is nothing to remember.
+    let undone = w.clone()
+    for (c, to) in [(cell(3, 3), "o"), (cell(10, 0), "#"), (cell(0, 2), "")] { undone.set_tile(0, c, to)? }
+    assert fingerprint(undone) == before
+    goes(mut w, 90)?
+    assert at_of(w, "box").y < -3.0
+    for (c, to, code) in [(cell(70, 0), "#", "wrong_value"), (cell(0, -1), "#", "wrong_value"), (cell(0, 0), "x", "unknown_tile")] {
+        assert (try w.set_tile(0, c, to)) is .Err(e) && e.code == code
+    }
+}
+
+test "changes from a scene are put in order" {
+    let w = load<TParts>(scene("{\"id\":\"level\",\"transform_2d\":{},\"tiles\":{\"file\":\"level.json\",\"changed\":[{\"x\":5,\"y\":3,\"to\":\"o\"},{\"x\":1,\"y\":0},{\"x\":5,\"y\":3,\"to\":\"#\"}]}}"))?
+    goes(mut w, 1)?
+    assert w.entities[0].tiles is .Some(t) && t.changed == [TileChange { x: 1, y: 0 }, TileChange { x: 5, y: 3, to: "#" }]
+}
+
+fn why_of(tiles: str) -> str fails { Refusal } {
+    let w = load<TParts>(scene("{\"id\":\"level\",\"transform_2d\":{},\"tiles\":{$tiles}}"))?
+    why_not(mut w)
+}
+
+test "what is wrong with a map is told in the next tick" {
+    assert why_of("\"file\":\"levl.json\"")? == "no_file level.tiles the tiles of `level` can't be read: there is no file `assets/levl.json`"
+    assert why_of("\"file\":\"broken.json\"")?.starts_with("bad_tiles level.tiles the tiles of `level` can't be read: ")
+    assert why_of("\"file\":\"level.json\",\"map\":\"cav\"")? == "no_map level.tiles.map there is no map `cav` in `assets/level.json`"
+    assert why_of("\"file\":\"level.json\",\"changed\":[{\"x\":0,\"y\":0,\"to\":\"?\"}]")?.starts_with("unknown_tile level.tiles.changed.0.to")
+    let w = load<TParts>(scene("{\"id\":\"level\",\"transform_2d\":{},\"tiles\":{\"file\":\"level.json\"}}"))?
+    w.entities[0].collider = .Some(Collider { shape: .Tiles })
+    w.entities[0].body = .Some(Body {})
+    assert why_not(mut w).starts_with("conflict level.collider the game gave `level` a `tiles` collider and a `body`")
+}
+
+test "a tiles collider needs the right things around it" {
+    assert codes(scene(LEVEL)) == []
+    assert codes(scene("{\"id\":\"a\",\"transform_2d\":{},\"collider\":{\"shape\":\"tiles\"}}")) == ["conflict a.collider.shape"]
+    assert codes(scene("{\"id\":\"a\",\"tiles\":{\"file\":\"level.json\"},\"collider\":{\"shape\":\"tiles\"}}")) == ["conflict a.collider"]
+    assert codes(scene("{\"id\":\"a\",\"transform_2d\":{},\"tiles\":{\"file\":\"level.json\"},\"collider\":{\"shape\":\"tiles\",\"size\":{\"x\":2}},\"body\":{}}")) == ["conflict a.collider.shape", "conflict a.collider.size"]
+}
+
+test "files stay for the next scene, and go when nothing needs them" {
+    let w = load<TParts>(scene("$LEVEL,{\"id\":\"b\",\"transform_2d\":{\"pos\":{\"x\":9}},\"tiles\":{\"file\":\"small.json\"},\"collider\":{\"shape\":\"tiles\"}}"))?
+    goes(mut w, 1)?
+    assert [f.file.clone() for f in w.solids.tiles] == ["level.json", "small.json"]
+    assert w.cell_at(1, vec3(9.4, 0.4, 0.0)) == cell(0, 0) && w.tile(1, cell(0, 0)) == "é" && w.cell_at(1, vec3(9.6, 0.4, 0.0)) == cell(1, 0)
+    let _gone = w.delete("b")
+    goes(mut w, 1)?
+    assert [f.file.clone() for f in w.solids.tiles] == ["level.json"]
+    w.entities[0].tags = ["leave"]
+    goes(mut w, 1)?
+    assert w.entities[0].id == "other" && w.tile(0, cell(0, 0)) == "#"
+}
+
+test "neighbors become one box" {
+    let cells: Vec<u8> = Vec.filled(BLOCK * BLOCK, 0u8)
+    let kinds: Vec<TileKind> = [TileKind { solid: true }, TileKind {}]
+    // A floor with two layers, a wall on it, and something that isn't solid.
+    for x in 0..BLOCK { cells[x] = 1; cells[BLOCK + x] = 1 }
+    for y in 2..6u64 { cells[y * BLOCK + 7] = 1 }
+    cells[2 * BLOCK + 9] = 2
+    assert solid_boxes(cells, kinds) == [[0, 0, 32, 2], [7, 2, 1, 4]]
+}
+
+test "with a material, each tile has its own corners, from the same place" {
+    let frames: Vec<u32> = Vec.filled(BLOCK * BLOCK, 0u32)
+    for x in 0..BLOCK { frames[x] = 1 }
+    let (one, many) = (Shape {}, Shape {})
+    fill_block(mut one, frames, 4, 2, 32.0, 0.0, 0.5, false)
+    fill_block(mut many, frames, 4, 2, 32.0, 0.0, 0.5, true)
+    assert one.corners.len() == 4 && many.corners.len() == 4 * BLOCK && one.trouble == "" && many.trouble == ""
+    // The second block begins where the first one ends, 32 tiles of half a meter from the corner of the map.
+    assert one.corners[0][0] == 16.0 && many.corners[0][0] == 16.0 && many.corners[4][0] == 16.5 && one.corners[1][0] == 32.0
+}
+
+/// A character on the long level, who wants to go somewhere in every tick.
+fn strolls(mut w: World<TParts>, x: f64, ticks: u64) -> u64 {
+    let on_floor: u64 = 0
+    for _ in 0..ticks {
+        let v = w.entities[0].vel()
+        w.entities[0].set_vel(vec3(x, v.y, 0.0))
+        let _hits = physics_2d(mut w)
+        if w.entities[0].is_on_floor() { on_floor += 1 }
+    }
+    on_floor
+}
+fn stroller(x: f64) -> World<TParts> fails { Refusal } {
+    let w = load<TParts>(scene("{\"id\":\"hero\",\"transform_2d\":{\"pos\":{\"x\":$x,\"y\":1.902}},$HERO,\"character\":{}},$LEVEL"))?
+    goes(mut w, 1)?
+    w
+}
+
+test "characters walk on tiles, stop at them, and fall through gaps" {
+    let w = stroller(10.0)?
+    // Over the border between two blocks of tiles at 32, without leaving the ground or getting slower.
+    assert strolls(mut w, 6.0, 280) == 280
+    let e = w.entities[0]
+    assert about(e.pos().x, 38.0, 0.0001) && about(e.pos().y, 1.902, 0.0001) && !e.is_on_wall() && e.character is .Some(c) && c.floor == "level"
+    // Then comes the gap from 40 to 41.
+    strolls(mut w, 6.0, 25)
+    strolls(mut w, 0.0, 60)
+    assert w.entities[0].pos().y < -1.0
+    // The other way there is a wall.
+    let w = stroller(10.0)?
+    strolls(mut w, -6.0, 120)
+    assert w.entities[0].is_on_wall() && w.entities[0].is_on_floor() && about(w.entities[0].pos().x, 6.302, 0.0001)
+}
+
+test "a map of tiles that moves takes a character along" {
+    let w = stroller(10.0)?
+    strolls(mut w, 0.0, 5)
+    for _ in 0..60 {
+        w.entities[1].set_pos(w.entities[1].pos().add(vec3(0.03, 0.02, 0.0)))
+        assert strolls(mut w, 0.0, 1) == 1
+    }
+    assert about(w.entities[0].pos().x, 11.8, 0.001) && about(w.entities[0].pos().y, 3.102, 0.001)
+}
+
+test "a map that is a trigger sees characters" {
+    let w = stroller(10.0)?
+    change(mut w.entities[1].collider) { c => c.trigger = true }
+    let seen = false
+    for h in physics_2d(mut w) { if h.is_between("hero", "level") && h.trigger { seen = true } }
+    // It doesn't hold them, but it knows of them as soon as they are in it.
+    for _ in 0..30 { for h in physics_2d(mut w) { if h.is_between("hero", "level") && h.trigger { seen = true } } }
+    assert seen && w.entities[0].pos().y < 1.5
+}
+
+/// Two who walk over tiles, each as fast as they push their stick, and dig when they pull a trigger. A ball lies on a mesh meanwhile.
+fn two_dig(mut w: World<TParts>, input: Input, mut cmd: Commands) {
+    let level = w.index_of("level") ?? 0
+    for i in 0..w.entities.len() {
+        let .Some(s) = w.entities[i].seat else { continue }
+        let own = input.of(s.number)
+        w.entities[i].set_vel(vec3(own.strength("go") * 4.0, w.entities[i].vel().y, 0.0))
+        if own.was_pressed("dig") { let at = w.cell_at(level, w.entities[i].pos()); let _dug = try w.set_tile(level, Cell { x: at.x + 1, y: 0 }, "") }
+    }
+    let _flat = physics_2d(mut w)
+    let _hits = physics(mut w)
+}
+
+test "a game that goes back has the same tiles, meshes and sticks in the end, and keeps no files with its worlds" {
+    provide { Outside.Tiled } {
+        let keys: Vec<Action> = [Action { name: "go", keys: ["pad_left_stick_right"] }, Action { name: "dig", keys: ["pad_right_trigger"] }]
+        let ends: Vec<str> = []
+        for lag in [Option<u64>.None, .Some(8)] {
+            let r = Running.new<TParts>()
+            let ask = "$LEVEL,{\"id\":\"one\",\"seat\":{},\"transform_2d\":{\"pos\":{\"x\":10,\"y\":1.902}},$HERO,\"character\":{}},{\"id\":\"two\",\"seat\":{\"number\":2},\"transform_2d\":{\"pos\":{\"x\":28,\"y\":1.902}},$HERO,\"character\":{}},{\"id\":\"land\",\"transform\":{},\"collider\":{\"shape\":\"mesh\",\"file\":\"land.glb\"}},{\"id\":\"ball\",\"transform\":{\"pos\":{\"y\":1}},\"collider\":{\"shape\":\"sphere\"},\"body\":{}}"
+            let _ = r.answer(.Open { actions: keys.clone(), width: 100, height: 100, more_keys: [keys.clone()], lag }, two_dig, { _w, mut _d => () })?
+            let _ = r.answer(.Load { scene: scene(ask) }, two_dig, { _w, mut _d => () })?
+            // The second one pushes the stick only a little farther each time, and each time the game has to go back for that.
+            for (n, far) in [(1u64, 0.3f64), (2, 0.3), (2, 0.55), (2, 0.8), (1, 1.0), (2, 0.45), (2, 0.2)] {
+                let _ = r.answer(.Key { key: "pad_left_stick_right", ticks: 1000, strength: .Some(far), player: .Some(n) }, two_dig, { _w, mut _d => () })?
+                for _ in 0..12u64 { let _ = r.answer(.Step { ticks: 1, live: if lag is .None { .None } else { .Some(true) } }, two_dig, { _w, mut _d => () })? }
+            }
+            let _ = r.answer(.Key { key: "pad_right_trigger", ticks: 5, strength: .Some(1.0), player: .Some(2) }, two_dig, { _w, mut _d => () })?
+            for _ in 0..4u64 { let _ = r.answer(.Step { ticks: 1, live: if lag is .None { .None } else { .Some(true) } }, two_dig, { _w, mut _d => () })? }
+            // Only the game itself has what was read from files, not the worlds that it can go back to.
+            for w in r.guess.past { assert w.solids.tiles.len() == 0 && w.solids.meshes.len() == 0 }
+            assert r.solids.tiles.len() == 1 && r.solids.meshes.len() == 1 && (lag is .None || r.guess.past.len() > 0)
+            let _ = r.answer(.Step { ticks: 60 }, two_dig, { _w, mut _d => () })?
+            assert (lag is .None) == (r.guess.times == 0)
+            let .Some(w) = r.world else { assert false; return }
+            assert w.entities[0].tiles is .Some(t) && t.changed.len() == 1 && w.solids.tiles.len() == 0 && about(at_of(w, "ball").y, 0.5, 0.01)
+            assert at_of(w, "one").x > 12.0 && at_of(w, "two").x > 29.0 && w.entities[w.index_of("one") ?? 0].is_on_floor()
+            ends.push(fingerprint(w))
+        }
+        assert ends[0] == ends[1]
+    }
+}

@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Opens a small window for about three seconds, silently, and listens to a recording of what it would play: a hum that loops
-(440 on the left, 660 on the right) and a beep. Needs `bin/systole`, `blood` on the PATH, and a screen."""
+(440 on the left, 660 on the right), a beep, and a knock on the right. Needs `bin/systole`, `blood` on the PATH, and a screen."""
 import array, glob, json, math, os, subprocess, sys, tempfile, time, wave
 import wire
 
@@ -17,7 +17,7 @@ def check(what, good, got=""):
 try:
     check("the game starts", run("start", "tests/sounds")["ok"])
     check("it plays in a window", run("play")["ok"])
-    time.sleep(1.2); run("input", "beep"); time.sleep(1); run("pause"); time.sleep(0.5)
+    time.sleep(1.2); run("input", "beep"); time.sleep(0.6); run("input", "knock"); time.sleep(0.6); run("pause"); time.sleep(0.5)
 finally: run("stop")
 end = time.time() + 5
 while not os.path.exists(heard) and time.time() < end: time.sleep(0.05)
@@ -39,5 +39,7 @@ check("each side has its own tone", all(a < 0.03 and b < 0.03 for a, b, _ in sid
 # Its file lasts a second, so it is heard for half of one. A window on a slow computer hears of it late, and leaves out what
 # should have been heard by then.
 check("the beep is short, and twice as high as its file", 4 <= len(beep) <= 15, beep)
+knock = [t for t in times if strength(right, t, 3000) > 0.02]; both = [(strength(left, t, 3000), strength(right, t, 3000)) for t in knock[1:-1]]
+check("what is on the right is heard there, and a little on the left", len(both) > 0 and all(0.1 < l / r < 0.3 for l, r in both), both)
 check("nothing is heard before and after", max(hum) < long - 0.3 and max(map(abs, left[-rate // 10:])) < 20)
 print(f"hearing: {checks} checks, {wrong} wrong"); sys.exit(1 if wrong else 0)

@@ -1,0 +1,329 @@
+/// Joints in the stages of the solver, always before the contacts of the same color.
+///
+/// The joints of a color hold no dynamic body twice, so they can be solved in any order, and are laid out by kind: each kind has a list of its own
+/// with all that its stages read, and a color is a few runs of these lists. In the overflow the order counts, and a run ends where the kind changes.
+/// The ball joints and the hinges of a color are solved eight at a time, so what they have is in groups.
+namespace bbox3d
+
+/// Joints of one kind that follow each other in the list of that kind.
+@derive(Copy)
+pub struct JointRun {
+    kind: JointType = .Filter,
+    /// In the list of groups, and not in that of single joints.
+    grouped: bool = false,
+    start: u64 = 0, end: u64 = 0,
+    /// One of them has a threshold for events.
+    watched: bool = false,
+}
+
+/// The joints of a step.
+pub struct JointBuffers {
+    priv runs: Vec<JointRun>
+    /// The runs of the overflow. Those of a color are in its `ColorRange`.
+    pub overflow: ColorRange
+    /// The joints with an event, by id.
+    priv loud: BitSet
+    priv parallels: Vec<ParallelSolver>
+    priv distances: Vec<DistanceSolver>
+    priv motors: Vec<MotorSolver>
+    priv prismatics: Vec<PrismaticSolver>
+    priv revolutes: Vec<RevoluteSolver>
+    priv sphericals: Vec<SphericalSolver>
+    priv welds: Vec<WeldSolver>
+    priv wheels: Vec<WheelSolver>
+    priv movers: Vec<MoverSolver>
+    priv pogos: Vec<PogoSolver>
+    priv motion_locks: Vec<MotionLockSolver>
+    priv tires: Vec<TireSolver>
+    priv spherical_groups: Vec<SphericalGroup>
+    priv spherical_turns: Vec<SphericalTurn>
+    priv spherical_starts: Vec<WarmStart>
+    priv revolute_groups: Vec<RevoluteGroup>
+    priv revolute_starts: Vec<WarmStart>
+    /// The ball joints and the hinges of the color that is laid out.
+    priv spherical_ids: Vec<i32>
+    priv revolute_ids: Vec<i32>
+}
+
+pub fn JointBuffers.new() -> JointBuffers {
+    JointBuffers {
+        runs: [], overflow: ColorRange {}, loud: BitSet.new(0), parallels: [], distances: [], motors: [], prismatics: [], revolutes: [], sphericals: [],
+        welds: [], wheels: [], movers: [], pogos: [], motion_locks: [], tires: [], spherical_groups: [], spherical_turns: [], spherical_starts: [],
+        revolute_groups: [], revolute_starts: [], spherical_ids: [], revolute_ids: [],
+    }
+}
+
+/// Empties the lists and keeps them.
+pub fn JointBuffers.clear(mut b: JointBuffers) {
+    b.runs.clear()
+    b.overflow = ColorRange {}
+    b.parallels.clear()
+    b.distances.clear()
+    b.motors.clear()
+    b.prismatics.clear()
+    b.revolutes.clear()
+    b.sphericals.clear()
+    b.welds.clear()
+    b.wheels.clear()
+    b.movers.clear()
+    b.pogos.clear()
+    b.motion_locks.clear()
+    b.tires.clear()
+    b.spherical_groups.clear()
+    b.spherical_turns.clear()
+    b.spherical_starts.clear()
+    b.revolute_groups.clear()
+    b.revolute_starts.clear()
+}
+
+/// Lays out the awake joints and gives each color of `w.step.colors` its runs.
+priv fn prepare_joints(mut w: World, step: JointStep) {
+    w.step.joints.clear()
+    if w.joints.ids.count() == 0 { return }
+    let joints = JointBuffers.new()
+    std.mem.swap(mut joints, mut w.step.joints)
+    joints.loud.reset(w.joints.list.len())
+    for i in 0..w.step.colors.len() {
+        let color = w.step.colors[i].color.to_u64()
+        let runs = add_joints(mut joints, w, w.graph.colors[color].joints, step, false)
+        w.step.colors[i].first_run = runs.first_run
+        w.step.colors[i].last_run = runs.last_run
+    }
+    joints.overflow = add_joints(mut joints, w, w.graph.colors[OVERFLOW_COLOR.to_u64()].joints, step, true)
+    std.mem.swap(mut joints, mut w.step.joints)
+}
+
+/// Adds the joints of a color, or some of them, and gives the runs that they are in. With `in_order` a run ends where the kind changes, and
+/// otherwise there is one for each kind.
+priv fn add_joints(mut joints: JointBuffers, w: World, ids: [i32], step: JointStep, in_order: bool) -> ColorRange {
+    let first = joints.runs.len()
+    joints.spherical_ids.clear()
+    joints.revolute_ids.clear()
+    let spherical_run = JointRun { kind: .Spherical, grouped: true, start: joints.spherical_groups.len() }
+    let revolute_run = JointRun { kind: .Revolute, grouped: true, start: joints.revolute_groups.len() }
+    for id in ids {
+        let sim: view JointSim = w.joints.sims[id.to_u64()]
+        let kind = sim.joint_type
+        let watched = sim.force_threshold < std.f32.MAX || sim.torque_threshold < std.f32.MAX
+        if !in_order && kind == .Spherical {
+            joints.spherical_ids.push(id)
+            spherical_run.watched = spherical_run.watched || watched
+            continue
+        }
+        if !in_order && kind == .Revolute {
+            joints.revolute_ids.push(id)
+            revolute_run.watched = revolute_run.watched || watched
+            continue
+        }
+        let place = prepare_joint(mut joints, w, id, sim, step)
+        if place == std.u64.MAX { continue }
+        let run = if in_order { std.num.max(joints.runs.len(), first + 1) - 1 } else { first }
+        while run < joints.runs.len() && joints.runs[run].kind != kind { run += 1 }
+        if run == joints.runs.len() { joints.runs.push(JointRun { kind: kind, start: place }) }
+        joints.runs[run].end = place + 1
+        if watched { joints.runs[run].watched = true }
+    }
+    if joints.spherical_ids.len() > 0 {
+        add_sphericals(mut joints.spherical_groups, mut joints.spherical_turns, mut joints.spherical_starts, w, joints.spherical_ids[..], step)
+        spherical_run.end = joints.spherical_groups.len()
+        joints.runs.push(spherical_run)
+    }
+    if joints.revolute_ids.len() > 0 {
+        add_revolutes(mut joints.revolute_groups, mut joints.revolute_starts, w, joints.revolute_ids[..], step)
+        revolute_run.end = joints.revolute_groups.len()
+        joints.runs.push(revolute_run)
+    }
+    ColorRange { color: OVERFLOW_COLOR, first_run: first, last_run: joints.runs.len() }
+}
+
+/// Puts a joint in the list of its kind and says where. Nowhere, for a kind that does nothing in a step.
+priv fn prepare_joint(mut joints: JointBuffers, w: World, id: i32, sim: JointSim, step: JointStep) -> u64 {
+    if sim.joint_type == .Filter { return std.u64.MAX }
+    let base = joint_base(w, id, sim, step)
+    let slot = sim.slot.to_u64()
+    match sim.joint_type {
+        .Filter => std.u64.MAX
+        .Parallel => push_joint(mut joints.parallels, ParallelSolver.new(base, w.joints.parallels.items[slot], step))
+        .Distance => push_joint(mut joints.distances, DistanceSolver.new(base, w.joints.distances.items[slot], step))
+        .Motor => push_joint(mut joints.motors, MotorSolver.new(base, w.joints.motors.items[slot], step))
+        .Prismatic => push_joint(mut joints.prismatics, PrismaticSolver.new(base, w.joints.prismatics.items[slot], step))
+        .Revolute => push_joint(mut joints.revolutes, RevoluteSolver.new(base, w.joints.revolutes.items[slot], step))
+        .Spherical => push_joint(mut joints.sphericals, SphericalSolver.new(base, w.joints.sphericals.items[slot], step))
+        .Weld => push_joint(mut joints.welds, WeldSolver.new(base, w.joints.welds.items[slot], step))
+        .Wheel => push_joint(mut joints.wheels, WheelSolver.new(base, w.joints.wheels.items[slot], step))
+        .Mover => push_joint(mut joints.movers, MoverSolver.new(base, w.joints.movers.items[slot], step))
+        .Pogo => push_joint(mut joints.pogos, PogoSolver.new(base, w.joints.pogos.items[slot], step))
+        .MotionLock => push_joint(mut joints.motion_locks, MotionLockSolver.new(base, w.joints.motion_locks.items[slot], lock_separation(w, base, sim), step))
+        .Tire => push_joint(mut joints.tires, TireSolver.new(base, w.joints.tires.items[slot], w.sim_at(sim.body_a).transform.q, step))
+    }
+}
+
+@inline
+priv fn push_joint<T: std.Copy>(mut list: Vec<T>, item: T) -> u64 {
+    list.push(item.clone())
+    list.len() - 1
+}
+
+/// From the point of a joint on its first body to that on the second.
+@inline
+priv fn lock_separation(w: World, base: JointBase, sim: JointSim) -> Vec3 {
+    w.sim_at(sim.body_b).center.offset(base.frame_b.p).sub(w.sim_at(sim.body_a).center.offset(base.frame_a.p))
+}
+
+@inline
+priv fn joint_base(w: World, id: i32, sim: JointSim, step: JointStep) -> JointBase {
+    let body_a = w.bodies[sim.body_a.to_u64()]
+    let body_b = w.bodies[sim.body_b.to_u64()]
+    JointBase.new(id, sim, body_a, body_b, w.sets[body_a.set_index.to_u64()].sims[body_a.local_index.to_u64()],
+        w.sets[body_b.set_index.to_u64()].sims[body_b.local_index.to_u64()], step)
+}
+
+/// Gives the bodies what the joints of a color did in the sub-step before.
+priv fn warm_start_joints<B: MovingBodies>(b: JointBuffers, mut states: B, shared: [SharedState], color: ColorRange) {
+    for run in b.runs[color.first_run..color.last_run] {
+        if run.grouped {
+            let starts: [WarmStart] = if run.kind == .Spherical { b.spherical_starts[run.start..run.end] } else { b.revolute_starts[run.start..run.end] }
+            warm_start_wide(mut states, shared, starts)
+            continue
+        }
+        match run.kind {
+            .Filter => ()
+            .Parallel => for s in b.parallels[run.start..run.end] { s.warm_start(mut states, shared) }
+            .Distance => for s in b.distances[run.start..run.end] { s.warm_start(mut states, shared) }
+            .Motor => for s in b.motors[run.start..run.end] { s.warm_start(mut states, shared) }
+            .Prismatic => for s in b.prismatics[run.start..run.end] { s.warm_start(mut states, shared) }
+            .Revolute => for s in b.revolutes[run.start..run.end] { s.warm_start(mut states, shared) }
+            .Spherical => for s in b.sphericals[run.start..run.end] { s.warm_start(mut states, shared) }
+            .Weld => for s in b.welds[run.start..run.end] { s.warm_start(mut states, shared) }
+            .Wheel => for s in b.wheels[run.start..run.end] { s.warm_start(mut states, shared) }
+            .Mover => for s in b.movers[run.start..run.end] { s.warm_start(mut states, shared) }
+            .Pogo => for s in b.pogos[run.start..run.end] { s.warm_start(mut states, shared) }
+            .MotionLock => for s in b.motion_locks[run.start..run.end] { s.warm_start(mut states, shared) }
+            .Tire => for s in b.tires[run.start..run.end] { s.warm_start(mut states, shared) }
+        }
+    }
+}
+
+/// Solves the joints of a color. First with bias, and once the bodies moved without. `is_last` says that no sub-step follows.
+priv fn solve_joints<B: MovingBodies>(mut b: JointBuffers, mut states: B, shared: [SharedState], color: ColorRange, step: JointStep, use_bias: bool,
+    is_last: bool) {
+    for i in color.first_run..color.last_run {
+        let run = b.runs[i]
+        if run.grouped {
+            if run.kind == .Spherical && use_bias {
+                push_sphericals(mut states, shared, mut b.spherical_groups[run.start..run.end], mut b.spherical_turns, step)
+            } else if run.kind == .Spherical {
+                relax_sphericals(mut states, shared, mut b.spherical_groups[run.start..run.end], mut b.spherical_turns,
+                    mut b.spherical_starts[run.start..run.end], step, is_last)
+            } else if use_bias {
+                push_revolutes(mut states, shared, mut b.revolute_groups[run.start..run.end], step)
+            } else {
+                relax_revolutes(mut states, shared, mut b.revolute_groups[run.start..run.end], mut b.revolute_starts[run.start..run.end], step, is_last)
+            }
+            continue
+        }
+        match run.kind {
+            .Filter => ()
+            .Parallel => for k in run.start..run.end { b.parallels[k].solve(mut states, shared, step) }
+            .Distance => for k in run.start..run.end { b.distances[k].solve(mut states, shared, step, use_bias) }
+            .Motor => for k in run.start..run.end { b.motors[k].solve(mut states, shared, step) }
+            .Prismatic => for k in run.start..run.end { b.prismatics[k].solve(mut states, shared, step, use_bias) }
+            .Revolute => for k in run.start..run.end { b.revolutes[k].solve(mut states, shared, step, use_bias) }
+            .Spherical => for k in run.start..run.end { b.sphericals[k].solve(mut states, shared, step, use_bias) }
+            .Weld => for k in run.start..run.end { b.welds[k].solve(mut states, shared, use_bias) }
+            .Wheel => for k in run.start..run.end { b.wheels[k].solve(mut states, shared, step, use_bias) }
+            .Mover => for k in run.start..run.end { b.movers[k].solve(mut states, shared, step) }
+            .Pogo => for k in run.start..run.end { b.pogos[k].solve(mut states, shared, step, use_bias) }
+            .MotionLock => for k in run.start..run.end { b.motion_locks[k].solve(mut states, shared, use_bias) }
+            .Tire => for k in run.start..run.end { b.tires[k].solve(mut states, shared, step, use_bias) }
+        }
+    }
+}
+
+/// Notes the joints of a color that pulled or turned harder than their thresholds. Those of the overflow have no events.
+priv fn note_loud_joints<M: Marks>(b: JointBuffers, mut loud: M, sims: [JointSim], color: ColorRange, inv_h: f32) {
+    for i in color.first_run..color.last_run {
+        let run = b.runs[i]
+        if !run.watched { continue }
+        if run.grouped {
+            for k in run.start..run.end {
+                for lane in 0..8u64 {
+                    if run.kind == .Spherical {
+                        let j = SphericalJoint {}
+                        b.spherical_groups[k].write(b.spherical_turns[..], lane, mut j)
+                        note_if_loud(mut loud, sims, b.spherical_groups[k].points.joints[lane], j.reaction(inv_h))
+                    } else {
+                        let j = RevoluteJoint {}
+                        b.revolute_groups[k].write(lane, mut j)
+                        note_if_loud(mut loud, sims, b.revolute_groups[k].points.joints[lane], j.reaction(inv_h))
+                    }
+                }
+            }
+            continue
+        }
+        match run.kind {
+            .Filter => ()
+            .Parallel => for s in b.parallels[run.start..run.end] { note_if_loud(mut loud, sims, s.base.joint, s.j.reaction(inv_h)) }
+            .Distance => for s in b.distances[run.start..run.end] { note_if_loud(mut loud, sims, s.base.joint, s.j.reaction(inv_h)) }
+            .Motor => for s in b.motors[run.start..run.end] { note_if_loud(mut loud, sims, s.base.joint, s.j.reaction(inv_h)) }
+            .Prismatic => for s in b.prismatics[run.start..run.end] { note_if_loud(mut loud, sims, s.base.joint, s.j.reaction(inv_h)) }
+            .Revolute => for s in b.revolutes[run.start..run.end] { note_if_loud(mut loud, sims, s.base.joint, s.j.reaction(inv_h)) }
+            .Spherical => for s in b.sphericals[run.start..run.end] { note_if_loud(mut loud, sims, s.base.joint, s.j.reaction(inv_h)) }
+            .Weld => for s in b.welds[run.start..run.end] { note_if_loud(mut loud, sims, s.base.joint, s.j.reaction(inv_h)) }
+            .Wheel => for s in b.wheels[run.start..run.end] { note_if_loud(mut loud, sims, s.base.joint, s.j.reaction(s.base.frame_a.q, s.base.frame_b.q, inv_h)) }
+            .Mover => for s in b.movers[run.start..run.end] { note_if_loud(mut loud, sims, s.base.joint, s.j.reaction(inv_h)) }
+            .Pogo => for s in b.pogos[run.start..run.end] { note_if_loud(mut loud, sims, s.base.joint, s.j.reaction(inv_h)) }
+            .MotionLock => for s in b.motion_locks[run.start..run.end] { note_if_loud(mut loud, sims, s.base.joint, s.j.reaction(inv_h)) }
+            .Tire => for s in b.tires[run.start..run.end] { note_if_loud(mut loud, sims, s.base.joint, s.j.reaction(inv_h)) }
+        }
+    }
+}
+
+@inline
+priv fn note_if_loud<M: Marks>(mut loud: M, sims: [JointSim], joint: i32, reaction: (f32, f32)) {
+    if joint == NONE { return }
+    let sim = sims[joint.to_u64()]
+    if sim.force_threshold == std.f32.MAX && sim.torque_threshold == std.f32.MAX { return }
+    if reaction.0 >= sim.force_threshold || reaction.1 >= sim.torque_threshold { loud.mark(joint) }
+}
+
+/// Keeps what the joints did, for the next step and for who asks.
+priv fn store_joints(mut store: JointStore, b: JointBuffers) {
+    for s in b.parallels { store.parallels.items[s.base.slot.to_u64()] = s.j }
+    for s in b.distances { store.distances.items[s.base.slot.to_u64()] = s.j }
+    for s in b.motors { store.motors.items[s.base.slot.to_u64()] = s.j }
+    for s in b.prismatics { store.prismatics.items[s.base.slot.to_u64()] = s.j }
+    for s in b.revolutes { store.revolutes.items[s.base.slot.to_u64()] = s.j }
+    for s in b.sphericals { store.sphericals.items[s.base.slot.to_u64()] = s.j }
+    for s in b.welds { store.welds.items[s.base.slot.to_u64()] = s.j }
+    for s in b.wheels { store.wheels.items[s.base.slot.to_u64()] = s.j }
+    for s in b.movers { store.movers.items[s.base.slot.to_u64()] = s.j }
+    for s in b.pogos { store.pogos.items[s.base.slot.to_u64()] = s.j }
+    for s in b.motion_locks { store.motion_locks.items[s.base.slot.to_u64()] = s.j }
+    for s in b.tires { store.tires.items[s.base.slot.to_u64()] = s.j }
+    for g in b.spherical_groups {
+        for lane in 0..8u64 {
+            let slot = g.points.slots[lane]
+            if slot != NONE { g.write(b.spherical_turns[..], lane, mut store.sphericals.items[slot.to_u64()]) }
+        }
+    }
+    for g in b.revolute_groups {
+        for lane in 0..8u64 {
+            let slot = g.points.slots[lane]
+            if slot != NONE { g.write(lane, mut store.revolutes.items[slot.to_u64()]) }
+        }
+    }
+}
+
+/// Writes an event for each joint that was noted, in the order of their places.
+priv fn report_joints(mut w: World) {
+    if w.joints.ids.count() == 0 { return }
+    for word in 0..w.step.joints.loud.word_len() {
+        let bits = w.step.joints.loud.word(word)
+        while bits != 0 {
+            let id = (64 * word + bits.trailing_zeros()).to_i32()
+            bits = bits.clear_lowest()
+            w.joints.events.push(JointEvent { joint: joint_id(w, id), user_data: w.joints.list[id.to_u64()].user_data })
+        }
+    }
+}

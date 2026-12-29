@@ -1,0 +1,122 @@
+/// The triangles near each contact with a surface, kept from step to step with what the last search for points found at each of them.
+namespace bbox3d
+
+/// The part of a surface that is near a shape: a run in the lists of the pool.
+@derive(Copy)
+pub struct Patch {
+    /// The triangles are all those in this box of the world. As long as the shape stays inside nobody looks for others.
+    pub bounds: AABB = AABB {},
+    pub start: i32 = 0,
+    pub count: i32 = 0,
+    /// The run has room for `SMALLEST_PATCH` triangles, doubled so many times. `NONE` if there is no run.
+    pub size: i32 = NONE,
+}
+
+priv const SMALLEST_PATCH: i32 = 8
+
+/// One list for all, and a list of free runs for each size.
+pub struct PatchPool {
+    /// By the ids of the contacts, as long as the greatest one with a surface.
+    pub patches: Vec<Patch> = [],
+    pub caches: TriangleCaches = TriangleCaches {},
+    /// How much of the lists is in runs, free or not. They can be longer.
+    priv used: u64 = 0,
+    priv free: Vec<Vec<i32>> = [],
+    /// Whether any patch got other triangles since `load`.
+    pub has_replaced: bool = false,
+}
+
+/// Makes the patch of a contact of another pool all that there is, as that of contact 0.
+pub fn PatchPool.load(mut pool: PatchPool, from: PatchPool, contact: i32) {
+    let patch = from.patches[contact.to_u64()]
+    // A run is given back to the list of its size, so there has to be one.
+    while count_of(pool.free) <= patch.size { pool.free.push(Vec.with_capacity<i32>(4)) }
+    for runs in mut pool.free { runs.clear() }
+    pool.has_replaced = false
+    pool.used = if patch.size == NONE { 0 } else { patch_room(patch.size) }
+    grow_to(mut pool.patches, 1, Patch {})
+    grow_to(mut pool.caches.triangles, pool.used, 0)
+    grow_to(mut pool.caches.sat, pool.used, SatCache {})
+    grow_to(mut pool.caches.simplex, pool.used, SimplexCache {})
+    pool.patches[0] = Patch { start: 0, ..patch }
+    for i in 0..patch.count.to_u64() {
+        let at = patch.start.to_u64() + i
+        pool.caches.triangles[i] = from.caches.triangles[at]
+        pool.caches.sat[i] = from.caches.sat[at]
+        pool.caches.simplex[i] = from.caches.simplex[at]
+    }
+}
+
+/// Gives a contact another run, for `count` triangles in a box, which the caller will write. Says where it starts.
+pub fn PatchPool.exchange(mut pool: PatchPool, contact: i32, bounds: AABB, count: u64) -> i32 {
+    let old = pool.patches[contact.to_u64()]
+    let (start, size) = alloc_run(mut pool, count.to_i32())
+    if old.size != NONE { pool.free[old.size.to_u64()].push(old.start) }
+    pool.patches[contact.to_u64()] = Patch { bounds: bounds, start: start, count: count.to_i32(), size: size }
+    start
+}
+
+/// Gives a new contact a patch, still empty.
+pub fn PatchPool.open(mut pool: PatchPool, contact: i32) {
+    grow_to(mut pool.patches, contact.to_u64() + 1, Patch {})
+    pool.patches[contact.to_u64()] = Patch {}
+}
+
+/// Gives back the run of a contact.
+pub fn PatchPool.close(mut pool: PatchPool, contact: i32) {
+    let patch = pool.patches[contact.to_u64()]
+    if patch.size != NONE { pool.free[patch.size.to_u64()].push(patch.start) }
+    pool.patches[contact.to_u64()] = Patch {}
+}
+
+/// The room of a run.
+priv fn patch_room(size: i32) -> u64 { SMALLEST_PATCH.to_u64() << size.to_u32() }
+
+/// A run with room for `count` triangles: where it starts, and its size.
+priv fn alloc_run(mut pool: PatchPool, count: i32) -> (i32, i32) {
+    let size: i32 = 0
+    let room = SMALLEST_PATCH
+    while room < count {
+        room = 2 * room
+        size += 1
+    }
+    while count_of(pool.free) <= size { pool.free.push(Vec.with_capacity<i32>(32)) }
+    if pool.free[size.to_u64()].try_pop() is .Some(start) { return (start, size) }
+    let start = pool.used
+    let end = start + room.to_u64()
+    pool.used = end
+    grow_to(mut pool.caches.triangles, end, 0)
+    grow_to(mut pool.caches.sat, end, SatCache {})
+    grow_to(mut pool.caches.simplex, end, SimplexCache {})
+    (start.to_i32(), size)
+}
+
+/// Often the shape moved, and still is over the triangles that it was over.
+@inline
+priv fn same_triangles(a: [i32], b: [i32]) -> bool {
+    if a.len != b.len { return false }
+    for i in 0..a.len { if a[i] != b[i] { return false } }
+    true
+}
+
+/// Makes the triangles of a contact those in `found`. The ones that it has already keep what is known of them. Both go from the least to the
+/// greatest.
+pub fn PatchPool.replace(mut pool: PatchPool, contact: i32, found: [i32]) {
+    let old = pool.patches[contact.to_u64()]
+    if old.size != NONE && same_triangles(pool.caches.triangles[old.start.to_u64()..(old.start + old.count).to_u64()], found) { return }
+    pool.has_replaced = true
+    // Into another run, since the old one is read meanwhile.
+    let (start, size) = alloc_run(mut pool, found.len.to_i32())
+    let from = old.start.to_u64()
+    let end = from + old.count.to_u64()
+    for i in 0..found.len {
+        let to = start.to_u64() + i
+        while from < end && pool.caches.triangles[from] < found[i] { from += 1 }
+        let known = from < end && pool.caches.triangles[from] == found[i]
+        pool.caches.triangles[to] = found[i]
+        pool.caches.sat[to] = if known { pool.caches.sat[from] } else { SatCache {} }
+        pool.caches.simplex[to] = if known { pool.caches.simplex[from] } else { SimplexCache {} }
+    }
+    if old.size != NONE { pool.free[old.size.to_u64()].push(old.start) }
+    pool.patches[contact.to_u64()] = Patch { bounds: old.bounds, start: start, count: found.len.to_i32(), size: size }
+}

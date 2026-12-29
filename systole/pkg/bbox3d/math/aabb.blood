@@ -27,7 +27,7 @@ pub fn AABB.from_points(points: [Vec3], radius: f32) -> AABB {
 }
 
 /// Whether `b` is inside `a`.
-@inline
+@inline(always)
 pub fn AABB.contains(a: AABB, b: AABB) -> bool {
     if a.lower_bound.x > b.lower_bound.x || b.upper_bound.x > a.upper_bound.x { return false }
     if a.lower_bound.y > b.lower_bound.y || b.upper_bound.y > a.upper_bound.y { return false }
@@ -67,7 +67,7 @@ pub fn AABB.add_point(a: AABB, point: Vec3) -> AABB {
 }
 
 /// The box grown by `extension` on every side.
-@inline
+@inline(always)
 pub fn AABB.inflate(a: AABB, extension: f32) -> AABB {
     let r = Vec3.splat(extension)
     AABB { lower_bound: a.lower_bound.sub(r), upper_bound: a.upper_bound.add(r) }
@@ -99,7 +99,14 @@ pub fn AABB.overlaps(a: AABB, b: AABB) -> bool {
 @inline(always)
 pub fn AABB.transform(a: AABB, t: Transform) -> AABB {
     let center = t.point(a.center())
-    let extent = Matrix3.from_quat(t.q).abs().mul_vec(a.extents())
+    let m = Matrix3.from_quat(t.q)
+    let e = a.extents()
+    // The absolute values of the matrix, times the extents.
+    let extent = Vec3 {
+        x: abs_f32(m.cx.x) * e.x + abs_f32(m.cy.x) * e.y + abs_f32(m.cz.x) * e.z
+        y: abs_f32(m.cx.y) * e.x + abs_f32(m.cy.y) * e.y + abs_f32(m.cz.y) * e.z
+        z: abs_f32(m.cx.z) * e.x + abs_f32(m.cy.z) * e.y + abs_f32(m.cz.z) * e.z
+    }
     AABB { lower_bound: center.sub(extent), upper_bound: center.add(extent) }
 }
 

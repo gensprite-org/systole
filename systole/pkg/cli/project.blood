@@ -214,6 +214,40 @@ pub fn Project.models(p: Project) -> Vec<systole.ModelInfo> needs { std.sys.Fs }
     out
 }
 
+/// The triangles of a model for a collider in its shape. An editor also gets those of the game that it edits, as for [[Project.models]].
+pub fn Project.solid(p: Project, file: str) -> str needs { std.sys.Fs } fails { systole.Refusal } {
+    let path = p.file("assets/$file")?
+    if !(std.sys.Fs.exists(path) ?? false) { if p.edits is .Some(e) { if e.dir != p.dir { path = std.path.join(e.dir, "assets/$file") } } }
+    if !is_model(file) || !(std.sys.Fs.exists(path) ?? false) { fail refuse("no_model", file, "there is no model `assets/$file`", systole.hint_for(file, [f.clone() for f in assets_in(p.dir) if is_model(f)])) }
+    match try systole_view.read_model(path, false) { .Ok(m) => std.json.encode(m.solid()), .Err(why) => fail refuse("bad_model", file, "can't use the model `assets/$file`: ${why.message}", "") }
+}
+
+/// What is wrong with a file with tiles, with its picture, and with the map that is asked for.
+fn Project.tile_problems(p: Project, asked: systole.Picture) -> Vec<systole.Problem> needs { std.sys.Fs } {
+    let out: Vec<systole.Problem> = []
+    let file = "assets/${asked.file}"
+    let path = (try p.file(file)).ok() ?? ""
+    if path == "" || !(std.sys.Fs.exists(path) ?? false) {
+        out.push(systole.Problem { code: "no_tiles", at: asked.at.clone(), message: "there are no tiles `$file`", hint: systole.hint_for(asked.file, [f.clone() for f in assets_in(p.dir) if f.ends_with(".json")]) })
+        return out
+    }
+    match try tiles_in(path, file) {
+        .Err(why) => {
+            for x in why.problems { out.push(systole.Problem { code: x.code.clone(), at: asked.at.clone(), message: "in `$file`, `${x.at}`: ${x.message}", hint: x.hint.clone() }) }
+            if out.len() == 0 { out.push(systole.Problem { code: why.code.clone(), at: asked.at.clone(), message: "in `$file`${if why.at == "" { "" } else { ", `${why.at}`" }}: ${why.message}", hint: why.hint.clone() }) }
+        }
+        .Ok(f) => {
+            let picture = (try p.file("assets/${f.image}")).ok() ?? ""
+            if picture == "" || !(std.sys.Fs.exists(picture) ?? false) { out.push(systole.Problem { code: "no_picture", at: asked.at.clone(), message: "in `$file`, `image`: there is no picture `assets/${f.image}`", hint: systole.hint_for(f.image, [x.clone() for x in assets_in(p.dir) if x.ends_with(".png")]) }) }
+            let maps = [m.name.clone() for m in f.maps]
+            if asked.part != "" && !maps.contains(asked.part) { out.push(systole.Problem { code: "no_map", at: "${asked.at.strip_suffix(".file") ?? asked.at}.map", message: "there is no map `${asked.part}` in `$file`", hint: systole.hint_for(asked.part, maps) }) }
+        }
+    }
+    out
+}
+
+fn tiles_in(path: str, shown: str) -> systole.TileFile needs { std.sys.Fs } fails { systole.Refusal } { systole.read_tiles(read_text(path, shown)?)? }
+
 /// What is in the files with materials that the game wrote. Those that can't be used are there too, with the reason.
 pub fn Project.materials(p: Project) -> Vec<systole.MaterialInfo> needs { std.sys.Fs } {
     let dirs: Vec<str> = [p.dir.clone()]
@@ -363,6 +397,13 @@ pub fn Project.missing_pictures(p: Project, pictures: Vec<systole.Picture>) -> V
         }
         let path = (try p.file("assets/${picture.file}")).ok() ?? ""
         let is_there = path != "" && (std.sys.Fs.exists(path) ?? false)
+        if picture.at.ends_with(".tiles.file") {
+            let known = "${picture.file} tiles ${picture.part}"
+            if seen.contains(known) { continue }
+            seen.push(known)
+            for why in p.tile_problems(picture) { problems.push(why.clone()) }
+            continue
+        }
         if picture.part != "" && picture.at.contains(".copies.materials.") {
             let known = "${picture.file} copies of ${picture.part}"
             if seen.contains(known) { continue }
@@ -371,7 +412,7 @@ pub fn Project.missing_pictures(p: Project, pictures: Vec<systole.Picture>) -> V
             if (try read_copies_in(path, picture.file)).ok() is .Some(f) { if p.part_problem(picture, f) is .Some(why) { problems.push(why.clone()) } }
             continue
         }
-        if picture.at.ends_with(".model.file") || picture.clip != "" || picture.part != "" {
+        if picture.at.ends_with(".model.file") || picture.at.ends_with(".collider.file") || picture.clip != "" || picture.part != "" {
             // Many things can have the same model, and reading it takes time.
             let known = "${picture.file} ${picture.clip} ${picture.part}"
             if seen.contains(known) { continue }

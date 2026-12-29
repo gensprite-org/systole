@@ -116,3 +116,31 @@ test "a low pass lets the low through and takes the high away" {
     n.hear([l])
     assert (n.next(2400)[4000].to_f64() - 0.5).abs() < 0.01
 }
+
+test "each side can be as loud as it wants, and goes there without a jump" {
+    let m = Mixer.new()
+    m.add("a.wav", flat(16384, 48000))
+    let p = playing("a", "a.wav", 0.5, 0.0)
+    p.left = 0.2
+    m.hear([p.clone()])
+    let first = m.next(480)
+    assert near(first[100], 0.05) && near(first[101], 0.25)
+    p.time = 0.01
+    p.left = 1.0
+    p.right = 0.2
+    m.hear([p])
+    let out = m.next(480)
+    for i in 1..480u64 { assert out[i * 2] >= out[i * 2 - 2] && out[i * 2 + 1] <= out[i * 2 - 1] && out[i * 2] - out[i * 2 - 2] < 0.01 }
+    let after = m.next(480)
+    assert near(after[100], 0.25) && near(after[101], 0.05)
+}
+
+test "what is only on one side isn't taken for silence" {
+    let m = Mixer.new()
+    m.add("a.wav", flat(16384, 48000))
+    let p = playing("a", "a.wav", 1.0, 0.0)
+    p.left = 0.0
+    m.hear([p])
+    let _first = m.next(480)
+    assert near(m.next(480)[101], 0.5)
+}

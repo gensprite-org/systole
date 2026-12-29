@@ -1,0 +1,228 @@
+/// A compound as the bytes that Box3D keeps it in, for programs that bake their levels before they are played.
+namespace bbox3d
+
+/// What the bytes of a compound begin with. It changes when what they mean does, also if that is what its hulls or its meshes mean.
+pub const COMPOUND_VERSION: u64 = 0x9E4B17D3A25C68F1 ^ MESH_VERSION ^ HULL_VERSION
+
+priv const COMPOUND_HEADER: u64 = 96
+priv const HULL_PART: u64 = 36
+priv const MESH_PART: u64 = 52
+
+/// Where the lists of a compound begin in its bytes.
+priv struct CompoundPlaces {
+    nodes: u64
+    materials: u64
+    capsules: u64
+    hulls: u64
+    /// Of each shared hull.
+    shared_hulls: Vec<u64>
+    meshes: u64
+    mesh_materials: u64
+    shared_meshes: Vec<u64>
+    spheres: u64
+    size: u64
+}
+
+/// How many bytes `Hull.write_bytes` makes.
+pub fn Hull.stored_size(h: Hull) -> u64 {
+    let (vertices, edges, faces) = (h.points.len(), h.edges.len(), h.planes.len())
+    HULL_HEADER + align8(vertices) + align8(12 * vertices) + align8(4 * edges) + align8(16 * faces) + align8(faces) + align8(4 * h.soa_points.len()) +
+        align8(4 * h.soa_normals.len()) + align8(4 * h.edge_cosines.len())
+}
+
+/// How many bytes `Mesh.write_bytes` makes.
+pub fn Mesh.stored_size(m: Mesh) -> u64 {
+    let (vertices, triangles) = (m.vertices.len(), m.triangles.len())
+    let size = MESH_HEADER + align8(32 * m.nodes.len()) + align8(12 * vertices) + align8(12 * triangles) + 2 * align8(triangles)
+    if m.edge_angles.is_empty() { return size }
+    size + align8(3 * triangles) + align8(vertices) + align8(4 * (vertices + 1)) + align8(2 * m.ring_codes.len() + 2 * ringed_count(m))
+}
+
+priv fn compound_places(c: Compound) -> CompoundPlaces {
+    let materials = COMPOUND_HEADER + align8(32 * c.nodes.len())
+    let capsules = materials + align8(40 * c.materials.len())
+    let hulls = capsules + align8(32 * c.capsules.len())
+    let at = hulls + align8(HULL_PART * c.hulls.len())
+    let shared_hulls: Vec<u64> = []
+    for h in c.shared_hulls {
+        shared_hulls.push(at)
+        at = at + align8(h.stored_size())
+    }
+    let meshes = at
+    let mesh_materials = meshes + align8(MESH_PART * c.meshes.len())
+    at = mesh_materials + align8(2 * c.mesh_materials.len())
+    let shared_meshes: Vec<u64> = []
+    for m in c.shared_meshes {
+        shared_meshes.push(at)
+        at = at + align8(m.stored_size())
+    }
+    CompoundPlaces {
+        nodes: COMPOUND_HEADER, materials: materials, capsules: capsules, hulls: hulls, shared_hulls: move shared_hulls, meshes: meshes,
+        mesh_materials: mesh_materials, shared_meshes: move shared_meshes, spheres: at, size: at + align8(20 * c.spheres.len()),
+    }
+}
+
+priv fn push_transform(mut out: std.bytes.Bytes, t: Transform) {
+    push_vec3(mut out, t.p)
+    push_vec3(mut out, t.q.v)
+    push_f32(mut out, t.q.s)
+}
+
+priv fn read_transform(data: [u8], at: u64) -> Transform { Transform { p: read_vec3(data, at), q: Quat { v: read_vec3(data, at + 12), s: read_f32(data, at + 24) } } }
+
+/// Appends the compound in little endian: the numbers, where each list starts, and the lists, each from a multiple of 8.
+pub fn Compound.write_bytes(c: Compound, mut out: std.bytes.Bytes) {
+    let start = out.len()
+    let at = compound_places(c)
+    out.push_u64_le(COMPOUND_VERSION)
+    out.push_u32_le(at.size.to_u32())
+    push_vec3(mut out, c.aabb.lower_bound)
+    push_vec3(mut out, c.aabb.upper_bound)
+    out.push_u32_le(c.tree_height.to_u32())
+    for n in [
+        at.nodes, c.nodes.len(), at.materials, c.materials.len(), at.capsules, c.capsules.len(), at.hulls, c.hulls.len(), c.shared_hulls.len(), at.meshes,
+        c.meshes.len(), c.shared_meshes.len(), at.spheres, c.spheres.len(),
+    ] { out.push_u32_le(n.to_u32()) }
+    pad8(mut out, start)
+    for n in c.nodes {
+        push_vec3(mut out, n.aabb.lower_bound)
+        push_vec3(mut out, n.aabb.upper_bound)
+        out.push_u32_le(n.flag_index)
+        out.push_u32_le(n.height.to_u32())
+    }
+    for m in c.materials { for word in material_words(m) { out.push_u64_le(word) } }
+    for one in c.capsules {
+        push_vec3(mut out, one.capsule.center1)
+        push_vec3(mut out, one.capsule.center2)
+        push_f32(mut out, one.capsule.radius)
+        out.push_u32_le(one.material_index.to_u32())
+    }
+    for one in c.hulls {
+        push_transform(mut out, one.transform)
+        out.push_u32_le(at.shared_hulls[one.hull.to_u64()].to_u32())
+        out.push_u32_le(one.material_index.to_u32())
+    }
+    pad8(mut out, start)
+    for h in c.shared_hulls { h.write_bytes(mut out) }
+    for one in c.meshes {
+        push_transform(mut out, one.transform)
+        push_vec3(mut out, one.scale)
+        out.push_u32_le(at.shared_meshes[one.mesh.to_u64()].to_u32())
+        out.push_u32_le((at.mesh_materials + 2 * one.first_material.to_u64()).to_u32())
+        out.push_u32_le(one.material_count)
+    }
+    pad8(mut out, start)
+    for m in c.mesh_materials { out.push_u16_le(m) }
+    pad8(mut out, start)
+    for m in c.shared_meshes { m.write_bytes(mut out) }
+    for one in c.spheres {
+        push_vec3(mut out, one.sphere.center)
+        push_f32(mut out, one.sphere.radius)
+        out.push_u32_le(one.material_index.to_u32())
+    }
+    pad8(mut out, start)
+}
+
+/// Sets the hash. Box3D has none for compounds.
+priv fn set_compound_hash(mut c: Compound) {
+    let bytes = std.bytes.Bytes.with_capacity(compound_places(c).size)
+    c.write_bytes(mut bytes)
+    c.hash = rapidhash(bytes.view_of())
+}
+
+/// How many items a list has and where it begins, from the numbers at two places. `.None` if it is not all in the bytes.
+priv fn read_list(data: [u8], place_at: u64, count_at: u64, size: u64) -> Option<(u64, u64)> {
+    let (place, count) = (read_i32(data, place_at), read_i32(data, count_at))
+    if place < 0 || count < 0 || place & 7 != 0 || place.to_u64() < COMPOUND_HEADER || place.to_u64() + count.to_u64() * size > data.len { return .None }
+    .Some((place.to_u64(), count.to_u64()))
+}
+
+/// The compound that `write_bytes` or Box3D wrote. `.None` for bytes of another version, for more or fewer of them, and for what is no sound compound.
+pub fn Compound.from_bytes(data: [u8]) -> Option<Compound> {
+    if data.len < COMPOUND_HEADER || word_at(data, 0) != COMPOUND_VERSION || read_i32(data, 8).to_i64() != data.len.to_i64() { return .None }
+    let (node_at, nodes) = read_list(data, 40, 44, 32)?
+    let (material_at, materials) = read_list(data, 48, 52, 40)?
+    let (capsule_at, capsules) = read_list(data, 56, 60, 32)?
+    let (hull_at, hulls) = read_list(data, 64, 68, HULL_PART)?
+    let (mesh_at, meshes) = read_list(data, 76, 80, MESH_PART)?
+    let (sphere_at, spheres) = read_list(data, 88, 92, 20)?
+    if nodes < 2 || capsules + hulls + meshes + spheres >= MAX_CHILD_SHAPES.to_u64() { return .None }
+
+    let c = Compound { aabb: AABB { lower_bound: read_vec3(data, 12), upper_bound: read_vec3(data, 24) }, tree_height: read_i32(data, 36) }
+    for i in 0..nodes {
+        let at = node_at + 32 * i
+        c.nodes.push(TreeNode {
+            aabb: AABB { lower_bound: read_vec3(data, at), upper_bound: read_vec3(data, at + 12) }, flag_index: std.bytes.load_u32_le(data, at + 24),
+            height: read_i32(data, at + 28),
+        })
+    }
+    for i in 0..materials {
+        let at = material_at + 40 * i
+        c.materials.push(SurfaceMaterial {
+            friction: read_f32(data, at), restitution: read_f32(data, at + 4), rolling_resistance: read_f32(data, at + 8), tangent_velocity: read_vec3(data, at + 12),
+            user_material_id: word_at(data, at + 24), custom_color: Color { bits: std.bytes.load_u32_le(data, at + 32) },
+        })
+    }
+    for i in 0..capsules {
+        let at = capsule_at + 32 * i
+        c.capsules.push(CompoundCapsule {
+            capsule: Capsule { center1: read_vec3(data, at), center2: read_vec3(data, at + 12), radius: read_f32(data, at + 24) },
+            material_index: std.bytes.load_u16_le(data, at + 28),
+        })
+    }
+    for i in 0..spheres {
+        let at = sphere_at + 20 * i
+        c.spheres.push(CompoundSphere { sphere: Sphere { center: read_vec3(data, at), radius: read_f32(data, at + 12) }, material_index: std.bytes.load_u16_le(data, at + 16) })
+    }
+    let blobs = SharedPlaces { places: Map.new(), left: data.len }
+    for i in 0..hulls {
+        let at = hull_at + HULL_PART * i
+        let place = read_i32(data, at + 28)
+        let index = blobs.places.get_cloned(place) ?? NULL_INDEX
+        if index == NULL_INDEX {
+            index = c.shared_hulls.len().to_u32()
+            // A hull and a mesh say their size at different places.
+            c.shared_hulls.push(Hull.from_bytes(blob_at(data, mut blobs, place, 144)?)?)
+            let _ = blobs.places.insert(place, index)
+        }
+        c.hulls.push(CompoundHull { hull: index, transform: read_transform(data, at), material_index: std.bytes.load_u16_le(data, at + 32) })
+    }
+    let mesh_material_at = mesh_at + align8(MESH_PART * meshes)
+    for i in 0..meshes {
+        let at = mesh_at + MESH_PART * i
+        let place = read_i32(data, at + 40)
+        let index = blobs.places.get_cloned(place) ?? NULL_INDEX
+        if index == NULL_INDEX {
+            index = c.shared_meshes.len().to_u32()
+            c.shared_meshes.push(Mesh.from_bytes(blob_at(data, mut blobs, place, 16)?)?)
+            let _ = blobs.places.insert(place, index)
+        }
+        let count = std.bytes.load_u32_le(data, at + 48)
+        // The materials of one mesh follow those of the one before.
+        let first = c.mesh_materials.len()
+        if read_i32(data, at + 44).to_i64() != (mesh_material_at + 2 * first).to_i64() || mesh_material_at + 2 * (first + count.to_u64()) > data.len { return .None }
+        for k in 0..count.to_u64() { c.mesh_materials.push(std.bytes.load_u16_le(data, mesh_material_at + 2 * (first + k))) }
+        c.meshes.push(CompoundMesh {
+            mesh: index, transform: read_transform(data, at), scale: read_vec3(data, at + 28), first_material: first.to_u32(), material_count: count,
+        })
+    }
+    if !c.is_valid() { return .None }
+    // As it was, and not only something that can be read.
+    let again = std.bytes.Bytes.with_capacity(data.len)
+    c.write_bytes(mut again)
+    if again.view_of() != data { return .None }
+    c.hash = rapidhash(data)
+    .Some(move c)
+}
+
+/// Which hulls or meshes were read, by where they are, and how many bytes more can be. If they lie one in another they end soon.
+priv struct SharedPlaces { places: Map<i32, u32>, left: u64 }
+
+/// The bytes of a hull or a mesh, which say how many they are `size_at` bytes after their beginning.
+priv fn blob_at(data: [u8], mut blobs: SharedPlaces, place: i32, size_at: u64) -> Option<[u8]> from { data } {
+    if place < 0 || place & 7 != 0 || place.to_u64() < COMPOUND_HEADER || place.to_u64() + size_at + 4 > data.len { return .None }
+    let size = read_i32(data, place.to_u64() + size_at)
+    if size < 0 || place.to_u64() + size.to_u64() > data.len || size.to_u64() > blobs.left { return .None }
+    blobs.left -= size.to_u64()
+    .Some(data[place.to_u64()..place.to_u64() + size.to_u64()])
+}

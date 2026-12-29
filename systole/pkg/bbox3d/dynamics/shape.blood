@@ -2,11 +2,15 @@
 namespace bbox3d
 
 /// Bits of `Shape.flags`.
+/// Sensors see it or, if it is one, it sees.
+pub const SHAPE_SENSOR_EVENTS: u32 = 0x1
 pub const SHAPE_CONTACT_EVENTS: u32 = 0x2
 pub const SHAPE_CUSTOM_FILTERING: u32 = 0x4
 pub const SHAPE_HIT_EVENTS: u32 = 0x8
 pub const SHAPE_PRE_SOLVE_EVENTS: u32 = 0x10
 pub const SHAPE_SPECULATIVE: u32 = 0x40
+/// It has a `Sensor`, and never a contact.
+pub const SHAPE_SENSOR: u32 = 0x100
 
 @derive(Copy)
 pub enum Geometry {
@@ -14,6 +18,12 @@ pub enum Geometry {
     Capsule { capsule: Capsule },
     /// A place in the hulls of the world.
     Hull { hull: i32 },
+    /// A place in the meshes of the world, and how large the shape is along each axis. Below zero it is mirrored.
+    Mesh { mesh: i32, scale: Vec3 },
+    /// A place in the height fields of the world. Only on static bodies, as is a compound.
+    HeightField { field: i32 },
+    /// A place in the compounds of the world.
+    Compound { compound: i32 },
 }
 
 /// Its place in `World.shapes` never changes.
@@ -34,63 +44,102 @@ pub struct Shape {
     pub aabb: AABB = AABB {},
     pub local_centroid: Vec3 = Vec3 {},
     pub filter: Filter = Filter {},
+    /// The first of its materials. The others, if it has more, are in `World.shape_materials`.
     pub material: SurfaceMaterial = SurfaceMaterial {},
+    pub material_count: i32 = 1,
     pub geometry: Geometry = .Sphere { sphere: Sphere {} },
     pub user_data: u64 = 0,
     /// Counts how many shapes have had this place.
     pub generation: u16 = 0,
+    /// Its place in `World.sensors`, or `NONE`.
+    pub sensor_index: i32 = NONE,
+}
+
+/// Whether it is solid, without a dent. Only such shapes touch a surface, roll, float and are swept.
+@inline
+pub fn Geometry.is_convex(g: Geometry) -> bool {
+    match g {
+        .Sphere { .. } | .Capsule { .. } | .Hull { .. } => true,
+        .Mesh { .. } | .HeightField { .. } | .Compound { .. } => false,
+    }
 }
 
 @inline
-pub fn Geometry.aabb(g: Geometry, hulls: [Hull], transform: Transform) -> AABB {
+pub fn Geometry.is_round(g: Geometry) -> bool { g is .Sphere { .. } || g is .Capsule { .. } }
+
+/// Whether it can only be on a static body.
+@inline
+pub fn Geometry.is_only_static(g: Geometry) -> bool { g is .HeightField { .. } || g is .Compound { .. } }
+
+@inline
+pub fn Geometry.aabb(g: Geometry, solids: Solids, transform: Transform) -> AABB {
     match g {
         .Sphere { sphere } => sphere.aabb(transform),
         .Capsule { capsule } => capsule.aabb(transform),
-        .Hull { hull } => hulls[hull.to_u64()].world_aabb(transform),
+        .Hull { hull } => solids.hulls.items[hull.to_u64()].world_aabb(transform),
+        .Mesh { mesh, scale } => solids.meshes.items[mesh.to_u64()].world_aabb(scale, transform),
+        .HeightField { field } => solids.fields.items[field.to_u64()].world_aabb(transform),
+        .Compound { compound } => solids.compounds.items[compound.to_u64()].world_aabb(transform),
     }
 }
 
 /// The box of a shape grown on every side.
 @inline
-pub fn Geometry.fat_aabb(g: Geometry, hulls: [Hull], transform: WorldTransform, extra: f32) -> AABB {
+pub fn Geometry.fat_aabb(g: Geometry, solids: Solids, transform: WorldTransform, extra: f32) -> AABB {
     let r = Vec3.splat(extra)
-    let local = g.aabb(hulls, Transform { p: transform.p.to_vec3(), q: transform.q })
+    let local = g.aabb(solids, Transform { p: transform.p.to_vec3(), q: transform.q })
     AABB { lower_bound: local.lower_bound.sub(r), upper_bound: local.upper_bound.add(r) }
 }
 
-pub fn Geometry.centroid(g: Geometry, hulls: [Hull]) -> Vec3 {
+/// The box around a convex shape at both transforms.
+pub fn Geometry.swept_aabb(g: Geometry, solids: Solids, xf1: Transform, xf2: Transform) -> AABB {
+    match g {
+        .Sphere { sphere } => sphere.swept_aabb(xf1, xf2),
+        .Capsule { capsule } => capsule.swept_aabb(xf1, xf2),
+        .Hull { hull } => solids.hulls.items[hull.to_u64()].swept_aabb(xf1, xf2),
+        .Mesh { .. } | .HeightField { .. } | .Compound { .. } => AABB {},
+    }
+}
+
+pub fn Geometry.centroid(g: Geometry, solids: Solids) -> Vec3 {
     match g {
         .Sphere { sphere } => sphere.center,
         .Capsule { capsule } => capsule.center1.lerp(capsule.center2, 0.5),
-        .Hull { hull } => hulls[hull.to_u64()].center,
+        .Hull { hull } => solids.hulls.items[hull.to_u64()].center,
+        .Mesh { mesh, scale } => solids.meshes.items[mesh.to_u64()].world_aabb(scale, Transform.IDENTITY).center(),
+        .HeightField { field } => solids.fields.items[field.to_u64()].world_aabb(Transform.IDENTITY).center(),
+        .Compound { compound } => solids.compounds.items[compound.to_u64()].world_aabb(Transform.IDENTITY).center(),
     }
 }
 
 /// How much the box in the tree is grown: more for larger shapes, up to a limit.
-pub fn Geometry.aabb_margin(g: Geometry, hulls: [Hull]) -> f32 {
+pub fn Geometry.aabb_margin(g: Geometry, solids: Solids) -> f32 {
     let margin: f32 = match g {
         .Sphere { sphere } => sphere.radius,
         .Capsule { capsule } => 0.5 * capsule.center2.distance(capsule.center1) + capsule.radius,
         .Hull { hull } => {
-            let h = hulls[hull.to_u64()]
+            let h = solids.hulls.items[hull.to_u64()]
             let most: f32 = 0.0
             for p in h.points { most = max_f32(most, p.distance_squared(h.center)) }
             most.sqrt()
         }
+        .Mesh { .. } | .HeightField { .. } | .Compound { .. } => return MAX_AABB_MARGIN,
     }
     min_f32(MAX_AABB_MARGIN, AABB_MARGIN_FRACTION * margin)
 }
 
-pub fn Geometry.mass(g: Geometry, hulls: [Hull], density: f32) -> MassData {
+pub fn Geometry.mass(g: Geometry, solids: Solids, density: f32) -> MassData {
     match g {
         .Sphere { sphere } => sphere.mass(density),
         .Capsule { capsule } => capsule.mass(density),
-        .Hull { hull } => hulls[hull.to_u64()].mass(density),
+        .Hull { hull } => solids.hulls.items[hull.to_u64()].mass(density),
+        // There is nothing inside, or it never moves.
+        .Mesh { .. } | .HeightField { .. } | .Compound { .. } => MassData {},
     }
 }
 
 /// How far the shape reaches from a point, at least and at most.
-pub fn Geometry.extent(g: Geometry, hulls: [Hull], from: Vec3) -> ShapeExtent {
+pub fn Geometry.extent(g: Geometry, solids: Solids, from: Vec3) -> ShapeExtent {
     match g {
         .Sphere { sphere } => ShapeExtent { min_extent: sphere.radius, max_extent: sphere.center.sub(from).abs().add(Vec3.splat(sphere.radius)) },
         .Capsule { capsule } => {
@@ -98,29 +147,35 @@ pub fn Geometry.extent(g: Geometry, hulls: [Hull], from: Vec3) -> ShapeExtent {
             let c2 = capsule.center2.sub(from)
             ShapeExtent { min_extent: capsule.radius, max_extent: c1.abs().max(c2.abs()).add(Vec3.splat(capsule.radius)) }
         }
-        .Hull { hull } => hulls[hull.to_u64()].extent(from),
+        .Hull { hull } => solids.hulls.items[hull.to_u64()].extent(from),
+        .Mesh { mesh, scale } => solids.meshes.items[mesh.to_u64()].extent(scale, from),
+        // It is only on static bodies, where this does not count.
+        .HeightField { .. } => ShapeExtent {},
+        .Compound { compound } => solids.compounds.items[compound.to_u64()].extent(from),
     }
 }
 
-/// The least that it takes to go through the shape.
+/// The least that it takes to go through a convex shape.
 @inline
-pub fn Geometry.min_extent(g: Geometry, hulls: [Hull]) -> f32 {
+pub fn Geometry.min_extent(g: Geometry, solids: Solids) -> f32 {
     match g {
         .Sphere { sphere } => sphere.radius,
         .Capsule { capsule } => capsule.radius,
-        .Hull { hull } => hulls[hull.to_u64()].inner_radius,
+        .Hull { hull } => solids.hulls.items[hull.to_u64()].inner_radius,
+        .Mesh { .. } | .HeightField { .. } | .Compound { .. } => 0.0,
     }
 }
 
-/// The area of its shadow on a plane.
-pub fn Geometry.projected_area(g: Geometry, hulls: [Hull], normal: Vec3) -> f32 {
+/// The area of the shadow of a convex shape on a plane.
+pub fn Geometry.projected_area(g: Geometry, solids: Solids, normal: Vec3) -> f32 {
     match g {
         .Sphere { sphere } => PI * sphere.radius * sphere.radius,
         .Capsule { capsule } => {
             let length = capsule.center2.sub(capsule.center1).cross(normal).length()
             PI * capsule.radius * capsule.radius + 2.0 * capsule.radius * length
         }
-        .Hull { hull } => hulls[hull.to_u64()].projected_area(normal),
+        .Hull { hull } => solids.hulls.items[hull.to_u64()].projected_area(normal),
+        .Mesh { .. } | .HeightField { .. } | .Compound { .. } => 0.0,
     }
 }
 
@@ -128,16 +183,16 @@ pub fn Geometry.projected_area(g: Geometry, hulls: [Hull], normal: Vec3) -> f32 
 @inline
 pub fn Geometry.core_points(g: Geometry) -> [Vec3; 2] {
     match g {
-        .Sphere { sphere } => [sphere.center, sphere.center],
+        .Sphere { sphere } => [sphere.center, Vec3.ZERO],
         .Capsule { capsule } => [capsule.center1, capsule.center2],
-        .Hull { hull: _ } => [Vec3.ZERO; 2],
+        .Hull { .. } | .Mesh { .. } | .HeightField { .. } | .Compound { .. } => [Vec3.ZERO; 2],
     }
 }
 
-/// The points that the shape is wrapped around, for a `ShapeProxy`. `core` is what `core_points` gave.
+/// The points that a convex shape is wrapped around, for a `ShapeProxy`. `core` is what `core_points` gave.
 @inline
-pub fn Geometry.cloud(g: Geometry, hulls: [Hull], core: [Vec3]) -> [Vec3] from { hulls, core } {
-    if g is .Hull { hull } { return hulls[hull.to_u64()].points[..] }
+pub fn Geometry.cloud(g: Geometry, solids: Solids, core: [Vec3]) -> [Vec3] from { solids, core } {
+    if g is .Hull { hull } { return solids.hulls.items[hull.to_u64()].points[..] }
     if g is .Sphere { sphere: _ } { return core[0..1] }
     core[0..2]
 }
@@ -148,12 +203,12 @@ pub fn Geometry.radius(g: Geometry) -> f32 {
     match g {
         .Sphere { sphere } => sphere.radius,
         .Capsule { capsule } => capsule.radius,
-        .Hull { hull: _ } => 0.0,
+        .Hull { .. } | .Mesh { .. } | .HeightField { .. } | .Compound { .. } => 0.0,
     }
 }
 
 /// Casts a ray, in the frame where the shape has the transform.
-pub fn Geometry.ray_cast(g: Geometry, hulls: [Hull], transform: Transform, input: RayCastInput) -> CastOutput {
+pub fn Geometry.ray_cast(g: Geometry, solids: Solids, transform: Transform, input: RayCastInput) -> CastOutput {
     let local = RayCastInput {
         origin: transform.inv_point(input.origin),
         translation: transform.q.inv_rotate(input.translation),
@@ -162,13 +217,16 @@ pub fn Geometry.ray_cast(g: Geometry, hulls: [Hull], transform: Transform, input
     let out = match g {
         .Sphere { sphere } => sphere.ray_cast(local),
         .Capsule { capsule } => capsule.ray_cast(local),
-        .Hull { hull } => hulls[hull.to_u64()].ray_cast(local),
+        .Hull { hull } => solids.hulls.items[hull.to_u64()].ray_cast(local),
+        .Mesh { mesh, scale } => solids.meshes.items[mesh.to_u64()].ray_cast(scale, local),
+        .HeightField { field } => solids.fields.items[field.to_u64()].ray_cast(local),
+        .Compound { compound } => solids.compounds.items[compound.to_u64()].ray_cast(local),
     }
     CastOutput { point: transform.point(out.point), normal: transform.q.rotate(out.normal), ..out }
 }
 
 /// Casts another shape against this one.
-pub fn Geometry.shape_cast(g: Geometry, hulls: [Hull], transform: Transform, input: ShapeCastInput) -> CastOutput {
+pub fn Geometry.shape_cast(g: Geometry, solids: Solids, transform: Transform, input: ShapeCastInput) -> CastOutput {
     let points: [Vec3; 128] = [Vec3.ZERO; 128]
     let n = std.num.min(input.proxy.points[..].len(), 128)
     for i in 0..n { points[i] = transform.inv_point(input.proxy.points[i]) }
@@ -181,15 +239,63 @@ pub fn Geometry.shape_cast(g: Geometry, hulls: [Hull], transform: Transform, inp
     let out = match g {
         .Sphere { sphere } => sphere.shape_cast(local),
         .Capsule { capsule } => capsule.shape_cast(local),
-        .Hull { hull } => hulls[hull.to_u64()].shape_cast(local),
+        .Hull { hull } => solids.hulls.items[hull.to_u64()].shape_cast(local),
+        .Mesh { mesh, scale } => solids.meshes.items[mesh.to_u64()].shape_cast(scale, local),
+        .HeightField { field } => solids.fields.items[field.to_u64()].shape_cast(local),
+        .Compound { compound } => solids.compounds.items[compound.to_u64()].shape_cast(local),
     }
     CastOutput { point: transform.point(out.point), normal: transform.q.rotate(out.normal), ..out }
 }
 
-pub fn Geometry.overlaps(g: Geometry, hulls: [Hull], transform: Transform, proxy: ShapeProxy) -> bool {
+/// The plane between a convex shape and a mover, in the frame where the shape has the transform. None if they do not touch, and for a shape that is not
+/// convex, which can have many: see `mover_planes`.
+pub fn Geometry.collide_mover(g: Geometry, solids: Solids, transform: Transform, mover: Capsule) -> Option<PlaneResult> {
+    let local = Capsule { center1: transform.inv_point(mover.center1), center2: transform.inv_point(mover.center2), radius: mover.radius }
+    let found = match g {
+        .Sphere { sphere } => sphere.collide_mover(local),
+        .Capsule { capsule } => capsule.collide_mover(local),
+        .Hull { hull } => solids.hulls.items[hull.to_u64()].collide_mover(local),
+        .Mesh { .. } | .HeightField { .. } | .Compound { .. } => { return Option.None<PlaneResult> },
+    }
+    let .Some(p) = found else { return .None }
+    .Some(place_plane(transform, p))
+}
+
+/// All the planes between a shape that is not convex and a mover, up to `capacity` of them.
+pub fn Geometry.mover_planes(g: Geometry, solids: Solids, transform: Transform, mover: Capsule, mut planes: Vec<PlaneResult>, capacity: u64) {
+    if !g.is_convex() {
+        planes.clear()
+        if capacity == 0 { return }
+        visit_local_planes(g, solids, transform, mover, { p =>
+            planes.push(p)
+            planes.len() < capacity
+        })
+    }
+    for p in mut planes { p = place_plane(transform, p) }
+}
+
+priv fn visit_local_planes(g: Geometry, solids: Solids, transform: Transform, mover: Capsule, f: |PlaneResult| -> bool) {
+    let local = Capsule { center1: transform.inv_point(mover.center1), center2: transform.inv_point(mover.center2), radius: mover.radius }
+    match g {
+        .Mesh { mesh, scale } => visit_mesh_planes(solids.meshes.items[mesh.to_u64()], scale, local, f),
+        .HeightField { field } => visit_height_field_planes(solids.fields.items[field.to_u64()], local, f),
+        .Compound { compound } => visit_compound_planes(solids.compounds.items[compound.to_u64()], local, f),
+        .Sphere { .. } | .Capsule { .. } | .Hull { .. } => (),
+    }
+}
+
+/// The same plane out of the frame of a shape.
+priv fn place_plane(transform: Transform, p: PlaneResult) -> PlaneResult {
+    PlaneResult { plane: Plane { normal: transform.q.rotate(p.plane.normal), offset: p.plane.offset }, point: transform.point(p.point), ..p }
+}
+
+pub fn Geometry.overlaps(g: Geometry, solids: Solids, transform: Transform, proxy: ShapeProxy) -> bool {
     match g {
         .Sphere { sphere } => sphere.overlap(transform, proxy),
         .Capsule { capsule } => capsule.overlap(transform, proxy),
-        .Hull { hull } => hulls[hull.to_u64()].overlap(transform, proxy),
+        .Hull { hull } => solids.hulls.items[hull.to_u64()].overlap(transform, proxy),
+        .Mesh { mesh, scale } => solids.meshes.items[mesh.to_u64()].overlap(scale, transform, proxy),
+        .HeightField { field } => solids.fields.items[field.to_u64()].overlap(transform, proxy),
+        .Compound { compound } => solids.compounds.items[compound.to_u64()].overlap(transform, proxy),
     }
 }

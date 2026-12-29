@@ -4,8 +4,22 @@ namespace bbox3d
 @derive(Copy)
 priv struct PairItem { key: u64 = 0, hash: u32 = 0 }
 
-/// Open addressing with steps of one. The key 0 stands for an empty place, and no pair has it.
+/// How many partners fit in the lines of a shape.
+priv const NEAR_PARTNERS: u64 = 31
+
+/// Shapes that a shape is in a pair with, each plus one, in two lines of memory that are read together. The last is not a partner: it says
+/// how many pairs, of those where this is the greater shape, are elsewhere.
+@derive(Copy) @align(128)
+priv struct PartnerLines { partners: [u32; 32] }
+
+/// Whether a pair is there is asked for one shape after another, and most often it is. So each shape has lines with its partners. A pair is
+/// with its greater shape, since what many others touch, such as the ground, is most often made first. If there is no room it is with the
+/// other, and only if there is none either, or if the pair has a child, it is among the items.
+///
+/// The items are open addressing with steps of one. The key 0 stands for an empty place, and no pair has it.
 pub struct PairSet {
+    priv lines: Vec<PartnerLines>
+    priv near: u64
     priv items: Vec<PairItem>
     priv used: u64
 }
@@ -39,17 +53,34 @@ pub fn bounding_power_of_2(x: u32) -> u32 { if x <= 1 { 1 } else { 32 - (x - 1).
 /// The exponent of the greatest power of two that is not over `x`.
 pub fn lower_power_of_2_exponent(x: u32) -> u32 requires x > 0 { 31 - x.leading_zeros() }
 
+/// A set with room for about `capacity` pairs, if a shape is in eight or more.
 pub fn PairSet.new(capacity: u32) -> PairSet {
-    let size = if capacity > 16 { round_up_power_of_2(capacity) } else { 16 }
-    PairSet { items: Vec.filled(size.to_u64(), PairItem {}), used: 0 }
+    PairSet { lines: Vec.with_capacity<PartnerLines>((capacity / 8 + 16).to_u64()), near: 0, items: Vec.filled(16, PairItem {}), used: 0 }
 }
 
 /// How many pairs there are.
-pub fn PairSet.len(set: PairSet) -> u64 { set.used }
+pub fn PairSet.len(set: PairSet) -> u64 { set.near + set.used }
 
 pub fn PairSet.clear(mut set: PairSet) {
+    set.lines.clear()
+    set.near = 0
     set.used = 0
     for item in mut set.items { item = PairItem {} }
+}
+
+/// Which places of the first or the second line have a partner, as bits.
+@inline(always)
+priv fn places_in(lines: PartnerLines, partner: u32, second: bool) -> u32 {
+    let wanted = std.simd.u32x8.splat(partner)
+    let at: u64 = if second { 16 } else { 0 }
+    let low = (std.simd.u32x8.load_slice(lines.partners, at) == wanted).bitmask()
+    low | ((std.simd.u32x8.load_slice(lines.partners, at + 8) == wanted).bitmask() << 8)
+}
+
+/// Which places of both have it.
+@inline(always)
+priv fn partner_places(lines: PartnerLines, partner: u32) -> u32 {
+    (places_in(lines, partner, false) | (places_in(lines, partner, true) << 16)) & 0x7FFFFFFF
 }
 
 /// Where a key is, or the empty place where it would go.
@@ -62,13 +93,21 @@ priv fn find_slot(items: [PairItem], key: u64, hash: u32) -> u64 {
 }
 
 @inline
-pub fn PairSet.contains(set: PairSet, key: u64) -> bool { set.contains_hashed(key, hash_key(key)) }
+pub fn PairSet.contains(set: PairSet, key: u64) -> bool {
+    let (a, b, child) = pair_of_key(key)
+    if child != 0 { return contains_far(set, key) }
+    let greater = b.to_u64()
+    if greater >= set.lines.len() { return false }
+    // Most are in the first line.
+    if places_in(set.lines[greater], a.to_u32() + 1, false) != 0 { return true }
+    if partner_places(set.lines[greater], a.to_u32() + 1) != 0 { return true }
+    if set.lines[greater].partners[NEAR_PARTNERS] == 0 { return false }
+    partner_places(set.lines[a.to_u64()], b.to_u32() + 1) != 0 || contains_far(set, key)
+}
 
-/// For a caller that has the hash already.
-@inline
-pub fn PairSet.contains_hashed(set: PairSet, key: u64, hash: u32) -> bool {
+priv fn contains_far(set: PairSet, key: u64) -> bool {
     let items: [PairItem] = set.items
-    items[find_slot(items, key, hash)].key == key
+    items[find_slot(items, key, hash_key(key))].key == key
 }
 
 @cold
@@ -85,20 +124,60 @@ priv fn grow_set(mut set: PairSet) {
 
 /// Says whether the key was there already.
 pub fn PairSet.add(mut set: PairSet, key: u64) -> bool requires key != 0 {
-    let hash = hash_key(key)
-    let slot = find_slot(set.items, key, hash)
-    if set.items[slot].hash != 0 { return true }
-    if 2 * set.used >= set.items.len() {
-        grow_set(mut set)
-        slot = find_slot(set.items, key, hash)
+    if set.contains(key) { return true }
+    let (a, b, child) = pair_of_key(key)
+    if child == 0 {
+        let greater = b.to_u64()
+        grow_to(mut set.lines, greater + 1, PartnerLines { partners: [0; 32] })
+        if add_near(mut set, greater, a.to_u32() + 1) { return false }
+        set.lines[greater].partners[NEAR_PARTNERS] += 1
+        if add_near(mut set, a.to_u64(), b.to_u32() + 1) { return false }
     }
-    set.items[slot] = PairItem { key: key, hash: hash }
-    set.used += 1
+    add_far(mut set, key)
     false
 }
 
-/// Says whether the key was there. Keys that had to step over its place move back, so that nothing marks where it was.
+/// Puts a partner in the line of a shape, if it has room.
+priv fn add_near(mut set: PairSet, shape: u64, partner: u32) -> bool {
+    let free = partner_places(set.lines[shape], 0)
+    if free == 0 { return false }
+    set.lines[shape].partners[free.trailing_zeros().to_u64()] = partner
+    set.near += 1
+    true
+}
+
+priv fn add_far(mut set: PairSet, key: u64) {
+    let hash = hash_key(key)
+    if 2 * set.used >= set.items.len() { grow_set(mut set) }
+    let slot = find_slot(set.items, key, hash)
+    set.items[slot] = PairItem { key: key, hash: hash }
+    set.used += 1
+}
+
+/// Says whether the key was there.
 pub fn PairSet.remove(mut set: PairSet, key: u64) -> bool {
+    let (a, b, child) = pair_of_key(key)
+    if child != 0 { return remove_far(mut set, key) }
+    let greater = b.to_u64()
+    if greater >= set.lines.len() { return false }
+    if remove_near(mut set, greater, a.to_u32() + 1) { return true }
+    if set.lines[greater].partners[NEAR_PARTNERS] == 0 { return false }
+    if !remove_near(mut set, a.to_u64(), b.to_u32() + 1) && !remove_far(mut set, key) { return false }
+    set.lines[greater].partners[NEAR_PARTNERS] -= 1
+    true
+}
+
+/// Takes a partner out of the line of a shape, if it is there.
+priv fn remove_near(mut set: PairSet, shape: u64, partner: u32) -> bool {
+    let places = partner_places(set.lines[shape], partner)
+    if places == 0 { return false }
+    set.lines[shape].partners[places.trailing_zeros().to_u64()] = 0
+    set.near -= 1
+    true
+}
+
+/// Keys that had to step over the place of this one move back, so that nothing marks where it was.
+priv fn remove_far(mut set: PairSet, key: u64) -> bool {
     let i = find_slot(set.items, key, hash_key(key))
     if set.items[i].hash == 0 { return false }
     set.items[i] = PairItem {}

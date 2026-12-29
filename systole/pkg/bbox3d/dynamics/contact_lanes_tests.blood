@@ -1,0 +1,106 @@
+/// The solver keeps contacts in its groups from step to step. Nothing may tell that from reading them anew.
+namespace bbox3d
+
+/// Boxes, balls and capsules that fall on a floor. Many fall asleep, and are hit by others later.
+priv fn rain() -> (World, Vec<BodyId>) fails { WorldError } {
+    let w = World.new(WorldDef {})?
+    let ground = w.create_body(BodyDef {})?
+    let _ = w.create_hull(ground, ShapeDef {}, Hull.from_offset_box(12.0, 0.5, 12.0, Vec3.new(0.0, -0.5, 0.0)))?
+    let ids: Vec<BodyId> = []
+    for i in 0..60i32 { ids.push(drop_one(mut w, i, 0.5 + (i / 9).to_f32() * 2.5)?) }
+    (w, ids)
+}
+
+priv fn drop_one(mut w: World, i: i32, height: f32) -> BodyId fails { WorldError } {
+    let at = Pos.new(-1.2 + 1.2 * (i % 3).to_f32() + 0.01 * (i % 7).to_f32(), height, -1.2 + 1.2 * ((i / 3) % 3).to_f32())
+    let id = w.create_body(BodyDef { body_type: .Dynamic, position: at })?
+    let def = ShapeDef { enable_hit_events: i % 4 == 0, material: SurfaceMaterial { restitution: if i % 5 == 0 { 0.4 } else { 0.0 }, rolling_resistance: 0.05 } }
+    match i % 3 {
+        0 => { let _ = w.create_hull(id, def, Hull.from_cube(0.5))? }
+        1 => { let _ = w.create_sphere(id, def, Sphere { radius: 0.45 })? }
+        _ => { let _ = w.create_capsule(id, def, Capsule { center1: Vec3.new(-0.2, 0.0, 0.0), center2: Vec3.new(0.2, 0.0, 0.0), radius: 0.3 })? }
+    }
+    id
+}
+
+/// Plays `rain`, with bodies that come and go and steps that solve nothing. Says for each step where all bodies are and what holds them.
+priv fn play(forgets: bool) -> Vec<u32> fails { WorldError } {
+    let (w, ids) = rain()?
+    let out: Vec<u32> = []
+    for n in 0..400i32 {
+        if n % 45 == 20 { w.destroy_body(ids[(n / 45).to_u64() * 5])? }
+        if n % 45 == 30 { ids[(n / 45).to_u64() * 5] = drop_one(mut w, n, 9.0)? }
+        if forgets { for id in 0..count_of(w.contacts) { w.step.outdated.set_grow(id) } }
+        w.step(if n % 50 == 40 { 0.0 } else { DT }, 4)?
+        assert w.find_fault() is .None
+        let hash = HASH_INIT
+        for id in ids {
+            if !w.is_body_valid(id) { continue }
+            let p = w.body_position(id)?
+            let v = w.body_linear_velocity(id)?
+            for x in [p.x, p.y, p.z, v.x, v.y, v.z] { hash = (hash ^ x.to_bits()).wrapping_mul(16777619) }
+            for c in w.body_contacts(id)? {
+                for m in w.contact_manifolds(c.id)? {
+                    for j in 0..m.point_count.to_u64() {
+                        let mp = m.points[j]
+                        for x in [mp.separation, mp.normal_impulse, mp.total_normal_impulse, mp.normal_velocity] {
+                            hash = (hash ^ x.to_bits()).wrapping_mul(16777619)
+                        }
+                        if mp.persisted { hash = hash ^ 1 }
+                    }
+                }
+            }
+        }
+        out.push(hash)
+    }
+    out
+}
+
+test "contacts that keep their lanes are as those that are read anew in each step" {
+    let kept = play(false)?
+    let read = play(true)?
+    for i in 0..kept.len() { assert kept[i] == read[i] }
+}
+
+/// The separations of the first contact of a body.
+priv fn separations(w: World, id: BodyId) -> [f32; 4] fails { WorldError } {
+    let out: [f32; 4] = [0.0; 4]
+    let m = w.contact_manifolds(w.body_contacts(id)?[0].id)?[0]
+    for j in 0..m.point_count.to_u64() { out[j] = m.points[j].separation }
+    out
+}
+
+test "a contact that wakes when the narrow phase is over is solved with the separations it slept with" {
+    let w = World.new(WorldDef {})?
+    let ground = w.create_body(BodyDef {})?
+    let _ = w.create_hull(ground, ShapeDef {}, Hull.from_offset_box(10.0, 0.5, 10.0, Vec3.new(0.0, -0.5, 0.0)))?
+    // It sinks slowly into the floor when it is put to sleep.
+    let sleeper = w.create_body(BodyDef { body_type: .Dynamic, position: Pos.new(0.0, 0.503, 0.0), linear_velocity: Vec3.new(0.05, -0.05, 0.0) })?
+    let _ = w.create_hull(sleeper, ShapeDef {}, Hull.from_cube(0.5))?
+    // Another two, so that there are groups for bodies on bodies before the ball comes, and its own lane waits for the sleeper unchanged.
+    let top: BodyId = BodyId {}
+    for i in 0..2 {
+        top = w.create_body(BodyDef { body_type: .Dynamic, position: Pos.new(5.0, 0.5 + i.to_f32(), 0.0) })?
+        let _ = w.create_hull(top, ShapeDef {}, Hull.from_cube(0.5))?
+    }
+    for _ in 0..3 { w.step(DT, 4)? }
+    w.set_awake(sleeper, false)?
+    w.set_awake(top, false)?
+    let slept = separations(w, sleeper)?
+
+    let ball = w.create_body(BodyDef { body_type: .Dynamic, position: Pos.new(0.0, 2.0, 0.0), linear_velocity: Vec3.new(0.0, -5.0, 0.0) })?
+    let _ = w.create_sphere(ball, ShapeDef { density: 10.0 }, Sphere { radius: 0.25 })?
+    let steps: i32 = 0
+    while !w.is_body_awake(sleeper)? {
+        w.step(DT, 4)?
+        steps += 1
+        assert steps < 60
+    }
+    // The contact of the ball may come first now.
+    for c in w.body_contacts(sleeper)? {
+        let m = w.contact_manifolds(c.id)?[0]
+        if m.point_count == 4 { for j in 0..4u64 { assert m.points[j].separation.to_bits() == slept[j].to_bits() } }
+    }
+    w.step(DT, 4)?
+    assert w.find_fault() is .None
+}

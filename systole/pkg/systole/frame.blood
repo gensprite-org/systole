@@ -72,8 +72,8 @@ fn visible_points(p: Place, half: Vec3, s: Sight) -> Vec<Vec3> {
     out
 }
 
-/// The camera that is in use, and how it turns places into pixels.
-pub struct Sight { camera: str, eye: Eye, flat: bool, width: f64, height: f64, half_wide: f64, half_high: f64, near: f64, far: f64, background: str }
+/// The camera that is in use, and how it turns places into pixels. One that `measures` only finds out how much room everything takes, wherever it is.
+pub struct Sight { camera: str, eye: Eye, flat: bool, width: f64, height: f64, half_wide: f64, half_high: f64, near: f64, far: f64, background: str, measures: bool = false }
 
 /// The camera that a player looks through: the first visible one that belongs to them, or else the first that belongs to nobody.
 fn World.camera_for<G>(w: World<G>, player: u64) -> Option<u64> {
@@ -198,7 +198,7 @@ pub fn World.frame<G: std.Json + Part>(w: World<G>, width: u64, height: u64, lim
     let off: Vec<str> = []
     for i in 0..w.entities.len() {
         let things: Vec<(str, str, Vec3)> = []
-        let wrong = ""
+        let (wrong, untiled) = ("", "")
         if w.entities[i].model is .Some(m) {
             let size = if w.box_of(i) is .Some((_, s)) { s } else { Vec3 {} }
             things.push(("model ${m.file}", m.color.clone(), size))
@@ -209,6 +209,10 @@ pub fn World.frame<G: std.Json + Part>(w: World<G>, width: u64, height: u64, lim
         }
         if w.entities[i].mesh is .Some(m) { things.push(("mesh ${wire_name(m.shape)}", m.color.clone(), if m.shape is .Plane { vec3(m.size.x, 0.0, m.size.z) } else { m.size })) }
         if w.entities[i].sprite is .Some(s) { things.push(("sprite ${s.image}", s.color.clone(), vec3(s.width, s.height, 0.0))) }
+        if w.entities[i].tiles is .Some(t) {
+            things.push(("tiles ${t.file}", t.color.clone(), if w.tile_room(i) is .Some((_, size)) { size } else { Vec3 {} }))
+            if w.tiles_of(i) is .None { untiled = "there are no tiles in `assets/${t.file}`, or they can't be read" }
+        }
         if w.entities[i].text is .Some(t) { things.push(("text ${t.value}", t.color.clone(), size_of_words(w.fonts, t))) }
         // How many there are, and the middles and sizes of all.
         let flecks: Vec<Fleck> = []
@@ -230,6 +234,7 @@ pub fn World.frame<G: std.Json + Part>(w: World<G>, width: u64, height: u64, lim
         for thing in things {
             let middle = p
             if thing.0.starts_with("model ") { if w.box_of(i) is .Some((at, _)) { middle = at } }
+            if thing.0.starts_with("tiles ") { if w.tile_room(i) is .Some((at, _)) { middle.at = p.point(at) } }
             if thing.0.starts_with("sprite ") { if w.entities[i].sprite is .Some(s) { if s.faces_camera { middle = sight.facing(p) } } }
             let points = visible_points(middle, thing.2.times(0.5), sight)
             if thing.0.starts_with("particles ") && flecks.len() > 0 {
@@ -241,12 +246,12 @@ pub fn World.frame<G: std.Json + Part>(w: World<G>, width: u64, height: u64, lim
                 id: w.entities[i].id.clone(), draws: thing.0.clone(), color: thing.1.clone()
                 distance: round(p.at.sub(sight.eye.at).length(), 100.0)
                 box: sight.seen_box(low, top)
-                problem: if thing.0.starts_with("model ") { wrong.clone() } else { "" }
+                problem: if thing.0.starts_with("model ") { wrong.clone() } else if thing.0.starts_with("tiles ") { untiled.clone() } else { "" }
             })
         }
     }
     items.sort_by { a, b => if a.distance < b.distance { .Less } else if a.distance > b.distance { .Greater } else { a.id.cmp(b.id) } }
     let count = items.len()
     items.truncate(limit)
-    Frame { camera: sight.camera.clone(), width, height, count, items, ui: w.ui_items(wide, high, player), sounds: w.heard(), off_screen: off }
+    Frame { camera: sight.camera.clone(), width, height, count, items, ui: w.ui_items(wide, high, player), sounds: w.heard(.Some(sight)), off_screen: off }
 }

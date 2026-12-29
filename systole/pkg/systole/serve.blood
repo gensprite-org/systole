@@ -19,8 +19,8 @@ pub enum Request {
     Step { ticks: u64 = 1, @std.Json(omit_empty) live: Option<bool> = .None }
     Until { condition: str, max: u64 }
     Input { action: str, ticks: u64 = 1, @std.Json(omit_empty) player: Option<u64> = .None }
-    /// The same for a key or a mouse button, whatever actions have it: see [[World.press_key]].
-    Key { key: str, ticks: u64 = 1, @std.Json(omit_empty) player: Option<u64> = .None }
+    /// The same for a key, a mouse button or a button of a gamepad, whatever actions have it: see [[World.press_key]].
+    Key { key: str, ticks: u64 = 1, @std.Json(omit_empty) strength: Option<f64> = .None, @std.Json(omit_empty) player: Option<u64> = .None }
     /// Moves the mouse. `press` and `release` are for the left button; `right` says whether the right one is down. `dx` and `dy`
     /// are how far it moved, which counts while the game holds it.
     Point { x: f64, y: f64, press: bool = false, release: bool = false, right: bool = false, scroll: f64 = 0.0, dx: f64 = 0.0, dy: f64 = 0.0, @std.Json(omit_empty) player: Option<u64> = .None }
@@ -122,6 +122,8 @@ pub struct Running<G> {
     me: Option<u64> = .None
     /// What was read from the files that `copies` name. The world only has it while a request is answered: see [[Running.answer]].
     copy_files: Vec<CopyFile> = []
+    /// The same for the meshes of colliders and the files that `tiles` name.
+    solids: Solids = Solids {}
 }
 
 pub fn Running.new<G>() -> Running<G> { Running { world: .None, log: [], dropped: 0, actions: [], canvas: Canvas { width: 1280, height: 720 }, models: [], fonts: [], sounds: [] } }
@@ -170,8 +172,9 @@ pub fn Running.answer<G: std.Json + Part + std.Clone + std.Storable>(mut r: Runn
             w.apart = r.me is .Some(_)
             // A room begins without anybody in it.
             if r.me is .Some(0) && w.tick == 0 { for i in 0..w.players.len() { w.players[i] = Player { away: .Some(true) } } }
+            w.bring_early()
             w.read_copies()
-            r.copy_files = std.mem.take(mut w.copy_files)
+            r.take_back(mut w)
             r.world = .Some(w)
             r.guess = Guess { lag: r.guess.lag }
             return std.json.encode(CheckData { entities: n, warnings: e.warnings.clone(), pictures: e.pictures.clone(), dropped: d.dropped.clone() })
@@ -190,15 +193,24 @@ pub fn Running.answer<G: std.Json + Part + std.Clone + std.Storable>(mut r: Runn
     if r.me is .Some(_) { if r.answer_in_room(request, tick)? is .Some(data) { return data.clone() } }
     if r.guess.lag > 0 { if r.answer_late(request, tick, draw)? is .Some(data) { return data.clone() } }
 
-    // Everything below works on a copy, so a request that fails halfway leaves no trace.
+    // Everything below works on a copy, so a request that fails halfway leaves no trace. What was read from files is
+    // large, and no request changes it, so it goes along instead.
     let .Some(w) = r.world.clone() else { fail nothing_loaded() }
-    // There can be many places of copies, and no request changes them. So the copy of the world gets them for a while, instead of its own.
-    w.copy_files = std.mem.take(mut r.copy_files)
+    r.lend(mut w)
     let result = try r.answer_in(mut w, request, tick, draw)
-    r.copy_files = std.mem.take(mut w.copy_files)
+    // The change may have brought something with a file that nobody has read yet.
+    if result is .Ok(got) { if got.1 { w.bring_early() } }
+    r.take_back(mut w)
     let (data, changed) = result?
     if changed { r.world = .Some(w) }
     data
+}
+
+/// Reads the files that the world needs already now, so that the next picture can show what is in them. What is wrong with them comes up in
+/// the next tick.
+fn World.bring_early<G>(mut w: World<G>) needs { Outside } {
+    let _solids = try w.bring_solids()
+    let _tiles = try w.bring_tiles()
 }
 
 /// Answers a request that needs a world, and says whether it has changed it.
@@ -252,16 +264,27 @@ fn Running.answer_in<G: std.Json + Part + std.Clone + std.Storable>(mut r: Runni
     (data, changed)
 }
 
+/// Gives a world what was read from files, which only one of all worlds has at a time. Those that are kept to go back to do without.
+fn Running.lend<G>(mut r: Running<G>, mut w: World<G>) {
+    w.copy_files = std.mem.take(mut r.copy_files)
+    w.solids.take_from(mut r.solids)
+}
+
+/// Takes it back.
+fn Running.take_back<G>(mut r: Running<G>, mut w: World<G>) {
+    r.copy_files = std.mem.take(mut w.copy_files)
+    r.solids.take_from(mut w.solids)
+}
+
 /// What the camera of a player sees, for a viewer in the same program. [[Request.Picture]] is the same for one in another program.
 pub fn Running.picture<G: std.Json + Part + std.Clone + std.Storable>(mut r: Running<G>, known: Vec<str>, draw: (World<G>, mut Draw) -> (), player: u64 = 1) -> Scenery fails { Refusal } {
-    let .Some(w) = r.world else { fail nothing_loaded() }
-    w.check_player(player)?
-    if r.copy_files.len() == 0 { return r.seen(w, known, draw, player)? }
-    // `draw` may want to know where the copies are.
-    let own = w.clone()
-    own.copy_files = std.mem.take(mut r.copy_files)
-    let seen = try r.seen(own, known, draw, player)
-    r.copy_files = std.mem.take(mut own.copy_files)
+    if r.world is .Some(w) { w.check_player(player)? }
+    // The world is only taken out for a moment, because it can be large. `draw` may want to know where the copies are.
+    let .Some(w) = std.mem.replace(mut r.world, .None) else { fail nothing_loaded() }
+    r.lend(mut w)
+    let seen = try r.seen(w, known, draw, player)
+    r.take_back(mut w)
+    r.world = .Some(w)
     seen?
 }
 
@@ -356,7 +379,7 @@ fn write_line(text: str) needs { std.sys.Stdio } {
 }
 
 /// A question to `systole`: a scene of this game, a file of the game that is being edited to `open` or `save`, something to
-/// `remember` or `recall`, or what the `window` is to do.
+/// `remember` or `recall`, the triangles of a model for something `solid`, or what the `window` is to do.
 @derive(std.Json) pub struct Wanted { want: str, @std.Json(omit_empty) file: str = "", @std.Json(omit_empty) text: str = "" }
 @derive(Copy, std.Json) struct Reached { at: u64 }
 @derive(std.Json) pub struct Fetched { @std.Json(omit_empty) scene: Option<str> = .None, @std.Json(omit_empty) error: Option<Failure> = .None }
@@ -427,6 +450,7 @@ pub layer Outside.Pipe: Outside needs { std.sys.Stdio } {
     fn read(path: str) -> str fails { Refusal } {
         match try ask_outside(Wanted { want: path.clone() }) { .Ok(text) => text, .Err(why) => fail no_scene(path, why) }
     }
+    fn solid(file: str) -> str fails { Refusal } { ask_outside(Wanted { want: "solid", file: file.clone() })? }
     fn open(path: str) -> str fails { Refusal } { ask_outside(Wanted { want: "open", file: path.clone() })? }
     fn save(path: str, text: str) fails { Refusal } { let _done = ask_outside(Wanted { want: "save", file: path.clone(), text: text.clone() })? }
     fn remember(name: str, text: str) fails { Refusal } { let _done = ask_outside(Wanted { want: "remember", file: name.clone(), text: text.clone() })? }

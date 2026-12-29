@@ -1,0 +1,178 @@
+/// Solves the wheel joint. What it is made of is in `wheel.blood`.
+namespace bbox3d
+
+/// One in the solver.
+@derive(Copy)
+pub struct WheelSolver {
+    pub base: JointBase = JointBase {},
+    pub j: WheelJoint = WheelJoint {},
+    suspension_mass: f32 = 0.0, spin_mass: f32 = 0.0, steering_mass: f32 = 0.0,
+    suspension_spring: Softness = Softness {}, steering_spring: Softness = Softness {},
+}
+
+/// Where the wheel is steered to: the axis for that, and the cosine and the sine of the angle, but for their length.
+@derive(Copy)
+priv struct Steering { axis: Vec3, cosine: f32, sine: f32 }
+
+@inline
+priv fn steering_of(a: Matrix3, spin_axis: Vec3) -> Steering {
+    let cs = spin_axis.dot(a.cz)
+    let ss = -spin_axis.dot(a.cy)
+    let axis = spin_axis.cross(a.cy.scale(-cs).sub(a.cz.scale(ss))).scale(inverse_or_zero(cs * cs + ss * ss))
+    Steering { axis: axis, cosine: cs, sine: ss }
+}
+
+/// What it does along the axis of the suspension.
+@inline
+pub fn WheelJoint.suspension_impulse(j: WheelJoint) -> f32 { j.suspension_spring_impulse + j.lower_suspension_impulse - j.upper_suspension_impulse }
+
+/// All that it does to how the bodies turn, but for what its forces do. The rotations are those of its frames in the world.
+pub fn WheelJoint.angular_impulse(j: WheelJoint, q_a: Quat, q_b: Quat) -> Vec3 {
+    let near_b = nearer(q_a, q_b)
+    let a = Matrix3.from_quat(q_a)
+    let spin_axis = Matrix3.from_quat(near_b).cz
+    if j.enable_steering {
+        let steering = j.steering_spring_impulse + j.lower_steering_impulse - j.upper_steering_impulse
+        return blend3(j.lean_impulse.x, spin_axis.cross(a.cx), j.spin_impulse, spin_axis, steering, steering_of(a, spin_axis).axis)
+    }
+    let (x, y) = lean_axes(q_a, q_a.inv_mul(near_b))
+    blend3(j.lean_impulse.x, x, j.lean_impulse.y, y, j.spin_impulse, spin_axis)
+}
+
+pub fn WheelSolver.new(base: JointBase, joint: WheelJoint, step: JointStep) -> WheelSolver {
+    let j = joint
+    let inv_inertia = base.inv_i_a.add(base.inv_i_b)
+    let a = Matrix3.from_quat(base.frame_a.q)
+    let spin_axis = Matrix3.from_quat(base.frame_b.q).cz
+    let steering_axis = steering_of(a, spin_axis).axis
+    if !step.warm_starting {
+        j.line_impulse = Vec2 {}
+        j.suspension_spring_impulse = 0.0
+        j.lower_suspension_impulse = 0.0
+        j.upper_suspension_impulse = 0.0
+    }
+    if !step.warm_starting || base.fixed_rotation {
+        j.lean_impulse = Vec2 {}
+        j.spin_impulse = 0.0
+        j.steering_spring_impulse = 0.0
+        j.lower_steering_impulse = 0.0
+        j.upper_steering_impulse = 0.0
+    }
+    WheelSolver {
+        base: base, j: j,
+        suspension_mass: inverse_or_zero(axial_inverse_mass(base, base.frame_a.p.cross(a.cx), base.frame_b.p.cross(a.cx))),
+        spin_mass: inverse_or_zero(spin_axis.dot(inv_inertia.mul_vec(spin_axis))),
+        steering_mass: inverse_or_zero(steering_axis.dot(inv_inertia.mul_vec(steering_axis))),
+        suspension_spring: Softness.new(j.suspension_hertz, j.suspension_damping_ratio, step.h),
+        steering_spring: Softness.new(j.steering_hertz, j.steering_damping_ratio, step.h),
+    }
+}
+
+pub fn WheelSolver.warm_start<B: MovingBodies>(s: WheelSolver, mut states: B, shared: [SharedState]) {
+    let p = JointPair.load(states, shared, s.base)
+    let at = Slide.of(p, s.base)
+    let q_a = p.dq_a.mul(s.base.frame_a.q)
+    let a = Matrix3.from_quat(q_a)
+    let (ix, iy, iz) = (s.j.suspension_impulse(), s.j.line_impulse.x, s.j.line_impulse.y)
+    let turn_a = blend3(ix, at.reach_a.cross(a.cx), iy, at.reach_a.cross(a.cy), iz, at.reach_a.cross(a.cz))
+    let turn_b = blend3(ix, at.r_b.cross(a.cx), iy, at.r_b.cross(a.cy), iz, at.r_b.cross(a.cz))
+    let turn = s.j.angular_impulse(q_a, p.dq_b.mul(s.base.frame_b.q))
+    p.push_turning(s.base, blend3(ix, a.cx, iy, a.cy, iz, a.cz), turn_a.add(turn), turn_b.add(turn))
+    p.store(mut states, shared, s.base)
+}
+
+pub fn WheelSolver.solve<B: MovingBodies>(mut s: WheelSolver, mut states: B, shared: [SharedState], step: JointStep, use_bias: bool) {
+    let p = JointPair.load(states, shared, s.base)
+    let at = Slide.of(p, s.base)
+    let q_a = p.dq_a.mul(s.base.frame_a.q)
+    let q_b = nearer(q_a, p.dq_b.mul(s.base.frame_b.q))
+    let a = Matrix3.from_quat(q_a)
+    let spin_axis = Matrix3.from_quat(q_b).cz
+    let x = SlideAxis { axis: a.cx, turn_a: at.reach_a.cross(a.cx), turn_b: at.r_b.cross(a.cx) }
+    let translation = a.cx.dot(at.d)
+    let turns = !s.base.fixed_rotation
+
+    if s.j.enable_spin_motor && turns {
+        let old = s.j.spin_impulse
+        let most = step.h * s.j.max_spin_torque
+        s.j.spin_impulse = clamp_f32(old + -s.spin_mass * (p.w_b.sub(p.w_a).dot(spin_axis) - s.j.spin_speed), -most, most)
+        p.turn(s.base, spin_axis.scale(s.j.spin_impulse - old))
+    }
+
+    // It works also while the rows are not pushed back to where they should be: it is a real spring.
+    if s.j.enable_suspension_spring {
+        let impulse = Row.soft(s.suspension_spring, translation).impulse(s.suspension_mass, suspension_speed(p, x), s.j.suspension_spring_impulse)
+        s.j.suspension_spring_impulse += impulse
+        push_along(mut p, s.base, x, impulse)
+    }
+
+    if s.j.enable_steering && turns { solve_steering(mut s, mut p, steering_of(a, spin_axis), step, use_bias) }
+
+    if s.j.enable_suspension_limit {
+        let old_lower = s.j.lower_suspension_impulse
+        let lower = Row.limit(translation - s.j.lower_suspension_limit, s.base, step, use_bias).impulse(s.suspension_mass, suspension_speed(p, x), old_lower)
+        s.j.lower_suspension_impulse = max_f32(old_lower + lower, 0.0)
+        push_along(mut p, s.base, x, s.j.lower_suspension_impulse - old_lower)
+
+        // The other way round, so that this impulse is positive too.
+        let speed = a.cx.dot(p.v_a.sub(p.v_b)) + x.turn_a.dot(p.w_a) - x.turn_b.dot(p.w_b)
+        let old_upper = s.j.upper_suspension_impulse
+        let upper = Row.limit(s.j.upper_suspension_limit - translation, s.base, step, use_bias).impulse(s.suspension_mass, speed, old_upper)
+        s.j.upper_suspension_impulse = max_f32(old_upper + upper, 0.0)
+        let impulse = s.j.upper_suspension_impulse - old_upper
+        p.pull_turning(s.base, a.cx.scale(impulse), x.turn_a.scale(impulse), x.turn_b.scale(impulse))
+    }
+
+    if turns { solve_wheel_lean(mut s, mut p, q_a, q_b, a.cx, spin_axis, use_bias) }
+    hold_on_line(mut p, mut s.j.line_impulse, at, a.cy, a.cz, s.base, use_bias)
+    p.store(mut states, shared, s.base)
+}
+
+@inline
+priv fn suspension_speed(p: JointPair, x: SlideAxis) -> f32 { x.axis.dot(p.v_b.sub(p.v_a)) + x.turn_b.dot(p.w_b) - x.turn_a.dot(p.w_a) }
+
+@inline
+priv fn solve_steering(mut s: WheelSolver, mut p: JointPair, steering: Steering, step: JointStep, use_bias: bool) {
+    let axis = steering.axis
+    let angle = atan2(steering.sine, steering.cosine)
+    let old = s.j.steering_spring_impulse
+    let wanted = Row.soft(s.steering_spring, unwind_angle(angle - s.j.target_steering_angle)).impulse(s.steering_mass, axis.dot(p.w_b.sub(p.w_a)), old)
+    let most = step.h * s.j.max_steering_torque
+    s.j.steering_spring_impulse = clamp_f32(old + wanted, -most, most)
+    p.turn(s.base, axis.scale(s.j.steering_spring_impulse - old))
+    if !s.j.enable_steering_limit { return }
+
+    let old_lower = s.j.lower_steering_impulse
+    let lower = Row.limit(angle - s.j.lower_steering_limit, s.base, step, use_bias).impulse(s.steering_mass, axis.dot(p.w_b.sub(p.w_a)), old_lower)
+    s.j.lower_steering_impulse = max_f32(old_lower + lower, 0.0)
+    p.turn(s.base, axis.scale(s.j.lower_steering_impulse - old_lower))
+
+    // The other way round, so that this impulse is positive too.
+    let old_upper = s.j.upper_steering_impulse
+    let upper = Row.limit(s.j.upper_steering_limit - angle, s.base, step, use_bias).impulse(s.steering_mass, axis.dot(p.w_a.sub(p.w_b)), old_upper)
+    s.j.upper_steering_impulse = max_f32(old_upper + upper, 0.0)
+    p.turn_back(s.base, axis.scale(s.j.upper_steering_impulse - old_upper))
+}
+
+/// Keeps the wheel upright: its axle at a right angle to the suspension if it steers, and otherwise along the z axis of the first frame.
+@inline
+priv fn solve_wheel_lean(mut s: WheelSolver, mut p: JointPair, q_a: Quat, q_b: Quat, up: Vec3, spin_axis: Vec3, use_bias: bool) {
+    if s.j.enable_steering {
+        let row = if use_bias { Row.soft(s.base.softness, up.dot(spin_axis)) } else { Row {} }
+        let axis = spin_axis.cross(up)
+        let mass = inverse_or_zero(axis.dot(s.base.inv_i_a.add(s.base.inv_i_b).mul_vec(axis)))
+        let impulse = row.impulse(mass, p.w_b.sub(p.w_a).dot(axis), s.j.lean_impulse.x)
+        s.j.lean_impulse.x += impulse
+        p.w_a = p.w_a.mul_sub(impulse, s.base.inv_i_a.mul_vec(axis))
+        p.w_b = p.w_b.mul_add(impulse, s.base.inv_i_b.mul_vec(axis))
+        return
+    }
+    let rel_q = q_a.inv_mul(q_b)
+    let row = Row2 {}
+    if use_bias { row = Row2.soft(s.base.softness, Vec2.new(rel_q.v.x, rel_q.v.y)) }
+    let (x, y) = lean_axes(q_a, rel_q)
+    let speed = p.w_b.sub(p.w_a)
+    let impulse = row.impulse(turning_inverse_mass(s.base, x, y), Vec2.new(speed.dot(x), speed.dot(y)), s.j.lean_impulse)
+    s.j.lean_impulse = s.j.lean_impulse.add(impulse)
+    p.turn(s.base, blend2(impulse.x, x, impulse.y, y))
+}

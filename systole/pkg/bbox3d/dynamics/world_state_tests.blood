@@ -1,0 +1,65 @@
+/// What a world tells of itself: the parts of a step, its memory and its counters.
+namespace bbox3d
+
+priv struct PhaseLog { phases: Vec<StepPhase> }
+
+impl StepHooks for PhaseLog {
+    fn phase(mut self_: PhaseLog, phase: StepPhase) { self_.phases.push(phase) }
+}
+
+test "a step tells of its parts in their order" {
+    let w = World.new(WorldDef {})?
+    let log = PhaseLog { phases: [] }
+    w.step_with(mut log, DT, 2)?
+    // Nothing moves.
+    assert log.phases == [StepPhase.Pairs, .Collide, .Sensors, .Done]
+    let _ = w.create_sphere(w.create_body(BodyDef { body_type: .Dynamic })?, ShapeDef {}, Sphere { radius: 1.0 })?
+    log.phases.clear()
+    w.step_with(mut log, DT, 2)?
+    let sub_step = [StepPhase.IntegrateVelocities, .WarmStart, .Solve, .IntegratePositions, .Relax]
+    let expected: Vec<StepPhase> = [.Pairs, .Collide, .SplitIslands, .Prepare]
+    for _ in 0..2 { for p in sub_step { expected.push(p) } }
+    for p in [StepPhase.Restitution, .StoreImpulses, .Transforms, .JointEvents, .HitEvents, .Refit, .Bullets, .SleepIslands, .Sensors, .Done] { expected.push(p) }
+    assert log.phases == expected
+}
+
+test "a world knows how much memory it holds" {
+    let w = World.new(WorldDef {})?
+    let before = w.memory_use()
+    assert before.total() > 0 && before.sensors == 0
+    let body = w.create_body(BodyDef { body_type: .Dynamic })?
+    for i in 0..100 { let _ = w.create_hull(body, ShapeDef { is_sensor: i % 2 == 0 }, Hull.from_cube(0.5 + 0.01 * i.to_f32()))? }
+    let after = w.memory_use()
+    assert after.hulls - before.hulls > 100 * std.mem.size_of<Hull>() && after.sensors > 0 && after.shapes > before.shapes && after.broad_phase > before.broad_phase
+    // To ask changes nothing.
+    assert w.memory_use() == after
+}
+
+test "a world keeps what the user gives it, and counts manifolds and rounds" {
+    let w = World.new(WorldDef { user_data: 7 })?
+    assert w.user_data() == 7
+    w.set_user_data(8)
+    assert w.user_data() == 8
+    let ground = w.create_body(BodyDef {})?
+    let _ = w.create_hull(ground, ShapeDef {}, Hull.from_offset_box(5.0, 0.05, 5.0, Vec3.new(0.0, -0.05, 0.0)))?
+    let _ = w.create_sphere(w.create_body(BodyDef { body_type: .Dynamic, position: Pos.new(0.0, 0.5, 0.0) })?, ShapeDef {}, Sphere { radius: 0.5 })?
+    w.step(DT, 4)?
+    assert w.counters().manifold_counts[0] == 1 && w.counters().toi == ToiIterations {}
+    let falling = BodyDef { body_type: .Dynamic, position: Pos.new(3.0, 2.0, 0.0), linear_velocity: Vec3.new(0.0, -300.0, 0.0) }
+    let _ = w.create_sphere(w.create_body(falling)?, ShapeDef {}, Sphere { radius: 0.1 })?
+    w.step(DT, 4)?
+    let toi = w.counters().toi
+    assert toi.distance > 0 && toi.root > 0
+}
+
+test "a hull is scaled, turned and moved onto a body" {
+    let w = World.new(WorldDef {})?
+    let body = w.create_body(BodyDef {})?
+    let cube = Hull.from_cube(1.0)
+    let place = Transform { p: Vec3.new(5.0, 0.0, 0.0), q: Quat.from_axis_angle(Vec3.AXIS_Z, 0.5 * PI) }
+    let shape = w.create_transformed_hull(body, ShapeDef {}, cube, place, Vec3.new(-2.0, 1.0, 1.0))?
+    let box = w.shape_aabb(shape)?
+    let center = box.center()
+    assert near_vec(center, Vec3.new(5.0, 0.0, 0.0), 1.0e-5) && near_vec(box.extents(), Vec3.new(1.0, 2.0, 1.0), 0.03)
+    assert try { w.create_transformed_hull(body, ShapeDef {}, cube, place, Vec3.new(std.f32.NAN, 1.0, 1.0))? }.is_err()
+}

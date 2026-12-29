@@ -1,0 +1,349 @@
+/// The tests of Box3D for how meshes are made: the first half of `test_mesh.c`. What touches them is in `surface_tests.blood`. A mesh here takes no
+/// stride, so what is left of the tests for it is that vertices which are not in one list are one mesh.
+namespace bbox3d
+
+/// Two squares that meet in a fold, along the edge from the second vertex to the fifth.
+priv const VALLEY_VERTICES: [Vec3; 6] = [
+    Vec3 { x: -1.0, y: 1.0, z: -1.0 }, Vec3 { x: 0.0, y: 0.0, z: -1.0 }, Vec3 { x: 1.0, y: 1.0, z: -1.0 },
+    Vec3 { x: -1.0, y: 1.0, z: 1.0 }, Vec3 { x: 0.0, y: 0.0, z: 1.0 }, Vec3 { x: 1.0, y: 1.0, z: 1.0 },
+]
+priv const VALLEY_INDICES: [u32; 12] = [0, 3, 1, 3, 4, 1, 1, 4, 2, 4, 5, 2]
+
+priv const TEST_SCALES: [Vec3; 6] = [
+    Vec3 { x: 1.0, y: 1.0, z: 1.0 }, Vec3 { x: 3.0, y: 3.0, z: 3.0 }, Vec3 { x: -1.0, y: 1.0, z: 1.0 },
+    Vec3 { x: 2.0, y: 0.5, z: 1.5 }, Vec3 { x: 0.5, y: -2.0, z: 1.0 }, Vec3 { x: -1.0, y: -1.0, z: -1.0 },
+]
+
+/// The mesh that has to be there.
+priv fn made(m: Option<Mesh>) -> Mesh {
+    if m is .Some(mesh) { return mesh.clone() }
+    assert false
+    Mesh {}
+}
+
+priv fn mesh_of(vertices: [Vec3], indices: [u32]) -> Mesh { made(Mesh.from_triangles(vertices, indices, MeshOptions { identify_edges: true })) }
+priv fn valley() -> Mesh { mesh_of(VALLEY_VERTICES, VALLEY_INDICES) }
+
+priv fn is_valley(m: Mesh) -> bool {
+    if m.vertex_count() != 6 || m.triangle_count() != 4 { return false }
+    for i in 0..6u64 { if m.vertices[i].distance_squared(VALLEY_VERTICES[i]) > std.f32.EPSILON { return false } }
+    true
+}
+
+priv fn faces_up(m: Mesh) -> bool {
+    for i in 0..m.triangle_count() {
+        let c = m.corners(Vec3.ONE, i)
+        if c[1].sub(c[0]).cross(c[2].sub(c[0])).y <= 0.0 { return false }
+    }
+    true
+}
+
+priv fn has_concave_edge(m: Mesh) -> bool {
+    for f in m.flags { if f & (MESH_CONCAVE_EDGE1 | MESH_CONCAVE_EDGE2 | MESH_CONCAVE_EDGE3) != 0 { return true } }
+    false
+}
+
+/// The same triangles, seen from behind.
+priv fn turned_over(indices: [u32]) -> Vec<u32> {
+    let out: Vec<u32> = []
+    for i in 0..indices.len / 3 { for k in [0u64, 2, 1] { out.push(indices[3 * i + k]) } }
+    out
+}
+
+test "a mesh has the vertices and the triangles that it was made of" {
+    let m = valley()
+    assert is_valley(m) && m.degenerate_count == 0 && faces_up(m) && has_concave_edge(m)
+}
+
+test "vertices that are in one place become one" {
+    // The second square has a copy of the edge that they share.
+    let vertices: Vec<Vec3> = []
+    for v in VALLEY_VERTICES { vertices.push(v) }
+    vertices.push(VALLEY_VERTICES[1])
+    vertices.push(VALLEY_VERTICES[4])
+    let indices: [u32; 12] = [0, 3, 1, 3, 4, 1, 6, 7, 2, 7, 5, 2]
+    let m = made(Mesh.from_triangles(vertices, indices, MeshOptions { identify_edges: true, weld_tolerance: 0.01 }))
+    assert is_valley(m) && faces_up(m) && has_concave_edge(m)
+    // Without that the squares do not know each other.
+    let apart = mesh_of(vertices, indices)
+    assert apart.vertex_count() == 8 && (boundary_count(apart) ?? -1) == 8 && (boundary_count(m) ?? -1) == 6
+}
+
+test "triangles that turn right make the same mesh, if that is said" {
+    let reversed = turned_over(VALLEY_INDICES)
+    let m = made(Mesh.from_triangles(VALLEY_VERTICES, reversed, MeshOptions { identify_edges: true, is_clockwise: true }))
+    assert faces_up(m) && has_concave_edge(m) && m.same(valley())
+    assert !faces_up(mesh_of(VALLEY_VERTICES, reversed))
+    let welded = made(Mesh.from_triangles(VALLEY_VERTICES, reversed, MeshOptions { identify_edges: true, is_clockwise: true, weld_tolerance: 0.01 }))
+    let other = made(Mesh.from_triangles(VALLEY_VERTICES, VALLEY_INDICES, MeshOptions { identify_edges: true, weld_tolerance: 0.01 }))
+    assert faces_up(welded) && welded.same(other)
+}
+
+test "each mesh that can be made by itself is a good one" {
+    let center = Vec3.new(1.0, 2.0, 3.0)
+    let extent = Vec3.new(0.5, 1.0, 1.5)
+    let all = [
+        Mesh.from_grid(4, 4, 1.0, 2, true), Mesh.from_wave(4, 4, 1.0, 0.5, 1.0, 1.0), Mesh.from_torus(8, 6, 2.0, 0.5), Mesh.from_box(center, extent, true),
+        Mesh.from_hollow_box(center, extent), Mesh.from_platform(center, 2.0, 1.0, 2.0),
+    ]
+    for m in all {
+        let mesh = made(m)
+        assert mesh.vertex_count() >= 3 && mesh.triangle_count() >= 1 && mesh.aabb.is_sane() && mesh.is_valid()
+    }
+}
+
+test "what is no mesh is refused" {
+    let options = MeshOptions {}
+    assert Mesh.from_triangles(VALLEY_VERTICES[0..2], [0, 1, 0], options) is .None
+    assert Mesh.from_triangles(VALLEY_VERTICES, [0, 1], options) is .None
+    assert Mesh.from_triangles(VALLEY_VERTICES, [0, 1, 6], options) is .None
+    // Nothing is left of a triangle without area.
+    assert Mesh.from_triangles(VALLEY_VERTICES, [0, 0, 1], options) is .None
+    assert !(Mesh {}).is_valid()
+}
+
+/// The triangle on the other side of the edge from the vertex `a` to the vertex `b`, which goes from `b` to `a` there, and which edge that is.
+priv fn find_neighbor(m: Mesh, scale: Vec3, triangle: u64, a: u32, b: u32) -> Option<(u64, u64)> {
+    for i in 0..m.triangle_count() {
+        if i == triangle { continue }
+        let c = m.corner_indices(scale, i)
+        for j in 0..3u64 { if c[j] == b && c[(j + 1) % 3] == a { return .Some((i, j)) } }
+    }
+    .None
+}
+
+/// Both sides of an edge have to have the same angle. Gives how many edges have no other side, or nothing if that is not so.
+priv fn boundary_count(m: Mesh) -> Option<i32> {
+    let count: i32 = 0
+    for i in 0..m.triangle_count() {
+        let c = m.corner_indices(Vec3.ONE, i)
+        for k in 0..3u64 {
+            let angle = m.edge_angles[3 * i + k]
+            if angle == BOUNDARY_EDGE_ANGLE {
+                count += 1
+                continue
+            }
+            let .Some((other, edge)) = find_neighbor(m, Vec3.ONE, i, c[k], c[(k + 1) % 3]) else { return .None }
+            if m.edge_angles[3 * other + edge] != angle { return .None }
+        }
+    }
+    .Some(count)
+}
+
+priv fn normal_of(c: [Vec3; 3]) -> Vec3 { normal_from_points(c[0], c[1], c[2]) }
+
+/// How much more a scale stretches one direction than another.
+priv fn spread_of(scale: Vec3) -> f32 {
+    let s = scale.abs()
+    max_f32(s.x, max_f32(s.y, s.z)) / min_f32(s.x, min_f32(s.y, s.z))
+}
+
+/// Whether the normals that are made from the angles of the edges are those of the neighbors.
+priv fn neighbor_normals_match(m: Mesh, scale: Vec3) -> bool {
+    // What the angles lose by being whole numbers grows with the stretch.
+    let least = cos(0.8 * spread_of(scale) * PI / 180.0)
+    for i in 0..m.triangle_count() {
+        let c = m.corner_indices(scale, i)
+        for k in 0..3u64 {
+            let neighbor = find_neighbor(m, scale, i, c[k], c[(k + 1) % 3])
+            let normal = Vec3.ZERO
+            if m.neighbor_normal(scale, i, k, mut normal) != (neighbor is .Some(_)) { return false }
+            if neighbor is .Some((other, _)) && normal.dot(normal_of(m.corners(scale, other))) < least { return false }
+        }
+    }
+    true
+}
+
+/// Whether an edge is folded by a quarter of a turn, to the back if `sign` is 1 and to the front if it is -1.
+priv fn has_right_angle(m: Mesh, sign: i32) -> bool {
+    for angle in m.edge_angles {
+        let a = sign * angle.to_i32()
+        if a == 63 || a == 64 { return true }
+    }
+    false
+}
+
+test "the edges of a mesh know how they are folded, and what is behind them" {
+    let grid = made(Mesh.from_grid(4, 4, 1.0, 0, true))
+    assert (boundary_count(grid) ?? -1) == 16
+    for angle in grid.edge_angles { assert angle == 0 || angle == BOUNDARY_EDGE_ANGLE }
+    assert made(Mesh.from_grid(4, 4, 1.0, 0, false)).edge_angles.is_empty()
+
+    let box = made(Mesh.from_box(Vec3.ZERO, Vec3.new(1.0, 2.0, 3.0), true))
+    assert has_right_angle(valley(), -1) && has_right_angle(box, 1)
+    assert (boundary_count(box) ?? -1) == 0
+    let all = [move box, valley(), made(Mesh.from_wave(8, 8, 1.0, 0.5, 0.2, 0.15)), made(Mesh.from_torus(8, 6, 2.0, 0.5))]
+    for m in all {
+        assert boundary_count(m) is .Some(_)
+        for scale in TEST_SCALES { assert neighbor_normals_match(m, scale) }
+    }
+
+    // Three triangles share the first edge. The last two share one that they walk the same way. None of these edges has another side.
+    let fin = mesh_of(
+        [
+            Vec3.new(0.0, 0.0, 0.0), Vec3.new(1.0, 0.0, 0.0), Vec3.new(0.0, 0.0, 1.0), Vec3.new(0.0, 0.0, -1.0), Vec3.new(0.0, 1.0, 0.0),
+            Vec3.new(5.0, 0.0, 0.0), Vec3.new(5.0, 0.0, 1.0), Vec3.new(5.0, 1.0, 0.0),
+        ], [0, 1, 2, 1, 0, 3, 0, 1, 4, 5, 6, 7, 5, 6, 2])
+    assert (boundary_count(fin) ?? -1) == 15
+}
+
+/// How far at most a normal leans to an edge at a vertex, or down the cliff beside it. From the triangles themselves.
+priv fn vertex_lean(m: Mesh, scale: Vec3, vertex: u32, normal: Vec3) -> f32 {
+    let lean = -std.f32.MAX
+    for i in 0..m.triangle_count() {
+        let c = m.corner_indices(scale, i)
+        let .Some(k) = corner_of_vertex(c, vertex) else { continue }
+        let p = m.corners(scale, i)
+        let previous = (k + 2) % 3
+        for (far, edge) in [((k + 1) % 3, k), (previous, previous)] {
+            lean = max_f32(lean, normal.dot(p[far].sub(p[k]).normalize()))
+            let other = Vec3.ZERO
+            if !m.neighbor_normal(scale, i, edge, mut other) { lean = max_f32(lean, -normal.dot(normal_of(p))) }
+        }
+    }
+    lean
+}
+
+priv fn corner_of_vertex(corners: [u32; 3], vertex: u32) -> Option<u64> {
+    for k in 0..3u64 { if corners[k] == vertex { return .Some(k) } }
+    .None
+}
+
+/// Normals of the triangles around a vertex, some between them, and some at random.
+priv fn normals_near(m: Mesh, scale: Vec3, triangle: u64, vertex: u32, mut state: u32) -> Vec<Vec3> {
+    let normal = normal_of(m.corners(scale, triangle))
+    let out: Vec<Vec3> = [normal]
+    for j in 0..m.triangle_count() {
+        if out.len() >= 12 { break }
+        if j == triangle || corner_of_vertex(m.corner_indices(scale, j), vertex) is .None { continue }
+        let other = normal_of(m.corners(scale, j))
+        out.push(other)
+        out.push(normal.add(other).normalize())
+    }
+    while out.len() < 24 {
+        let x: [f32; 3] = [0.0; 3]
+        for k in 0..3u64 {
+            state = state.wrapping_mul(1664525).wrapping_add(1013904223)
+            x[k] = (state >> 8).to_f32() / 16777216.0 * 2.0 - 1.0
+        }
+        out.push(normal.mul_add(if out.len() % 2 == 0 { 0.1 } else { 1.0 }, Vec3.new(x[0], x[1], x[2])).normalize())
+    }
+    out
+}
+
+test "a vertex lets pass the normals that lean to none of its edges, and no others" {
+    let tolerance: f32 = 0.0175
+    let all = [
+        valley(), made(Mesh.from_box(Vec3.ZERO, Vec3.new(1.0, 2.0, 3.0), true)), made(Mesh.from_wave(8, 8, 1.0, 0.5, 0.2, 0.15)),
+        made(Mesh.from_torus(8, 6, 2.0, 0.5)), made(Mesh.from_grid(4, 4, 1.0, 0, true)),
+    ]
+    for m in all {
+        for scale in TEST_SCALES {
+            // Between the two is what whole numbers lose.
+            let margin = 0.025 * spread_of(scale)
+            let state: u32 = 12345
+            let (inside, outside) = (0i32, 0i32)
+            for i in 0..m.triangle_count() {
+                let c = m.corner_indices(scale, i)
+                for k in 0..3u64 {
+                    for normal in normals_near(m, scale, i, c[k], mut state) {
+                        let lean = vertex_lean(m, scale, c[k], normal)
+                        let admitted = m.is_in_vertex_ring(scale, i, k, normal, tolerance)
+                        if lean <= tolerance - margin {
+                            inside += 1
+                            assert admitted
+                        } else if lean > tolerance + margin {
+                            outside += 1
+                            assert !admitted
+                        }
+                    }
+                }
+            }
+            assert inside > 0 && outside > 0
+        }
+    }
+    // Without edges every normal passes.
+    assert made(Mesh.from_grid(4, 4, 1.0, 0, false)).is_in_vertex_ring(Vec3.ONE, 0, 0, Vec3.AXIS_X, tolerance)
+}
+
+test "meshes that are different have different hashes" {
+    // From `test_hash.c`. No two of these are alike.
+    let hashes: Vec<u64> = []
+    for x in 2..11u32 { for z in 2..11u32 { hashes.push(made(Mesh.from_grid(x, z, 1.0, 1, false)).hash) } }
+    for radial in 3..13u32 { for tubular in 3..13u32 { hashes.push(made(Mesh.from_torus(radial, tubular, 1.0, 0.25)).hash) } }
+    hashes.sort_unstable()
+    assert hashes.len() == 181 && hashes[0] != 0
+    for i in 1..hashes.len() { assert hashes[i] != hashes[i - 1] }
+}
+
+test "every triangle is found where it is, also in leaves that are larger than ours" {
+    // Triangles in a row, with leaves of 1, 21, 8 and 300 of them.
+    let vertices: Vec<Vec3> = []
+    let triangles: Vec<MeshTriangle> = []
+    for i in 0..330u32 {
+        let x = i.to_f32()
+        for v in [Vec3.new(x, 0.0, 0.0), Vec3.new(x + 0.5, 0.0, 0.0), Vec3.new(x, 0.0, 0.5)] { vertices.push(v) }
+        triangles.push(MeshTriangle { corners: [3 * i, 3 * i + 1, 3 * i + 2] })
+    }
+    let nodes: Vec<MeshNode> = [MeshNode { upper_bound: Vec3.new(330.0, 0.0, 1.0), data: 1 << 2, link: 5 }]
+    let first: u32 = 0
+    for count in [1u32, 21, 8, 300] {
+        nodes.push(MeshNode {
+            lower_bound: Vec3.new(first.to_f32(), 0.0, 0.0), upper_bound: Vec3.new((first + count).to_f32() - 0.5, 0.0, 0.5), data: (count << 2) | 3, link: first,
+        })
+        first += count
+    }
+    let mesh = Mesh { nodes: nodes, triangles: triangles, vertices: vertices, leaf_boxes: LeafBoxes.of(nodes, triangles, vertices) }
+    let found: Vec<i32> = []
+    mesh.triangles_in(Vec3.ONE, AABB { lower_bound: Vec3.new(-1.0, -1.0, -1.0), upper_bound: Vec3.new(400.0, 1.0, 1.0) }, mut found)
+    assert found.len() == 330
+    for i in 0..found.len() { assert found[i] == i.to_i32() }
+    for i in 0..330i32 {
+        let x = i.to_f32() + 0.1
+        mesh.triangles_in(Vec3.ONE, AABB { lower_bound: Vec3.new(x, -0.1, 0.1), upper_bound: Vec3.new(x + 0.1, 0.1, 0.2) }, mut found)
+        assert found == [i]
+    }
+}
+
+test "of eight triangles, a sphere is near those that it has a point with alone" {
+    let r = TestRandom { state: 4711 }
+    let seen: [u32; 2] = [0; 2]
+    for _ in 0..4000 {
+        let sphere = Sphere { center: random_vec3(mut r, -0.6, 0.6), radius: random_in(mut r, 0.05, 0.6) }
+        let corners: [[Vec3; 3]; 8] = [[Vec3.ZERO; 3]; 8]
+        let rows: [[[f32; 8]; 3]; 3] = [[[0.0; 8]; 3]; 3]
+        for lane in 0..8u64 {
+            for k in 0..3u64 {
+                let v = random_vec3(mut r, -1.0, 1.0)
+                // Some are long and thin, some have no area, and of some a corner is nearest.
+                if lane == 3 { v = v.mul(Vec3.new(20.0, 0.01, 1.0)) }
+                if lane == 4 && k == 2 { v = corners[lane][0].lerp(corners[lane][1], 0.5) }
+                if lane == 5 { v = sphere.center.add(v.abs().scale(0.5)) }
+                corners[lane][k] = v
+                rows[k][0][lane] = v.x
+                rows[k][1][lane] = v.y
+                rows[k][2][lane] = v.z
+            }
+        }
+        let wide: [Vec3x8; 3] = [Vec3x8.zero(); 3]
+        for k in 0..3u64 { wide[k] = Vec3x8.load(rows[k][0], rows[k][1], rows[k][2], 0) }
+        let touches = collide_triangles_and_sphere(wide, sphere)
+        let points = closest_points_on_triangles(wide[0], wide[1], wide[2], Vec3x8.splat(sphere.center))
+        for lane in 0..8u64 {
+            let c = corners[lane]
+            let nearest = closest_point_on_triangle(c[0], c[1], c[2], sphere.center)
+            assert points.point.lane(lane) == nearest.point && FEATURES_IN_LANES[points.feature.lane(lane).to_u64()] == nearest.feature
+            let made: [LocalManifoldPoint; 4] = [LocalManifoldPoint {}; 4]
+            let m = collide_triangle_and_sphere(mut made, c, sphere)
+            let alone = m.point_count == 1
+            assert alone == ((touches.near >> lane.to_u32()) & 1 == 1)
+            if alone {
+                let (row, face) = (std.simd.f32x8.to_array(touches.touches[lane]), std.simd.f32x8.to_array(touches.faces[lane]))
+                assert m.normal == Vec3.new(row[0], row[1], row[2]) && made[0].separation == row[3] && made[0].point == Vec3.new(row[4], row[5], row[6])
+                assert m.feature == FEATURES_IN_LANES[row[7].to_u64()] && normal_from_points(c[0], c[1], c[2]) == Vec3.new(face[0], face[1], face[2])
+            }
+            seen[if alone { 1u64 } else { 0u64 }] += 1
+        }
+    }
+    assert seen[0] > 3000 && seen[1] > 3000
+}

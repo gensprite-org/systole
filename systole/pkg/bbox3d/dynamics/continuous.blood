@@ -3,43 +3,82 @@
 namespace bbox3d
 
 /// The sweep of a body in this step, from `base`, so that nothing is lost far from the origin.
-@inline
+@inline(always)
 priv fn relative_sweep(sim: BodySim, base: Pos) -> Sweep {
     Sweep { local_center: sim.local_center, c1: sim.center0.sub(base), c2: sim.center.sub(base), q1: sim.rotation0, q2: sim.transform.q }
 }
 
-/// Whether a shape moved so far that it could have gone through something.
-priv fn is_shape_fast(shape: Shape, hulls: [Hull], centroid1: Vec3, centroid2: Vec3, rotation_chord: f32, safety_factor: f32) -> bool {
+/// Whether a convex shape moved so far that it could have gone through something.
+priv fn is_shape_fast(shape: Shape, solids: Solids, centroid1: Vec3, centroid2: Vec3, rotation_chord: f32, safety_factor: f32) -> bool {
     let radius: f32 = match shape.geometry {
         .Sphere { sphere } => sphere.radius,
         .Capsule { capsule } => 0.5 * capsule.center1.distance(capsule.center2) + capsule.radius,
-        .Hull { hull } => hulls[hull.to_u64()].aabb.farthest_point(shape.local_centroid).distance(shape.local_centroid),
+        .Hull { hull } => solids.hulls.items[hull.to_u64()].aabb.farthest_point(shape.local_centroid).distance(shape.local_centroid),
+        .Mesh { .. } | .HeightField { .. } | .Compound { .. } => 0.0,
     }
     let most = centroid1.distance(centroid2) + rotation_chord * radius
-    most > safety_factor * shape.geometry.min_extent(hulls)
+    most > safety_factor * shape.geometry.min_extent(solids)
 }
 
-/// When a fast shape meets another, if that is before `fraction`, or else `fraction`.
-priv fn impact_fraction<H: StepHooks>(w: World, mut hooks: H, fast: i32, fast_sweep: Sweep, base: Pos, other: i32, fraction: f32) -> f32 {
+/// A sphere at its body's center moves on a line. If it clears one fixed face at both ends, it clears it all the way.
+@inline
+priv fn sphere_clears_hull(h: Hull, a: Sweep, b: Sweep, sphere: Sphere) -> bool {
+    if a.c1 != a.c2 || a.q1 != a.q2 || sphere.center != Vec3.ZERO || b.local_center != Vec3.ZERO { return false }
+    let start = a.q1.inv_rotate(b.c1.sub(a.c1)).add(a.local_center)
+    let end = a.q1.inv_rotate(b.c2.sub(a.c1)).add(a.local_center)
+    // Leave room for the tolerance of the impact search, and for rounding when changing frames.
+    let scale = start.abs().add(end.abs()).add(a.local_center.abs()).dot(Vec3.ONE) + h.outer_radius + sphere.radius
+    let reach = splat_x8(max_f32(sphere.radius, LINEAR_SLOP) + LINEAR_SLOP + 4.0 * GAP_ROUNDING * scale)
+    let stride = soa_stride(h.face_count())
+    let xs = h.soa_normals[0..stride]
+    let ys = h.soa_normals[stride..2 * stride]
+    let zs = h.soa_normals[2 * stride..3 * stride]
+    let i: u64 = 0
+    while i < stride {
+        let n = Vec3x8.load(xs, ys, zs, i)
+        let limit = std.simd.f32x8.load_slice(h.soa_offsets, i) + reach
+        if any_x8((n.dot(Vec3x8.splat(start)) > limit) & (n.dot(Vec3x8.splat(end)) > limit)) { return true }
+        i += 8
+    }
+    false
+}
+
+/// When a fast shape, which is convex, meets another, if that is before `fraction`, or else `fraction`. A sensor stops nothing and goes to `found`.
+priv fn impact_fraction<H: StepHooks>(w: World, mut hooks: H, mut found: Swept, fast: i32, fast_sweep: Sweep, base: Pos, other: i32, fraction: f32) -> f32 {
     if other == fast { return fraction }
-    let shape_b = w.shapes[fast.to_u64()]
-    let shape_a = w.shapes[other.to_u64()]
+    let shape_b: view Shape = w.shapes[fast.to_u64()]
+    let shape_a: view Shape = w.shapes[other.to_u64()]
+    let is_sensor = shape_a.flags & SHAPE_SENSOR != 0
+    if is_sensor && !sensor_wants(shape_a, shape_b) { return fraction }
     if shape_a.body == shape_b.body || !shape_b.filter.should_collide(shape_a.filter) { return fraction }
     if w.bodies[shape_a.body.to_u64()].flags & BODY_IS_BULLET != 0 { return fraction }
     if !should_bodies_collide(w, shape_b.body, shape_a.body) { return fraction }
     let either = shape_a.flags | shape_b.flags
     if either & SHAPE_CUSTOM_FILTERING != 0 && !hooks.should_collide(w.shape_id(other), w.shape_id(fast)) { return fraction }
 
-    let hulls: [Hull] = w.hulls.hulls
-    let core_a = shape_a.geometry.core_points()
-    let core_b = shape_b.geometry.core_points()
-    let output = time_of_impact(ToiInput {
-        proxy_a: ShapeProxy.new(shape_a.geometry.cloud(hulls, core_a), shape_a.geometry.radius()),
-        proxy_b: ShapeProxy.new(shape_b.geometry.cloud(hulls, core_b), shape_b.geometry.radius()),
-        sweep_a: relative_sweep(w.sim_at(shape_a.body), base),
-        sweep_b: fast_sweep,
-        max_fraction: fraction,
-    })
+    let solids: Solids = w.solids
+    let sweep_a = relative_sweep(w.sim_at(shape_a.body), base)
+    if !is_sensor && shape_a.geometry is .Hull { hull } && shape_b.geometry is .Sphere { sphere } &&
+        sphere_clears_hull(solids.hulls.items[hull.to_u64()], sweep_a, fast_sweep, sphere) { return fraction }
+    let output = if shape_a.geometry is .Compound { compound } {
+        impact_with_compound(solids.compounds.items[compound.to_u64()], shape_b, solids, sweep_a, fast_sweep, fraction)
+    } else if !shape_a.geometry.is_convex() {
+        impact_with_surface(shape_a.geometry, shape_b, solids, sweep_a, fast_sweep, fraction, is_sensor)
+    } else {
+        let core_a = shape_a.geometry.core_points()
+        let core_b = shape_b.geometry.core_points()
+        time_of_impact(ToiInput {
+            proxy_a: ShapeProxy.new(shape_a.geometry.cloud(solids, core_a), shape_a.geometry.radius()),
+            proxy_b: ShapeProxy.new(shape_b.geometry.cloud(solids, core_b), shape_b.geometry.radius()),
+            sweep_a: sweep_a,
+            sweep_b: fast_sweep,
+            max_fraction: fraction,
+        })
+    }
+    if is_sensor {
+        found.add(other, fast, output.fraction, fraction)
+        return fraction
+    }
     if !(0.0 < output.fraction && output.fraction < fraction) { return fraction }
     if either & SHAPE_PRE_SOLVE_EVENTS != 0 {
         let q = fast_sweep.q1.nlerp(fast_sweep.q2, output.fraction)
@@ -47,50 +86,65 @@ priv fn impact_fraction<H: StepHooks>(w: World, mut hooks: H, fast: i32, fast_sw
         let at = WorldTransform { p: base.offset(origin), q: q }
         if !hooks.pre_stop(w.shape_id(other), w.shape_id(fast), base.offset(output.point), output.normal, at) { return fraction }
     }
+    let iterations = ToiIterations { distance: output.distance_iterations, push_back: output.push_back_iterations, root: output.root_iterations }
+    found.toi = found.toi.max(iterations)
     output.fraction
 }
 
 /// Sweeps the awake body at `index`, and stops it at the first thing it meets. Updates the boxes of its shapes.
 pub fn solve_continuous<H: StepHooks>(mut w: World, mut hooks: H, index: u64, dt: f32) {
-    let awake = AWAKE_SET.to_u64()
-    let sim = w.sets[awake].sims[index]
-    let body = w.bodies[sim.body.to_u64()]
+    let found = Swept {}
+    let fraction = sweep_body(w, mut hooks, mut found, index)
+    stop_body(mut w, index, fraction, found, dt)
+}
+
+/// How far the awake body at `index` comes, as a part of its way: 1 if it meets nothing. No body depends on where another one stops: only bullets are swept
+/// against what moves, after all others stopped, and never against each other.
+priv fn sweep_body<H: StepHooks>(w: World, mut hooks: H, mut found: Swept, index: u64) -> f32 {
+    let sim: view BodySim = w.sets[AWAKE_SET.to_u64()].sims[index]
+    let body: view Body = w.bodies[sim.body.to_u64()]
     let base = sim.center0
     let sweep = relative_sweep(sim, base)
-    let xf1 = Transform { p: sweep.c1.sub(sweep.q1.rotate(sweep.local_center)), q: sweep.q1 }
-    let xf2 = Transform { p: sweep.c2.sub(sweep.q2.rotate(sweep.local_center)), q: sweep.q2 }
+    // From the body and not from the sweep, which was written just now: to read numbers from there in other groups than they were written in is slow.
+    let xf1 = Transform { p: sim.center0.sub(base).sub(sim.rotation0.rotate(sim.local_center)), q: sim.rotation0 }
+    let xf2 = Transform { p: sim.center.sub(base).sub(sim.transform.q.rotate(sim.local_center)), q: sim.transform.q }
     let is_bullet = sim.flags & BODY_IS_BULLET != 0
-    let rotation_chord = 2.0 * sweep.q1.inv_mul(sweep.q2).v.length()
+    let rotation_chord = 2.0 * sim.rotation0.inv_mul(sim.transform.q).v.length()
 
     let fraction: f32 = 1.0
     let id = body.head_shape
     while id != NONE {
-        let at = id.to_u64()
-        let shape = w.shapes[at]
-        let box1 = shape.aabb
-        let box2 = shape.geometry.aabb(w.hulls.hulls, xf2).offset(base)
-        // Kept for the end, if the body is not stopped.
-        w.shapes[at].aabb = box2
+        let shape: view Shape = w.shapes[id.to_u64()]
         let c1 = xf1.point(shape.local_centroid)
         let c2 = xf2.point(shape.local_centroid)
-        if is_bullet || is_shape_fast(shape, w.hulls.hulls, c1, c2, rotation_chord, body.safety_factor) {
-            let swept = box1.union(box2)
+        // What is not convex is not swept, and a sensor goes through everything.
+        if shape.geometry.is_convex() && shape.flags & SHAPE_SENSOR == 0 && (is_bullet || is_shape_fast(shape, w.solids, c1, c2, rotation_chord, body.safety_factor)) {
+            let swept = shape.aabb.union(shape.geometry.aabb(w.solids, xf2).offset(base))
             let kinds: u64 = if is_bullet { 3 } else { 1 }
             for kind in 0..kinds {
                 w.broad_phase.trees[kind].query(swept, DEFAULT_MASK_BITS, false, { _proxy, other =>
-                    fraction = impact_fraction(w, mut hooks, id, sweep, base, other.to_i32(), fraction)
+                    fraction = impact_fraction(w, mut hooks, mut found, id, sweep, base, other.to_i32(), fraction)
                     true
                 })
             }
         }
         id = shape.next_shape
     }
+    fraction
+}
 
+/// Puts a body that was swept where it came to, and updates the boxes of its shapes.
+priv fn stop_body(mut w: World, index: u64, fraction: f32, found: Swept, dt: f32) {
+    let awake = AWAKE_SET.to_u64()
+    let sim = w.sets[awake].sims[index]
+    let base = sim.center0
+    let c2 = sim.center.sub(base)
+    let xf2 = Transform { p: c2.sub(sim.transform.q.rotate(sim.local_center)), q: sim.transform.q }
     let stopped = fraction < 1.0
     if stopped {
-        let q = sweep.q1.nlerp(sweep.q2, fraction)
-        let c = sweep.c1.lerp(sweep.c2, fraction)
-        let origin = c.sub(q.rotate(sweep.local_center))
+        let q = sim.rotation0.nlerp(sim.transform.q, fraction)
+        let c = sim.center0.sub(base).lerp(c2, fraction)
+        let origin = c.sub(q.rotate(sim.local_center))
         let transform = WorldTransform { p: base.offset(origin), q: q }
         let center = base.offset(c)
         w.sets[awake].sims[index].transform = transform
@@ -98,6 +152,7 @@ pub fn solve_continuous<H: StepHooks>(mut w: World, mut hooks: H, index: u64, dt
         w.sets[awake].sims[index].rotation0 = q
         w.sets[awake].sims[index].center0 = center
         w.sets[awake].sims[index].flags = sim.flags | BODY_HAD_TIME_OF_IMPACT
+        if sim.flags & BODY_IS_BULLET == 0 { turn_inertia(mut w.sets[awake].sims[index]) }
         // It fell for less time than was added to its velocity.
         let time_loss = (1.0 - fraction) * dt
         let v = w.sets[awake].states[index].linear_velocity().add(w.gravity.scale(-time_loss * sim.gravity_scale))
@@ -109,10 +164,13 @@ pub fn solve_continuous<H: StepHooks>(mut w: World, mut hooks: H, index: u64, dt
     }
 
     // Boxes that no longer fit in the tree. Bullets come after the trees were updated, and theirs are done at the end.
-    id = body.head_shape
+    let is_bullet = sim.flags & BODY_IS_BULLET != 0
+    let id = w.bodies[sim.body.to_u64()].head_shape
     while id != NONE {
         let at = id.to_u64()
-        if stopped { w.shapes[at].aabb = w.shapes[at].geometry.fat_aabb(w.hulls.hulls, w.sets[awake].sims[index].transform, SPECULATIVE_DISTANCE) }
+        w.shapes[at].aabb = if stopped { w.shapes[at].geometry.fat_aabb(w.solids, w.sets[awake].sims[index].transform, SPECULATIVE_DISTANCE) } else {
+            w.shapes[at].geometry.aabb(w.solids, xf2).offset(base)
+        }
         if grow_fat_aabb(mut w, id) {
             if is_bullet { w.sets[awake].sims[index].flags = w.sets[awake].sims[index].flags | BODY_ENLARGE_BULLET_BOUNDS } else {
                 w.broad_phase.mark_moved(w.shapes[at].proxy_key, w.fat_aabbs[at])
@@ -120,19 +178,24 @@ pub fn solve_continuous<H: StepHooks>(mut w: World, mut hooks: H, index: u64, dt
         }
         id = w.shapes[at].next_shape
     }
+    report_swept(mut w, found, fraction)
 }
 
 /// Makes the fat box of a shape anew if its box does not fit in it. Says whether it did.
-@inline
+@inline(always)
 pub fn grow_fat_aabb(mut w: World, shape: i32) -> bool {
     let at = shape.to_u64()
     if w.fat_aabbs[at].contains(w.shapes[at].aabb) { return false }
     w.fat_aabbs[at] = w.shapes[at].aabb.inflate(w.shapes[at].aabb_margin)
+    w.step.grown.set_grow(shape)
     true
 }
 
-/// Whether two bodies can collide at all: one has to be dynamic. Joints between them will have a say here.
+/// Whether two bodies can collide at all: one has to be dynamic, and no joint may say that they do not.
 @inline
 pub fn should_bodies_collide(w: World, a: i32, b: i32) -> bool {
-    w.bodies[a.to_u64()].body_type == .Dynamic || w.bodies[b.to_u64()].body_type == .Dynamic
+    let body_a = w.bodies[a.to_u64()]
+    let body_b = w.bodies[b.to_u64()]
+    if body_a.body_type != .Dynamic && body_b.body_type != .Dynamic { return false }
+    body_a.joint_count == 0 || body_b.joint_count == 0 || !joint_parts_bodies(w, a, b)
 }

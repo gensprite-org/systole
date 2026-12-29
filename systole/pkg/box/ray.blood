@@ -26,6 +26,14 @@ pub fn Thing.ray(t: Thing, corners: Vec<[f32; 3]>, flat: bool, from: [f32; 3], w
     .Some(Strike { distance: hit.fraction, normal: list(q.rotate(hit.normal)) })
 }
 
+/// The same for a thing that is this mesh. A ray only gets to the front of a triangle.
+pub fn Thing.ray_to_mesh(t: Thing, m: SolidMesh, from: [f32; 3], way: [f32; 3], far: f32) -> Option<Strike> {
+    let q = quat_of(t.rot)
+    // It takes the whole way at once, and calls its end 1.
+    let hit = m.mesh.ray_cast(vec_of(t.half), bbox3d.RayCastInput { origin: q.inv_rotate(vec_of(from)), translation: q.inv_rotate(vec_of(way)).scale(far), max_fraction: 1.0 })
+    if hit.hit { .Some(Strike { distance: hit.fraction * far, normal: list(q.rotate(hit.normal)) }) } else { .None }
+}
+
 fn box_ray(q: bbox3d.Quat, half: [f32; 3], from: [f32; 3], way: [f32; 3], far: f32) -> Option<Strike> {
     let (enter, leave) = (-1.0f32, far)
     let normal: [f32; 3] = [0.0, 0.0, 0.0]

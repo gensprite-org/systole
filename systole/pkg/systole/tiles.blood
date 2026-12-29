@@ -1,0 +1,542 @@
+/// Levels made of tiles. A file in `assets/` has them as rows of text, where each letter stands for a kind of tile. The world only has the
+/// name of the file and the tiles that were changed since.
+namespace systole
+
+/// A kind of tile: which cell of the picture it shows, counted along the rows from the top left, and whether things can stand on it. One
+/// without a `frame` can't be seen: it marks a place that the game looks for.
+@derive(Copy, Eq, std.Json, Part) @std.Json(deny_unknown_fields) pub struct TileKind { @std.Json(omit_empty) frame: Option<u32> = .None, solid: bool = false }
+
+/// Rows of tiles, the lowest first. A tile is the number of its kind, counted from 1, and 0 where there is none.
+pub struct TileRows { name: str, wide: u64, high: u64, cells: Vec<u8> }
+
+/// A file with tiles, once it has been read: a picture with `columns` by `rows` cells, how large a tile is in meters, the kinds with the
+/// letters for them, and one or more maps.
+pub struct TileFile { file: str, image: str = "", columns: u32 = 1, rows: u32 = 1, size: f64 = 1.0, letters: Vec<str> = [], kinds: Vec<TileKind> = [], maps: Vec<TileRows> = [] }
+
+/// A tile that is another one than in the file, because a game changed it. `to` is empty if there is none any more. The engine keeps them in
+/// the order of their rows.
+@derive(Eq, std.Json, Part) @std.Json(deny_unknown_fields) pub struct TileChange { x: u32, y: u32, to: str = "" }
+
+/// Where a tile is: its column, counted from 0 at the left, and its row, counted from 0 at the bottom.
+@derive(Copy, Eq) pub struct Cell { x: i64, y: i64 }
+
+/// Tiles are drawn and stood on in blocks of so many each way, so that only those near something take any time.
+const BLOCK: u64 = 32
+
+/// The most columns and rows of a map, and how many tiles it can have.
+const MOST_WIDE: u64 = 4096
+const MOST_TILES_IN_MAP: u64 = 1000000
+const MOST_KINDS: u64 = 250
+/// The letters for places without a tile.
+fn is_no_tile(letter: str) -> bool { letter == "." || letter == " " }
+
+/// The letters of a text, each as a text of its own.
+fn tile_letters(text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let at: u64 = 0
+    while at < text.len() {
+        let next = at + 1
+        while next < text.len() && !text.is_char_boundary(next) { next += 1 }
+        out.push(text[at..next].clone())
+        at = next
+    }
+    out
+}
+
+/// Reads the text of a file with tiles. A refusal lists what is wrong with it, by the path in the file: `maps.main.3` is the fourth row from
+/// the top.
+pub fn read_tiles(text: str) -> TileFile fails { Refusal } {
+    let v = match try std.json.decode<std.json.Value>(text) {
+        .Ok(v) => v
+        .Err(why) => {
+            let where = why.location(std.bytes.of_str(text))
+            fail Refusal { code: "not_json", at: "line ${where.line}, column ${where.column}", message: "this isn't valid JSON: expected ${why.expected}", hint: "look for a missing or extra comma, quote or bracket just before it" }
+        }
+    }
+    let problems: Vec<Problem> = []
+    let known: Vec<str> = ["image", "columns", "rows", "size", "kinds", "maps"]
+    if v is .Object { keys, .. } {
+        for i in 0..keys.len() { if !known.contains(keys[i]) { problems.push(problem("unknown_field", keys[i], "there is no field `${keys[i]}`", hint_for(keys[i], known))) } }
+    } else { fail Refusal { code: "wrong_type", message: "a file with tiles must be an object, not ${describe(v)}", hint: "it has `image`, `columns`, `rows`, `kinds` and `maps`" } }
+    let f = TileFile { file: "", image: text_field(v, "image") }
+    if f.image == "" { problems.push(problem("missing_field", "image", "`image` is required", "it is a PNG in `assets/` with all tiles in rows of the same size")) }
+    f.columns = count_in(v, "columns", mut problems)
+    f.rows = count_in(v, "rows", mut problems)
+    if field(v, "size") is .Some(s) {
+        f.size = std.json.decode<f64>(std.json.encode(s)) ?? 0.0
+        if !(f.size > 0.0) || !std.f64.is_finite(f.size) { problems.push(problem("wrong_value", "size", "`size` must be a number of meters above 0", "")) }
+    }
+    if field(v, "kinds") is .Some(.Object { keys, values }) {
+        for i in 0..keys.len() {
+            let (letter, at) = (keys[i].clone(), "kinds.${keys[i]}")
+            if tile_letters(letter).len() != 1 || is_no_tile(letter) { problems.push(problem("wrong_value", at, "`$letter` can't stand for a tile", "use a single letter or sign, but not `.` or a space, which mean that there is none")); continue }
+            let before = problems.len()
+            check_fields(TileKind.outline(), values[i], at, false, mut problems)
+            check_missing(TileKind.outline(), values[i], at, mut problems)
+            if problems.len() > before { continue }
+            let k = std.json.decode<TileKind>(std.json.encode(values[i])) ?? TileKind {}
+            if k.frame is .Some(n) { if n.to_u64() >= f.columns.to_u64() * f.rows.to_u64() { problems.push(problem("wrong_value", "$at.frame", "there is no cell $n in a picture with ${f.columns} by ${f.rows} of them", "they are counted from 0")) } }
+            f.letters.push(letter)
+            f.kinds.push(k)
+        }
+        if keys.len() > MOST_KINDS { problems.push(problem("wrong_value", "kinds", "there can be $MOST_KINDS kinds, not ${keys.len()}", "")) }
+    }
+    if f.letters.len() == 0 && problems.len() == 0 { problems.push(problem("missing_field", "kinds", "`kinds` says what each letter stands for", "for example { \"#\": { \"frame\": 0, \"solid\": true } }")) }
+    if field(v, "maps") is .Some(.Object { keys, values }) { if problems.len() == 0 { for i in 0..keys.len() { f.maps.push(rows_of(keys[i], values[i], f.letters, mut problems)) } } }
+    if f.maps.len() == 0 && problems.len() == 0 { problems.push(problem("missing_field", "maps", "`maps` has the rows of tiles", "for example { \"main\": [\"..#..\", \"#####\"] }")) }
+    if problems.len() > 0 { fail Refusal.of_all("bad_tiles", "the file", problems) }
+    f
+}
+
+fn count_in(v: std.json.Value, name: str, mut out: Vec<Problem>) -> u32 {
+    let .Some(x) = field(v, name) else { return 1 }
+    let n = std.json.decode<u32>(std.json.encode(x)) ?? 0
+    if n == 0 || n.to_u64() > MOST_TILES { out.push(problem("wrong_value", name, "`$name` must be a whole number from 1 to $MOST_TILES", "it is how many tiles the picture has that way")); return 1 }
+    n
+}
+
+fn rows_of(name: str, v: std.json.Value, letters: Vec<str>, mut out: Vec<Problem>) -> TileRows {
+    let r = TileRows { name: name.clone(), wide: 0, high: 0, cells: [] }
+    let at = "maps.$name"
+    let rows = std.json.decode<Vec<str>>(std.json.encode(v)) ?? []
+    if rows.len() == 0 { out.push(problem("wrong_type", at, "a map must be a list of rows", "for example [\"..#..\", \"#####\"]")); return r }
+    let split = [tile_letters(row) for row in rows]
+    for s in split { r.wide = std.num.max(r.wide, s.len()) }
+    r.high = rows.len()
+    if r.wide > MOST_WIDE || r.high > MOST_WIDE || r.wide * r.high > MOST_TILES_IN_MAP { out.push(problem("wrong_value", at, "a map of ${r.wide} by ${r.high} tiles is too large", "it can have $MOST_WIDE each way, and $MOST_TILES_IN_MAP in all; make several")); return r }
+    r.cells = Vec.filled(r.wide * r.high, 0u8)
+    let unknown: Vec<str> = []
+    for i in 0..split.len() { for x in 0..split[i].len() {
+        let letter = split[i][x].clone()
+        if is_no_tile(letter) { continue }
+        match kind_number(letters, letter) {
+            .Some(n) => r.cells[(r.high - 1 - i) * r.wide + x] = n
+            .None => if !unknown.contains(letter) { unknown.push(letter.clone()); out.push(problem("unknown_tile", "$at.$i", "`$letter` isn't one of the `kinds`", "the kinds are ${std.text.join([l.clone() for l in letters], " ")}, and `.` is no tile")) }
+        }
+    } }
+    r
+}
+
+fn kind_number(letters: Vec<str>, letter: str) -> Option<u8> { for k in 0..letters.len() { if letters[k] == letter { return .Some((k + 1).to_u8()) } }; .None }
+
+/// Finds the place of a change in the list, or where it belongs, and says whether it is there.
+fn change_place(all: Vec<TileChange>, x: u64, y: u64) -> (u64, bool) {
+    let (low, high) = (0u64, all.len())
+    while low < high {
+        let middle = (low + high) / 2
+        if all[middle].y.to_u64() * MOST_WIDE + all[middle].x.to_u64() < y * MOST_WIDE + x { low = middle + 1 } else { high = middle }
+    }
+    (low, low < all.len() && all[low].x.to_u64() == x && all[low].y.to_u64() == y)
+}
+
+/// The number of the tile at a place, or 0.
+fn TileRows.at(r: TileRows, letters: Vec<str>, changed: Vec<TileChange>, x: i64, y: i64) -> u8 {
+    if x < 0 || y < 0 || x >= r.wide.to_i64() || y >= r.high.to_i64() { return 0 }
+    if changed.len() > 0 {
+        let (n, there) = change_place(changed, x.to_u64(), y.to_u64())
+        if there { return kind_number(letters, changed[n].to) ?? 0 }
+    }
+    r.cells[y.to_u64() * r.wide + x.to_u64()]
+}
+
+/// The numbers of the tiles in one block, row by row from the bottom. Beyond the edge of the map they are 0.
+fn TileRows.block(r: TileRows, letters: Vec<str>, changed: Vec<TileChange>, across: u64, up: u64) -> Vec<u8> {
+    let out: Vec<u8> = Vec.filled(BLOCK * BLOCK, 0u8)
+    let (left, low) = (across * BLOCK, up * BLOCK)
+    let wide = std.num.min(BLOCK, r.wide - std.num.min(left, r.wide))
+    for y in 0..std.num.min(BLOCK, r.high - std.num.min(low, r.high)) {
+        for x in 0..wide { out[y * BLOCK + x] = r.cells[(low + y) * r.wide + left + x] }
+        if changed.len() == 0 { continue }
+        let (n, _there) = change_place(changed, left, low + y)
+        while n < changed.len() && changed[n].y.to_u64() == low + y && changed[n].x.to_u64() < left + wide {
+            out[y * BLOCK + changed[n].x.to_u64() - left] = kind_number(letters, changed[n].to) ?? 0
+            n += 1
+        }
+    }
+    out
+}
+
+// ---- Bringing the files ----
+
+/// Finds the files with tiles in what is written down, however deep.
+fn tile_files_in(v: std.json.Value, mut out: Vec<str>) {
+    match v {
+        .Object { values, .. } => {
+            if field(v, "tiles") is .Some(t) { let file = text_field(t, "file"); if file != "" && !out.contains(file) { out.push(file) } }
+            for i in 0..values.len() { tile_files_in(values[i], mut out) }
+        }
+        .List { items } => { for i in 0..items.len() { tile_files_in(items[i], mut out) } }
+        _ => {}
+    }
+}
+
+/// Reads the files that `tiles` name, and lets go of the others, as [[World.bring_solids]] does.
+fn World.bring_tiles<G>(mut w: World<G>) needs { Outside } fails { Refusal } {
+    let wanted = w.solids.tiles_in_prefabs.clone()
+    let whose: Vec<str> = ["" for _ in wanted]
+    for e in w.entities { if e.tiles is .Some(t) { if !wanted.contains(t.file) { wanted.push(t.file.clone()); whose.push(e.id.clone()) } } }
+    if wanted.len() == 0 && w.solids.tiles.len() == 0 { return }
+    let i: u64 = 0
+    while i < w.solids.tiles.len() { if wanted.contains(w.solids.tiles[i].file) { i += 1 } else { let _file = try w.solids.tiles.remove(i) } }
+    for k in 0..wanted.len() {
+        if w.solids.find_tiles(wanted[k]) is .Some(_) { continue }
+        let (at, name) = (if whose[k] == "" { wanted[k].clone() } else { "${whose[k]}.tiles" }, if whose[k] == "" { "a prefab" } else { "`${whose[k]}`" })
+        let f = match try tiles_from(wanted[k]) {
+            .Ok(f) => f
+            .Err(why) => fail Refusal { code: why.code.clone(), at, message: "the tiles of $name can't be read: ${why.message}", hint: why.hint.clone(), problems: why.problems.clone() }
+        }
+        w.solids.tiles.push(f)
+    }
+    for i in 0..w.entities.len() { w.check_tiles(i)? }
+}
+
+fn tiles_from(file: str) -> TileFile needs { Outside } fails { Refusal } {
+    let text = Outside.read("assets/$file")?
+    let f = match try read_tiles(text) {
+        .Ok(f) => f
+        .Err(why) => fail Refusal { code: "bad_tiles", message: "in `assets/$file`${if why.at == "" { "" } else { ", `${why.at}`" }}: ${why.message}", hint: why.hint.clone(), problems: why.problems.clone() }
+    }
+    f.file = file.clone()
+    f
+}
+
+/// Whether the map and the changes of an entity fit its file. Changes that came in another order are sorted, and the last one of two counts.
+fn World.check_tiles<G>(mut w: World<G>, i: u64) fails { Refusal } {
+    let .Some(t) = w.entities[i].tiles else { return }
+    let .Some(k) = w.solids.find_tiles(t.file) else { return }
+    let id = w.entities[i].id.clone()
+    if w.solids.tiles[k].map_place(t.map) is .None {
+        let names = [m.name.clone() for m in w.solids.tiles[k].maps]
+        fail Refusal { code: "no_map", at: "$id.tiles.map", message: "there is no map `${t.map}` in `assets/${t.file}`", hint: hint_for(t.map, names) }
+    }
+    let sorted = true
+    for n in 0..t.changed.len() {
+        let c = t.changed[n]
+        if c.to != "" && kind_number(w.solids.tiles[k].letters, c.to) is .None { fail Refusal { code: "unknown_tile", at: "$id.tiles.changed.$n.to", message: "`${c.to}` isn't one of the `kinds` in `assets/${t.file}`", hint: "the kinds are ${std.text.join([l.clone() for l in w.solids.tiles[k].letters], " ")}; an empty text is no tile" } }
+        if n > 0 { let b = t.changed[n - 1]; if (b.y, b.x) >= (c.y, c.x) { sorted = false } }
+    }
+    if sorted { return }
+    let all: Vec<TileChange> = []
+    for c in t.changed.clone() {
+        let (n, there) = change_place(all, c.x.to_u64(), c.y.to_u64())
+        if there { all[n] = c.clone() } else { let _new = try all.insert(n, c.clone()) }
+    }
+    change(mut w.entities[i].tiles) { own => own.changed = all.clone() }
+}
+
+fn Solids.find_tiles(s: Solids, file: str) -> Option<u64> { for i in 0..s.tiles.len() { if s.tiles[i].file == file { return .Some(i) } }; .None }
+fn TileFile.map_place(f: TileFile, name: str) -> Option<u64> { if name == "" { return .Some(0) }; for i in 0..f.maps.len() { if f.maps[i].name == name { return .Some(i) } }; .None }
+
+/// Which file and which of its maps an entity has, once it has been read.
+fn World.tiles_of<G>(w: World<G>, i: u64) -> Option<(u64, u64)> {
+    let .Some(t) = w.entities[i].tiles else { return .None }
+    let .Some(k) = w.solids.find_tiles(t.file) else { return .None }
+    let .Some(m) = w.solids.tiles[k].map_place(t.map) else { return .None }
+    .Some((k, m))
+}
+
+/// The box around the whole map: where its middle is, seen from the entity, and its size.
+fn World.tile_room<G>(w: World<G>, i: u64) -> Option<(Vec3, Vec3)> {
+    let .Some((k, m)) = w.tiles_of(i) else { return .None }
+    let size = vec3(w.solids.tiles[k].maps[m].wide.to_f64(), w.solids.tiles[k].maps[m].high.to_f64(), 0.0).times(w.solids.tiles[k].size)
+    .Some((size.times(0.5), size))
+}
+
+// ---- For games ----
+
+/// The cell of a map that a place in the world is in. It can be beyond the edge of the map. `i` is where the entity with the `tiles` is in
+/// `w.entities`. Without tiles, all places are in the cell 0, 0.
+pub fn World.cell_at<G>(w: World<G>, i: u64, pos: Vec3) -> Cell {
+    let .Some((k, _m)) = w.tiles_of(i) else { return Cell { x: 0, y: 0 } }
+    let (x, y) = w.place(i).on_map(pos)
+    let size = w.solids.tiles[k].size
+    Cell { x: whole(x / size), y: whole(y / size) }
+}
+
+/// The nearest whole number below, for a place on a map. Something endlessly far away is just far away.
+fn whole(x: f64) -> i64 { if x > -1e15 && x < 1e15 { std.f64.floor(x).to_i64() } else if x > 0.0 { 1000000000000000 } else { -1000000000000000 } }
+
+/// Where something in the world is, seen from a place, along its x and y.
+fn Place.on_map(p: Place, pos: Vec3) -> (f64, f64) { p.on_map_way(pos.sub(p.at)) }
+fn Place.on_map_way(p: Place, d: Vec3) -> (f64, f64) {
+    // The axes may be stretched, and not square to each other.
+    let (xx, xy, yy, dx, dy) = (p.x.dot(p.x), p.x.dot(p.y), p.y.dot(p.y), d.dot(p.x), d.dot(p.y))
+    let by = xx * yy - xy * xy
+    if by == 0.0 { return (0.0, 0.0) }
+    ((dx * yy - dy * xy) / by, (dy * xx - dx * xy) / by)
+}
+
+/// Where the middle of a cell is in the world.
+pub fn World.cell_middle<G>(w: World<G>, i: u64, cell: Cell) -> Vec3 {
+    let size = if w.tiles_of(i) is .Some((k, _m)) { w.solids.tiles[k].size } else { 1.0 }
+    w.place(i).point(vec3((cell.x.to_f64() + 0.5) * size, (cell.y.to_f64() + 0.5) * size, 0.0))
+}
+
+/// The letter of the tile in a cell, or an empty text if there is none.
+pub fn World.tile<G>(w: World<G>, i: u64, cell: Cell) -> str {
+    let .Some((k, m)) = w.tiles_of(i) else { return "" }
+    let .Some(t) = w.entities[i].tiles else { return "" }
+    let n = w.solids.tiles[k].maps[m].at(w.solids.tiles[k].letters, t.changed, cell.x, cell.y)
+    if n == 0 { "" } else { w.solids.tiles[k].letters[n.to_u64() - 1].clone() }
+}
+
+/// How many columns and rows the map has.
+pub fn World.map_size<G>(w: World<G>, i: u64) -> Cell {
+    let .Some((k, m)) = w.tiles_of(i) else { return Cell { x: 0, y: 0 } }
+    Cell { x: w.solids.tiles[k].maps[m].wide.to_i64(), y: w.solids.tiles[k].maps[m].high.to_i64() }
+}
+
+/// All cells with a tile of this kind, row by row from the bottom.
+pub fn World.cells_with<G>(w: World<G>, i: u64, letter: str) -> Vec<Cell> {
+    let out: Vec<Cell> = []
+    let .Some((k, m)) = w.tiles_of(i) else { return out }
+    let .Some(t) = w.entities[i].tiles else { return out }
+    let .Some(n) = kind_number(w.solids.tiles[k].letters, letter) else { return out }
+    let size = w.map_size(i)
+    let next: u64 = 0
+    for y in 0..size.y { for x in 0..size.x {
+        let is_changed = next < t.changed.len() && t.changed[next].x.to_i64() == x && t.changed[next].y.to_i64() == y
+        let there = if is_changed { t.changed[next].to == letter } else { w.solids.tiles[k].maps[m].cells[y.to_u64() * size.x.to_u64() + x.to_u64()] == n }
+        if is_changed { next += 1 }
+        if there { out.push(Cell { x, y }) }
+    } }
+    out
+}
+
+/// Puts a tile into a cell, or takes it away if `to` is empty. The file stays as it is: the world remembers what is different.
+pub fn World.set_tile<G>(mut w: World<G>, i: u64, cell: Cell, to: str) fails { Refusal } {
+    let id = w.entities[i].id.clone()
+    let .Some((k, m)) = w.tiles_of(i) else { fail Refusal { code: "conflict", at: id.clone(), message: "`$id` has no tiles that could change", hint: "a file is read before the next tick" } }
+    let size = w.map_size(i)
+    if cell.x < 0 || cell.y < 0 || cell.x >= size.x || cell.y >= size.y { fail Refusal { code: "wrong_value", at: "$id.tiles", message: "there is no cell ${cell.x}, ${cell.y} in a map of ${size.x} by ${size.y} tiles", hint: "they are counted from 0, from the left and from the bottom" } }
+    if to != "" && kind_number(w.solids.tiles[k].letters, to) is .None { fail Refusal { code: "unknown_tile", at: "$id.tiles", message: "`$to` isn't one of the `kinds` in `assets/${w.solids.tiles[k].file}`", hint: "the kinds are ${std.text.join([l.clone() for l in w.solids.tiles[k].letters], " ")}" } }
+    let usual = w.solids.tiles[k].maps[m].cells[cell.y.to_u64() * size.x.to_u64() + cell.x.to_u64()] == (kind_number(w.solids.tiles[k].letters, to) ?? 0)
+    if w.entities[i].tiles is .Some(t) {
+        let (n, there) = change_place(t.changed, cell.x.to_u64(), cell.y.to_u64())
+        if usual && !there { return }
+        let own = t.clone()
+        if usual { let _old = try own.changed.remove(n) } else if there { own.changed[n].to = to.clone() } else { let _new = try own.changed.insert(n, TileChange { x: cell.x.to_u32(), y: cell.y.to_u32(), to: to.clone() }) }
+        w.entities[i].tiles = .Some(own)
+    }
+}
+
+// ---- Standing on them ----
+
+/// Something that could touch a tile: a ball around it, with room for how far it can get in a tick.
+@derive(Copy) struct NearTiles { at: Vec3, reach: f64, moves: bool }
+
+/// Everything in a flat game that could touch tiles.
+fn World.near_tiles<G>(w: World<G>) -> Vec<NearTiles> {
+    let fastest = 0.0
+    for e in w.entities { if e.is_flat() { if e.body is .Some(b) { fastest = std.f64.max(fastest, b.vel.length()) } } }
+    let out: Vec<NearTiles> = []
+    for i in 0..w.entities.len() {
+        if !w.entities[i].is_flat() { continue }
+        let .Some(c) = w.entities[i].collider else { continue }
+        if c.shape is .Tiles { continue }
+        let p = w.place(i)
+        let moves = w.entities[i].body is .Some(_)
+        // Physics looks as far ahead. Things that hit each other can become as fast as the fastest.
+        let reach = c.reach(p) + 0.5 + if moves { 2.0 * std.f64.min(fastest, 600.0) * TICK } else if w.entities[i].character is .Some(_) { 600.0 * TICK } else { 0.0 }
+        if p.at.is_finite() && std.f64.is_finite(reach) { out.push(NearTiles { at: p.at, reach, moves: moves || c.trigger }) }
+    }
+    out
+}
+
+/// The solid tiles of one block as few boxes: rows of neighbors, and rows of the same place and length on top of each other as one. Each
+/// has its first column and row and its size. This follows from the block alone, so a box has the same place in every tick.
+fn solid_boxes(cells: Vec<u8>, kinds: Vec<TileKind>) -> Vec<[u64; 4]> {
+    let out: Vec<[u64; 4]> = []
+    // Those that end at the row before.
+    let open: Vec<u64> = []
+    for y in 0..BLOCK {
+        let now: Vec<u64> = []
+        let x: u64 = 0
+        while x < BLOCK {
+            let start = x
+            while x < BLOCK && cells[y * BLOCK + x] != 0 && kinds[cells[y * BLOCK + x].to_u64() - 1].solid { x += 1 }
+            if x == start { x += 1; continue }
+            let same: Option<u64> = .None
+            for n in open { if out[n][0] == start && out[n][2] == x - start { same = .Some(n) } }
+            if same is .Some(n) { out[n][3] += 1; now.push(n) } else { now.push(out.len()); out.push([start, y, x - start, 1]) }
+        }
+        open = now
+    }
+    out
+}
+
+/// The boxes for physics from the tiles of an entity that are near something, as seen from `origin`, and for each the number that a
+/// [[Contact]] knows it by.
+fn World.solid_tiles<G>(w: World<G>, i: u64, c: Collider, near: Vec<NearTiles>, origin: Vec3) -> Vec<(u32, systole_box.Thing)> {
+    let out: Vec<(u32, systole_box.Thing)> = []
+    let .Some((k, m)) = w.tiles_of(i) else { return out }
+    let .Some(t) = w.entities[i].tiles else { return out }
+    let p = w.place(i)
+    if !p.at.is_finite() || !p.x.is_finite() || !p.y.is_finite() { return out }
+    let (wide, high, size) = (w.solids.tiles[k].maps[m].wide, w.solids.tiles[k].maps[m].high, w.solids.tiles[k].size)
+    // How far a meter reaches on the map, along both of its axes. It is the same for everything.
+    let area = std.f64.abs(p.x.x * p.y.y - p.x.y * p.y.x)
+    if area == 0.0 { return out }
+    let (by_x, by_y) = (vec3(p.y.x, p.y.y, 0.0).length() / area / size, vec3(p.x.x, p.x.y, 0.0).length() / area / size)
+    let ranges: Vec<[u64; 4]> = []
+    let blocks: Vec<(u64, u64)> = []
+    for n in near {
+        // A map that is a trigger is touched by everything.
+        if !n.moves && !c.trigger { continue }
+        let (x, y) = p.on_map(vec3(n.at.x, n.at.y, p.at.z))
+        let (left, right, low, top) = (whole(x / size - n.reach * by_x), whole(x / size + n.reach * by_x), whole(y / size - n.reach * by_y), whole(y / size + n.reach * by_y))
+        if right < 0 || top < 0 || left >= wide.to_i64() || low >= high.to_i64() { continue }
+        let r = [std.num.max(left, 0).to_u64(), std.num.max(low, 0).to_u64(), std.num.min(right.to_u64(), wide - 1), std.num.min(top.to_u64(), high - 1)]
+        ranges.push(r)
+        for up in r[1] / BLOCK..=r[3] / BLOCK { for across in r[0] / BLOCK..=r[2] / BLOCK { if !blocks.contains((up, across)) { blocks.push((up, across)) } } }
+    }
+    blocks.sort()
+    let none: Vec<[f32; 3]> = []
+    for (up, across) in blocks {
+        for b in solid_boxes(w.solids.tiles[k].maps[m].block(w.solids.tiles[k].letters, t.changed, across, up), w.solids.tiles[k].kinds) {
+            let (x, y) = (across * BLOCK + b[0], up * BLOCK + b[1])
+            let meets = false
+            for r in ranges { if x <= r[2] && x + b[2] > r[0] && y <= r[3] && y + b[3] > r[1] { meets = true; break } }
+            if !meets { continue }
+            let own = c.clone()
+            own.shape = .Box
+            own.size = vec3(b[2].to_f64() * size, b[3].to_f64() * size, 1.0)
+            let box = w.thing(i, own, true, mut none)
+            let middle = p.point(vec3((x.to_f64() + b[2].to_f64() * 0.5) * size, (y.to_f64() + b[3].to_f64() * 0.5) * size, 0.0)).sub(origin)
+            box.pos = [narrow(middle.x), narrow(middle.y), 0.0]
+            out.push(((y * MOST_WIDE + x).to_u32(), box))
+        }
+    }
+    out
+}
+
+/// Where a ray first gets into a solid tile: how far that is, and which way the side that it goes through faces. Tiles that it begins in
+/// don't count, up to the first gap. `way` has the length 1.
+fn World.ray_to_tiles<G>(w: World<G>, i: u64, p: Place, from_: Vec3, way: Vec3, far: f64) -> Option<(f64, Vec3)> {
+    let .Some((k, m)) = w.tiles_of(i) else { return .None }
+    let .Some(t) = w.entities[i].tiles else { return .None }
+    let size = w.solids.tiles[k].size
+    let (wide, high) = (w.solids.tiles[k].maps[m].wide.to_f64(), w.solids.tiles[k].maps[m].high.to_f64())
+    let (start_x, start_y) = p.on_map(vec3(from_.x, from_.y, p.at.z))
+    let (go_x, go_y) = p.on_map_way(way)
+    let (at, go) = ([start_x / size, start_y / size], [go_x / size, go_y / size])
+    // From where it gets to the map to where it leaves it. `through` is the axis of the side that it went through last.
+    let (enters, leaves): (f64, f64) = (0.0, far)
+    let through: Option<u64> = .None
+    for (n, end) in [(0u64, wide), (1, high)] {
+        if go[n] == 0.0 { if at[n] < 0.0 || at[n] >= end { return .None }; continue }
+        let (a, b) = ((0.0 - at[n]) / go[n], (end - at[n]) / go[n])
+        if std.f64.min(a, b) > enters { enters = std.f64.min(a, b); through = .Some(n) }
+        leaves = std.f64.min(leaves, std.f64.max(a, b))
+    }
+    if !(enters <= leaves) { return .None }
+    let cell = [0i64, 0]
+    for (n, end) in [(0u64, wide), (1, high)] { cell[n] = std.num.clamp(whole(at[n] + go[n] * enters), 0, end.to_i64() - 1) }
+    let inside = through is .None
+    let distance = enters
+    while distance <= leaves {
+        let n = w.solids.tiles[k].maps[m].at(w.solids.tiles[k].letters, t.changed, cell[0], cell[1])
+        let solid = n != 0 && w.solids.tiles[k].kinds[n.to_u64() - 1].solid
+        if solid && !inside { if through is .Some(axis) {
+            // Square to the edge between the two tiles, and toward where the ray comes from.
+            let edge = if axis == 0 { p.y } else { p.x }
+            let normal = vec3(edge.y, 0.0 - edge.x, 0.0).unit()
+            return .Some((distance, if normal.dot(way) > 0.0 { normal.times(-1.0) } else { normal }))
+        } }
+        if !solid { inside = false }
+        let next: [f64; 2] = [std.f64.INFINITY, std.f64.INFINITY]
+        for a in 0..2u64 { if go[a] != 0.0 { next[a] = ((if go[a] > 0.0 { cell[a] + 1 } else { cell[a] }).to_f64() - at[a]) / go[a] } }
+        let axis: u64 = if next[0] <= next[1] { 0 } else { 1 }
+        distance = std.f64.max(distance, next[axis])
+        cell[axis] += if go[axis] > 0.0 { 1 } else { -1 }
+        through = .Some(axis)
+        if cell[axis] < 0 || cell[axis].to_f64() >= (if axis == 0 { wide } else { high }) { return .None }
+    }
+    .None
+}
+
+// ---- Drawing them ----
+
+/// Whether anything within `radius` of `at` could be in the picture.
+fn Sight.is_near(s: Sight, at: Vec3, radius: f64) -> bool {
+    let v = s.from_eye(at)
+    if v.z + radius < s.near || v.z - radius > s.far { return false }
+    let deep = if s.flat { 1.0 } else { std.f64.max(v.z, 0.0) }
+    let (more_x, more_y): (f64, f64) = if s.flat { (1.0, 1.0) } else { (std.f64.sqrt(1.0 + s.half_wide * s.half_wide), std.f64.sqrt(1.0 + s.half_high * s.half_high)) }
+    std.f64.abs(v.x) <= s.half_wide * deep + radius * more_x && std.f64.abs(v.y) <= s.half_high * deep + radius * more_y
+}
+
+/// What the names of blocks of tiles start with.
+const TILED: str = "made||tiles "
+
+/// The tiles of one entity, block by block. The viewer keeps the shape of a block for as long as its tiles stay the same.
+fn Draw.tiles<G>(mut d: Draw, w: World<G>, i: u64, t: Tiles, p: Place, tags: u64) {
+    let .Some((k, m)) = w.tiles_of(i) else { return }
+    let (columns, rows, size) = (w.solids.tiles[k].columns.to_u64(), w.solids.tiles[k].rows.to_u64(), w.solids.tiles[k].size)
+    let radius = std.f64.max(p.x.add(p.y).length(), p.x.sub(p.y).length()) * size * BLOCK.to_f64() * 0.5
+    if d.sight.measures {
+        // Then it only matters how much room the whole map takes, and nobody will see it.
+        if w.tile_room(i) is .Some((_, whole)) {
+            let look = Look { shape: "${TILED}of $i", picture: "" }
+            d.rooms.push((look.shape.clone(), Extent { low: Vec3 {}, high: whole }))
+            d.put(look, p, color_of("white"), WHOLE, true)
+        }
+        return
+    }
+    // A material can move the corners, so each tile has its own then.
+    let apart = t.material is .Some(_)
+    for up in 0..(w.solids.tiles[k].maps[m].high + BLOCK - 1) / BLOCK { for across in 0..(w.solids.tiles[k].maps[m].wide + BLOCK - 1) / BLOCK {
+        let (left, low) = ((across * BLOCK).to_f64(), (up * BLOCK).to_f64())
+        if !d.sight.is_near(p.point(vec3(left + BLOCK.to_f64() * 0.5, low + BLOCK.to_f64() * 0.5, 0.0).times(size)), radius) { continue }
+        let cells = w.solids.tiles[k].maps[m].block(w.solids.tiles[k].letters, t.changed, across, up)
+        // The cell of the picture for each tile, counted from 1.
+        let frames: Vec<u32> = []
+        let any = false
+        for n in cells {
+            let shown: u32 = if n == 0 { 0 } else if w.solids.tiles[k].kinds[n.to_u64() - 1].frame is .Some(f) { f + 1 } else { 0 }
+            if shown != 0 { any = true }
+            frames.push(shown)
+        }
+        if !any { continue }
+        // All blocks have their corners from the same place, so that a wave of a material goes on from one to the next.
+        let key = d.make_once("|tiles $columns $rows $size $across $up $apart ${mark_of(frames)}") { s => fill_block(mut s, frames, columns, rows, left, low, size, apart) }
+        let look = Look { shape: key, picture: w.solids.tiles[k].image.clone(), repeats: true }
+        let _see_through = d.dress(mut look, t.material)
+        if look.lit { look.tags = tags }
+        d.put(look, p, color_of(t.color), WHOLE, true)
+    } }
+}
+
+fn mark_of(frames: Vec<u32>) -> str {
+    let data: Vec<u8> = Vec.with_capacity(frames.len() * 4)
+    for f in frames { data.push_u32_le(f) }
+    let h = std.hash.Blake3.new()
+    h.update(data)
+    let all = h.finish()
+    std.enc.hex_str(all[0..12])
+}
+
+/// Neighbors in a row that look the same are one piece on which the tile repeats, unless they are to be `apart`.
+fn fill_block(mut s: Shape, frames: Vec<u32>, columns: u64, rows: u64, left: f64, low: f64, size: f64, apart: bool) {
+    for y in 0..BLOCK {
+        let x: u64 = 0
+        while x < BLOCK {
+            let (start, f) = (x, frames[y * BLOCK + x])
+            x += 1
+            while !apart && x < BLOCK && frames[y * BLOCK + x] == f { x += 1 }
+            if f == 0 { continue }
+            let (a, b, under, over) = ((left + start.to_f64()) * size, (left + x.to_f64()) * size, (low + y.to_f64()) * size, (low + y.to_f64() + 1.0) * size)
+            s.tile(f.to_u64() - 1, columns, rows)
+            s.repeat((x - start).to_f64(), 1.0)
+            s.quad([vec3(a, under, 0.0), vec3(b, under, 0.0), vec3(b, over, 0.0), vec3(a, over, 0.0)])
+        }
+    }
+}
+
+/// Whether there is a tile that can be seen where a ray gets to, after so many meters.
+fn World.has_tile_at<G>(w: World<G>, i: u64, at: Vec3) -> bool {
+    let .Some((k, _m)) = w.tiles_of(i) else { return false }
+    let letter = w.tile(i, w.cell_at(i, at))
+    if letter == "" { return false }
+    if kind_number(w.solids.tiles[k].letters, letter) is .Some(n) { w.solids.tiles[k].kinds[n.to_u64() - 1].frame is .Some(_) } else { false }
+}

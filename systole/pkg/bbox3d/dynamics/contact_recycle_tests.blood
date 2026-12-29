@@ -1,0 +1,61 @@
+/// Two shapes that a face parted, or that are in balls that are apart, are known to be apart without a look at them. Nothing may tell that from looking.
+namespace bbox3d
+
+/// Rocks and boxes that fall on each other, spinning, and if `round` also balls and capsules. Says for each step where all are and what was counted, and how many contacts had
+/// something to go by. With `forgets` none ever has.
+priv fn tumble(forgets: bool, round: bool) -> (Vec<u32>, i32) fails { WorldError } {
+    let w = World.new(WorldDef {})?
+    let ground = w.create_body(BodyDef {})?
+    let _ = w.create_hull(ground, ShapeDef {}, Hull.from_offset_box(12.0, 0.5, 12.0, Vec3.new(0.0, -0.5, 0.0)))?
+    let .Some(rock) = Hull.from_rock(0.5) else { assert false; return ([], 0) }
+    let ids: Vec<BodyId> = []
+    for i in 0..48i32 {
+        let at = Pos.new(-1.1 + 1.1 * (i % 3).to_f32(), 0.8 + 1.2 * (i / 9).to_f32(), -1.1 + 1.1 * ((i / 3) % 3).to_f32())
+        let id = w.create_body(BodyDef { body_type: .Dynamic, position: at, angular_velocity: Vec3.new(3.0, (i % 5).to_f32(), -2.0) })?
+        // Off the center of the body, so that the frames of the hulls and of the bodies are not the same.
+        let box = Hull.from_offset_box(0.4, 0.3, 0.5, Vec3.new(0.1, 0.05, 0.0))
+        match if round { i % 4 } else { i % 2 } {
+            0 => { let _ = w.create_hull(id, ShapeDef {}, rock)? }
+            1 => { let _ = w.create_hull(id, ShapeDef {}, box)? }
+            2 => { let _ = w.create_sphere(id, ShapeDef {}, Sphere { center: Vec3.new(0.1, 0.0, -0.05), radius: 0.4 })? }
+            _ => {
+                let _ = w.create_capsule(id, ShapeDef {}, Capsule { center1: Vec3.new(-0.2, 0.1, 0.0), center2: Vec3.new(0.4, 0.0, 0.1), radius: 0.25 })?
+            }
+        }
+        ids.push(id)
+    }
+    let out: Vec<u32> = []
+    let with_gap: i32 = 0
+    for _n in 0..240 {
+        for i in 0..w.contact_sims.len() {
+            if forgets { w.contact_sims[i].flags = w.contact_sims[i].flags & ~SIM_ANY_GAP }
+            if w.contacts[i].id != NONE && w.contact_sims[i].flags & (if round { SIM_GAP_ROUND } else { SIM_GAP_A | SIM_GAP_B }) != 0 { with_gap += 1 }
+        }
+        w.step(DT, 4)?
+        assert w.find_fault() is .None
+        let c = w.counters()
+        let hash = HASH_INIT
+        for n in [c.contact_count, c.sat_call_count, c.sat_cache_hit_count, c.recycled_contact_count] { hash = (hash ^ n.to_u32()).wrapping_mul(16777619) }
+        for id in ids {
+            let p = w.body_position(id)?
+            let q = w.body_rotation(id)?
+            for x in [p.x, p.y, p.z, q.v.x, q.v.y, q.v.z, q.s] { hash = (hash ^ x.to_bits()).wrapping_mul(16777619) }
+        }
+        out.push(hash)
+    }
+    (out, with_gap)
+}
+
+test "hulls that are known to be apart are" {
+    let (looked, none) = tumble(true, false)?
+    let (known, some) = tumble(false, false)?
+    assert none == 0 && some > 1000
+    for i in 0..looked.len() { assert looked[i] == known[i] }
+}
+
+test "round shapes that are known to be apart are" {
+    let (looked, none) = tumble(true, true)?
+    let (known, some) = tumble(false, true)?
+    assert none == 0 && some > 1000
+    for i in 0..looked.len() { assert looked[i] == known[i] }
+}

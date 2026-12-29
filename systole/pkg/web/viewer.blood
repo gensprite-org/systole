@@ -61,6 +61,15 @@ fn Viewer.missing_for(v: Viewer, model: str) -> Vec<str> {
     [f.clone() for f in systole_view.files_beside(model, data) if !v.brought.contains(f)]
 }
 
+/// Puts files into the `assets/` of a disk that is only in memory, because models are read from files.
+fn on_disk(files: Vec<(str, Vec<u8>)>) needs { std.sys.Fs } {
+    for (file, bytes) in files {
+        if bytes.len() == 0 { continue }
+        let _folder = try std.sys.Fs.make_dir_all(std.path.join("assets", std.path.parent(file) ?? ""))
+        let _kept = try std.sys.Fs.write(std.path.join("assets", file), bytes)
+    }
+}
+
 /// Takes a file. It is empty if there is none.
 pub fn Viewer.add_file(mut v: Viewer, d: bgpu.Device, name: str, data: [u8]) needs { systole_view.Gpu, std.tasks.Tasks } {
     if v.scene is .Some(s) {
@@ -81,18 +90,9 @@ pub fn Viewer.add_file(mut v: Viewer, d: bgpu.Device, name: str, data: [u8]) nee
     let left = false
     for model in models {
         if v.missing_for(model).len() > 0 { left = true; continue }
-        // The files are read as on a computer, but from a disk that is only in memory.
-        let built = provide { std.sys.MemFs() } {
-            let files = systole_view.files_beside(model, v.brought.lookup(model) ?? [])
-            files.push(model.clone())
-            for file in files {
-                let bytes = v.brought.lookup(file) ?? []
-                if bytes.len() == 0 { continue }
-                let _folder = try std.sys.Fs.make_dir_all(std.path.join("assets", std.path.parent(file) ?? ""))
-                let _kept = try std.sys.Fs.write(std.path.join("assets", file), bytes)
-            }
-            systole_view.model_file(["assets"], model)
-        }
+        let files: Vec<(str, Vec<u8>)> = [(model.clone(), v.brought.lookup(model) ?? [])]
+        for file in systole_view.files_beside(model, v.brought.lookup(model) ?? []) { files.push((file.clone(), v.brought.lookup(file) ?? [])) }
+        let built = provide { std.sys.MemFs() } { on_disk(files); systole_view.model_file(["assets"], model) }
         v.painter.add_model(d, model, move built)
     }
     if !left { v.brought.clear() }

@@ -1,0 +1,134 @@
+/// Numbers at places of a run of bytes, in little endian. A snapshot has the structs of Box3D as they lie in the memory of a 64 bit processor, so
+/// who writes or reads one says at which byte each field is.
+namespace bbox3d
+
+/// Why bytes are not taken.
+@derive(Copy, Eq)
+pub enum RecordingError {
+    /// They do not begin as a recording does.
+    NotARecording,
+    /// They are of a version of Box3D that writes something else, or of a build with 32 bit pointers, double precision or another unit of length.
+    OtherVersion,
+    /// They end too soon, or say something that cannot be.
+    Broken,
+    /// Something that was made again got another id than it had: this is not the world that was recorded.
+    OtherId,
+}
+
+/// Goes through bytes from the start. It never gives any that are not there.
+@derive(Copy)
+pub struct ByteReader { pub data: view [u8], pub at: u64 = 0 }
+
+/// How many bytes are left.
+@inline
+pub fn ByteReader.left(r: ByteReader) -> u64 { r.data.len - r.at }
+
+/// The next `n` bytes.
+@inline
+pub fn ByteReader.take(mut r: ByteReader, n: u64) -> [u8] from { r } fails { RecordingError } {
+    if n > r.data.len - r.at { fail .Broken }
+    let at = r.at
+    r.at = at + n
+    r.data[at..at + n]
+}
+
+/// Goes past the next `n` bytes and says where they are, for who has to read on while looking at them.
+@inline
+pub fn ByteReader.place(mut r: ByteReader, n: u64) -> u64 fails { RecordingError } {
+    if n > r.data.len - r.at { fail .Broken }
+    r.at = r.at + n
+    r.at - n
+}
+
+@inline
+pub fn ByteReader.u8(mut r: ByteReader) -> u8 fails { RecordingError } { r.take(1)?[0] }
+@inline
+pub fn ByteReader.u32(mut r: ByteReader) -> u32 fails { RecordingError } { std.bytes.load_u32_le(r.take(4)?, 0) }
+@inline
+pub fn ByteReader.i32(mut r: ByteReader) -> i32 fails { RecordingError } { r.u32()?.to_i32() }
+@inline
+pub fn ByteReader.u64(mut r: ByteReader) -> u64 fails { RecordingError } { std.bytes.load_u64_le(r.take(8)?, 0) }
+
+/// How many items follow, of at least `size` bytes each. What is asked for them later is never more than a few times the bytes that are there.
+@inline
+pub fn ByteReader.count(mut r: ByteReader, size: u64) -> u64 fails { RecordingError } {
+    let n = r.u32()?.to_u64()
+    if n > r.left() / size { fail .Broken }
+    n
+}
+
+@inline(always)
+priv fn i32_at(b: [u8], at: u64) -> i32 { std.bytes.load_u32_le(b, at).to_i32() }
+@inline(always)
+priv fn u32_at(b: [u8], at: u64) -> u32 { std.bytes.load_u32_le(b, at) }
+@inline(always)
+priv fn u64_at(b: [u8], at: u64) -> u64 { std.bytes.load_u64_le(b, at) }
+@inline(always)
+priv fn f32_at(b: [u8], at: u64) -> f32 { std.f32.from_bits(std.bytes.load_u32_le(b, at)) }
+@inline(always)
+priv fn bool_at(b: [u8], at: u64) -> bool { b[at] != 0 }
+@inline(always)
+priv fn vec2_at(b: [u8], at: u64) -> Vec2 { Vec2.new(f32_at(b, at), f32_at(b, at + 4)) }
+@inline(always)
+priv fn vec3_at(b: [u8], at: u64) -> Vec3 { Vec3.new(f32_at(b, at), f32_at(b, at + 4), f32_at(b, at + 8)) }
+@inline(always)
+priv fn pos_at(b: [u8], at: u64) -> Pos { Pos.new(f32_at(b, at), f32_at(b, at + 4), f32_at(b, at + 8)) }
+@inline(always)
+priv fn quat_at(b: [u8], at: u64) -> Quat { Quat.new(f32_at(b, at), f32_at(b, at + 4), f32_at(b, at + 8), f32_at(b, at + 12)) }
+@inline(always)
+priv fn matrix_at(b: [u8], at: u64) -> Matrix3 { Matrix3 { cx: vec3_at(b, at), cy: vec3_at(b, at + 12), cz: vec3_at(b, at + 24) } }
+@inline(always)
+priv fn aabb_at(b: [u8], at: u64) -> AABB { AABB { lower_bound: vec3_at(b, at), upper_bound: vec3_at(b, at + 12) } }
+@inline(always)
+priv fn transform_at(b: [u8], at: u64) -> Transform { Transform { p: vec3_at(b, at), q: quat_at(b, at + 12) } }
+@inline(always)
+priv fn world_transform_at(b: [u8], at: u64) -> WorldTransform { WorldTransform { p: pos_at(b, at), q: quat_at(b, at + 12) } }
+
+@inline(always)
+priv fn put_i32(mut b: [u8], at: u64, v: i32) { std.bytes.store_u32_le_slice(mut b, at, v.to_u32()) }
+@inline(always)
+priv fn put_u32(mut b: [u8], at: u64, v: u32) { std.bytes.store_u32_le_slice(mut b, at, v) }
+@inline(always)
+priv fn put_u64(mut b: [u8], at: u64, v: u64) { std.bytes.store_u64_le_slice(mut b, at, v) }
+@inline(always)
+priv fn put_f32(mut b: [u8], at: u64, v: f32) { std.bytes.store_u32_le_slice(mut b, at, v.to_bits()) }
+@inline(always)
+priv fn put_bool(mut b: [u8], at: u64, v: bool) { b[at] = if v { 1 } else { 0 } }
+@inline(always)
+priv fn put_vec2(mut b: [u8], at: u64, v: Vec2) {
+    put_f32(mut b, at, v.x)
+    put_f32(mut b, at + 4, v.y)
+}
+@inline(always)
+priv fn put_vec3_at(mut b: [u8], at: u64, v: Vec3) {
+    put_f32(mut b, at, v.x)
+    put_f32(mut b, at + 4, v.y)
+    put_f32(mut b, at + 8, v.z)
+}
+@inline(always)
+priv fn put_pos(mut b: [u8], at: u64, v: Pos) {
+    put_f32(mut b, at, v.x)
+    put_f32(mut b, at + 4, v.y)
+    put_f32(mut b, at + 8, v.z)
+}
+@inline(always)
+priv fn put_quat(mut b: [u8], at: u64, q: Quat) {
+    put_vec3_at(mut b, at, q.v)
+    put_f32(mut b, at + 12, q.s)
+}
+@inline(always)
+priv fn put_matrix(mut b: [u8], at: u64, m: Matrix3) {
+    put_vec3_at(mut b, at, m.cx)
+    put_vec3_at(mut b, at + 12, m.cy)
+    put_vec3_at(mut b, at + 24, m.cz)
+}
+@inline(always)
+priv fn put_aabb(mut b: [u8], at: u64, a: AABB) {
+    put_vec3_at(mut b, at, a.lower_bound)
+    put_vec3_at(mut b, at + 12, a.upper_bound)
+}
+@inline(always)
+priv fn put_transform_at(mut b: [u8], at: u64, t: Transform) {
+    put_vec3_at(mut b, at, t.p)
+    put_quat(mut b, at + 12, t.q)
+}

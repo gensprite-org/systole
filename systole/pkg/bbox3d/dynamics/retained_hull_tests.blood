@@ -1,0 +1,84 @@
+/// Caller uses of the same hull as a shape.
+namespace bbox3d
+
+test "a retained hull and a hull on another body cost no allocations to use again" {
+    let h = Hull.from_box(0.2, 0.12, 0.1)
+    for retained in [true, false] {
+        let w = World.new(WorldDef {})?
+        if retained {
+            w.retain_hull(h)?
+        } else {
+            let stays = w.create_body(BodyDef { position: Pos.new(25.0, 1.0, 25.0) })?
+            let _ = w.create_hull(stays, ShapeDef {}, h)?
+        }
+        let before = 0u64
+        for i in 0..210 {
+            if i == 10 { before = std.perf.heap_allocs() }
+            let b = w.create_body(BodyDef { body_type: .Dynamic, position: Pos.new(0.0, 2.0, 0.0), linear_velocity: Vec3.new(3.0, 2.0, 1.0) })?
+            let _ = w.create_hull(b, ShapeDef { density: 600.0 }, h)?
+            for _ in 0..5 { w.step(1.0 / 60.0, 4)? }
+            w.destroy_body(b)?
+        }
+        assert std.perf.heap_allocs() == before && w.counters().hull_count == 1
+        if retained {
+            w.release_hull(h)?
+            assert w.counters().hull_count == 0
+        }
+    }
+}
+
+test "caller uses of a hull are separate from shape uses and from a clone" {
+    let w = World.new(WorldDef {})?
+    let h = Hull.from_cube(1.0)
+    let same = h.clone()
+    assert (try { w.retain_hull(Hull {})? }) is .Err(.InvalidInput)
+    w.retain_hull(h)?
+    w.retain_hull(same)?
+    w.release_hull(h)?
+    assert w.counters().hull_count == 1 && w.counters().shape_count == 0
+    let copy = w.clone()
+    copy.release_hull(same)?
+    assert copy.counters().hull_count == 0
+    assert (try { w.create_hull(BodyId {}, ShapeDef {}, h)? }) is .Err(.StaleId)
+    let body = w.create_body(BodyDef {})?
+    let _ = w.create_hull(body, ShapeDef {}, h)?
+    w.release_hull(same)?
+    assert (try { w.release_hull(h)? }) is .Err(.InvalidInput)
+    assert w.counters().hull_count == 1
+    w.destroy_body(body)?
+    assert w.counters().hull_count == 0
+}
+
+test "a retained hull remains findable when another with its hash goes" {
+    let w = World.new(WorldDef {})?
+    let a = Hull.from_cube(1.0)
+    let b = Hull.from_cube(2.0)
+    b.hash = a.hash
+    w.retain_hull(a)?
+    w.retain_hull(b)?
+    assert w.counters().hull_count == 2
+    w.release_hull(a)?
+    let c = Hull.from_cube(3.0)
+    w.retain_hull(c)?
+    assert (try { w.release_hull(a)? }) is .Err(.InvalidInput)
+    w.release_hull(b)?
+    w.release_hull(c)?
+    assert w.counters().hull_count == 0
+}
+
+test "a snapshot keeps only the uses of hulls by shapes" {
+    let w = World.new(WorldDef {})?
+    let h = Hull.from_cube(1.0)
+    let body = w.create_body(BodyDef {})?
+    let _ = w.create_hull(body, ShapeDef {}, h)?
+    w.retain_hull(h)?
+    w.retain_hull(Hull.from_cube(2.0))?
+    let shapes = GeometryTable.new()
+    let out = std.bytes.Bytes.new()
+    w.save_state(mut shapes, mut out)
+    w.load_state(mut shapes, out.view_of())?
+    assert w.counters().hull_count == 1
+    assert (try { w.release_hull(h)? }) is .Err(.InvalidInput)
+    w.destroy_body(body)?
+    assert w.counters().hull_count == 0
+}

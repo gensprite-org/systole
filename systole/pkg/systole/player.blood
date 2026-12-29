@@ -5,8 +5,9 @@ namespace systole
 /// What the player has done since the last beat. `seen` is the stamp of the picture that is shown, `known` are the shapes that are
 /// there already, and `gone` says that the window is being closed. An exported page needs none of these three. `window` is
 /// how large the window is. With it the mouse is in pixels of the window, until [[Beat.fitted]] has found out what that is in the
-/// picture, and `canvas`, which is how large the picture has to be for it, if that depends on the window.
-@derive(std.Json) pub struct Beat { seen: u64 = 0, known: Vec<str> = [], pressed: Vec<str> = [], released: Vec<str> = [], point: Option<Moved> = .None, typed: Vec<str> = [], gone: bool = false, @std.Json(omit_empty) window: Option<WindowSize> = .None, @std.Json(omit_empty) canvas: Option<Canvas> = .None }
+/// picture, and `canvas`, which is how large the picture has to be for it, if that depends on the window. `pads` are the gamepads, as they
+/// are held right now, or nothing if there are none and were none.
+@derive(std.Json) pub struct Beat { seen: u64 = 0, known: Vec<str> = [], pressed: Vec<str> = [], released: Vec<str> = [], point: Option<Moved> = .None, typed: Vec<str> = [], gone: bool = false, @std.Json(omit_empty) window: Option<WindowSize> = .None, @std.Json(omit_empty) canvas: Option<Canvas> = .None, @std.Json(omit_empty) pads: Option<Vec<Pad>> = .None }
 
 @derive(Copy, std.Json) pub struct WindowSize { width: f64, height: f64 }
 
@@ -37,6 +38,10 @@ const FOR_LONG: u64 = 1000000
 pub struct Hands {
     /// With the mouse buttons among them, because all of them are let go of when a game pauses.
     keys: Vec<str> = []
+    /// What is down on the gamepads, and which of their buttons were down already when the game began to play. Those have to go up first,
+    /// as keys do.
+    pads: Vec<Lean> = []
+    tired: Vec<str> = []
     /// In nanoseconds. It is a little less than nothing after a tick that came a moment early.
     owed: i64 = 0
     /// The size of the picture that the game knows of.
@@ -56,6 +61,7 @@ pub fn Hands.before(mut h: Hands, b: Beat) -> Vec<Request> {
         out.push(.Point { x: p.x, y: p.y, press: p.press, release: p.release, right: p.right, scroll: p.scroll, dx: p.dx, dy: p.dy })
     }
     if b.typed.len() > 0 { out.push(.Type { keys: b.typed.clone() }) }
+    if b.pads is .Some(all) { for r in h.feel(all) { out.push(r.clone()) } }
     out
 }
 
@@ -76,16 +82,18 @@ pub fn Hands.due(mut h: Hands, passed: u64) -> u64 {
 /// Lets go of everything, and answers what the game has to be asked for that.
 pub fn Hands.let_go(mut h: Hands) -> Vec<Request> {
     let out: Vec<Request> = [.Key { key: k.clone(), ticks: 0 } for k in h.keys]
+    let tired = [k.key.clone() for k in h.pads if !is_gradual(k.key)]
     h.drop()
+    h.tired = tired
     out
 }
 
 /// Forgets what is down, because the game that knew of it is gone.
-pub fn Hands.drop(mut h: Hands) { h.keys = []; h.canvas = .None }
+pub fn Hands.drop(mut h: Hands) { h.keys = []; h.pads = []; h.canvas = .None }
 
 fn told(all: Vec<Request>) -> Vec<str> {
     let out: Vec<str> = []
-    for r in all { if r is .Key { key, ticks } { out.push("$key ${if ticks == 0 { "up" } else { "down" }}") } else { out.push("?") } }
+    for r in all { if r is .Key { key, ticks, .. } { out.push("$key ${if ticks == 0 { "up" } else { "down" }}") } else { out.push("?") } }
     out
 }
 
