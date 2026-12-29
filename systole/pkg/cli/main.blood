@@ -18,7 +18,7 @@ fn verbs() -> Vec<Verb> {
         Verb { name: "stop", usage: "stop", about: "Ends the session. Its snapshots are gone afterwards; recordings stay.", example: "systole stop", min: 0, max: 0 }
         Verb { name: "load", usage: "load SCENE", about: "Replaces the world with a scene. The path starts at the game's folder.", example: "systole load scenes/main.json", min: 1, max: 1 }
         Verb { name: "reload", usage: "reload [--drop]", about: "Builds the game's code again and carries on from the same tick with it. If it doesn't build, or the running world doesn't fit it, the old code keeps running. --drop leaves out components and fields that the new code no longer has.", example: "systole reload", min: 0, max: 0, flags: ["drop"] }
-        Verb { name: "step", usage: "step [N]", about: "Runs N ticks, or 1. There are 60 ticks in a second.", example: "systole step 60", min: 0, max: 1 }
+        Verb { name: "step", usage: "step [N] [--to TICK]", about: "Runs N ticks, or 1, as fast as it can. There are 60 ticks in a second. --to runs as many as are left until the game is at that tick, and none if it is there already.", example: "systole step 60", min: 0, max: 1, options: ["to"] }
         Verb { name: "until", usage: "until CONDITION --max N", about: "Runs ticks until the condition is true. Exits with 1 if it isn't after N ticks. A condition is PATH, then ==, !=, <, <=, > or >=, then a value; or `exists ID`; or `missing ID`.", example: "systole until \"match.score.points >= 1\" --max 300", min: 1, max: 1, options: ["max"] }
         Verb { name: "input", usage: "input ACTION [--ticks N] [--player N]", about: "Presses an action of project.json and holds it for the next N ticks, or 1. Follow it with step or until. --ticks 0 lets go of it. --player says whose action it is, if not that of player 1.", example: "systole input right --ticks 60", min: 1, max: 1, options: ["ticks", "player"] }
         Verb { name: "press", usage: "press KEY [--ticks N] [--strength X] [--player N]", about: "Presses a key such as space, w, mouse_right or pad_a and holds it for the next N ticks, or 1, for whatever actions it has now. After `listen` it is the new key of the action. --ticks 0 lets go of it. --strength, from 0 to 1, is how far a stick such as pad_left_stick_up or a trigger is pushed. It is for every player who has this key, as on a shared keyboard, or only for the one that --player names.", example: "systole press space --ticks 10", min: 1, max: 1, options: ["ticks", "strength", "player"] }
@@ -170,7 +170,13 @@ fn ask_for(v: Verb, a: Args) -> Ask needs { std.sys.Fs } fails { systole.Refusal
         "restore" => .Restore { name: first }
         "record" => .Record { file: full_path(first) }
         "replay" => .Replay { file: full_path(first) }
-        "step" => .Game { request: .Step { ticks: if first == "" { 1 } else { whole_number(v, first, "the number of ticks")? } } }
+        "step" => {
+            if a.last("to") is .Some(tick) {
+                if first != "" { fail bad_use(v, "give either a number of ticks or `--to`, not both") }
+                return .StepTo { tick: whole_number(v, tick, "`--to`")? }
+            }
+            .Game { request: .Step { ticks: if first == "" { 1 } else { whole_number(v, first, "the number of ticks")? } } }
+        }
         "until" => {
             let .Some(max) = a.last("max") else { fail bad_use(v, "`--max` is needed, so that this can't run for ever") }
             .Game { request: .Until { condition: first, max: whole_number(v, max, "`--max`")? } }

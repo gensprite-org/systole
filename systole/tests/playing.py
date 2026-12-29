@@ -107,6 +107,8 @@ try:
 
     # Commands work while it plays, and everything can be repeated.
     check("patching while playing", run("patch", "match", '{"run": {"level": 5}}')[0] == 0)
+    there = json.loads(subprocess.run([S, "step", "--to", "1000"], capture_output=True, text=True).stdout)
+    check("a step ends at a certain tick while playing", there["tick"] == 1000 and 0 < there["data"]["steps"] < 1000, there)
     keep_going(1.3, pressed=["c"])
     run("pause")
     check("pausing lets go of keys", run("status")[1]["held"] == [], run("status"))
