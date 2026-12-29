@@ -1079,7 +1079,7 @@ How it all works is in three files: `rollback.blood` guesses and goes back, `roo
 - Everything that affects the future is in the world, so a snapshot is complete.
 - `systole hash` gives a short fingerprint of the world for comparing runs.
 
-This holds for the same build on the same kind of computer. Different processors can round decimals differently, so matching results between a Mac and a PC are not promised.
+This holds for the same build on the same kind of computer. Different processors can round decimals differently, so matching results between a Mac and a PC are not promised. A new version of Blood can change the last digits too: since 0.0.26 its sines, cosines, `exp` and `atan2` are more exact. So a recording made with Systole 0.3.0 may have other fingerprints in 0.4.0, and has to be made again.
 
 They have matched so far, though, which is what [rooms](#rooms) rely on. If they ever don't, the room notices and puts it right. The tests compare the same numbers and recordings on macOS, Linux, Windows and in Chromium, and the sine and the other functions of Blood's library are written in Blood instead of coming with the system. 600 ticks with 108 bodies that tumble, pushed by sines, powers and luck, had the same fingerprint on Linux as in Chromium.
 
