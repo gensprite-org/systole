@@ -588,8 +588,8 @@ pub fn World.clip_seconds<G>(w: World<G>, i: u64) -> f64
 ## Saving
 
 ```blood
-pub fn Commands.remember(mut c: Commands, name: str, value: std.json.Value)
-pub fn Commands.recall(mut c: Commands, name: str)
+pub fn Commands.remember(mut c: Commands, name: str, value: std.json.Value, player: u64 = 1)
+pub fn Commands.recall(mut c: Commands, name: str, player: u64 = 1)
 pub fn field(v: std.json.Value, name: str) -> Option<std.json.Value>
 ```
 
@@ -608,8 +608,8 @@ Names have letters, digits, `-` and `_`, 64 at most. Any other name undoes the w
 ## The window
 
 ```blood
-pub fn Commands.close_window(mut c: Commands)
-pub fn Commands.toggle_full_screen(mut c: Commands)
+pub fn Commands.close_window(mut c: Commands, player: u64 = 1)
+pub fn Commands.toggle_full_screen(mut c: Commands, player: u64 = 1)
 ```
 
 `cmd.hold_mouse` is described [above](#the-mouse). `cmd.close_window()` closes it and pauses the game, for a Quit button, for example. In an exported game, closing the window ends the game. `cmd.toggle_full_screen()` fills the screen or goes back, everywhere but in X11 windows on Linux. Without a window, both only leave a message in the log.
