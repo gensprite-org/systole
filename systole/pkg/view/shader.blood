@@ -1018,7 +1018,11 @@ fn lit(p: Point) -> @location(0) vec4<f32> {
     let away = dot(p.world - scene.camera.xyz, forward);
     if (HAS_AROUND) {
         let near = textureLoad(nearby, vec2<i32>(p.position.xy), 0);
-        if (abs(near.y - away) < away * 0.02 + 0.05) { open = near.xzw; } else { open = vec3<f32>(1.0, sky_at(p.world, flat_n, vec2<f32>(0.0), 0u, 1u)); }
+        if (abs(near.y - away) < away * 0.02 + 0.05) { open = near.xzw; } else {
+            // Leaves aren't in that picture. As there, each pixel looks at a quarter of the sky, and its neighbors at the others.
+            let pixel = vec2<u32>(p.position.xy);
+            open = vec3<f32>(1.0, sky_at(p.world, flat_n, vec2<f32>(0.0), (pixel.x & 1u) + (pixel.y & 1u) * 2u, 4u));
+        }
     }
     let inside = scene.look.z;
     let up = n.y * 0.5 + 0.5;
