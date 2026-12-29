@@ -22,7 +22,7 @@ On a Mac or on Linux, this installs Systole:
 curl -fsSL https://github.com/gensprite-org/systole/raw/main/install.sh | sh
 ```
 
-This puts `systole` into `~/.systole` and adds it to the PATH. If you don't have Blood **0.0.23**, the exact version that Systole needs, it also installs that into `~/.blood`. Run it again to update. To remove Systole, delete `~/.systole` and the line that the installer added to your shell's settings.
+This puts `systole` into `~/.systole` and adds it to the PATH. If you don't have Blood **0.0.26**, the exact version that Systole needs, it also installs that into `~/.blood`. Run it again to update. To remove Systole, delete `~/.systole` and the line that the installer added to your shell's settings.
 
 - A Mac needs macOS 15 and Apple's command line tools (`xcode-select --install`).
 - Linux has to be as new as Ubuntu 24.04 or Debian 13 (glibc 2.38). It needs Clang 16 or newer, lld, git and curl from your distribution's packages, and a graphics driver with Vulkan.
@@ -119,7 +119,7 @@ systole export my-game
 
 This makes a folder in `my-game/dist` that people can play without installing anything. It works on computers like yours: export on Windows for Windows, on a Mac for Macs, and on Linux for Linux. With `--web` it makes a [page for browsers](#in-a-browser) instead. "Exported games" in section 9 of the [design](DESIGN.md) says what is in the folder and what players need.
 
-After an update of Systole, change the engine's `tag` in `package.blood` and in the links of `AGENTS.md` to the version that `systole --version` shows, and run `blood pkg lock` in the game's folder.
+After an update of Systole, `systole --version` shows its version and the one of Blood that it needs. In the game's `package.blood`, set the engine's `tag` to the first and `toolchain` to the second. Set the tag in the links of `AGENTS.md` too, and run `blood pkg lock` in the game's folder.
 
 Every scene can also be a prefab in others, as in Godot: name its file in `prefabs`, and use it as often as you like. [Prefabs](DESIGN.md#prefabs) in the design shows how.
 
@@ -166,11 +166,11 @@ The first command opens a room, and the second one joins it from another compute
 
 ## Work on the engine
 
-To build `systole` from this repository instead, install Blood 0.0.23 with [its own installer](https://github.com/anomalyco/blood):
+To build `systole` from this repository instead, install Blood 0.0.26 with [its own installer](https://github.com/anomalyco/blood):
 
 ```bash
 curl -fsSLO https://github.com/anomalyco/blood/raw/HEAD/tools/install/install.sh
-sh install.sh --version 0.0.23
+sh install.sh --version 0.0.26
 ```
 
 On Linux, Blood also needs Clang 16 or newer and lld, from your distribution's packages. On Windows, Blood has `tools/install/install.ps1`, the program has to be called `bin/systole.exe`, and the commands below work in Git Bash.

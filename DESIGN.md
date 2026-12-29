@@ -1068,7 +1068,7 @@ systole join ws://192.168.1.20:4000 my-game --window
 
 What lost packets do cost is more guessing, so others jump a little more often. That was a model, not a real network with losses.
 
-On the other side, Blood 0.0.23 has QUIC only through a piece of C code with ngtcp2 1.16 and OpenSSL 3.5 or newer. It doesn't support Windows, and Ubuntu 24.04 comes with ngtcp2 0.12 and OpenSSL 3.0. So it isn't built. Only `pkg/cli/line.blood` and the class `Line` in `web/page/page.js` know what the messages travel on, so it can be added there. Messages that may get lost would have to be sent more than once then.
+On the other side, Blood 0.0.26 has QUIC only through a piece of C code with ngtcp2 1.16 and OpenSSL 3.5 or newer. It doesn't support Windows, and Ubuntu 24.04 comes with ngtcp2 0.12 and OpenSSL 3.0. So it isn't built. Only `pkg/cli/line.blood` and the class `Line` in `web/page/page.js` know what the messages travel on, so it can be added there. Messages that may get lost would have to be sent more than once then.
 
 How it all works is in three files: `rollback.blood` guesses and goes back, `room.blood` is what a room and a guest say to each other, and `pkg/cli/together.blood` connects them with a session.
 
@@ -1501,7 +1501,7 @@ Animation and generated shapes used to be a step here. They were taken out on 24
 
 | Risk | What we do |
 |---|---|
-| Blood is pre-alpha, and new versions break code | Use exactly 0.0.23 and upgrade on purpose |
+| Blood is pre-alpha, and new versions break code | Use exactly 0.0.26 and upgrade on purpose |
 | bgpu is new, and its API may change | Keep a fixed copy, and use it only inside the viewer part of `systole` |
 | JSON is too slow for frames in big scenes | 5,000 coins run at about 52 frames per second. Switch that one link to binary if a real game needs more. |
 | Bounced light is hard to get both fast and free of flicker | It comes last, stays optional, and is dropped if it can't meet its test |

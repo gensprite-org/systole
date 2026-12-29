@@ -13,7 +13,7 @@ function Install-Systole {
     # Windows PowerShell shows progress so often that downloads become many times slower.
     $ProgressPreference = 'SilentlyContinue'
     [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
-    $blood = '0.0.23'
+    $blood = '0.0.26'
     $releases = 'https://github.com/gensprite-org/systole/releases'
     $name = 'systole-windows-x86_64.zip'
 
