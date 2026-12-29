@@ -57,7 +57,7 @@ test "a key holds its action until it is let go of" {
     assert told_after(mut w)? == ["right held"]
     w.press_key("d", 0)
     assert told_after(mut w)? == ["right released"]
-    assert told_after(mut w)?.len() == 0 && w.keys_down.len() == 0 && w.let_go.len() == 0
+    assert told_after(mut w)?.len() == 0 && w.players[0].keys_down.len() == 0 && w.players[0].let_go.len() == 0
 }
 
 test "a short press lasts until a tick has seen it" {
@@ -159,10 +159,10 @@ test "a game gives actions other keys, and those of project.json again" {
     let _ = told_after(mut w, ["bind luck a"])?
     assert w.actions_on("a") == ["right", "luck"]
     let _ = told_after(mut w, ["reset-all"])?
-    assert w.rebound.len() == 0
+    assert w.players[0].rebound.len() == 0
     // What project.json says already isn't a change.
     let _ = told_after(mut w, ["bind right right d"])?
-    assert w.rebound.len() == 0
+    assert w.players[0].rebound.len() == 0
     assert refused_with(mut w, "bind jmp a") == "unknown_action" && refused_with(mut w, "bind jump A") == "unknown_key"
     assert refused_with(mut w, "reset jmp") == "unknown_action" && refused_with(mut w, "listen jmp") == "unknown_action"
 }
@@ -171,20 +171,20 @@ test "an action whose key is taken away while it is down is let go of" {
     let w = world_with("")?
     w.press_key("space", FOR_LONG)
     assert told_after(mut w, ["bind jump w"])? == ["jump held", "jump pressed"]
-    assert told_after(mut w)? == ["jump released"] && w.keys_down.len() == 0
+    assert told_after(mut w)? == ["jump released"] && w.players[0].keys_down.len() == 0
 }
 
 test "the next key is for the action that waits for one, and for nothing else" {
     let w = world_with("")?
     let _ = told_after(mut w, ["listen jump"])?
-    w.typed = ["x"]
-    assert told_after(mut w)?.len() == 0 && w.listening is .Some(_)
+    w.players[0].typed = ["x"]
+    assert told_after(mut w)?.len() == 0 && w.players[0].listening is .Some(_)
     // The arrow is also a key of another action.
     w.press_key("right", FOR_LONG)
     w.press_key("d", FOR_LONG)
-    w.typed = ["right"]
+    w.players[0].typed = ["right"]
     assert told_after(mut w)? == ["bound {\"action\":\"jump\",\"key\":\"right\"}"]
-    assert w.keys_of("jump") == ["right"] && w.listening is .None && w.actions_on("right") == ["right", "jump"]
+    assert w.keys_of("jump") == ["right"] && w.players[0].listening is .None && w.actions_on("right") == ["right", "jump"]
     w.press_key("right", 0)
     assert told_after(mut w)?.len() == 0
     w.press_key("right", 1)
@@ -202,7 +202,7 @@ test "escape leaves the keys as they are, and a click can be a key" {
 }
 
 /// Keeps one thing, which the player chose in an older version of the game.
-layer Outside.Old: Outside { fn open(path: str) -> str fails { Refusal } { "{}" } fn save(path: str, text: str) fails { Refusal } {} fn remember(name: str, text: str) fails { Refusal } { if name != "systole-keys" || text != "[{\"name\":\"jump\",\"keys\":[\"w\"]}]" { fail Refusal { code: "wrong", message: text.clone() } } } fn recall(name: str) -> str fails { Refusal } { "[{\"name\":\"jump\",\"keys\":[\"w\",\"hyper\"]},{\"name\":\"fly\",\"keys\":[\"f\"]},{\"name\":\"shoot\",\"keys\":[\"hyper\"]}]" } fn wish(what: str) {} fn reached(tick: u64) {} fn read(path: str) -> str fails { Refusal } { "{\"version\":1,\"entities\":[{\"id\":\"door\"}]}" } }
+layer Outside.Old: Outside { fn open(path: str) -> str fails { Refusal } { "{}" } fn save(path: str, text: str) fails { Refusal } {} fn remember(name: str, text: str) fails { Refusal } { if name != "systole-keys" || text != "[{\"name\":\"jump\",\"keys\":[\"w\"]}]" { fail Refusal { code: "wrong", message: text.clone() } } } fn recall(name: str) -> str fails { Refusal } { "[{\"name\":\"jump\",\"keys\":[\"w\",\"hyper\"]},{\"name\":\"fly\",\"keys\":[\"f\"]},{\"name\":\"shoot\",\"keys\":[\"hyper\"]}]" } fn peek(name: str) -> str fails { Refusal } { "[{\"name\":\"jump\",\"keys\":[\"w\",\"hyper\"]},{\"name\":\"fly\",\"keys\":[\"f\"]},{\"name\":\"shoot\",\"keys\":[\"hyper\"]}]" } fn wish(what: str) {} fn reached(tick: u64) {} fn read(path: str) -> str fails { Refusal } { "{\"version\":1,\"entities\":[{\"id\":\"door\"}]}" } }
 
 test "keys that were kept come back, without what the game no longer has" {
     let w = world_with("")?
@@ -210,13 +210,13 @@ test "keys that were kept come back, without what the game no longer has" {
     provide { Outside.Old } {
         w.entities[1].tags = ["load"]
         advance(mut w, mut log, 1280, 720, order)?
-        assert w.rebound == [Action { name: "jump", keys: ["w"] }]
+        assert w.players[0].rebound == [Action { name: "jump", keys: ["w"] }]
         w.entities[1].tags = ["save"]
         advance(mut w, mut log, 1280, 720, order)?
     }
     // Something else that was kept there is no reason to stop.
     let _ = told_after(mut w, ["load"])?
-    assert w.rebound.len() == 0
+    assert w.players[0].rebound.len() == 0
 }
 
 test "another scene knows the player's keys, and what is down" {
@@ -225,7 +225,7 @@ test "another scene knows the player's keys, and what is down" {
     w.press_key("w", FOR_LONG)
     let log: Vec<LogLine> = []
     provide { Outside.Old } { w.entities[1].tags = ["scene"]; advance(mut w, mut log, 1280, 720, order)? }
-    assert w.entities[0].id == "door" && w.keys_of("jump") == ["w"] && w.keys_down.len() == 1 && w.let_go.len() == 0
+    assert w.entities[0].id == "door" && w.keys_of("jump") == ["w"] && w.players[0].keys_down.len() == 1 && w.players[0].let_go.len() == 0
 }
 
 test "a snapshot in the middle of it all goes on in the same way" {
@@ -239,7 +239,7 @@ test "a snapshot in the middle of it all goes on in the same way" {
     assert told_after(mut again)? == ["right held", "right pressed", "jump released"] && told_after(mut w)? == ["right held", "right pressed", "jump released"]
     assert fingerprint(again) == fingerprint(w) && again.keys_of("jump") == ["w"]
     w.listen("shoot")?
-    assert (load<TParts>(save(w)?)?).listening is .Some(_)
+    assert (load<TParts>(save(w)?)?).players[0].listening is .Some(_)
 }
 
 fn keys_shown(w: World<TParts>) -> Vec<str> { [l.lines[0].clone() for l in w.interface(1280.0, 720.0) if l.ui.kind is .Key] }

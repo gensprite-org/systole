@@ -352,16 +352,16 @@ fn open_window(sessions: str, name: str, dir: str) needs { Hosting, std.sys.Stdi
 @derive(Copy, std.Json) struct ShotData { width: u64, height: u64 }
 @derive(std.Json) struct CompareData { met: bool, different: u64, pixels: u64, @std.Json(omit_empty) new: str = "" }
 
-/// Draws what the camera sees into a PNG file, or compares it with the file that is there. With a `window` it is what one of this size
+/// Draws what the camera of a player sees into a PNG file, or compares it with the file that is there. With a `window` it is what one of this size
 /// would show.
-fn shot(sessions: str, name: str, file: str, compare: bool, window: Option<(u64, u64)>) -> str needs { systole_view.Painting, Wire } fails { systole.Refusal } {
+fn shot(sessions: str, name: str, file: str, compare: bool, window: Option<(u64, u64)>, player: Option<u64>) -> str needs { systole_view.Painting, Wire } fails { systole.Refusal } {
     let status = read_reply(call(sessions, name, std.json.encode(Ask.Status))?)
     let assets = picture_folders(std.json.decode<std.json.Value>(status.data) ?? .Null)
     let canvas: Option<systole.Canvas> = if window is .Some(size) {
         let p = Project.open(systole.text_field(std.json.decode<std.json.Value>(status.data) ?? .Null, "dir"))?
         .Some(p.stretch.canvas(p.width, p.height, (size.0.to_f64(), size.1.to_f64())))
     } else { .None }
-    let line = call(sessions, name, std.json.encode(Ask.Game { request: .Picture { known: [], canvas } }))?
+    let line = call(sessions, name, std.json.encode(Ask.Game { request: .Picture { known: [], canvas, player } }))?
     let r = read_reply(line)
     if !r.ok { return line }
     let s = match try std.json.decode<systole.Scenery>(r.data) { .Ok(s) => s, .Err(b) => fail refuse("bad_reply", "", "the picture made no sense: ${b.format()}", "") }

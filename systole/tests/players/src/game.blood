@@ -1,0 +1,62 @@
+/// One to four players on one floor. Everybody has a hero, who walks, jumps, pushes balls and picks up gems.
+namespace players
+
+/// The one that a player steers.
+@derive(std.Json, systole.Part) @std.Json(deny_unknown_fields)
+pub struct Hero { name: str = "nobody", points: u64 = 0, on_ground: bool = false, waves: u64 = 0 }
+
+@derive(std.Json, systole.Part) @std.Json(deny_unknown_fields)
+pub struct Parts {
+    @std.Json(omit_empty) hero: Option<Hero> = .None
+}
+
+const COLORS: [str; 4] = ["red", "blue", "orange", "purple"]
+
+/// Gives a player a hero at a place of their own.
+fn welcome(mut w: systole.World<Parts>, player: u64, mut cmd: systole.Commands) {
+    match try w.spawn("hero", .Some(systole.vec3(player.to_f64() * 2.0 - 5.0, 0.5, 2.0))) {
+        .Ok(id) => {
+            let .Some(i) = w.index_of(id) else { return }
+            w.entities[i].seat = .Some(systole.Seat { number: player })
+            systole.change(mut w.entities[i].mesh) { m => m.color = COLORS[(player - 1) % 4].clone() }
+            systole.change(mut w.entities[i].game.hero) { h => h.name = "Player $player" }
+        }
+        .Err(why) => cmd.log(why.message)
+    }
+}
+
+pub fn tick(mut w: systole.World<Parts>, input: systole.Input, mut cmd: systole.Commands) {
+    for player in input.joined { welcome(mut w, player, mut cmd) }
+    for i in 0..w.entities.len() {
+        let .Some(seat) = w.entities[i].seat else { continue }
+        let .Some(hero) = w.entities[i].game.hero.clone() else { continue }
+        let mine = input.of(seat.number)
+        let way = mine.vector("left", "right", "down", "up")
+        let vel = w.entities[i].vel()
+        w.entities[i].set_vel(systole.vec3(way.x * 5.0, if mine.was_pressed("jump") && hero.on_ground { 5.0 } else { vel.y }, way.y * -5.0))
+        if mine.did("wave") { cmd.log("${hero.name} waves"); hero.waves += 1 }
+        if mine.did("again") { cmd.log("${hero.name} wants to play again") }
+        if mine.act("bound") is .Some(_) { cmd.log("${hero.name} jumps with ${std.text.join(w.keys_of("jump", seat.number), ", ")}") }
+        if mine.was_pressed("eye") { if w.index_of("${w.entities[i].id}/eye") is .Some(eye) { w.entities[eye].visible = !w.entities[eye].visible } }
+        if mine.typed.contains("k") { cmd.listen("jump", seat.number) }
+        hero.on_ground = false
+        w.entities[i].game.hero = .Some(hero)
+    }
+    for hit in systole.physics(mut w) {
+        let .Some(i) = w.index_of(hit.id) else { continue }
+        if w.entities[i].game.hero is .None { continue }
+        if hit.is_ground() { systole.change(mut w.entities[i].game.hero) { h => h.on_ground = true } }
+        if hit.other_tags.contains("gem") {
+            cmd.delete(hit.other)
+            cmd.spawn("gem", systole.vec3(w.random.between(-7.0, 7.0), 0.5, w.random.between(-4.0, 4.0)))
+            systole.change(mut w.entities[i].game.hero) { h => h.points += 1 }
+        }
+    }
+}
+
+/// Everybody sees at the top how many points they have themselves.
+pub fn draw(w: systole.World<Parts>, mut d: systole.Draw) {
+    for e in w.entities { if e.seat is .Some(s) && s.number == d.player { if e.game.hero is .Some(h) { d.label("You: ${h.points}", d.width - 160.0, 16.0) } } }
+}
+
+pub fn main() -> u8 needs { std.sys.Stdio } { systole.run_drawn<Parts>(tick, draw) }

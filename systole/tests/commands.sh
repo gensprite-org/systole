@@ -6,7 +6,7 @@ cd "$(dirname "$0")/.." || exit 1
 S="${SYSTOLE_UNDER_TEST:-$PWD/bin/systole}"; HOME_DIR="$PWD"
 if [ -z "$1" ]; then
   mkdir -p bin && blood build systole_cli.main -o bin/systole || exit 1
-  pids=""; for part in coins meteors particles pictures made blocks models materials trouble files reload parts menu keys graphite words sounds prefabs editor busy; do "$0" $part & pids="$pids $!"; done
+  pids=""; for part in coins meteors particles pictures made blocks models materials trouble files reload parts menu keys graphite words sounds prefabs players editor busy; do "$0" $part & pids="$pids $!"; done
   wrong=0; for p in $pids; do wait $p || wrong=1; done
   exit $wrong
 fi
@@ -14,7 +14,7 @@ fi
 T=$(mktemp -d); export TMPDIR="$T"; unset XDG_RUNTIME_DIR; bad=0; n=0
 # Without this, `ln -s` makes copies on Windows.
 export MSYS=winsymlinks:nativestrict
-trap 'for s in coins meteors particles trouble models materials looks beams grove made blocks menu keys graphite mouse words sounds prefabs places; do "$S" stop --session $s >/dev/null 2>&1; done; rm -rf "$T"' EXIT
+trap 'for s in coins meteors particles trouble models materials looks beams grove made blocks menu keys graphite mouse words sounds prefabs places players trio; do "$S" stop --session $s >/dev/null 2>&1; done; rm -rf "$T"' EXIT
 # The saved pictures were made on a Mac. Drivers on Linux smooth textures a little differently, so there 1 pixel in 100 may
 # differ, instead of 1 in 1000. MOST says how many in 100 may differ on every system: 1 for pictures that were made on Linux, because
 # another version of the same driver draws edges differently too, and more for one that is harder than others.
@@ -777,6 +777,113 @@ want 0 '"same":true' replay "$T/menu.json"
 want 0 '' stop
 }
 
+players() {
+# Two players in one world. project.json has keys for the second one, on the same keyboard.
+want 0 '"entities":13' start tests/players
+want 0 '' step 30
+want 0 '"hero.name":"Player 1"},{"id":"hero-5","hero.name":"Player 2"}' list --has hero --fields hero.name
+want 0 '"players":[{"player":1,"held":[]},{"player":2,"held":[]}]' status
+want 0 '{"actions":["right"]}' press d --ticks 20
+want 0 '{}' input left --ticks 20
+want 0 '' step 20
+want 0 '"met":true' expect 'hero-4.transform.pos.x < -4.5'
+want 0 '"met":true' expect 'hero-5.transform.pos.x > 0.5'
+want 0 '{"actions":[]}' press d --player 1
+want 0 '{"actions":["jump"]}' press space --player 2
+want 0 '' step 5
+want 0 '"met":true' expect 'hero-5.transform.pos.y > 0.7'
+want 0 '"met":true' expect 'hero-4.transform.pos.y < 0.6'
+want 2 'there is no player 3, only players 1 to 2' input left --player 3
+want 2 '`--player` must be a whole number' press d --player two
+# Each has an interface and a camera of their own, and both have what belongs to nobody.
+want 0 '"camera":"camera"' frame
+want 0 '' input eye --player 2
+want 0 '' step
+want 0 '"camera":"camera"' frame
+want 0 '"camera":"hero-5/eye"' frame --player 2
+want 0 '"text":"Player 2: 0"' frame --player 2
+want 0 '{}' act wave --player 2
+want 0 '{}' act again
+want 0 '{}' act name Ann --player 2
+want 0 '' step
+want 0 '"text":"Player 1 wants to play again"},{"tick":56,"text":"Ann waves"}' log
+want 0 '"hero.name":"Player 1"},{"id":"hero-5","hero.name":"Ann"}' list --has hero --fields hero.name
+want 0 '' shot "$T/one.png"
+want 1 '"met":false' shot "$T/one.png" --compare --player 2
+# The mouse and the letters belong to one player, and so does the next key that is chosen.
+want 0 '' point 480,270 --click --player 2
+want 0 '' step
+want 0 '"player":2,"held":[]' status
+want 0 '' type k --player 2
+want 0 '' step
+want 0 '"player":2,"held":[],"listening":"jump"' status
+want 0 '{"actions":["jump"]}' press right
+want 0 '' step
+want 0 'Ann jumps with right' log
+want 0 '"rebound":[{"name":"jump","keys":["right"]}]' status
+want 0 '{"actions":["right","jump"]}' press right --ticks 9
+want 0 '' step 30
+want 0 '' snapshot later
+want 0 '' step 30
+HASH=$("$S" hash | sed 's/.*"hash":"\([0-9a-f]*\)".*/\1/')
+want 0 '' restore later
+want 0 '' step 30
+want 0 "$HASH" hash
+want 0 '' record "$T/two.json"
+want 0 '"same":true' replay "$T/two.json"
+want 0 "$HASH" reload
+want 0 '"player":2,"held":[],"rebound":[{"name":"jump","keys":["right"]}]' status
+want 0 '' stop
+# More players than project.json knows have no keys, but the same actions. A recording knows how many there were.
+want 0 '' start tests/players --players 3 --session trio
+want 0 '"same":true' replay "$T/two.json"
+want 0 '' step 30
+want 0 '{}' input up --player 3 --ticks 20
+want 0 '' step 20
+want 0 '"met":true' expect 'hero-6.transform.pos.z < 0.5'
+want 0 '"count":3' list --has hero
+want 0 '' stop
+want 0 '' start tests/players --players 1 --session trio
+want 0 '"same":true' replay "$T/two.json"
+want 0 '' step
+want 0 '"count":1' list --has hero
+want 0 '"held":[],"commands":1' status
+want 0 '' stop
+# With a lag, the game guesses what player 2 does and goes back. In the end everything is as it is without one.
+for late in 0 130; do
+  want 0 '"entities":13' start tests/players --lag $late --session trio
+  want 0 '{}' input right --player 2 --ticks 70
+  want 0 '{}' input up --ticks 40
+  want 0 '' step 50
+  want 0 '{"actions":["jump"]}' press space
+  want 0 '' step 3
+  want 0 '{}' act wave --player 2
+  want 0 '{}' input down --player 2 --ticks 90
+  want 0 '{}' input right --ticks 100
+  want 0 '' step 120
+  want 0 '"text":"Player 2 waves"' log
+  want 0 '{}' input up --player 2 --ticks 400
+  want 0 '"met":true' until 'hero-5.transform.pos.z < 0' --max 400
+  want 0 '' step 200
+  if [ $late = 0 ]; then HASH=$("$S" hash --session trio); else want 0 '"guessed":{"times":3,"ticks":19,"most":8}' status; fi
+  want 0 "$HASH" hash
+  want 0 '' record "$T/late.json"
+  want 0 '"same":true' replay "$T/late.json"
+  want 0 '' stop
+done
+want 2 'this game has only one. Add `--players 2`' start tests/players --players 1 --lag 100
+want 2 'a lag can be 1000 milliseconds at most' start tests/players --lag 1001
+want 2 'from 1 to 16 players' start tests/players --players 0
+want 2 'from 1 to 16 players' start tests/players --players 17
+# Mistakes in project.json.
+mkdir -p "$T/p/scenes" && echo '{"version":1,"entities":[]}' > "$T/p/scenes/main.json"
+echo '{"actions":{"jump":["space"]},"more_players":[{"jmup":["w"]},{"jump":["spcae"]},7]}' > "$T/p/project.json"
+want 2 '"at":"more_players.0.jmup","message":"there is no action `jmup`","hint":"did you mean `jump`?"' start "$T/p"
+want 2 '"at":"more_players.1.jump.0","message":"there is no key `spcae`"' start "$T/p"
+want 2 '"at":"more_players.2","message":"this must be an object, not a number"' start "$T/p"
+echo '{"more_players":2}' > "$T/p/project.json"
+want 2 '"at":"more_players","message":"this must be a list, not a number"' start "$T/p"
+}
 keys() {
 # Keys and mouse buttons for actions, and a player who chooses others. It gets a copy, because project.json is changed.
 mkdir -p "$T/w/pkg" "$T/w/tests/keys" && cp -R pkg/systole pkg/box pkg/bbox3d "$T/w/pkg/" && cp -R tests/keys/* "$T/w/tests/keys/" && cd "$T/w" || exit 1
@@ -1143,6 +1250,6 @@ want 0 '"same":true' replay "$T/places.json" --session places
 want 0 '' stop --session places
 }
 
-case "$1" in coins|meteors|particles|pictures|made|blocks|models|materials|trouble|files|reload|parts|menu|keys|graphite|words|sounds|prefabs|editor) "$1";; busy) exec tests/busy.sh;; *) echo "parts: coins, meteors, particles, pictures, made, blocks, models, materials, trouble, files, reload, parts, menu, keys, graphite, words, sounds, prefabs, editor, busy"; exit 2;; esac
+case "$1" in coins|meteors|particles|pictures|made|blocks|models|materials|trouble|files|reload|parts|menu|keys|graphite|words|sounds|prefabs|players|editor) "$1";; busy) exec tests/busy.sh;; *) echo "parts: coins, meteors, particles, pictures, made, blocks, models, materials, trouble, files, reload, parts, menu, keys, graphite, words, sounds, prefabs, players, editor, busy"; exit 2;; esac
 echo "$1: $n commands, $bad wrong"
 [ $bad = 0 ]

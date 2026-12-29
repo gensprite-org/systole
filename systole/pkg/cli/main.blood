@@ -8,7 +8,7 @@ struct Verb { name: str, usage: str, about: str, example: str, min: u64, max: u6
 fn verbs() -> Vec<Verb> {
     [
         Verb { name: "new", usage: "new DIR", about: "Makes a small game in the folder DIR and fetches the engine for it. It never replaces a file.", example: "systole new my-game", min: 1, max: 1 }
-        Verb { name: "start", usage: "start [DIR] [--window] [--web] [--edit GAME]", about: "Builds the game in DIR, or in this folder, and starts it in the background, paused at tick 0. --window shows it in a window. --web runs it in a tab of your browser instead: every other command works the same there. --edit is for editors: it lets the program in DIR open and save the files in `scenes/` and `data/` of the game in GAME.", example: "systole start demos/coins", min: 0, max: 1, options: ["edit"], flags: ["window", "web"] }
+        Verb { name: "start", usage: "start [DIR] [--window] [--web] [--players N] [--lag MS] [--edit GAME]", about: "Builds the game in DIR, or in this folder, and starts it in the background, paused at tick 0. --window shows it in a window. --web runs it in a tab of your browser instead: every other command works the same there. --players starts it for so many players, instead of as many as project.json says. With --lag, the game knows only so many milliseconds later what all but player 1 do, as over a network: it guesses, and goes back if it was wrong. --edit is for editors: it lets the program in DIR open and save the files in `scenes/` and `data/` of the game in GAME.", example: "systole start demos/coins", min: 0, max: 1, options: ["edit", "players", "lag"], flags: ["window", "web"] }
         Verb { name: "window", usage: "window", about: "Shows the session in a window, or in its tab. It stays paused until `systole play`.", example: "systole window", min: 0, max: 0 }
         Verb { name: "play", usage: "play", about: "Lets the game run in real time, with the keyboard and the mouse, in a window, or its tab, that is opened if there is none. Other commands keep working meanwhile.", example: "systole play", min: 0, max: 0 }
         Verb { name: "pause", usage: "pause", about: "Stops the clock again. Closing the window does the same.", example: "systole pause", min: 0, max: 0 }
@@ -18,15 +18,15 @@ fn verbs() -> Vec<Verb> {
         Verb { name: "reload", usage: "reload [--drop]", about: "Builds the game's code again and carries on from the same tick with it. If it doesn't build, or the running world doesn't fit it, the old code keeps running. --drop leaves out components and fields that the new code no longer has.", example: "systole reload", min: 0, max: 0, flags: ["drop"] }
         Verb { name: "step", usage: "step [N]", about: "Runs N ticks, or 1. There are 60 ticks in a second.", example: "systole step 60", min: 0, max: 1 }
         Verb { name: "until", usage: "until CONDITION --max N", about: "Runs ticks until the condition is true. Exits with 1 if it isn't after N ticks. A condition is PATH, then ==, !=, <, <=, > or >=, then a value; or `exists ID`; or `missing ID`.", example: "systole until \"match.score.points >= 1\" --max 300", min: 1, max: 1, options: ["max"] }
-        Verb { name: "input", usage: "input ACTION [--ticks N]", about: "Presses an action of project.json and holds it for the next N ticks, or 1. Follow it with step or until. --ticks 0 lets go of it.", example: "systole input right --ticks 60", min: 1, max: 1, options: ["ticks"] }
-        Verb { name: "press", usage: "press KEY [--ticks N]", about: "Presses a key such as space, w or mouse_right and holds it for the next N ticks, or 1, for whatever actions it has now. After `listen` it is the new key of the action. --ticks 0 lets go of it.", example: "systole press space --ticks 10", min: 1, max: 1, options: ["ticks"] }
-        Verb { name: "point", usage: "point X,Y [--press] [--release] [--click] [--right] [--scroll N] [--by X,Y]", about: "Moves the mouse to a pixel of the picture, as `systole frame` gives them, for the next tick. In a game that holds the mouse, only --by moves it, by so many pixels to the right and down. --press and --release are for the left button, --click is both within one tick, and --right holds the right button down.", example: "systole point 640,360 --click", min: 1, max: 1, options: ["scroll", "by"], flags: ["press", "release", "click", "right"] }
-        Verb { name: "type", usage: "type TEXT [--key KEY]", about: "Types letters, or a key such as enter, backspace, left or tab, for the next tick.", example: "systole type hello --key enter", min: 0, max: 1, options: ["key"] }
-        Verb { name: "act", usage: "act CONTROL [VALUE]", about: "Uses a control of the interface, as if by hand: presses a button, moves a slider, picks an option. `systole frame` lists the controls. The next tick hears of it.", example: "systole act volume 0.5", min: 1, max: 2 }
+        Verb { name: "input", usage: "input ACTION [--ticks N] [--player N]", about: "Presses an action of project.json and holds it for the next N ticks, or 1. Follow it with step or until. --ticks 0 lets go of it. --player says whose action it is, if not that of player 1.", example: "systole input right --ticks 60", min: 1, max: 1, options: ["ticks", "player"] }
+        Verb { name: "press", usage: "press KEY [--ticks N] [--player N]", about: "Presses a key such as space, w or mouse_right and holds it for the next N ticks, or 1, for whatever actions it has now. After `listen` it is the new key of the action. --ticks 0 lets go of it. It is for every player who has this key, as on a shared keyboard, or only for the one that --player names.", example: "systole press space --ticks 10", min: 1, max: 1, options: ["ticks", "player"] }
+        Verb { name: "point", usage: "point X,Y [--press] [--release] [--click] [--right] [--scroll N] [--by X,Y] [--player N]", about: "Moves the mouse to a pixel of the picture, as `systole frame` gives them, for the next tick. In a game that holds the mouse, only --by moves it, by so many pixels to the right and down. --press and --release are for the left button, --click is both within one tick, and --right holds the right button down. It is the mouse of player 1, or of the one that --player names.", example: "systole point 640,360 --click", min: 1, max: 1, options: ["scroll", "by", "player"], flags: ["press", "release", "click", "right"] }
+        Verb { name: "type", usage: "type TEXT [--key KEY] [--player N]", about: "Types letters, or a key such as enter, backspace, left or tab, for the next tick.", example: "systole type hello --key enter", min: 0, max: 1, options: ["key", "player"] }
+        Verb { name: "act", usage: "act CONTROL [VALUE] [--player N]", about: "Uses a control of the interface, as if by hand: presses a button, moves a slider, picks an option. `systole frame` lists the controls. The next tick hears of it.", example: "systole act volume 0.5", min: 1, max: 2, options: ["player"] }
         Verb { name: "get", usage: "get PATH", about: "Shows one entity, component or value.", example: "systole get player.transform.pos.x", min: 1, max: 1 }
         Verb { name: "list", usage: "list [--has PART] [--tag TAG] [--near ID DISTANCE] [--where CONDITION] [--fields A,B] [--limit N]", about: "Lists the entities that match every option: at most 50 unless told otherwise, and always the full count. Paths start at a component: a flat game has `transform_2d.pos`, and the game's own components have no `game` in front.", example: "systole list --tag coin --where \"transform.pos.x > 3\" --fields transform.pos,spin", min: 0, max: 0, options: ["has", "tag", "near", "where", "fields", "limit"] }
-        Verb { name: "frame", usage: "frame [--limit N]", about: "Shows what the camera sees as text: each thing, its color, its distance and its box in pixels, nearest first. It can't tell whether something is hidden behind something else, and what the game's `draw` function adds is only in `systole shot`.", example: "systole frame", min: 0, max: 0, options: ["limit"] }
-        Verb { name: "shot", usage: "shot FILE [--compare] [--window WIDTHxHEIGHT]", about: "Draws what the camera sees into a PNG file. --compare compares it with the file instead, and exits with 1 if more than one pixel in a thousand is different. --window draws what a window of that size would show, which `stretch` in project.json decides.", example: "systole shot now.png --window 2560x1080", min: 1, max: 1, options: ["window"], flags: ["compare"] }
+        Verb { name: "frame", usage: "frame [--limit N] [--player N]", about: "Shows what the camera sees as text: each thing, its color, its distance and its box in pixels, nearest first. It can't tell whether something is hidden behind something else, and what the game's `draw` function adds is only in `systole shot`. --player says whose camera and interface it is, if not those of player 1.", example: "systole frame", min: 0, max: 0, options: ["limit", "player"] }
+        Verb { name: "shot", usage: "shot FILE [--compare] [--window WIDTHxHEIGHT] [--player N]", about: "Draws what the camera sees into a PNG file. --compare compares it with the file instead, and exits with 1 if more than one pixel in a thousand is different. --window draws what a window of that size would show, which `stretch` in project.json decides. --player draws what that player sees.", example: "systole shot now.png --window 2560x1080", min: 1, max: 1, options: ["window", "player"], flags: ["compare"] }
         Verb { name: "bake", usage: "bake [--rays N] [--without FILE,FILE]", about: "Follows light through the scene as it is now, from surface to surface, and saves it in the file that its `bounced` light names. --rays says how many ways from each place, usually 512. --without leaves out models that move.", example: "systole bake --without robot.glb", min: 0, max: 0, options: ["rays", "without"] }
         Verb { name: "log", usage: "log", about: "Shows the game's messages since the last time.", example: "systole log", min: 0, max: 0 }
         Verb { name: "schema", usage: "schema", about: "Lists every component and field, the game's own included, with what they accept and their defaults.", example: "systole schema", min: 0, max: 0 }
@@ -141,9 +141,13 @@ fn filter_of(v: Verb, a: Args) -> systole.Filter fails { systole.Refusal } {
     f
 }
 
+/// The player that `--player` names, if it is there.
+fn player_of(v: Verb, a: Args) -> Option<u64> fails { systole.Refusal } { if a.last("player") is .Some(n) { .Some(whole_number(v, n, "`--player`")?) } else { .None } }
+
 /// The request that a command line stands for.
 fn ask_for(v: Verb, a: Args) -> Ask needs { std.sys.Fs } fails { systole.Refusal } {
     let first = if a.words.len() > 0 { a.words[0].clone() } else { "" }
+    let player = player_of(v, a)?
     match v.name {
         "status" => .Status
         "stop" => .Stop
@@ -157,8 +161,8 @@ fn ask_for(v: Verb, a: Args) -> Ask needs { std.sys.Fs } fails { systole.Refusal
             let .Some(max) = a.last("max") else { fail bad_use(v, "`--max` is needed, so that this can't run for ever") }
             .Game { request: .Until { condition: first, max: whole_number(v, max, "`--max`")? } }
         }
-        "input" => .Game { request: .Input { action: first, ticks: whole_number(v, a.last("ticks") ?? "1", "`--ticks`")? } }
-        "press" => .Game { request: .Key { key: first, ticks: whole_number(v, a.last("ticks") ?? "1", "`--ticks`")? } }
+        "input" => .Game { request: .Input { action: first, ticks: whole_number(v, a.last("ticks") ?? "1", "`--ticks`")?, player } }
+        "press" => .Game { request: .Key { key: first, ticks: whole_number(v, a.last("ticks") ?? "1", "`--ticks`")?, player } }
         "point" => {
             let parts = first.split(",")
             if parts.len() != 2 { fail bad_use(v, "this needs two numbers with a comma between them, like 640,360") }
@@ -168,7 +172,7 @@ fn ask_for(v: Verb, a: Args) -> Ask needs { std.sys.Fs } fails { systole.Refusal
             .Game { request: .Point {
                 x: decimal(v, parts[0], "x")?, y: decimal(v, parts[1], "y")?, press: click || a.last("press") is .Some(_), release: click || a.last("release") is .Some(_)
                 right: a.last("right") is .Some(_), scroll: decimal(v, a.last("scroll") ?? "0", "`--scroll`")?
-                dx: decimal(v, by[0], "`--by`")?, dy: decimal(v, by[1], "`--by`")?
+                dx: decimal(v, by[0], "`--by`")?, dy: decimal(v, by[1], "`--by`")?, player
             } }
         }
         "type" => {
@@ -176,17 +180,17 @@ fn ask_for(v: Verb, a: Args) -> Ask needs { std.sys.Fs } fails { systole.Refusal
             for c in std.bytes.of_str(first) { if c < 32 || c > 126 { fail bad_use(v, "only the letters of an American keyboard can be typed") }; let one = ""; one.push_byte(c); keys.push(one) }
             for k in a.all("key") { if !systole.is_typed(k) { fail bad_use(v, "`$k` isn't a key such as enter, backspace, tab, escape, left, right, up or down") }; keys.push(k.clone()) }
             if keys.len() == 0 { fail bad_use(v, "there is nothing to type") }
-            .Game { request: .Type { keys } }
+            .Game { request: .Type { keys, player } }
         }
         "pause" => .Pause
         "act" => {
             // Whatever isn't JSON is meant as text.
             let value: std.json.Value = if a.words.len() < 2 { .Null } else { std.json.decode<std.json.Value>(a.words[1]) ?? systole.text_value(a.words[1]) }
-            .Game { request: .Act { id: first, value } }
+            .Game { request: .Act { id: first, value, player } }
         }
         "get" => .Game { request: .Get { path: first } }
         "list" => .Game { request: .List { filter: filter_of(v, a)? } }
-        "frame" => .Game { request: .Frame { limit: whole_number(v, a.last("limit") ?? "50", "`--limit`")? } }
+        "frame" => .Game { request: .Frame { limit: whole_number(v, a.last("limit") ?? "50", "`--limit`")?, player } }
         "log" => .Log
         "schema" => .Game { request: .Schema }
         "hash" => .Game { request: .Hash }
@@ -218,6 +222,12 @@ fn name_for(dir: str) -> str {
     if letters == 0 || systole.bad_id(name) is .Some(_) { "game" } else { name }
 }
 
+/// The longest lag that `systole start` takes, in milliseconds.
+const MOST_LAG: u64 = 1000
+
+/// How many ticks last for so many milliseconds. Any lag at all is at least one tick.
+fn ticks_of(ms: u64) -> u64 { if ms == 0 { 0 } else { std.num.max((ms * systole.TICKS_PER_SECOND + 500) / 1000, 1) } }
+
 /// Builds a game and starts its session. Answers the session's first reply.
 fn start(v: Verb, a: Args) -> str needs { Hosting, Wire, std.sys.Stdio } fails { systole.Refusal } {
     let asked = if a.words.len() > 0 { a.words[0].clone() } else { "." }
@@ -226,6 +236,11 @@ fn start(v: Verb, a: Args) -> str needs { Hosting, Wire, std.sys.Stdio } fails {
     let name = a.last("session") ?? name_for(dir)
     if systole.bad_id(name) is .Some(why) { fail refuse("bad_id", name, "`$name` can't be a session name: $why", "") }
     if name.len() > 32 { fail refuse("bad_id", name, "a session name can't be longer than 32 letters", "") }
+    let players = if a.last("players") is .Some(n) { whole_number(v, n, "`--players`")? } else { 0 }
+    if a.last("players") is .Some(_) && (players == 0 || players > systole.MOST_PLAYERS) { fail bad_use(v, "a game can have from 1 to ${systole.MOST_PLAYERS} players") }
+    let lag = if a.last("lag") is .Some(n) { whole_number(v, n, "`--lag`")? } else { 0 }
+    if lag > MOST_LAG { fail bad_use(v, "a lag can be $MOST_LAG milliseconds at most") }
+    if lag > 0 && project.played(players, 0).more_keys.len() == 0 { fail bad_use(v, "a lag is for what other players do, and this game has only one. Add `--players 2`") }
     let sessions = sessions_dir()?
     if is_running(sessions, name) { fail refuse("already_running", name, "the session `$name` is already running", "use it, or end it with `systole stop --session $name`, or pick another name with --session") }
     project.tidy(sessions, name)
@@ -239,7 +254,7 @@ fn start(v: Verb, a: Args) -> str needs { Hosting, Wire, std.sys.Stdio } fails {
     }
 
     let me = match try std.sys.Process.self_path() { .Ok(p) => p, .Err(e) => fail refuse("no_session", name, "can't find the systole program: ${io_words(e)}", "") }
-    let line = launch(command_in(dir, me, ["--host", name.clone(), dir.clone(), program, edits.dir.clone(), edits.program.clone()]), std.path.join(sessions, "$name.host"), "no_session", "the session ended before it was ready")?
+    let line = launch(command_in(dir, me, ["--host", name.clone(), dir.clone(), program, edits.dir.clone(), edits.program.clone(), "$players", "${ticks_of(lag)}"]), std.path.join(sessions, "$name.host"), "no_session", "the session ended before it was ready")?
     if a.last("window") is .Some(_) && !is_web && read_reply(line).ok { open_window(sessions, name, dir)? }
     line
 }
@@ -433,7 +448,7 @@ fn carry_out(name: str, given: Vec<str>) -> str needs { systole_view.Painting, H
     if name == "reload" { return reload(sessions, pick_session(sessions, a.last("session") ?? "")?, a)? }
     let session = pick_session(sessions, a.last("session") ?? "")?
     if name == "play" || name == "window" { return watch(sessions, session, name == "play")? }
-    if name == "shot" { return shot(sessions, session, full_path(a.words[0]), a.last("compare") is .Some(_), if a.last("window") is .Some(text) { .Some(window_size(v, text)?) } else { .None })? }
+    if name == "shot" { return shot(sessions, session, full_path(a.words[0]), a.last("compare") is .Some(_), if a.last("window") is .Some(text) { .Some(window_size(v, text)?) } else { .None }, player_of(v, a)?)? }
     if name == "bake" {
         let rays = if a.last("rays") is .Some(n) { std.num.clamp(whole_number(v, n, "`--rays`")?, 16, 8192) } else { 512 }
         return bake(sessions, session, rays, if a.last("without") is .Some(w) { [x.clone() for x in w.split(",")] } else { [] })?
@@ -458,8 +473,8 @@ fn command() -> u8 needs { Showing, std.sys.Process, std.sys.Poll } {
     let rest: Vec<str> = []
     for k in 1..given.len() { rest.push(given[k].clone()) }
 
-    if name == "--host" && rest.len() == 5 {
-        if (try serve(rest[0], rest[1], rest[2], Edited { dir: rest[3].clone(), program: rest[4].clone() })) is .Err(why) { print_line(systole.bad_reply(0, why)); return 2 }
+    if name == "--host" && rest.len() == 7 {
+        if (try serve(rest[0], rest[1], rest[2], Edited { dir: rest[3].clone(), program: rest[4].clone() }, std.num.parse_u64(rest[5]) ?? 0, std.num.parse_u64(rest[6]) ?? 0)) is .Err(why) { print_line(systole.bad_reply(0, why)); return 2 }
         return 0
     }
     if name == "--view" && rest.len() >= 2 {

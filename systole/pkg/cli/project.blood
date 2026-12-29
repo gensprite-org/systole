@@ -2,9 +2,10 @@
 namespace systole_cli
 
 @derive(std.Json, systole.Part) @std.Json(deny_unknown_fields)
-struct Settings { title: str = "", width: u64 = 1280, height: u64 = 720, scene: str = "scenes/main.json", actions: std.json.Value = .Null, fonts: std.json.Value = .Null, theme: str = "", stretch: systole.Stretch = systole.Stretch {} }
+struct Settings { title: str = "", width: u64 = 1280, height: u64 = 720, scene: str = "scenes/main.json", actions: std.json.Value = .Null, more_players: std.json.Value = .Null, fonts: std.json.Value = .Null, theme: str = "", stretch: systole.Stretch = systole.Stretch {} }
 
-pub struct Project { dir: str, title: str, width: u64, height: u64, scene: str, actions: Vec<systole.Action>, fonts: Vec<FontFiles>, stretch: systole.Stretch = systole.Stretch {}, edits: Option<Edited> = .None }
+/// `more_keys` has the keys of player 2 and of those after them. What they do is known only `lag` ticks later.
+pub struct Project { dir: str, title: str, width: u64, height: u64, scene: str, actions: Vec<systole.Action>, more_keys: Vec<Vec<systole.Action>> = [], lag: u64 = 0, fonts: Vec<FontFiles>, stretch: systole.Stretch = systole.Stretch {}, edits: Option<Edited> = .None }
 
 /// The game whose files an editor opens and saves, and its program, which knows what a scene of that game may contain.
 pub struct Edited { dir: str, program: str }
@@ -13,7 +14,18 @@ pub struct Edited { dir: str, program: str }
 pub struct FontFiles { name: str, files: Vec<str> }
 
 /// What the game's program has to be told first.
-pub fn Project.opening(p: Project) -> systole.Request { .Open { actions: p.actions.clone(), width: p.width, height: p.height, stretch: p.stretch_said() } }
+pub fn Project.opening(p: Project) -> systole.Request { .Open { actions: p.actions.clone(), width: p.width, height: p.height, stretch: p.stretch_said(), more_keys: p.more_keys.clone(), lag: if p.lag == 0 { .None } else { .Some(p.lag) } } }
+
+/// The same as `systole start` was asked to play it: for so many players, or for as many as project.json says if that is 0. Those that
+/// it doesn't know have no keys.
+pub fn Project.played(p: Project, players: u64, lag: u64) -> Project {
+    let out = p.clone()
+    out.lag = lag
+    if players == 0 { return out }
+    out.more_keys.truncate(players - 1)
+    while out.more_keys.len() + 1 < players { out.more_keys.push([]) }
+    out
+}
 pub fn Project.stretch_said(p: Project) -> Option<systole.Stretch> { if p.stretch.is_usual() { .None } else { .Some(p.stretch) } }
 
 pub fn refuse(code: str, at: str, message: str, hint: str) -> systole.Refusal {
@@ -55,21 +67,17 @@ pub fn Project.open(dir: str) -> Project needs { std.sys.Fs } fails { systole.Re
     }
     let problems: Vec<systole.Problem> = []
     systole.check_fields(Settings.outline(), doc, "", false, mut problems)
-    let known: Vec<systole.Action> = []
-    let actions = systole.field(doc, "actions") ?? systole.empty_object()
-    if actions is .Object { keys, values } {
-        for i in 0..keys.len() { systole.check_fields(.List { item: [.Text] }, values[i], "actions.${keys[i]}", false, mut problems) }
-        for i in 0..keys.len() {
-            let .List { items } = values[i] else { continue }
-            let used: Vec<str> = []
-            for k in 0..items.len() {
-                let .Str { value } = items[k] else { continue }
-                used.push(value.clone())
-                if !systole.is_key(value) { problems.push(systole.Problem { code: "wrong_value", at: "actions.${keys[i]}.$k", message: "there is no key `$value`", hint: systole.key_hint(value) }) }
-            }
-            known.push(systole.Action { name: keys[i].clone(), keys: used })
+    let known = keys_in(systole.field(doc, "actions") ?? systole.empty_object(), "actions", mut problems)
+    let more_keys: Vec<Vec<systole.Action>> = []
+    let more = systole.field(doc, "more_players") ?? .Null
+    if more is .List { items } {
+        for i in 0..items.len() {
+            let theirs = keys_in(items[i], "more_players.$i", mut problems)
+            for a in theirs { if (try systole.check_action(known, a.name)) is .Err(why) { problems.push(systole.Problem { code: why.code.clone(), at: "more_players.$i.${a.name}", message: why.message.clone(), hint: why.hint.clone() }) } }
+            more_keys.push(theirs)
         }
-    } else { problems.push(systole.Problem { code: "wrong_type", at: "actions", message: "this must be an object, not ${systole.describe(actions)}", hint: "for example {\"jump\": [\"space\"]}" }) }
+        if items.len() >= systole.MOST_PLAYERS { problems.push(systole.Problem { code: "wrong_value", at: "more_players", message: "a game can have ${systole.MOST_PLAYERS} players at most", hint: "" }) }
+    } else if !(more is .Null) { problems.push(systole.Problem { code: "wrong_type", at: "more_players", message: "this must be a list, not ${systole.describe(more)}", hint: "with the keys of each further player, for example [{\"jump\": [\"w\"]}]" }) }
     let fonts: Vec<FontFiles> = []
     let named = systole.field(doc, "fonts") ?? systole.empty_object()
     if named is .Object { keys, values } {
@@ -89,7 +97,25 @@ pub fn Project.open(dir: str) -> Project needs { std.sys.Fs } fails { systole.Re
     if fonts.len() == 0 { for (name, file) in systole.theme_fonts() { fonts.push(FontFiles { name: name.clone(), files: [file.clone()] }) } }
     if s.width == 0 || s.height == 0 { fail refuse("bad_project", "project.json", "`width` and `height` must be at least 1", "") }
     if !(s.stretch.scale >= 0.1 && s.stretch.scale <= 10.0) { fail refuse("bad_project", "project.json", "`stretch.scale` must be from 0.1 to 10", "") }
-    Project { dir: dir.clone(), title: s.title.clone(), width: s.width, height: s.height, scene: s.scene.clone(), actions: known, fonts, stretch: s.stretch }
+    Project { dir: dir.clone(), title: s.title.clone(), width: s.width, height: s.height, scene: s.scene.clone(), actions: known, more_keys, fonts, stretch: s.stretch }
+}
+
+/// The keys for actions that a player has, from an object like {"jump": ["space"]}.
+fn keys_in(v: std.json.Value, at: str, mut problems: Vec<systole.Problem>) -> Vec<systole.Action> {
+    let out: Vec<systole.Action> = []
+    let .Object { keys, values } = v else { problems.push(systole.Problem { code: "wrong_type", at: at.clone(), message: "this must be an object, not ${systole.describe(v)}", hint: "for example {\"jump\": [\"space\"]}" }); return out }
+    for i in 0..keys.len() { systole.check_fields(.List { item: [.Text] }, values[i], "$at.${keys[i]}", false, mut problems) }
+    for i in 0..keys.len() {
+        let .List { items } = values[i] else { continue }
+        let used: Vec<str> = []
+        for k in 0..items.len() {
+            let .Str { value } = items[k] else { continue }
+            used.push(value.clone())
+            if !systole.is_key(value) { problems.push(systole.Problem { code: "wrong_value", at: "$at.${keys[i]}.$k", message: "there is no key `$value`", hint: systole.key_hint(value) }) }
+        }
+        out.push(systole.Action { name: keys[i].clone(), keys: used })
+    }
+    out
 }
 
 fn opened_font(dir: str, file: str) -> systole_type.Font needs { std.sys.Fs } fails { systole_type.Trouble } {

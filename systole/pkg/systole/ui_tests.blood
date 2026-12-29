@@ -59,15 +59,15 @@ test "the mouse uses controls" {
 test "typing, and choosing from what opens" {
     let w = menu("{\"kind\":\"number\",\"value\":\"data.menu.count\",\"max\":50,\"class\":\"h-10\"},{\"kind\":\"input\",\"value\":\"data.menu.name\",\"class\":\"h-10\"},{\"kind\":\"choice\",\"value\":\"data.menu.page\",\"options\":[\"main\",\"help\"],\"class\":\"h-10\"}")?
     click(mut w, 50.0, 40.0)?
-    w.typed = ["4", "2", "enter"]
+    w.players[0].typed = ["4", "2", "enter"]
     assert heard(mut w)? == ["data.menu.count 42 2"] && w.menu().count == 42
     // What doesn't fit changes nothing.
     click(mut w, 50.0, 40.0)?
-    w.typed = ["-", "5", "enter"]
+    w.players[0].typed = ["-", "5", "enter"]
     assert heard(mut w)?.len() == 0 && w.menu().count == 42
     click(mut w, 50.0, 80.0)?
     click(mut w, 50.0, 80.0)?
-    w.typed = ["backspace", "a"]
+    w.players[0].typed = ["backspace", "a"]
     heard(mut w)?
     // A click elsewhere finishes it.
     assert click(mut w, 900.0, 700.0)? == ["data.menu.name \"Ana\" 7"] && w.menu().name == "Ana"
@@ -119,7 +119,7 @@ test "handles move and turn something flat along its plane" {
     w.point(500.0, 400.0, true, false, false, 0.0)
     heard(mut w)?
     w.point(700.0, 300.0, false, true, false, 0.0)
-    w.pointer = .Some(Pointer { x: 700.0, y: 300.0, down: true })
+    w.players[0].pointer = .Some(Pointer { x: 700.0, y: 300.0, down: true })
     assert heard(mut w)?.len() == 1 && w.entities[1].pos() == vec3(2.0, 1.0, 2.0)
     w.act("move", std.json.decode<std.json.Value>("{\"x\":4}")?, 1000.0, 800.0)?
     w.act("turn", number_value(30.0), 1000.0, 800.0)?

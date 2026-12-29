@@ -32,9 +32,11 @@ struct Core {
     @std.Json(omit_empty) sound: Option<Sound> = .None
     @std.Json(omit_empty) collider: Option<Collider> = .None
     @std.Json(omit_empty) body: Option<Body> = .None
+    @std.Json(omit_empty) seat: Option<Seat> = .None
 }
 
-/// A world without its prefabs and entities.
+/// A world without its prefabs and entities. In a game for one, what the player is doing is right here. If there are several, they
+/// are in `players`, and none of them is here.
 @derive(std.Json, Part) @std.Json(deny_unknown_fields)
 struct Head {
     version: u32
@@ -52,6 +54,7 @@ struct Head {
     @std.Json(omit_empty) ui: Option<UiState> = .None
     @std.Json(omit_empty) contacts: Vec<Contact> = []
     @std.Json(omit_empty) canvas: Option<Canvas> = .None
+    @std.Json(omit_empty) players: Vec<Player> = []
 }
 
 /// Two JSON objects as one.
@@ -67,7 +70,7 @@ pub fn Entity.text_of<G: std.Json>(e: Entity<G>) -> str {
     let core = Core {
         id: e.id.clone(), parent: e.parent.clone(), tags: e.tags.clone(), visible: e.visible, keep: if e.keep { .Some(true) } else { .None }
         transform: e.transform, transform_2d: e.transform_2d, mesh: e.mesh.clone(), model: e.model.clone(), animation: e.animation.clone(), sprite: e.sprite.clone(), particles: e.particles.clone(), text: e.text.clone()
-        camera: e.camera.clone(), effects: e.effects.clone(), ui: e.ui.clone(), light: e.light.clone(), surroundings: e.surroundings.clone(), sky: e.sky.clone(), corners: e.corners.clone(), tones: e.tones.clone(), fog: e.fog.clone(), haze: e.haze.clone(), bounced: e.bounced.clone(), sound: e.sound.clone(), collider: e.collider.clone(), body: e.body
+        camera: e.camera.clone(), effects: e.effects.clone(), ui: e.ui.clone(), light: e.light.clone(), surroundings: e.surroundings.clone(), sky: e.sky.clone(), corners: e.corners.clone(), tones: e.tones.clone(), fog: e.fog.clone(), haze: e.haze.clone(), bounced: e.bounced.clone(), sound: e.sound.clone(), collider: e.collider.clone(), body: e.body, seat: e.seat
     }
     joined(std.json.encode(core), std.json.encode(e.game))
 }
@@ -88,16 +91,18 @@ fn entity_of<G: std.Json>(v: std.json.Value) -> Entity<G> fails { std.json.Bad }
     Entity {
         id: c.id.clone(), parent: c.parent.clone(), tags: c.tags.clone(), visible: c.visible, keep: c.keep ?? false
         transform: c.transform, transform_2d: c.transform_2d, mesh: c.mesh.clone(), model: c.model.clone(), animation: c.animation.clone(), sprite: c.sprite.clone(), particles: c.particles.clone(), text: c.text.clone()
-        camera: c.camera.clone(), effects: c.effects.clone(), ui: c.ui.clone(), light: c.light.clone(), surroundings: c.surroundings.clone(), sky: c.sky.clone(), corners: c.corners.clone(), tones: c.tones.clone(), fog: c.fog.clone(), haze: c.haze.clone(), bounced: c.bounced.clone(), sound: c.sound.clone(), collider: c.collider.clone(), body: c.body, game: g
+        camera: c.camera.clone(), effects: c.effects.clone(), ui: c.ui.clone(), light: c.light.clone(), surroundings: c.surroundings.clone(), sky: c.sky.clone(), corners: c.corners.clone(), tones: c.tones.clone(), fog: c.fog.clone(), haze: c.haze.clone(), bounced: c.bounced.clone(), sound: c.sound.clone(), collider: c.collider.clone(), body: c.body, seat: c.seat, game: g
     }
 }
 
 /// A world as JSON, unchecked: [[save]] checks it first.
 pub fn World.text_of<G: std.Json>(w: World<G>) -> str {
+    let several = w.players.len() > 1
+    let one = if several { Player {} } else { w.players[0].clone() }
     let head = Head {
-        version: w.version, tick: w.tick, seed: w.seed, next_id: w.next_id, random: w.random, held: w.held.clone(), pointer: w.pointer
-        keys_down: w.keys_down.clone(), let_go: w.let_go.clone(), rebound: w.rebound.clone(), listening: w.listening.clone()
-        typed: w.typed.clone(), ui: w.ui.clone(), contacts: w.contacts.clone(), canvas: w.canvas
+        version: w.version, tick: w.tick, seed: w.seed, next_id: w.next_id, random: w.random, held: one.held.clone(), pointer: one.pointer
+        keys_down: one.keys_down.clone(), let_go: one.let_go.clone(), rebound: one.rebound.clone(), listening: one.listening.clone()
+        typed: one.typed.clone(), ui: one.ui.clone(), contacts: w.contacts.clone(), canvas: one.canvas, players: if several { w.players.clone() } else { [] }
     }
     let entities = std.text.join([e.text_of() for e in w.entities], ",")
     joined(std.json.encode(head), "{\"prefabs\":${std.json.encode(w.prefabs)},\"entities\":[$entities]}")
@@ -108,10 +113,13 @@ fn world_of<G: std.Json>(v: std.json.Value) -> World<G> fails { std.json.Bad } {
     let h = std.json.decode<Head>(std.json.encode(without_field(without_field(v, "prefabs"), "entities")))?
     let entities: Vec<Entity<G>> = []
     if field(v, "entities") is .Some(.List { items }) { for i in 0..items.len() { entities.push(entity_of<G>(items[i])?) } }
+    let one = Player {
+        held: h.held.clone(), pointer: h.pointer, keys_down: h.keys_down.clone(), let_go: h.let_go.clone(), rebound: h.rebound.clone(), listening: h.listening.clone()
+        typed: h.typed.clone(), ui: h.ui.clone(), canvas: h.canvas
+    }
     World {
-        version: h.version, tick: h.tick, seed: h.seed, next_id: h.next_id, random: h.random, held: h.held.clone(), pointer: h.pointer
-        keys_down: h.keys_down.clone(), let_go: h.let_go.clone(), rebound: h.rebound.clone(), listening: h.listening.clone()
-        typed: h.typed.clone(), ui: h.ui.clone(), contacts: h.contacts.clone(), canvas: h.canvas, prefabs: field(v, "prefabs") ?? empty_object(), entities
+        version: h.version, tick: h.tick, seed: h.seed, next_id: h.next_id, random: h.random, players: if h.players.len() > 0 { h.players.clone() } else { [one] }
+        contacts: h.contacts.clone(), prefabs: field(v, "prefabs") ?? empty_object(), entities
     }
 }
 

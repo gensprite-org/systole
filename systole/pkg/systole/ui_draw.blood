@@ -28,8 +28,8 @@ fn Draw.in_box(mut d: Draw, text: str, b: ScreenBox, pad: f64, s: Style, color: 
 }
 
 fn Draw.interface<G>(mut d: Draw, w: World<G>, flat: Vec<Laid>) {
-    let state = w.ui.clone() ?? UiState {}
-    let p = w.pointer ?? Pointer { x: -1000.0, y: -1000.0 }
+    let state = w.players[d.player - 1].ui.clone() ?? UiState {}
+    let p = w.players[d.player - 1].pointer ?? Pointer { x: -1000.0, y: -1000.0 }
     if p.held is .Some(_) { p.x = -1000.0; p.y = -1000.0 }
     let hit = touched(flat, p.x, p.y)
     // What is under the mouse, and everything that it is in, is being hovered over.
@@ -253,9 +253,9 @@ fn Draw.popup(mut d: Draw, l: Laid, p: Pointer) {
 }
 
 /// Everything in the interface that says something or can be used, as text.
-fn World.ui_items<G: std.Json + Part>(w: World<G>, width: f64, height: f64) -> Vec<UiItem> {
+fn World.ui_items<G: std.Json + Part>(w: World<G>, width: f64, height: f64, player: u64) -> Vec<UiItem> {
     let out: Vec<UiItem> = []
-    for l in w.interface(width, height) {
+    for l in w.interface(width, height, player) {
         if l.ui.is_holder() { continue }
         let v = l.cut.both(l.box)
         if !l.ui.is_tool() && (v.width <= 0.0 || v.height <= 0.0) { continue }

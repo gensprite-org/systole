@@ -202,6 +202,11 @@ pub struct Collider { shape: ColliderShape = .Box, size: Vec3 = ONE, trigger: bo
 @derive(Copy, std.Json, Part) @std.Json(deny_unknown_fields)
 pub struct Body { vel: Vec3 = Vec3 {}, spin: Vec3 = Vec3 {}, gravity: f64 = 1.0, bounce: f64 = 0.0, friction: f64 = 0.5, density: f64 = 1.0, turns: bool = true }
 
+/// Says which player something belongs to: 1 is the first. Game code steers it with `input.of(number)`. A camera or an interface that
+/// belongs to a player is only for them, also if the seat is on its parent. Everything else is there for all.
+@derive(Copy, Eq, std.Json, Part) @std.Json(deny_unknown_fields)
+pub struct Seat { number: u64 = 1 }
+
 /// One thing in the world: an ID, a few labels, and components. It has a `transform` if it is somewhere in 3D, a
 /// `transform_2d` if it is somewhere in a flat game, and neither if it isn't anywhere, like a score. An entity that is to
 /// `keep` stays when another scene is loaded. `game` holds the components your game defines; in a scene they are written next
@@ -234,6 +239,7 @@ pub struct Entity<G> {
     sound: Option<Sound> = .None
     collider: Option<Collider> = .None
     body: Option<Body> = .None
+    seat: Option<Seat> = .None
     game: G
 }
 
@@ -259,6 +265,31 @@ pub struct Contact { a: str, b: str, points: Vec<u32>, push: Vec<f64>, rub: Vec3
 @derive(std.Json) pub struct ModelInfo { file: str, low: Vec3, high: Vec3, clips: Vec<ClipInfo>, parts: Vec<str> = [] }
 @derive(std.Json) pub struct ClipInfo { name: str, seconds: f64 }
 
+/// The most players that a game can have.
+pub const MOST_PLAYERS: u64 = 16
+
+/// What one player is doing. A game for one has one of these.
+@derive(std.Json, Part) @std.Json(deny_unknown_fields)
+pub struct Player {
+    /// Actions that are held down by name, as `systole input` does it.
+    @std.Json(omit_empty) held: Vec<Hold> = []
+    /// Keys and mouse buttons that are down, if an action has them.
+    @std.Json(omit_empty) keys_down: Vec<KeyDown> = []
+    /// Actions that were down in the last tick and no longer are.
+    @std.Json(omit_empty) let_go: Vec<str> = []
+    /// The actions for which the player has chosen other keys than those in project.json.
+    @std.Json(omit_empty) rebound: Vec<Action> = []
+    /// While the player is to press a key for an action.
+    @std.Json(omit_empty) listening: Option<Listening> = .None
+    @std.Json(omit_empty) pointer: Option<Pointer> = .None
+    /// Letters and keys typed since the last tick.
+    @std.Json(omit_empty) typed: Vec<str> = []
+    /// What the interface is in the middle of.
+    @std.Json(omit_empty) ui: Option<UiState> = .None
+    /// How large the picture is, if a window has said so. It decides what is under the mouse.
+    @std.Json(omit_empty) canvas: Option<Canvas> = .None
+}
+
 /// Everything that can affect the future of the game, so saving it saves the run.
 pub struct World<G> {
     version: u32
@@ -267,28 +298,15 @@ pub struct World<G> {
     /// The number the next spawned entity gets.
     next_id: u64 = 1
     random: Random = Random {}
-    /// Actions that are held down by name, as `systole input` does it.
-    held: Vec<Hold> = []
-    /// Keys and mouse buttons that are down, if an action has them.
-    keys_down: Vec<KeyDown> = []
-    /// Actions that were down in the last tick and no longer are.
-    let_go: Vec<str> = []
-    /// The actions for which the player has chosen other keys than those in project.json.
-    rebound: Vec<Action> = []
-    /// While the player is to press a key for an action.
-    listening: Option<Listening> = .None
-    pointer: Option<Pointer> = .None
-    /// Letters and keys typed since the last tick.
-    typed: Vec<str> = []
-    /// What the interface is in the middle of.
-    ui: Option<UiState> = .None
+    /// Player 1 is the first. There is always at least one.
+    players: Vec<Player> = [Player {}]
     contacts: Vec<Contact> = []
-    /// How large the picture is, if a window has said so. It decides what is under the mouse.
-    canvas: Option<Canvas> = .None
     prefabs: std.json.Value
     entities: Vec<Entity<G>>
     /// The actions in project.json with the keys that they have there. They aren't saved, because they are in a file already.
     actions: Vec<Action> = []
+    /// The keys that player 2 and those after them have for the actions, on the same keyboard. They aren't saved either.
+    more_keys: Vec<Vec<Action>> = []
     /// The model files in `assets/`. These aren't saved, because they are files already.
     models: Vec<ModelInfo> = []
     /// The same for the fonts of the project, and for its sounds.
@@ -298,7 +316,12 @@ pub struct World<G> {
     materials: Vec<MaterialInfo> = []
     /// How large the picture is until a window says so, if that isn't the size in project.json. It isn't saved.
     usual: Option<Canvas> = .None
+    /// While ticks are only a guess: what they asked for outside of the world, with the number of the tick. It is done once they are
+    /// certain. It isn't saved. See rollback.blood.
+    asked: Option<Vec<Asked>> = .None
 }
+
+pub struct Asked { tick: u64, order: Order }
 
 pub fn Entity.has_tag<G>(e: Entity<G>, tag: str) -> bool { e.tags.contains(tag) }
 
@@ -382,6 +405,7 @@ pub fn Entity.has<G: Part>(e: Entity<G>, component: str) -> bool {
         "sound" => e.sound is .Some(_)
         "collider" => e.collider is .Some(_)
         "body" => e.body is .Some(_)
+        "seat" => e.seat is .Some(_)
         _ => e.game.has(component)
     }
 }

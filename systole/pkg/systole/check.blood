@@ -163,6 +163,7 @@ fn has_part(whole: std.json.Value, name: str) -> bool { if field(whole, name) is
 fn check_together(whole: std.json.Value, at: str, mut out: Vec<Problem>) {
     if has_part(whole, "animation") && !has_part(whole, "model") { out.push(problem("conflict", "$at.animation", "an `animation` needs a `model` whose clip it plays", "add \"model\": { \"file\": \"hero.glb\" }")) }
     if field(whole, "collider") is .Some(c) { check_collider(c, is_flat_value(whole), "$at.collider", mut out) }
+    if field(whole, "seat") is .Some(seat) { if number_of(field(seat, "number") ?? .Null) is .Some(n) { if n < 1.0 { out.push(problem("wrong_value", "$at.seat.number", "there is no player 0: players are counted from 1", "")) } } }
     if has_part(whole, "effects") && !has_part(whole, "camera") { out.push(problem("conflict", "$at.effects", "`effects` need a `camera` whose picture they change", "move them to the entity with the camera")) }
 }
 

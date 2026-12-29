@@ -557,6 +557,14 @@ Effects need no entity of their own: `cmd.play_sound("sfx/door.wav", 0.8)` plays
 
 The game only knows which sounds play and how far they are, so it stays repeatable, and `systole frame` lists them. The window mixes them and plays them. Set `SYSTOLE_SOUND` before `systole start` to `off` for silence, or to the name of a WAV file to write down what would be heard instead of playing it. With `--web` there is only `off`, and an exported page has no such setting.
 
+**`seat`: whom something belongs to**
+
+| Field | Default | Meaning |
+|---|---|---|
+| `number` | 1 | The number of the player, counted from 1 |
+
+Game code steers it with that player's input. A camera or an interface that belongs to a player, itself or by its parent, is only for that player: see [Several players](#several-players).
+
 **`ui`: an interface on the screen**, described in the next section.
 
 ### Interfaces
@@ -797,6 +805,47 @@ The world itself turns keys into actions, not the window. So `systole press spac
 
 There are no gamepads yet, and no combinations such as Control and S.
 
+### Several players
+
+One world can have up to 16 players. `more_players` in `project.json` has the keys of player 2 and of those after them, for playing at one keyboard. Player 1 has those of `actions`:
+
+```json
+"actions": { "left": ["left"], "right": ["right"], "jump": ["up"] },
+"more_players": [{ "left": ["a"], "right": ["d"], "jump": ["w"] }]
+```
+
+`systole start --players 3` starts it for another number of players. Those that `project.json` doesn't know have no keys, but commands can play for them.
+
+- **A game asks for the input of a player:** `input.of(2).is_held("left")`. The component `seat` says whose an entity is. [API.md](API.md#several-players) shows how both go together.
+- **What a player does is in the world,** as everything is that can change the future: the actions and keys that are down, the keys that they chose, their mouse, what they type, what the interface is in the middle of for them, and the size of their window. The world has a list of these, one for each player. In a snapshot of a game for one, all this is where it always was. So the same scenes and recordings still have the same fingerprints.
+- **Each has a view of their own.** A player looks through the first visible camera with their `seat`, or else through the first one that belongs to nobody. The same goes for interfaces, but those of nobody are there for all. A seat counts for everything below it, so a hero that is a prefab with a camera and a display needs only one.
+- **`tick` doesn't know who sits at this computer,** because it has to do the same everywhere. Only `draw` does: `d.player`.
+- **Commands take `--player N`:** `input`, `press`, `point`, `type`, `act`, `frame` and `shot`. Without it they are for player 1. Only `press` is then for everybody who has the key, as on a shared keyboard.
+- **The mouse and the letters of a shared computer belong to player 1.** If somebody is to choose a new key, the next one is for them alone.
+- **The window shows what player 1 sees.** There is no split screen yet, so several people at one computer share a camera that belongs to nobody.
+
+### Guessing and going back
+
+Over a network, everybody hears late of what the others do. A game that waits for them feels slow. So it goes on and takes them to do nothing new: a key that is down stays down. If it then hears that somebody did something in a tick that has run already, it goes back to the world before that tick and runs everything since again. This is called rollback, and it needs no code in the game, because a snapshot is complete and the same input gives the same result.
+
+`systole start --players 2 --lag 120` does this with everybody at one computer. Of player 2 and those after them, the game hears 120 milliseconds late. So one can see how a game feels over a network, and test it:
+
+- **In the end everything is as it is without a lag,** fingerprint included. `systole replay` runs a recording without one, so it shows that.
+- **Commands see what is certain.** A `step` ends only once the game has heard of everything. Only a window or a tab sees guesses.
+- **What a tick asks for outside of the world waits until it is certain:** messages, what is remembered, and what the window is to do. A sound that began by a wrong guess stops.
+- `systole status` says under `guessed` how often the game went back, how many ticks ran again, and the most at once.
+
+**What it costs.** Keeping a world takes a few microseconds, because it is copied within the program. Running ticks again takes as long as it took before. Measured on a rented Linux computer with 4 cores, for going back 8 ticks, which is 133 milliseconds:
+
+| Game | Time |
+|---|---|
+| `demos/coins` | 0.35 milliseconds |
+| `demos/meteors` | 0.6 |
+| `demos/blocks` | 0.9 |
+| 108 bodies that tumble in 3D | 20, or 11 with `--release` |
+
+A picture has 16.7 for everything. So this suits small worlds, and not those with a lot of physics.
+
 ## 7. Same input, same result
 
 - Time moves in fixed steps, 60 per second. A slow computer runs slower; it doesn't take bigger steps.
@@ -805,6 +854,8 @@ There are no gamepads yet, and no combinations such as Control and S.
 - `systole hash` gives a short fingerprint of the world for comparing runs.
 
 This holds for the same build on the same kind of computer. Different processors can round decimals differently, so matching results between a Mac and a PC are not promised.
+
+They have matched so far, though. The tests compare the same numbers and recordings on macOS, Linux, Windows and in Chromium, and the sine and the other functions of Blood's library are written in Blood instead of coming with the system. 600 ticks with 108 bodies that tumble, pushed by sines, powers and luck, had the same fingerprint on Linux as in Chromium.
 
 ## 8. Agent commands
 
@@ -843,7 +894,7 @@ Use `--session NAME` when more than one game is running. `systole help COMMAND` 
 
 | Command | Does |
 |---|---|
-| `systole start [DIR]` | Builds and starts a game, paused at tick 0. `--window` shows it in a window. `--web` runs it in a tab of the browser, which is its window. `--edit GAME` lets an editor work on that game's files. |
+| `systole start [DIR]` | Builds and starts a game, paused at tick 0. `--window` shows it in a window. `--web` runs it in a tab of the browser, which is its window. `--players N` starts it for so many players, and `--lag MS` lets the game hear late of all but the first. `--edit GAME` lets an editor work on that game's files. |
 | `systole window` | Shows the session in a window, or in its tab, still paused |
 | `systole status` | Scene, tick, entity count, and whether it is running |
 | `systole stop` | Ends the session |
@@ -856,6 +907,8 @@ Use `--session NAME` when more than one game is running. `systole help COMMAND` 
 | `systole act CONTROL [VALUE]` | Uses a control by name, as if by hand: `systole act volume 0.5` |
 | `systole point X,Y [--click]` | Moves the mouse. Also `--press`, `--release`, `--right` and `--scroll N`. |
 | `systole type TEXT [--key KEY]` | Types letters, or a key such as `enter` |
+
+`--player N` does all this for another player than the first: see [Several players](#several-players).
 
 ### Look
 
@@ -1208,7 +1261,7 @@ Animation and generated shapes used to be a step here. They were taken out on 24
 With Blood 0.0.22 on an M2 Pro:
 
 - The player of the coin game falls, lands, walks and reaches a score of 3 at tick 113, using commands only. Replaying it, and going back to a snapshot and playing on, both give the same fingerprint. The recording is `systole/demos/coins/checks/three-coins.json`.
-- 199 tests of the libraries cover meshes made in code, fonts, also damaged ones, sound files, mixing, sounds in the world, glTF files, clips, shadow maps, surfaces, shaders of a game, what can be seen from where, which lamps show in haze, scenes, transforms in 2D and 3D, data that exists once and is kept, messages about the old form, checking, saving, random numbers, the camera math, physics, pictures, Tailwind classes, layout, controls, particles, undo and editing scenes.
+- 214 tests of the libraries cover several players, guessing and going back, meshes made in code, fonts, also damaged ones, sound files, mixing, sounds in the world, glTF files, clips, shadow maps, surfaces, shaders of a game, what can be seen from where, which lamps show in haze, scenes, transforms in 2D and 3D, data that exists once and is kept, messages about the old form, checking, saving, random numbers, the camera math, physics, pictures, Tailwind classes, layout, controls, particles, undo and editing scenes.
 - 38 physics scenes have to go exactly as recorded, to the last bit after every one of 600 to 900 ticks: 24 flat ones and 14 in 3D. They fall, tip, slide over tiles, roll, bounce, stand as a tower and a pyramid, pass triggers, hit thin walls with up to 3,000 meters per second, touch 70 to 80 others at once, and pile up in heaps of 150 mixed things. The flat ones gave the same numbers in the C code of Box2D before it was taken out. 16 of them have new numbers since then: things turned in 2D are now found where they really are, and balls no longer catch on the edges between tiles. For the same reason and because fast things in 3D are now stopped where they really are, 4 of those in 3D have new numbers too.
 - `systole/tests/commands.sh` runs 942 commands through the real program, in parts that run at the same time: playing in 3D and flat, scenes as prefabs, digging and building in a world of blocks, comparing pictures with saved ones, meshes made in code and mistakes in them, misspellings, broken scenes, code that doesn't compile, crashes, endless loops, changing code while the game runs, an interface, a player who chooses other keys, models with their clips and shadows, each effect alone and all together, lamps that shine through haze past a pillar, particles, shaders that a game wrote, also changed or broken while it runs, and the level editor.
 - In the level editor, a coin is moved once with the mouse and once with commands. Both save the same file, with one line changed. Undoing everything gives the first file again, letter for letter. Scenes with mistakes and files outside the game's folder are refused.

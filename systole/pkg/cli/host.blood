@@ -34,6 +34,8 @@ pub enum Ask {
     systole_recording: u32, scene: str
     /// The keys in project.json at the time, because a player's keys mean something else once those are changed.
     @std.Json(omit_empty) actions: Vec<systole.Action> = []
+    /// The same for the keys of player 2 and those after them.
+    @std.Json(omit_empty) more_keys: Vec<Vec<systole.Action>> = []
     start: std.json.Value, commands: Vec<Done>
 }
 
@@ -46,6 +48,10 @@ struct Snapshot { world: str, scene: str, start: str, history: Vec<Done>, code: 
 struct Host {
     name: str
     project: Project
+    /// How many players there are, or 0 if project.json decides that.
+    players: u64 = 0
+    /// How many ticks later the game knows what other players than the first do.
+    lag: u64 = 0
     program: str
     errors: str
     /// Where the game keeps what it remembers.
@@ -233,9 +239,9 @@ fn Host.quick(mut h: Host, request: systole.Request) needs { Hosting } fails { s
     let last = h.history.len()
     if request is .Step { .. } { if (std.json.decode<StepCount>(data) ?? StepCount { logs: 0 }).logs > 0 { h.pull_log() } }
     if h.for_player { return }
-    if request is .Step { ticks } {
+    if request is .Step { ticks, .. } {
         h.loose += ticks
-        if last > h.kept { if h.history[last - 1].request is .Step { ticks: before } {
+        if last > h.kept { if h.history[last - 1].request is .Step { ticks: before, .. } {
             h.history[last - 1].request = .Step { ticks: before + ticks }
             h.history[last - 1].tick = h.tick
             for f in files { h.history[last - 1].files.push(f.clone()) }
@@ -259,7 +265,7 @@ fn Host.catch_up(mut h: Host, b: systole.Beat, passed: u64) needs { Hosting } fa
     for r in h.live.hands.before(b) { h.quick(r)? }
     let due = h.live.hands.due(passed)
     if due == 0 { return }
-    h.quick(.Step { ticks: due })?
+    h.quick(.Step { ticks: due, live: if h.lag > 0 { .Some(true) } else { .None } })?
     if h.loose >= systole.TICKS_PER_SECOND { h.settle()? }
 }
 
@@ -345,7 +351,7 @@ fn Host.reload(mut h: Host, program: str, drop: bool, edited: str) -> str needs 
 }
 
 fn Host.switch_to(mut h: Host, program: str, drop: bool, edited: str) -> str needs { Hosting } fails { systole.Refusal } {
-    let project = Project.open(h.project.dir)?
+    let project = Project.open(h.project.dir)?.played(h.players, h.lag)
     let old = h.project.edits.clone() ?? Edited { dir: h.project.dir.clone(), program: "" }
     project.edits = .Some(Edited { dir: old.dir.clone(), program: if edited != "" { edited.clone() } else { program.clone() } })
     let world = if h.game.len() > 0 { h.data(.Save)? } else { h.now.clone() }
@@ -417,7 +423,7 @@ fn Host.record(mut h: Host, file: str) -> str needs { Hosting } fails { systole.
         if !old.starts_with("{\"systole_recording\":") { fail refuse("conflict", file, "`$file` exists and isn't a recording, so it was left alone", "choose another file name") }
     }
     // One command per line, so that two recordings can be compared by eye.
-    let text = "{\"systole_recording\":1,\n\"scene\":${std.json.encode(h.scene)},\n\"actions\":${std.json.encode(h.project.actions)},\n\"start\":${h.start},\n\"commands\":["
+    let text = "{\"systole_recording\":1,\n\"scene\":${std.json.encode(h.scene)},\n\"actions\":${std.json.encode(h.project.actions)},\n${if h.project.more_keys.len() > 0 { "\"more_keys\":${std.json.encode(h.project.more_keys)},\n" } else { "" }}\"start\":${h.start},\n\"commands\":["
     for i in 0..h.history.len() { text = text.concat(if i == 0 { "\n" } else { ",\n" }).concat(std.json.encode(h.history[i])) }
     text = text.concat("\n]}\n")
     if (try std.sys.write_text(file, text)) is .Err(e) { fail refuse("no_file", file, "can't write `$file`: ${io_words(e)}", "") }
@@ -434,6 +440,9 @@ fn Host.replay(mut h: Host, file: str) -> str needs { Hosting } fails { systole.
     if r.systole_recording != 1 { fail refuse("bad_recording", file, "this engine can't read version ${r.systole_recording} of recordings", "") }
     let project = h.project.clone()
     if r.actions.len() > 0 { project.actions = r.actions.clone() }
+    project.more_keys = r.more_keys.clone()
+    // A lag changes nothing in the end, which this shows.
+    project.lag = 0
     let g = Game.start(mut h.tab, h.program, project, "${h.errors}-replay", h.patience)?
     let result = try repeat(mut g, mut h.tab, r, project)
     Game.end(move g, mut h.tab)
@@ -551,13 +560,13 @@ fn Host.reply(mut h: Host, ask: Ask) -> str needs { Hosting } {
 
 /// Runs a session until it is told to stop, holding its lock all the while. The first reply goes to `systole start`,
 /// which is waiting for it.
-pub fn serve(name: str, dir: str, program: str, edits: Edited) needs { Hosting, Wire, std.sys.Stdio } fails { systole.Refusal } {
+pub fn serve(name: str, dir: str, program: str, edits: Edited, players: u64, lag: u64) needs { Hosting, Wire, std.sys.Stdio } fails { systole.Refusal } {
     let sessions = sessions_dir()?
     // A command that is looking whether the session is alive has the lock for a moment, so one try isn't enough.
     for turn in 0..40u64 {
         match try_lock(sessions, name) {
             .Some(lock) => {
-                let result = try run_session(sessions, name, dir, program, edits)
+                let result = try run_session(sessions, name, dir, program, edits, players, lag)
                 forget_owner(dir, sessions, name)
                 if edits.dir != dir { forget_owner(edits.dir, sessions, "edited-$name") }
                 let _closed = try std.sys.Fs.close(move lock)
@@ -569,12 +578,14 @@ pub fn serve(name: str, dir: str, program: str, edits: Edited) needs { Hosting, 
     fail refuse("already_running", name, "the session `$name` is already running", "end it with `systole stop --session $name`")
 }
 
-fn run_session(sessions: str, name: str, dir: str, program: str, edits: Edited) needs { Hosting, Wire, std.sys.Stdio } fails { systole.Refusal } {
+fn run_session(sessions: str, name: str, dir: str, program: str, edits: Edited, players: u64, lag: u64) needs { Hosting, Wire, std.sys.Stdio } fails { systole.Refusal } {
     std.sys.Process.ignore_sigpipe()
-    let project = Project.open(dir)?
+    let project = Project.open(dir)?.played(players, lag)
     project.edits = .Some(edits.clone())
     let first = project.scene.clone()
     let h = new_host(name, project, program, std.path.join(sessions, "$name.err"), std.path.join(dir, ".systole/saves/$name"), false)
+    h.players = players
+    h.lag = lag
     let path = socket_path(sessions, name)
     // A session that was killed leaves its socket behind. The lock says that nobody is using it.
     let _stale = try std.sys.Fs.remove(path)
