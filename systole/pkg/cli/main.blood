@@ -9,6 +9,8 @@ fn verbs() -> Vec<Verb> {
     [
         Verb { name: "new", usage: "new DIR", about: "Makes a small game in the folder DIR and fetches the engine for it. It never replaces a file.", example: "systole new my-game", min: 1, max: 1 }
         Verb { name: "start", usage: "start [DIR] [--window] [--web] [--players N] [--lag MS] [--edit GAME]", about: "Builds the game in DIR, or in this folder, and starts it in the background, paused at tick 0. --window shows it in a window. --web runs it in a tab of your browser instead: every other command works the same there. --players starts it for so many players, instead of as many as project.json says. With --lag, the game knows only so many milliseconds later what all but player 1 do, as over a network: it guesses, and goes back if it was wrong. --edit is for editors: it lets the program in DIR open and save the files in `scenes/` and `data/` of the game in GAME.", example: "systole start demos/coins", min: 0, max: 1, options: ["edit", "players", "lag"], flags: ["window", "web"] }
+        Verb { name: "host", usage: "host [DIR] [--port N] [--lan] [--players N] [--stay]", about: "Opens a room, in which people at different computers play the game in DIR together. It runs the game in the background, without a window, and its time passes while somebody is there. Its address begins with ws://. It has a door at port $ROOM_PORT, or at the one that --port names, or at any that is free if that is 0. Only this computer can reach it. --lan opens it for others. --players says how many can play. With --stay, the command only ends with the room. Other commands look at the room as at any session.", example: "systole host my-game --lan", min: 0, max: 1, options: ["port", "players"], flags: ["lan", "stay"] }
+        Verb { name: "join", usage: "join ADDRESS [DIR] [--window] [--web]", about: "Joins a room with the game in DIR, or in this folder. It has to be exactly the game that the room has. --window shows it in a window, and --web runs it in a tab of your browser. `systole input` and the like play for the player at this computer.", example: "systole join ws://localhost:$ROOM_PORT my-game --window", min: 1, max: 2, flags: ["window", "web"] }
         Verb { name: "window", usage: "window", about: "Shows the session in a window, or in its tab. It stays paused until `systole play`.", example: "systole window", min: 0, max: 0 }
         Verb { name: "play", usage: "play", about: "Lets the game run in real time, with the keyboard and the mouse, in a window, or its tab, that is opened if there is none. Other commands keep working meanwhile.", example: "systole play", min: 0, max: 0 }
         Verb { name: "pause", usage: "pause", about: "Stops the clock again. Closing the window does the same.", example: "systole pause", min: 0, max: 0 }
@@ -228,19 +230,34 @@ const MOST_LAG: u64 = 1000
 /// How many ticks last for so many milliseconds. Any lag at all is at least one tick.
 fn ticks_of(ms: u64) -> u64 { if ms == 0 { 0 } else { std.num.max((ms * systole.TICKS_PER_SECOND + 500) / 1000, 1) } }
 
-/// Builds a game and starts its session. Answers the session's first reply.
-fn start(v: Verb, a: Args) -> str needs { Hosting, Wire, std.sys.Stdio } fails { systole.Refusal } {
-    let asked = if a.words.len() > 0 { a.words[0].clone() } else { "." }
-    let dir = match try std.sys.Fs.resolve(asked) { .Ok(d) => d, .Err(e) => fail refuse("no_project", asked, "can't open the folder `$asked`: ${io_words(e)}", "") }
-    let project = Project.open(dir)?
-    let name = a.last("session") ?? name_for(dir)
-    if systole.bad_id(name) is .Some(why) { fail refuse("bad_id", name, "`$name` can't be a session name: $why", "") }
-    if name.len() > 32 { fail refuse("bad_id", name, "a session name can't be longer than 32 letters", "") }
-    let players = if a.last("players") is .Some(n) { whole_number(v, n, "`--players`")? } else { 0 }
-    if a.last("players") is .Some(_) && (players == 0 || players > systole.MOST_PLAYERS) { fail bad_use(v, "a game can have from 1 to ${systole.MOST_PLAYERS} players") }
+/// How a command line wants the game to be played.
+fn way_of(v: Verb, a: Args, project: Project) -> Way fails { systole.Refusal } {
+    let w = Way {}
+    if a.last("players") is .Some(n) {
+        w.players = whole_number(v, n, "`--players`")?
+        if w.players == 0 || w.players > systole.MOST_PLAYERS { fail bad_use(v, "a game can have from 1 to ${systole.MOST_PLAYERS} players") }
+    }
+    if v.name == "join" { let _good = address_of(a.words[0])?; w.join = a.words[0].clone() }
+    if v.name == "host" { w.door = .Some(if a.last("port") is .Some(n) { whole_number(v, n, "`--port`")? } else { ROOM_PORT }); w.lan = a.last("lan") is .Some(_) }
     let lag = if a.last("lag") is .Some(n) { whole_number(v, n, "`--lag`")? } else { 0 }
     if lag > MOST_LAG { fail bad_use(v, "a lag can be $MOST_LAG milliseconds at most") }
-    if lag > 0 && project.played(players, 0).more_keys.len() == 0 { fail bad_use(v, "a lag is for what other players do, and this game has only one. Add `--players 2`") }
+    if lag > 0 && project.played(w).more_keys.len() == 0 { fail bad_use(v, "a lag is for what other players do, and this game has only one. Add `--players 2`") }
+    w.lag = ticks_of(lag)
+    w
+}
+
+/// Builds a game and starts its session. Answers the session's first reply.
+fn start(v: Verb, a: Args) -> str needs { Hosting, Wire, std.sys.Stdio } fails { systole.Refusal } {
+    // The first word of `join` is the room's address.
+    let place: u64 = if v.name == "join" { 1 } else { 0 }
+    let asked = if a.words.len() > place { a.words[place].clone() } else { "." }
+    let dir = match try std.sys.Fs.resolve(asked) { .Ok(d) => d, .Err(e) => fail refuse("no_project", asked, "can't open the folder `$asked`: ${io_words(e)}", "") }
+    let project = Project.open(dir)?
+    let way = way_of(v, a, project)?
+    // A room and guests of the same game have different names.
+    let name = a.last("session") ?? (if v.name == "host" { "${name_for(dir)}-room" } else { name_for(dir) })
+    if systole.bad_id(name) is .Some(why) { fail refuse("bad_id", name, "`$name` can't be a session name: $why", "") }
+    if name.len() > 32 { fail refuse("bad_id", name, "a session name can't be longer than 32 letters", "") }
     let sessions = sessions_dir()?
     if is_running(sessions, name) { fail refuse("already_running", name, "the session `$name` is already running", "use it, or end it with `systole stop --session $name`, or pick another name with --session") }
     project.tidy(sessions, name)
@@ -253,8 +270,10 @@ fn start(v: Verb, a: Args) -> str needs { Hosting, Wire, std.sys.Stdio } fails {
         if other != dir { let edited = Project.open(other)?; edited.tidy(sessions, "edited-$name"); edits = Edited { dir: other.clone(), program: edited.build(owner(sessions, "edited-$name"))? } }
     }
 
+    // Whoever runs a room on a server wants a program that stays.
+    if a.last("stay") is .Some(_) { serve(name, dir, program, edits, way)?; return "" }
     let me = match try std.sys.Process.self_path() { .Ok(p) => p, .Err(e) => fail refuse("no_session", name, "can't find the systole program: ${io_words(e)}", "") }
-    let line = launch(command_in(dir, me, ["--host", name.clone(), dir.clone(), program, edits.dir.clone(), edits.program.clone(), "$players", "${ticks_of(lag)}"]), std.path.join(sessions, "$name.host"), "no_session", "the session ended before it was ready")?
+    let line = launch(command_in(dir, me, ["--host", name.clone(), dir.clone(), program, edits.dir.clone(), edits.program.clone(), std.json.encode(way)]), std.path.join(sessions, "$name.host"), "no_session", "the session ended before it was ready")?
     if a.last("window") is .Some(_) && !is_web && read_reply(line).ok { open_window(sessions, name, dir)? }
     line
 }
@@ -305,10 +324,14 @@ fn watch(sessions: str, name: str, play: bool) -> str needs { Hosting, Wire, std
     let status = read_reply(call(sessions, name, std.json.encode(Ask.Status))?)
     let v = std.json.decode<std.json.Value>(status.data) ?? .Null
     let url = systole.text_field(v, "url")
+    // A room has no window of its own.
+    if play && is_room(v) { return call(sessions, name, std.json.encode(Ask.Play))? }
     if url != "" { show_tab(sessions, name, url, is_true(v, "tab"))? } else if !is_true(v, "window") { open_window(sessions, name, systole.text_field(v, "dir"))? }
     if play { return call(sessions, name, std.json.encode(Ask.Play))? }
     systole.good_reply(status.tick, "{\"window\":true}")
 }
+
+fn is_room(v: std.json.Value) -> bool { if systole.field(v, "room") is .Some(r) { systole.field(r, "seats") is .Some(_) } else { false } }
 
 fn is_true(v: std.json.Value, name: str) -> bool { systole.field(v, name) is .Some(.Bool { value: true }) }
 
@@ -435,13 +458,25 @@ fn exit_code(line: str) -> u8 {
     }
 }
 
+fn error_code(line: str) -> str { let r = read_reply(line); if r.ok { "" } else { systole.text_field(std.json.decode<std.json.Value>(r.data) ?? .Null, "code") } }
+
+/// In a room, time passes by itself. So this looks again and again until the condition is true, for as long as `max` ticks last.
+fn wait_in_room(sessions: str, session: str, condition: str, max: u64) -> str needs { Hosting, Wire } fails { systole.Refusal } {
+    let until = std.sys.Clock.now() + max * 1000000000 / systole.TICKS_PER_SECOND
+    loop {
+        let reply = call(sessions, session, std.json.encode(Ask.Game { request: .Expect { condition: condition.clone() } }))?
+        if exit_code(reply) != 1 || std.sys.Clock.now() >= until { return reply }
+        std.sys.Clock.sleep(std.time.millis(20))
+    }
+}
+
 fn carry_out(name: str, given: Vec<str>) -> str needs { systole_view.Painting, Hosting, Wire, std.sys.Stdio } fails { systole.Refusal } {
     let found: Option<Verb> = .None
     for v in verbs() { if v.name == name { found = .Some(v.clone()) } }
     let .Some(v) = found else { fail unknown_verb(name) }
     let a = read_args(v, given)?
     if name == "new" { return new_game(a)? }
-    if name == "start" { return start(v, a)? }
+    if name is "start" | "host" | "join" { return start(v, a)? }
     if name == "check" { return check(a)? }
     if name == "export" { if a.last("serve") is .Some(_) && a.last("web") is .None { fail bad_use(v, "`--serve` shows a page, which `--web` makes") }; return systole.good_reply(0, std.json.encode(export_game(a)?)) }
     let sessions = sessions_dir()?
@@ -455,11 +490,12 @@ fn carry_out(name: str, given: Vec<str>) -> str needs { systole_view.Painting, H
     }
     let line = std.json.encode(ask_for(v, a)?)
     let reply = call(sessions, session, line)?
+    if v.name == "until" && error_code(reply) == "in_room" { return wait_in_room(sessions, session, a.words[0], whole_number(v, a.last("max") ?? "0", "`--max`")?)? }
     if v.name == "stop" { wait_for_end(sessions, session) }
     reply
 }
 
-pub fn main() -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Stdio, std.sys.Clock } {
+pub fn main() -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Unix, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Random, std.sys.Stdio, std.sys.Clock } {
     provide { std.Unsafe } { provide { bgpu.Gpu, bgpu_window.System, systole_sound.Speakers, WindowsSockets, std.Log.Null, std.tasks.PoolTasks } { command() } }
 }
 
@@ -467,14 +503,14 @@ fn command() -> u8 needs { Showing, std.sys.Process, std.sys.Poll } {
     let given: Vec<str> = []
     let i: u64 = 0
     while std.sys.Env.arg(i) is .Some(word) { given.push(word.clone()); i += 1 }
-    // An exported game takes no commands. `--proof FILE` is for testing.
-    if packed_here() is .Some(p) { return play_packed(p, if given.len() == 2 && given[0] == "--proof" { full_path(given[1]) } else { "" }) }
+    // An exported game takes no commands.
+    if packed_here() is .Some(p) { return play_packed(p, given) }
     let name = if given.len() > 0 { given[0].clone() } else { "help" }
     let rest: Vec<str> = []
     for k in 1..given.len() { rest.push(given[k].clone()) }
 
-    if name == "--host" && rest.len() == 7 {
-        if (try serve(rest[0], rest[1], rest[2], Edited { dir: rest[3].clone(), program: rest[4].clone() }, std.num.parse_u64(rest[5]) ?? 0, std.num.parse_u64(rest[6]) ?? 0)) is .Err(why) { print_line(systole.bad_reply(0, why)); return 2 }
+    if name == "--host" && rest.len() == 6 {
+        if (try serve(rest[0], rest[1], rest[2], Edited { dir: rest[3].clone(), program: rest[4].clone() }, std.json.decode<Way>(rest[5]) ?? Way {})) is .Err(why) { print_line(systole.bad_reply(0, why)); return 2 }
         return 0
     }
     if name == "--view" && rest.len() >= 2 {

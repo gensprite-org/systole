@@ -1,0 +1,263 @@
+/// Rooms and guests over a network that is only made up: slow, uneven, and sometimes cut.
+namespace systole
+
+const MS: u64 = 1000000
+
+/// A message on its way. `caller` is the connection. It is for the room, or else from it.
+struct Mail { at: u64, caller: u64, for_room: bool, text: str }
+
+/// One guest with their game. `slow` is how long messages take, each way, and `uneven` how much longer some of them take. Their clock is
+/// off by `off` parts in a thousand, and their computer shows a picture every `frame` milliseconds.
+struct Someone { guest: Guest, game: Running<TParts>, caller: u64, slow: u64, uneven: u64, off: i64, is_on: bool = true, last_to: u64 = 0, last_from: u64 = 0, loads: u64 = 0, frame: u64 = 5, waited: u64 = 0 }
+
+struct Net { room: Room, game: Running<TParts>, sides: Vec<Someone>, mail: Vec<Mail>, now: u64 = MS, owed: u64 = 0, luck: Random, calls: u64 = 0, keys: u64 = 0 }
+
+fn game_for(me: u64) -> Running<TParts> {
+    let r = Running.new<TParts>()
+    let all: Vec<Action> = [Action { name: "left", keys: ["a"] }, Action { name: "right", keys: ["d"] }, Action { name: "jump", keys: ["w"] }]
+    // Only the room knows how many seats there are.
+    let _ = asked(mut r, .Open { actions: all, width: 100, height: 100, more_keys: if me == 0 { [[], []] } else { [[], [], [], []] }, me: .Some(me) })
+    r
+}
+
+fn net() -> Net {
+    let n = Net { room: Room.new("1", "race", 3), game: game_for(0), sides: [], mail: [], luck: Random.seeded(5) }
+    let _ = asked(mut n.game, .Load { scene: scene("{\"id\":\"one\",\"transform\":{},\"seat\":{}},{\"id\":\"two\",\"transform\":{},\"seat\":{\"number\":2}},{\"id\":\"three\",\"transform\":{},\"seat\":{\"number\":3}}") })
+    n
+}
+
+fn Net.dial(mut n: Net, i: u64) { n.calls += 1; n.sides[i].caller = n.calls; n.sides[i].is_on = true; n.sides[i].guest.greet() }
+
+fn Net.enter(mut n: Net, slow: u64, uneven: u64, off: i64) -> u64 {
+    n.sides.push(Someone { guest: Guest { engine: "1", game: "race" }, game: game_for(9), caller: 0, slow, uneven, off })
+    n.dial(n.sides.len() - 1)
+    n.sides.len() - 1
+}
+
+/// Ends a connection. What is on its way is lost.
+fn Net.cut(mut n: Net, i: u64) { let c = n.sides[i].caller; n.mail.retain { m => m.caller != c }; n.room.hang_up(c); n.sides[i].is_on = false }
+
+fn roll_of(mut g: Running<TParts>, request: Request) -> RollData { let said = asked(mut g, request); std.json.decode<RollData>(said) ?? RollData { tick: 999999, logs: 0 } }
+
+/// Lets so many milliseconds pass, in steps of 5. The guests do something now and then, as long as they are `busy`.
+fn Net.pass(mut n: Net, ms: u64, busy: bool = true) {
+    for _ in 0..ms / 5 {
+        n.now += 5 * MS
+        let come = [m.clone() for m in n.mail if m.at <= n.now]
+        n.mail.retain { m => m.at > n.now }
+        for m in come {
+            if m.for_room { n.keys += 1; if (try std.json.decode<ToRoom>(m.text)) is .Ok(said) { n.room.hear(m.caller, said, n.now, "key-${n.keys}") } else { assert false } }
+            else { for i in 0..n.sides.len() { if n.sides[i].caller == m.caller && n.sides[i].is_on { if (try std.json.decode<FromRoom>(m.text)) is .Ok(said) { n.sides[i].guest.hear(said) } else { assert false } } } }
+        }
+        // The room.
+        if n.room.wants_world() { let w = std.json.decode<KeepData>(asked(mut n.game, .Keep)) ?? KeepData { hash: "", world: "" }; n.room.show(w.world) }
+        if !n.room.is_empty() {
+            n.owed += 5 * MS * 60
+            let due = n.owed / 1000000000
+            n.owed %= 1000000000
+            if due > 0 {
+                let turns = n.room.go_on(due, n.now)
+                let d = roll_of(mut n.game, .Roll { turns, sure: n.room.tick, to: n.room.tick })
+                assert d.tick == n.room.tick
+                n.room.compare_with(d.prints)
+            }
+        }
+        for (caller, m) in n.room.take_out() {
+            for i in 0..n.sides.len() { if n.sides[i].caller == caller && n.sides[i].is_on {
+                let at = std.num.max(n.now + (n.sides[i].slow + n.luck.below(n.sides[i].uneven.to_u32() + 1).to_u64()) * MS, n.sides[i].last_from)
+                n.sides[i].last_from = at
+                n.mail.push(Mail { at, caller, for_room: false, text: std.json.encode(m) })
+            } }
+        }
+        for i in 0..n.sides.len() {
+            n.sides[i].waited += 5
+            if n.sides[i].waited < n.sides[i].frame { continue }
+            let passed = n.sides[i].waited
+            n.sides[i].waited = 0
+            if n.sides[i].guest.take_world() is .Some(w) {
+                n.sides[i].loads += 1
+                let _ = asked(mut n.sides[i].game, .Sit { player: n.sides[i].guest.player })
+                assert !asked(mut n.sides[i].game, .Load { scene: w.clone() }).starts_with("refused")
+            }
+            if busy && n.luck.below(25) == 0 {
+                let d = some_deed(mut n.luck)
+                let of = if n.sides[i].game.world is .Some(w) { w.deeds_of(d) } else { [] }
+                if of.len() > 0 { n.sides[i].guest.does([of[0].clone()]) }
+            }
+            if n.sides[i].guest.roll((passed * MS).to_i64().wrapping_mul(1000 + n.sides[i].off).to_u64() / 1000) is .Some(q) { let d = roll_of(mut n.sides[i].game, q); n.sides[i].guest.rolled(d) }
+            for m in n.sides[i].guest.take_out() {
+                if !n.sides[i].is_on { continue }
+                let at = std.num.max(n.now + (n.sides[i].slow + n.luck.below(n.sides[i].uneven.to_u32() + 1).to_u64()) * MS, n.sides[i].last_to)
+                n.sides[i].last_to = at
+                n.mail.push(Mail { at, caller: n.sides[i].caller, for_room: true, text: std.json.encode(m) })
+            }
+        }
+    }
+}
+
+/// Whether the certain world of a guest is what the room's was at that tick. All go quiet for that, until they are at the same tick.
+fn Net.agree(mut n: Net) -> bool {
+    n.pass(1500, false)
+    // Time stands still in the room, and the guests hear of everything that was certain.
+    let tick = n.room.tick
+    let hash = asked(mut n.game, .Hash)
+    for i in 0..n.sides.len() {
+        if !n.sides[i].is_on { continue }
+        let last = n.sides[i].guest.clone()
+        for m in n.mail { if !m.for_room && m.caller == n.sides[i].caller { last.hear(std.json.decode<FromRoom>(m.text) ?? .Turns { turns: [], sure: 0 }) } }
+        let game = n.sides[i].game.clone()
+        let d = roll_of(mut game, .Roll { turns: last.turns.clone(), sure: tick, to: std.num.max(tick, last.at) })
+        if last.sure != tick || d.tick < tick || asked(mut game, .Hash) != hash { return false }
+    }
+    true
+}
+
+test "everybody in a room has the same world, near or far" {
+    let n = net()
+    let _ = n.enter(1, 0, 0)
+    n.pass(1000)
+    let _ = n.enter(40, 10, 3)
+    n.pass(1000)
+    let _ = n.enter(110, 40, -4)
+    n.pass(12000)
+    assert n.agree()
+    assert [s.guest.player for s in n.sides] == [1, 2, 3] && [s.loads for s in n.sides] == [1, 1, 1] && n.room.repaired == 0
+    // The far one guesses more, but nobody much more than the way there and back.
+    let far = [s.guest.at - n.room.tick for s in n.sides]
+    assert far[0] <= 5 && far[2] >= 6 && far[2] <= 17
+    for s in n.sides { assert s.game.guess.times > 5 && s.game.guess.most <= 24 }
+    assert n.room.prints.len() > 3
+}
+
+test "a computer that draws slowly has the same world, too" {
+    let n = net()
+    let _ = n.enter(10, 5, 0)
+    for frame in [90u64, 260] { let i = n.enter(5, 5, 0); n.sides[i].frame = frame }
+    n.pass(15000)
+    assert n.room.repaired == 0 && [s.loads for s in n.sides] == [1, 1, 1] && n.agree()
+}
+
+test "what a player does isn't held up by the network" {
+    let n = net()
+    let _ = n.enter(80, 0, 0)
+    n.pass(2000, false)
+    let x = fn_x(n.sides[0].game)
+    n.sides[0].guest.does([.Key { key: "d", ticks: 1000, player: 1 }])
+    n.pass(35, false)
+    assert fn_x(n.sides[0].game) > x && fn_x(n.game) == x
+    n.pass(300, false)
+    assert fn_x(n.game) > x && n.agree()
+}
+fn fn_x(r: Running<TParts>) -> f64 { if r.world is .Some(w) { w.entities[0].pos().x } else { 0.0 } }
+
+test "a guest that doesn't guess is never wrong, but hears late of itself" {
+    let n = net()
+    let i = n.enter(50, 20, 0)
+    n.sides[i].guest.guesses = false
+    let _ = n.enter(20, 5, 0)
+    n.pass(6000)
+    assert n.sides[i].game.guess.times == 0 && n.agree()
+}
+
+test "a lost connection lets go of everything, and whoever comes back in time goes on" {
+    let n = net()
+    let a = n.enter(20, 5, 0)
+    let b = n.enter(30, 5, 0)
+    n.pass(1500, false)
+    n.sides[b].guest.does([.Key { key: "d", ticks: 100000, player: 0 }])
+    n.pass(500, false)
+    n.cut(b)
+    n.pass(400, false)
+    if n.game.world is .Some(w) { assert w.players[1].keys_down.len() == 0 && w.is_here(2) }
+    n.dial(b)
+    n.pass(2000)
+    assert n.sides[b].guest.player == 2 && n.sides[b].loads == 2 && n.agree()
+    if n.game.world is .Some(w) { assert w.is_here(2) }
+    // For too long, and the seat is empty until they come again. It is still theirs.
+    n.cut(b)
+    n.pass(6000)
+    if n.game.world is .Some(w) { assert !w.is_here(2) && w.is_here(1) }
+    n.dial(b)
+    n.pass(1000)
+    if n.game.world is .Some(w) { assert w.is_here(2) }
+    assert n.sides[b].guest.player == 2 && n.agree()
+    let _ = a
+}
+
+test "a full room and another game are refused, and an empty seat is given to somebody else" {
+    let n = net()
+    for _ in 0..4u64 { let _ = n.enter(10, 0, 0); n.pass(100, false) }
+    let .Some(why) = n.sides[3].guest.no else { assert false; return }
+    assert why.code == "full" && !n.sides[3].guest.is_in()
+    n.cut(0)
+    n.pass(6000, false)
+    n.dial(3)
+    n.pass(500)
+    assert n.sides[3].guest.player == 1 && n.agree()
+    n.sides.push(Someone { guest: Guest { engine: "1", game: "chess" }, game: game_for(9), caller: 0, slow: 5, uneven: 0, off: 0 })
+    n.dial(4)
+    n.pass(100, false)
+    let .Some(other) = n.sides[4].guest.no else { assert false; return }
+    assert other.code == "other_game"
+}
+
+test "a world that went another way is noticed and put right" {
+    let n = net()
+    let a = n.enter(20, 5, 0)
+    let b = n.enter(30, 5, 0)
+    n.pass(1500)
+    // Somebody cheats, or a computer calculates in another way.
+    if n.sides[b].game.guess.past.len() > 0 { for i in 0..n.sides[b].game.guess.past.len() { n.sides[b].game.guess.past[i].next_id += 1000 } }
+    let w = n.sides[b].game.world.clone()
+    if w is .Some(x) { let y = x.clone(); y.next_id += 1000; n.sides[b].game.world = .Some(y) }
+    n.pass(6000)
+    assert n.room.repaired == 1 && n.sides[b].loads == 2 && n.sides[a].loads == 1 && n.agree()
+}
+
+test "somebody who was away for long takes the world as it is" {
+    let n = net()
+    let _ = n.enter(20, 5, 0)
+    let b = n.enter(20, 5, 0)
+    n.pass(1000)
+    // The game of a page that isn't on the screen stands still, but its connection is there.
+    let kept = n.sides[b].guest.clone()
+    n.sides[b].guest.no = .Some(Refusal { code: "", message: "asleep" })
+    n.pass(8000)
+    if n.game.world is .Some(w) { assert !w.is_here(2) }
+    n.sides[b].guest = kept
+    n.sides[b].guest.sure += 1000
+    n.pass(2000)
+    if n.game.world is .Some(w) { assert w.is_here(2) }
+    assert n.sides[b].loads == 2 && n.agree()
+}
+
+test "time stands still in an empty room, and commands change everybody's world" {
+    let n = net()
+    n.pass(500)
+    assert n.room.tick == 0 && n.room.is_empty()
+    let a = n.enter(20, 5, 0)
+    n.pass(1000)
+    n.room.command(.Patch { id: "one", change: std.json.decode<std.json.Value>("{\"tags\":[\"it\"]}")? })
+    n.pass(300)
+    if n.sides[a].game.world is .Some(w) { assert w.entities[0].tags == ["it"] }
+    assert n.agree()
+    n.cut(a)
+    n.pass(7000)
+    let tick = n.room.tick
+    n.pass(1000)
+    assert n.room.is_empty() && n.room.tick == tick && tick > 300
+}
+
+test "nobody can act as somebody else, or change the world" {
+    let r = Room.new("1", "race", 2)
+    for c in [7u64, 8] { r.hear(c, .Hello { engine: "1", game: "race" }, 0, "k$c") }
+    r.show("{}")
+    let _ = r.go_on(1, 0)
+    r.hear(7, .Do { tick: 1, done: [.Key { key: "d", player: 2 }, .Patch { id: "one", change: .Null }, .Join { player: 2 }, .Leave { player: 2 }] }, 0, "")
+    r.hear(9, .Do { tick: 1, done: [.Key { key: "d", player: 1 }] }, 0, "")
+    let done = r.go_on(1, 0)
+    assert done.len() == 1 && std.json.encode(done[0].done) == "[{\"do\":\"key\",\"key\":\"d\",\"ticks\":1,\"player\":1}]"
+    // No more than so much in one tick, and none of it far away.
+    for _ in 0..200u64 { r.hear(8, .Do { tick: 1000000, done: [.Type { keys: ["a"], player: 2 }] }, 0, "") }
+    assert r.coming.len() == 1 && r.coming[0].tick == r.tick + MOST_EARLY && r.coming[0].done.len() == MOST_DEEDS
+}

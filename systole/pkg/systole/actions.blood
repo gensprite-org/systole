@@ -65,9 +65,9 @@ pub fn World.keys_of<G>(w: World<G>, action: str, player: u64 = 1) -> Vec<str> {
 /// The actions that have this key. There is more than one if they share it.
 pub fn World.actions_on<G>(w: World<G>, key: str, player: u64 = 1) -> Vec<str> { [a.name.clone() for a in w.actions if w.keys_of(a.name, player).contains(key)] }
 
-/// The keys that a player starts with.
+/// The keys that a player starts with. Whoever has a keyboard of their own has those of player 1.
 fn World.first_keys<G>(w: World<G>, player: u64) -> Vec<Action> {
-    if player == 1 { return w.actions.clone() }
+    if player == 1 || w.apart { return w.actions.clone() }
     if player - 2 < w.more_keys.len() { w.more_keys[player - 2].clone() } else { [] }
 }
 
@@ -246,6 +246,15 @@ fn World.let_go_since<G>(mut w: World<G>, before: Vec<str>, player: u64) {
     for name in before { if !now.contains(name) && !w.players[player - 1].let_go.contains(name) { w.players[player - 1].let_go.push(name.clone()) } }
 }
 
+/// Lets go of everything that a player holds.
+fn World.let_go_of_all<G>(mut w: World<G>, player: u64) {
+    let before = w.seen_actions(player)
+    w.players[player - 1].held = []
+    w.players[player - 1].keys_down = []
+    if w.players[player - 1].pointer is .Some(p) { w.players[player - 1].pointer = .Some(Pointer { x: p.x, y: p.y, released: p.down, held: p.held }) }
+    w.let_go_since(before, player)
+}
+
 /// Drops what the mouse has just begun to press, because it was meant for the interface.
 fn World.drop_clicks<G>(mut w: World<G>, player: u64) { w.players[player - 1].keys_down.retain { k => !(k.fresh && is_on_mouse(k.key)) } }
 
@@ -255,5 +264,6 @@ fn Player.after_tick(mut p: Player) {
     p.keys_down = [KeyDown { key: k.key.clone(), ticks: k.ticks - 1, fresh: false } for k in p.keys_down if k.ticks > 1]
     p.let_go = []
     p.typed = []
+    p.fresh = .None
     if p.pointer is .Some(x) { p.pointer = .Some(Pointer { x: x.x, y: x.y, down: x.down, right: x.right, held: if x.held is .Some(_) { .Some(Vec2 { x: 0.0, y: 0.0 }) } else { .None } }) }
 }

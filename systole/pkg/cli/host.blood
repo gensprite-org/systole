@@ -36,6 +36,8 @@ pub enum Ask {
     @std.Json(omit_empty) actions: Vec<systole.Action> = []
     /// The same for the keys of player 2 and those after them.
     @std.Json(omit_empty) more_keys: Vec<Vec<systole.Action>> = []
+    /// Whether this happened in a room.
+    @std.Json(omit_empty) room: Option<bool> = .None
     start: std.json.Value, commands: Vec<Done>
 }
 
@@ -48,10 +50,10 @@ struct Snapshot { world: str, scene: str, start: str, history: Vec<Done>, code: 
 struct Host {
     name: str
     project: Project
-    /// How many players there are, or 0 if project.json decides that.
-    players: u64 = 0
-    /// How many ticks later the game knows what other players than the first do.
-    lag: u64 = 0
+    /// How this game was asked to be played.
+    way: Way = Way {}
+    /// What makes it a room or a guest in one, if it is.
+    with: Vec<Together> = Vec.new_linear<Together>()
     program: str
     errors: str
     /// Where the game keeps what it remembers.
@@ -265,12 +267,13 @@ fn Host.catch_up(mut h: Host, b: systole.Beat, passed: u64) needs { Hosting } fa
     for r in h.live.hands.before(b) { h.quick(r)? }
     let due = h.live.hands.due(passed)
     if due == 0 { return }
-    h.quick(.Step { ticks: due, live: if h.lag > 0 { .Some(true) } else { .None } })?
+    h.quick(.Step { ticks: due, live: if h.way.lag > 0 { .Some(true) } else { .None } })?
     if h.loose >= systole.TICKS_PER_SECOND { h.settle()? }
 }
 
 fn Host.beat(mut h: Host, from_: systole.Beat) -> BeatData needs { Hosting } fails { systole.Refusal } {
     let b = from_.fitted(h.project.stretch, h.project.width, h.project.height)
+    if h.with.len() > 0 { return h.beat_in_room(b)? }
     // A window of another size needs another picture, even while the game stands still.
     if b.canvas is .Some(_) && b.canvas != h.live.shown { h.live.shown = b.canvas; h.live.stamp += 1 }
     let now = std.sys.Clock.now()
@@ -351,7 +354,7 @@ fn Host.reload(mut h: Host, program: str, drop: bool, edited: str) -> str needs 
 }
 
 fn Host.switch_to(mut h: Host, program: str, drop: bool, edited: str) -> str needs { Hosting } fails { systole.Refusal } {
-    let project = Project.open(h.project.dir)?.played(h.players, h.lag)
+    let project = Project.open(h.project.dir)?.played(h.way)
     let old = h.project.edits.clone() ?? Edited { dir: h.project.dir.clone(), program: "" }
     project.edits = .Some(Edited { dir: old.dir.clone(), program: if edited != "" { edited.clone() } else { program.clone() } })
     let world = if h.game.len() > 0 { h.data(.Save)? } else { h.now.clone() }
@@ -423,7 +426,7 @@ fn Host.record(mut h: Host, file: str) -> str needs { Hosting } fails { systole.
         if !old.starts_with("{\"systole_recording\":") { fail refuse("conflict", file, "`$file` exists and isn't a recording, so it was left alone", "choose another file name") }
     }
     // One command per line, so that two recordings can be compared by eye.
-    let text = "{\"systole_recording\":1,\n\"scene\":${std.json.encode(h.scene)},\n\"actions\":${std.json.encode(h.project.actions)},\n${if h.project.more_keys.len() > 0 { "\"more_keys\":${std.json.encode(h.project.more_keys)},\n" } else { "" }}\"start\":${h.start},\n\"commands\":["
+    let text = "{\"systole_recording\":1,\n\"scene\":${std.json.encode(h.scene)},\n\"actions\":${std.json.encode(h.project.actions)},\n${if h.project.more_keys.len() > 0 { "\"more_keys\":${std.json.encode(h.project.more_keys)},\n" } else { "" }}${if h.with.len() > 0 { "\"room\":true,\n" } else { "" }}\"start\":${h.start},\n\"commands\":["
     for i in 0..h.history.len() { text = text.concat(if i == 0 { "\n" } else { ",\n" }).concat(std.json.encode(h.history[i])) }
     text = text.concat("\n]}\n")
     if (try std.sys.write_text(file, text)) is .Err(e) { fail refuse("no_file", file, "can't write `$file`: ${io_words(e)}", "") }
@@ -443,6 +446,7 @@ fn Host.replay(mut h: Host, file: str) -> str needs { Hosting } fails { systole.
     project.more_keys = r.more_keys.clone()
     // A lag changes nothing in the end, which this shows.
     project.lag = 0
+    project.me = if r.room is .Some(true) { .Some(0) } else { .None }
     let g = Game.start(mut h.tab, h.program, project, "${h.errors}-replay", h.patience)?
     let result = try repeat(mut g, mut h.tab, r, project)
     Game.end(move g, mut h.tab)
@@ -483,12 +487,13 @@ fn met_word(met: Option<bool>) -> str { match met { .Some(true) => "true", .Some
 fn Host.answer(mut h: Host, ask: Ask) -> str needs { Hosting } fails { systole.Refusal } {
     if ask is .Beat { beat } { return std.json.encode(h.beat(beat)?) }
     // A window that is gone without a word can't make time go by.
-    if h.live.playing && !h.is_watched() { h.pause()? }
+    if h.live.playing && h.with.len() == 0 && !h.is_watched() { h.pause()? }
     if h.game.len() > 0 { h.settle()? }
     h.live.stamp += 1
     match ask {
         .Beat { .. } => "{}"
         .Play => {
+            if h.with.len() > 0 { h.with[0].stopped = false; h.with[0].trouble = 0; h.live.trouble = .None; h.live.playing = true; return "{\"state\":\"playing\"}" }
             if h.game.len() == 0 && h.tab.len() > 0 { h.data(.Status)? }
             if !h.is_watched() { fail refuse("no_window", "", "no window is open, so there is nobody to play for", "") }
             h.live.playing = true
@@ -496,9 +501,17 @@ fn Host.answer(mut h: Host, ask: Ask) -> str needs { Hosting } fails { systole.R
             h.live.trouble = .None
             "{\"state\":\"playing\"}"
         }
-        .Pause => { h.pause()?; "{\"state\":\"paused\"}" }
-        .Game { request } => h.play(request)?
-        .Load { path } => h.load(path)?
+        .Pause => {
+            if h.is_room() { h.with[0].stopped = true; h.live.playing = false; return "{\"state\":\"paused\"}" }
+            if h.with.len() > 0 { fail refuse("in_room", "", "only the room can stand still", "pause the session of the room") }
+            h.pause()?; "{\"state\":\"paused\"}" }
+        .Game { request } => if h.with.len() > 0 { h.play_in_room(request)? } else { h.play(request)? }
+        .Load { path } => {
+            h.check_not_guest()?
+            let data = h.load(path)?
+            if h.is_room() { h.go_from_here()? }
+            data
+        }
         .Snapshot { name } => {
             if systole.bad_id(name) is .Some(why) { fail refuse("bad_id", name, "`$name` can't be a snapshot name: $why", "") }
             let world = h.data(.Save)?
@@ -506,6 +519,7 @@ fn Host.answer(mut h: Host, ask: Ask) -> str needs { Hosting } fails { systole.R
             std.json.encode(SnapshotData { name: name.clone(), commands: h.history.len() })
         }
         .Restore { name } => {
+            h.check_not_guest()?
             let found = (try h.snapshots.get_str(name)).ok()
             let .Some(s) = found else {
                 let names = [k.clone() for k in h.snapshots.keys()]
@@ -523,11 +537,12 @@ fn Host.answer(mut h: Host, ask: Ask) -> str needs { Hosting } fails { systole.R
                 h.history = s.history.clone()
                 h.keep()?
             } else { h.begin_history()? }
+            if h.is_room() { h.go_from_here()? }
             std.json.encode(SnapshotData { name: name.clone(), commands: h.history.len() })
         }
         .Record { file } => h.record(file)?
         .Replay { file } => h.replay(file)?
-        .Reload { program, drop, edited } => h.reload(program, drop, edited)?
+        .Reload { program, drop, edited } => { let data = h.reload(program, drop, edited)?; h.game_changed()?; data }
         .Log => {
             let data = std.json.encode(systole.LogData { messages: h.log.clone(), dropped: h.dropped })
             h.log = []
@@ -544,6 +559,7 @@ fn Host.answer(mut h: Host, ask: Ask) -> str needs { Hosting } fails { systole.R
             if h.tab.len() > 0 { v = systole.with_field(systole.with_field(v, "tab", .Bool { value: h.tab[0].is_there() }), "url", systole.text_value(h.tab[0].url)) }
             if h.live.trouble is .Some(why) { v = systole.with_field(v, "stopped_playing", systole.text_value("${why.message}. ${why.hint}")) }
             if h.game.len() > 0 { v = systole.merge(v, std.json.decode<std.json.Value>(h.data(.Status)?) ?? .Null) }
+            if h.with.len() > 0 { v = systole.with_field(v, "room", h.with[0].told()) }
             v = systole.with_field(v, "commands", systole.to_value(h.history.len()))
             std.json.encode(v)
         }
@@ -560,13 +576,13 @@ fn Host.reply(mut h: Host, ask: Ask) -> str needs { Hosting } {
 
 /// Runs a session until it is told to stop, holding its lock all the while. The first reply goes to `systole start`,
 /// which is waiting for it.
-pub fn serve(name: str, dir: str, program: str, edits: Edited, players: u64, lag: u64) needs { Hosting, Wire, std.sys.Stdio } fails { systole.Refusal } {
+pub fn serve(name: str, dir: str, program: str, edits: Edited, way: Way) needs { Hosting, Wire, std.sys.Stdio } fails { systole.Refusal } {
     let sessions = sessions_dir()?
     // A command that is looking whether the session is alive has the lock for a moment, so one try isn't enough.
     for turn in 0..40u64 {
         match try_lock(sessions, name) {
             .Some(lock) => {
-                let result = try run_session(sessions, name, dir, program, edits, players, lag)
+                let result = try run_session(sessions, name, dir, program, edits, way)
                 forget_owner(dir, sessions, name)
                 if edits.dir != dir { forget_owner(edits.dir, sessions, "edited-$name") }
                 let _closed = try std.sys.Fs.close(move lock)
@@ -578,18 +594,18 @@ pub fn serve(name: str, dir: str, program: str, edits: Edited, players: u64, lag
     fail refuse("already_running", name, "the session `$name` is already running", "end it with `systole stop --session $name`")
 }
 
-fn run_session(sessions: str, name: str, dir: str, program: str, edits: Edited, players: u64, lag: u64) needs { Hosting, Wire, std.sys.Stdio } fails { systole.Refusal } {
+fn run_session(sessions: str, name: str, dir: str, program: str, edits: Edited, way: Way) needs { Hosting, Wire, std.sys.Stdio } fails { systole.Refusal } {
     std.sys.Process.ignore_sigpipe()
-    let project = Project.open(dir)?.played(players, lag)
+    let project = Project.open(dir)?.played(way)
     project.edits = .Some(edits.clone())
     let first = project.scene.clone()
     let h = new_host(name, project, program, std.path.join(sessions, "$name.err"), std.path.join(dir, ".systole/saves/$name"), false)
-    h.players = players
-    h.lag = lag
+    h.way = way.clone()
     let path = socket_path(sessions, name)
     // A session that was killed leaves its socket behind. The lock says that nobody is using it.
     let _stale = try std.sys.Fs.remove(path)
     let ready: Result<str, systole.Refusal> = if is_for_tab(program) { match try h.find_tab() { .Ok(_) => try h.load(first), .Err(why) => .Err(why) } } else { try h.load(first) }
+    if ready is .Ok(_) { if (try h.enter_room()) is .Err(why) { ready = .Err(why.clone()) } }
     match ready {
         .Err(why) => { Host.close(move h); fail why }
         .Ok(loaded) => {
@@ -597,12 +613,14 @@ fn run_session(sessions: str, name: str, dir: str, program: str, edits: Edited, 
                 .Err(why) => { Host.close(move h); fail why }
                 .Ok(listener) => {
                     let hello = systole.merge(std.json.decode<std.json.Value>(loaded) ?? .Null, systole.with_field(systole.with_field(systole.empty_object(), "session", systole.text_value(name)), "scene", systole.text_value(first)))
-                    if h.tab.len() > 0 { hello = systole.with_field(hello, "url", systole.text_value(h.tab[0].url)); listener.never_wait() }
+                    if h.tab.len() > 0 { hello = systole.with_field(hello, "url", systole.text_value(h.tab[0].url)) }
+                    if h.with.len() > 0 { hello = systole.with_field(hello, "room", h.with[0].told()) }
+                    if h.tab.len() + h.with.len() > 0 { listener.never_wait() }
                     print_line(systole.good_reply(0, std.json.encode(hello)))
                     let running = true
                     while running {
-                        match if h.tab.len() > 0 { h.attend(listener) } else { listener.accept() } {
-                            .None => { if h.tab.len() == 0 { std.sys.Clock.sleep(std.time.millis(50)) } }
+                        match if h.with.len() > 0 { h.attend_room(listener) } else if h.tab.len() > 0 { h.attend(listener, 1000000000) } else { listener.accept() } {
+                            .None => { if h.tab.len() == 0 && h.with.len() == 0 { std.sys.Clock.sleep(std.time.millis(50)) } }
                             .Some(l) => {
                                 if receive_line(l) is .Some(line) {
                                     let reply = match try std.json.decode<Ask>(line) {
@@ -643,12 +661,12 @@ fn Host.find_tab(mut h: Host) needs { Hosting, std.sys.Stdio } fails { systole.R
 /// What a page gets back for its beat. On the next line is the picture, if there is a new one.
 @derive(std.Json) struct PageData { playing: bool = false, code: u64 = 0, stamp: u64 = 0, @std.Json(omit_empty) wish: str = "", @std.Json(omit_empty) trouble: str = "" }
 
-/// Waits a moment for the tab or a command, and looks after the tab. Answers a command if there is one.
-fn Host.attend(mut h: Host, listener: Link) -> Option<Link> needs { Hosting, Wire } {
+/// Waits for the tab or a command, for at most so many nanoseconds, and looks after the tab. Answers a command if there is one.
+fn Host.attend(mut h: Host, listener: Link, most: u64) -> Option<Link> needs { Hosting, Wire } {
     let is_windows = std.os.target() is std.os.Os.Windows
     h.tab[0].watch(listener)
     // The sockets for commands are unknown to Blood's library on Windows, so there somebody has to look again and again.
-    h.tab[0].wait(if is_windows { 10000000 } else { 1000000000 })
+    h.tab[0].wait(if is_windows { std.num.min(most, 10000000) } else { most })
     if h.tab[0].is_there() {
         // Somebody closed the tab or loaded it again. The world is still here, so the game starts again in the new one.
         if h.game.len() > 0 { if !h.game[0].is_alive(h.tab) { h.lose_tab() } }
@@ -694,7 +712,8 @@ fn Host.show_page(mut h: Host, text: str) -> str needs { Hosting } {
 /// Ends the game and removes what only this session used.
 fn Host.close(move h: Host) needs { Hosting } {
     h.end_game()
-    let Host { game, tab, program, project, .. } = move h
+    let Host { game, tab, with, program, project, .. } = move h
+    close_together(move with)
     if project.edits is .Some(e) { if e.program != program { let _gone_too = try std.sys.Fs.remove(e.program) } }
     game.drain_with { move g => forget_game(move g) }
     close_tab(move tab)

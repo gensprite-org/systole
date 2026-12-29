@@ -27,6 +27,8 @@ fn welcome(mut w: systole.World<Parts>, player: u64, mut cmd: systole.Commands) 
 
 pub fn tick(mut w: systole.World<Parts>, input: systole.Input, mut cmd: systole.Commands) {
     for player in input.joined { welcome(mut w, player, mut cmd) }
+    // Whoever leaves a room takes their hero along.
+    for e in w.entities { if e.seat is .Some(s) && input.gone.contains(s.number) { cmd.delete(e.id) } }
     for i in 0..w.entities.len() {
         let .Some(seat) = w.entities[i].seat else { continue }
         let .Some(hero) = w.entities[i].game.hero.clone() else { continue }

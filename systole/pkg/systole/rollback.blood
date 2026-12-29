@@ -8,11 +8,8 @@
 /// `systole start --lag` does this with players at one computer, to see and to test what a network would do.
 namespace systole
 
-/// What was done right before one tick: a list of requests that say what players do.
-@derive(std.Json) pub struct Turn { tick: u64, done: Vec<Request> }
-
 /// Something that was done before the tick `tick`, but isn't known before the tick `due`.
-struct Late { due: u64, tick: u64, request: Request }
+struct Late { due: u64, tick: u64, deed: Deed }
 
 pub struct Guess<G> {
     /// How many ticks later something is known that others do. 0 is for no guessing.
@@ -22,34 +19,12 @@ pub struct Guess<G> {
     /// What is known to be done, by tick, from the oldest that isn't certain on.
     plan: Vec<Turn> = []
     late: Vec<Late> = []
+    /// What the player at this computer has to tell a room.
+    news: Vec<Deed> = []
     /// How often the game went back, how many ticks ran again for that, and the most at once.
     times: u64 = 0
     again: u64 = 0
     most: u64 = 0
-}
-
-/// Whether a request is something that a player does.
-pub fn Request.is_deed(r: Request) -> bool { r is .Input { .. } | .Key { .. } | .Point { .. } | .Type { .. } | .Act { .. } | .Canvas { .. } }
-
-/// The same for each player that it is about, by name. A key of a shared keyboard may be for several.
-fn World.shared_out<G>(w: World<G>, r: Request) -> Vec<(u64, Request)> {
-    match r {
-        .Input { action, ticks, player } => [(player ?? 1, .Input { action: action.clone(), ticks, player: .Some(player ?? 1) })]
-        .Point { x, y, press, release, right, scroll, dx, dy, player } => [(player ?? 1, .Point { x, y, press, release, right, scroll, dx, dy, player: .Some(player ?? 1) })]
-        .Type { keys, player } => [(player ?? 1, .Type { keys: keys.clone(), player: .Some(player ?? 1) })]
-        .Act { id, value, player } => [(player ?? 1, .Act { id: id.clone(), value: value.clone(), player: .Some(player ?? 1) })]
-        .Key { key, ticks, player } => {
-            let whose = w.players_on(key)
-            if player is .Some(n) { whose = [n] }
-            [(n, .Key { key: key.clone(), ticks, player: .Some(n) }) for n in whose]
-        }
-        .Canvas { width, height, taller, player } => {
-            let out: Vec<(u64, Request)> = []
-            for i in 0..w.players.len() { if (player ?? (i + 1)) == i + 1 { out.push((i + 1, .Canvas { width, height, taller, player: .Some(i + 1) })) } }
-            out
-        }
-        _ => []
-    }
 }
 
 /// Notes what a guessed tick asked for outside of the world, to do it once the tick is certain. Answers false for what is a part of the
@@ -61,10 +36,11 @@ fn World.put_off<G>(mut w: World<G>, order: Order) -> bool needs { Outside } fai
         .Window { player, .. } => w.check_player(player)?
         .Remember { name, player, .. } => { w.check_player(player)?; check_save_name(name)? }
         .SaveKeys { player } => { w.check_player(player)?; kept = .Remember { name: KEPT_KEYS, text: std.json.encode(w.players[player - 1].rebound), player } }
-        .Recall { name, player } => { w.check_player(player)?; check_save_name(name)?; w.recalled(name, w.still_kept(name, player)?, player) }
-        .LoadKeys { player } => { w.check_player(player)?; w.recalled(KEPT_KEYS, w.still_kept(KEPT_KEYS, player)?, player); kept = .Recall { name: KEPT_KEYS, player } }
+        // A player at another computer has it there, and sends it.
+        .Recall { name, player } => { w.check_player(player)?; check_save_name(name)?; if !w.apart { w.recalled(name, w.still_kept(name, player)?, player) } }
+        .LoadKeys { player } => { w.check_player(player)?; if !w.apart { w.recalled(KEPT_KEYS, w.still_kept(KEPT_KEYS, player)?, player) }; kept = .Recall { name: KEPT_KEYS, player } }
         .OpenFile { path } | .SaveFile { path, .. } => {
-            w.tell_file(path, "refused", .Err(Refusal { code: "conflict", at: path.clone(), message: "a game that guesses what players do can't edit files", hint: "start it without --lag" }))
+            w.tell_file(path, "refused", .Err(Refusal { code: "conflict", at: path.clone(), message: "a game that guesses what players do can't edit files", hint: "start it by itself, without a lag" }))
             return true
         }
         _ => { return false }
@@ -84,11 +60,11 @@ fn World.still_kept<G>(w: World<G>, name: str, player: u64) -> str needs { Outsi
 
 fn Guess.index_of<G>(g: Guess<G>, tick: u64) -> Option<u64> { for i in 0..g.plan.len() { if g.plan[i].tick == tick { return .Some(i) } }; .None }
 
-fn same_deeds(a: Vec<Request>, b: Vec<Request>) -> bool { std.json.encode(a) == std.json.encode(b) }
+fn same_deeds(a: Vec<Deed>, b: Vec<Deed>) -> bool { std.json.encode(a) == std.json.encode(b) }
 
 /// Takes note of everything that is done before a tick. If the tick has run with something else, the game goes back to it.
-fn Running.know<G: std.Clone>(mut r: Running<G>, tick: u64, done: Vec<Request>) {
-    let old: Vec<Request> = []
+fn Running.know<G: std.Clone>(mut r: Running<G>, tick: u64, done: Vec<Deed>) {
+    let old: Vec<Deed> = []
     match r.guess.index_of(tick) {
         .Some(i) => { old = r.guess.plan[i].done.clone(); r.guess.plan[i].done = done.clone() }
         .None => { if done.len() > 0 { r.guess.plan.push(Turn { tick, done: done.clone() }) } }
@@ -106,8 +82,8 @@ fn Running.know<G: std.Clone>(mut r: Running<G>, tick: u64, done: Vec<Request>) 
 }
 
 /// Adds something to what is done before a tick.
-fn Running.add<G: std.Clone>(mut r: Running<G>, tick: u64, deed: Request) {
-    let done: Vec<Request> = if r.guess.index_of(tick) is .Some(i) { r.guess.plan[i].done.clone() } else { [] }
+fn Running.add<G: std.Clone>(mut r: Running<G>, tick: u64, deed: Deed) {
+    let done: Vec<Deed> = if r.guess.index_of(tick) is .Some(i) { r.guess.plan[i].done.clone() } else { [] }
     done.push(deed.clone())
     r.know(tick, done)
 }
@@ -145,9 +121,9 @@ fn Running.be_sure<G: std.Clone>(mut r: Running<G>, sure: u64, mut log: Vec<LogL
     for a in at.asked ?? [] { if a.tick < sure {
         match a.order {
             .Log { text } => log.push(LogLine { tick: a.tick, text: text.clone() })
-            .Remember { name, text, player } => Outside.remember(kept_name(name, player), text)?
-            .Recall { name, player } => { let _known = Outside.recall(kept_name(name, player))? }
-            .Window { wish, .. } => { log.push(LogLine { tick: a.tick, text: wish_said(wish) }); Outside.wish(wish) }
+            .Remember { name, text, player } => { if r.me is .None { Outside.remember(kept_name(name, player), text)? } else if r.me == .Some(player) { Outside.remember(name, text)? } }
+            .Recall { name, player } => { if r.me is .None { let _known = Outside.recall(kept_name(name, player))? } else if r.me == .Some(player) { r.guess.news.push(Deed.Recalled { name: name.clone(), text: Outside.recall(name)?, player }) } }
+            .Window { wish, player } => { if r.me is .None || r.me == .Some(player) { log.push(LogLine { tick: a.tick, text: wish_said(wish) }); Outside.wish(wish) } }
             _ => {}
         }
     } }
@@ -166,16 +142,16 @@ fn World.forget_asked<G>(mut w: World<G>, sure: u64) { if w.asked is .Some(all) 
 fn Running.known_now<G: std.Json + Part + std.Clone>(r: Running<G>) -> World<G> fails { Refusal } {
     let .Some(now) = r.world else { fail nothing_loaded() }
     let w = r.ready(now.clone())
-    for l in r.guess.late { if l.tick == w.tick { let _nothing = try w.obey(l.request, r.canvas) } }
+    for l in r.guess.late { if l.tick == w.tick { let _nothing = try w.obey(l.deed, r.canvas) } }
     w
 }
 
 /// Takes something that a player does. Of player 1 it is known at once, and of the others after the lag.
 fn Running.hear_of<G: std.Json + Part + std.Clone>(mut r: Running<G>, request: Request) -> str fails { Refusal } {
     let w = r.known_now()?
-    let all = w.shared_out(request)
-    let said = w.obey(request, r.canvas)?
-    for (player, deed) in all { if player == 1 { r.add(w.tick, deed) } else { r.guess.late.push(Late { due: w.tick + r.guess.lag, tick: w.tick, request: deed.clone() }) } }
+    let all = w.deeds_of(request)
+    let said = w.obey_all(all, r.canvas)?
+    for d in all { if d.player() == 1 { r.add(w.tick, d) } else { r.guess.late.push(Late { due: w.tick + r.guess.lag, tick: w.tick, deed: d.clone() }) } }
     said
 }
 
@@ -183,7 +159,7 @@ fn Running.hear_of<G: std.Json + Part + std.Clone>(mut r: Running<G>, request: R
 fn Running.hear_late<G: std.Clone>(mut r: Running<G>, due: u64) {
     let all = r.guess.late.clone()
     r.guess.late = [l.clone() for l in all if l.due > due]
-    for l in all { if l.due <= due { r.add(l.tick, l.request) } }
+    for l in all { if l.due <= due { r.add(l.tick, l.deed) } }
 }
 
 /// Runs `n` ticks, some of them again and again. If the step isn't `live`, everything is certain in the end.
@@ -219,7 +195,7 @@ fn Running.settle<G: std.Json + Part + std.Clone + std.Storable>(mut r: Running<
 /// Answers what a game that guesses does differently. For everything else the world is brought to where it would be without a lag, and
 /// the answer is nothing.
 fn Running.answer_late<G: std.Json + Part + std.Clone + std.Storable>(mut r: Running<G>, request: Request, tick: (mut World<G>, Input, mut Commands) -> (), draw: (World<G>, mut Draw) -> ()) -> Option<str> needs { Outside } fails { Refusal } {
-    if request.is_deed() { return .Some(r.hear_of(request)?) }
+    if request is .Input { .. } | .Key { .. } | .Point { .. } | .Type { .. } | .Act { .. } | .Canvas { .. } { return .Some(r.hear_of(request)?) }
     if r.world is .None { return .None }
     let log: Vec<LogLine> = []
     match request {
@@ -258,5 +234,70 @@ fn Running.answer_late<G: std.Json + Part + std.Clone + std.Storable>(mut r: Run
             r.keep_log(move log)
             .None
         }
+    }
+}
+
+/// Computers in a room compare their worlds every so many ticks.
+pub const COMPARE_EVERY: u64 = 120
+
+/// Takes note of what is done in some ticks, and runs up to the tick `to`. See [[Request.Roll]].
+fn Running.roll<G: std.Json + Part + std.Clone + std.Storable>(mut r: Running<G>, turns: Vec<Turn>, sure: u64, to: u64, mut log: Vec<LogLine>, tick: (mut World<G>, Input, mut Commands) -> ()) -> RollData needs { Outside } fails { Refusal } {
+    for t in turns { r.know(t.tick, t.done) }
+    while r.now() < to {
+        if (try r.run_guess(mut log, tick)) is .Err(why) {
+            // It may be different once more is known. What is certain has really failed.
+            if r.now() < sure { fail why.clone() }
+            break
+        }
+    }
+    let from = if r.guess.past.len() > 0 { r.guess.past[0].tick } else { r.now() }
+    let certain = std.num.min(sure, r.now())
+    let prints: Vec<Print> = []
+    for i in 0..r.guess.past.len() { let w = r.guess.past[i].clone(); if w.tick > from && w.tick <= certain && w.tick % COMPARE_EVERY == 0 { prints.push(Print { tick: w.tick, hash: fingerprint(w) }) } }
+    if r.world is .Some(w) { if w.tick > from && w.tick <= certain && w.tick % COMPARE_EVERY == 0 { prints.push(Print { tick: w.tick, hash: fingerprint(w) }) } }
+    r.be_sure(certain, mut log)?
+    let news = r.guess.news.clone()
+    r.guess.news = []
+    RollData { tick: r.now(), logs: log.len(), news, prints }
+}
+
+/// Answers what a game in a room does differently. Whatever only looks at the world sees it as it is here right now, guesses included,
+/// but what is saved or compared is certain.
+fn Running.answer_in_room<G: std.Json + Part + std.Clone + std.Storable>(mut r: Running<G>, request: Request, tick: (mut World<G>, Input, mut Commands) -> ()) -> Option<str> needs { Outside } fails { Refusal } {
+    if r.world is .None { return .None }
+    match request {
+        .Roll { turns, sure, to } => {
+            if to > r.now() + MAX_TICKS { fail Refusal { code: "bad_request", at: "$to", message: "that is too far away" } }
+            let (world, guess) = (r.world.clone(), r.guess.clone())
+            let log: Vec<LogLine> = []
+            let result = try r.roll(turns, sure, to, mut log, tick)
+            r.keep_log(move log)
+            match result {
+                .Ok(data) => .Some(std.json.encode(data))
+                .Err(why) => { r.world = world; r.guess = guess; fail why.clone() }
+            }
+        }
+        .Keep | .Save | .Hash => {
+            if r.guess.past.len() == 0 { return .None }
+            .Some(look_only(r.guess.past[0].clone(), request, r.canvas)?)
+        }
+        // A recording of a room is repeated without one.
+        .Deeds { done } => { r.know(r.now(), done); .Some("{}") }
+        .Step { ticks, .. } => {
+            check_ticks(ticks)?
+            let log: Vec<LogLine> = []
+            let to = r.now() + ticks
+            let result = try r.roll([], to, to, mut log, tick)
+            let logs = log.len()
+            r.keep_log(move log)
+            if result is .Err(why) { fail why.clone() }
+            .Some(std.json.encode(StepData { steps: ticks, logs }))
+        }
+        .Status => {
+            let .Some(w) = r.world else { return .None }
+            let guessed = GuessedData { times: r.guess.times, ticks: r.guess.again, most: r.guess.most }
+            .Some(std.json.encode(with_field(std.json.decode<std.json.Value>(look_only(w, .Status, r.canvas)?) ?? .Null, "guessed", to_value(guessed))))
+        }
+        _ => .None
     }
 }

@@ -1,0 +1,393 @@
+/// Rooms: the same game at several computers.
+///
+/// Every computer runs the whole game. Only what players do goes over the network, and the room decides which tick it counts for. A room
+/// runs the game, too, without a picture: so it can give the world to those who come later, and to those whose world has become
+/// another one.
+///
+/// A guest is a little ahead of the room, by as much as it takes for what its player does to get there in time. For that it guesses what
+/// the others do, as rollback.blood describes. What comes too late counts for a later tick, so that nobody has to wait for anybody.
+///
+/// This file has no network in it. It takes messages and gives messages, and pkg/cli and pkg/web bring them to the other side.
+namespace systole
+
+/// What a guest says to the room.
+@derive(std.Json) @std.Json(tag: "say", rename_all: "snake_case", deny_unknown_fields)
+pub enum ToRoom {
+    /// Comes first. `game` stands for the exact game, and `key` is the one of a seat that the guest had before.
+    Hello { engine: str, game: str, @std.Json(omit_empty) key: str = "" }
+    /// What the player does right before a tick, or as soon as possible if that is 0.
+    Do { tick: u64, done: Vec<Deed> }
+    /// What the player does from now on would be for this tick. Without it, a room can't tell somebody who does nothing from one who is gone.
+    At { tick: u64 }
+    /// The fingerprint of the guest's world before a tick that is certain.
+    Print { tick: u64, hash: str }
+    /// Too much has happened meanwhile, so the guest wants the world as it is now.
+    Again
+    /// The player has left, and isn't just cut off.
+    Bye
+}
+
+/// What the room says to a guest.
+@derive(std.Json) @std.Json(tag: "say", rename_all: "snake_case", deny_unknown_fields)
+pub enum FromRoom {
+    /// The guest has a seat. With the `key` they get the same one again if the connection is lost.
+    Welcome { player: u64, key: str, tick: u64, world: str }
+    /// What was done in the ticks before `sure`. Only those in which something was done are in `turns`. `early` says how many ticks too
+    /// early the message came that was for the tick `heard`. Below 0, it was too late.
+    Turns { turns: Vec<Turn>, sure: u64, @std.Json(omit_empty) early: Option<i64> = .None, @std.Json(omit_empty) heard: Option<u64> = .None }
+    /// The world before a tick, for a guest whose own can't be used any more.
+    World { tick: u64, world: str }
+    /// The guest can't stay.
+    No { code: str, message: str, @std.Json(omit_empty) hint: str = "" }
+}
+
+/// After so many nanoseconds without a word from somebody, everything that they hold is let go of, and later their seat is empty.
+const QUIET: u64 = 1000000000
+const GONE: u64 = 5000000000
+/// The most ticks that something may be ahead of the room, and the most things that one player can do in a tick.
+const MOST_EARLY: u64 = 120
+const MOST_DEEDS: u64 = 64
+/// How many fingerprints of its own a room keeps, to compare those of guests with.
+const PRINTS: u64 = 16
+
+/// A place for a player. `caller` is the number of their connection, or 0, and `here` says whether the game knows that they are there.
+struct Chair { key: str = "", caller: u64 = 0, here: bool = false, heard: u64 = 0, is_quiet: bool = false, wants_world: bool = false, is_new: bool = false, early: Option<i64> = .None, about: u64 = 0 }
+
+pub struct Room {
+    engine: str
+    game: str
+    seats: Vec<Chair>
+    /// The tick that comes next.
+    tick: u64 = 0
+    coming: Vec<Turn> = []
+    out: Vec<(u64, FromRoom)> = []
+    prints: Vec<Print> = []
+    /// How often a guest had another world and got the right one.
+    repaired: u64 = 0
+}
+
+pub fn Room.new(engine: str, game: str, seats: u64) -> Room {
+    let r = Room { engine: engine.clone(), game: game.clone(), seats: [] }
+    for _ in 0..seats { r.seats.push(Chair {}) }
+    r
+}
+
+/// Whether nobody is there, so that time can stand still.
+pub fn Room.is_empty(r: Room) -> bool { for s in r.seats { if s.here || s.caller != 0 { return false } }; r.coming.len() == 0 }
+
+/// Whether somebody plays there.
+pub fn Room.is_here(r: Room, player: u64) -> bool { player > 0 && player <= r.seats.len() && r.seats[player - 1].here }
+
+/// How many people play.
+pub fn Room.count(r: Room) -> u64 { [1u64 for s in r.seats if s.caller != 0].len() }
+
+/// The messages that have to be sent, each with the number of the connection.
+pub fn Room.take_out(mut r: Room) -> Vec<(u64, FromRoom)> { let all = r.out.clone(); r.out = []; all }
+
+fn Room.seat_of(r: Room, caller: u64) -> Option<u64> { for i in 0..r.seats.len() { if r.seats[i].caller == caller { return .Some(i) } }; .None }
+
+fn Room.plan(mut r: Room, tick: u64, deed: Deed) {
+    let at = std.num.min(std.num.max(tick, r.tick), r.tick + MOST_EARLY)
+    for i in 0..r.coming.len() { if r.coming[i].tick == at {
+        if [1u64 for d in r.coming[i].done if d.player() == deed.player()].len() < MOST_DEEDS || !deed.is_of_player() { r.coming[i].done.push(deed.clone()) }
+        return
+    } }
+    r.coming.push(Turn { tick: at, done: [deed.clone()] })
+}
+
+/// Has a command change the world of everybody.
+pub fn Room.command(mut r: Room, deed: Deed) { r.plan(0, deed) }
+
+/// Takes a message from a connection. `now` is the time in nanoseconds, and `key` one that nobody can guess, for a new seat.
+pub fn Room.hear(mut r: Room, caller: u64, m: ToRoom, now: u64, key: str) {
+    if m is .Hello { engine, game, key: old } { r.greet(caller, engine, game, old, now, key); return }
+    let .Some(i) = r.seat_of(caller) else { return }
+    r.seats[i].heard = now
+    r.seats[i].is_quiet = false
+    // Whoever was away for long, such as a tab that wasn't on the screen, comes in again.
+    if !r.seats[i].here && !r.seats[i].wants_world { r.seats[i].wants_world = true }
+    match m {
+        .Do { tick, done } => {
+            if tick > 0 { r.note_early(i, tick) }
+            if r.seats[i].wants_world { return }
+            for d in done { if d.is_of_player() { r.plan(tick, d.by(i + 1)) } }
+        }
+        .At { tick } => { if tick > 0 { r.note_early(i, tick) } }
+        .Print { tick, hash } => { for p in r.prints { if p.tick == tick && p.hash != hash && !r.seats[i].wants_world { r.repaired += 1; r.seats[i].wants_world = true } } }
+        .Again => { r.seats[i].wants_world = true }
+        .Bye => { r.hang_up(caller); r.seats[i].heard = 0; r.seats[i].key = "" }
+        .Hello { .. } => {}
+    }
+}
+
+fn Room.note_early(mut r: Room, i: u64, tick: u64) {
+    let early = tick.to_i64() - r.tick.to_i64()
+    if r.seats[i].early is .Some(e) { if e <= early { return } }
+    r.seats[i].early = .Some(early)
+    r.seats[i].about = tick
+}
+
+/// Gives somebody new a seat: the one they had, or a free one, or that of somebody who is gone.
+fn Room.greet(mut r: Room, caller: u64, engine: str, game: str, old: str, now: u64, key: str) {
+    if engine != r.engine { r.out.push((caller, .No { code: "other_engine", message: "the room runs Systole ${r.engine}, and this is $engine", hint: "both need the same version" })); return }
+    if game != r.game { r.out.push((caller, .No { code: "other_game", message: "the room has another version of this game", hint: "everybody needs the same code, scenes and assets" })); return }
+    if r.seat_of(caller) is .Some(_) { return }
+    let found: Option<u64> = .None
+    for i in 0..r.seats.len() { if old != "" && r.seats[i].key == old { found = .Some(i) } }
+    if found is .None { for i in 0..r.seats.len() { if found is .None && r.seats[i].key == "" { found = .Some(i) } } }
+    if found is .None { for i in 0..r.seats.len() { if found is .None && r.seats[i].caller == 0 && !r.seats[i].here { found = .Some(i) } } }
+    let .Some(i) = found else { r.out.push((caller, .No { code: "full", message: "all ${r.seats.len()} seats of the room are taken" })); return }
+    let same = old != "" && r.seats[i].key == old
+    // The older of two connections with the same key is one that got lost.
+    if r.seats[i].caller != 0 { r.out.push((r.seats[i].caller, .No { code: "elsewhere", message: "somebody has taken this seat with its key" })) }
+    r.seats[i] = Chair { key: if same { old.clone() } else { key.clone() }, caller, here: r.seats[i].here, heard: now, wants_world: true, is_new: true }
+}
+
+/// Notes that a connection has ended.
+pub fn Room.hang_up(mut r: Room, caller: u64) {
+    let .Some(i) = r.seat_of(caller) else { return }
+    r.seats[i].caller = 0
+    r.seats[i].wants_world = false
+    r.seats[i].early = .None
+}
+
+/// Whether somebody waits for the world. Then [[Room.show]] has to have it before the next tick.
+pub fn Room.wants_world(r: Room) -> bool { for s in r.seats { if s.wants_world { return true } }; false }
+
+/// Gives the world before the next tick to those who wait for it.
+pub fn Room.show(mut r: Room, world: str) {
+    for i in 0..r.seats.len() {
+        if !r.seats[i].wants_world { continue }
+        let (caller, tick) = (r.seats[i].caller, r.tick)
+        r.out.push((caller, if r.seats[i].is_new { FromRoom.Welcome { player: i + 1, key: r.seats[i].key.clone(), tick, world: world.clone() } } else { FromRoom.World { tick, world: world.clone() } }))
+        if !r.seats[i].here { r.plan(0, .Join { player: i + 1 }) }
+        r.seats[i].here = true
+        r.seats[i].wants_world = false
+        r.seats[i].is_new = false
+        r.seats[i].early = .None
+    }
+}
+
+/// Decides what is done in the next `n` ticks and tells everybody. Answers it, for the room's own game.
+pub fn Room.go_on(mut r: Room, n: u64, now: u64) -> Vec<Turn> {
+    for i in 0..r.seats.len() {
+        if !r.seats[i].here { continue }
+        let quiet = now - std.num.min(r.seats[i].heard, now)
+        if (r.seats[i].caller == 0 || quiet > QUIET) && !r.seats[i].is_quiet { r.seats[i].is_quiet = true; r.plan(0, .LetGo { player: i + 1 }) }
+        if quiet > GONE { r.seats[i].here = false; r.plan(0, .Leave { player: i + 1 }) }
+    }
+    let to = r.tick + n
+    let done = [Turn { tick: t.tick, done: t.done.clone() } for t in r.coming if t.tick < to]
+    done.sort_by { a, b => a.tick.cmp(b.tick) }
+    r.coming.retain { t => t.tick >= to }
+    r.tick = to
+    for i in 0..r.seats.len() {
+        let s = r.seats[i].clone()
+        if s.caller == 0 || s.wants_world { continue }
+        r.out.push((s.caller, .Turns { turns: done.clone(), sure: to, early: s.early, heard: if s.early is .Some(_) { .Some(s.about) } else { .None } }))
+        r.seats[i].early = .None
+    }
+    done
+}
+
+/// Remembers fingerprints of the room's own world.
+pub fn Room.compare_with(mut r: Room, prints: Vec<Print>) {
+    for p in prints { r.prints.push(p.clone()) }
+    while r.prints.len() > PRINTS { let _old = try r.prints.remove(0) }
+}
+
+/// The room has other code now, so nobody who has the old one can stay. Their seats are kept for them.
+pub fn Room.change_game(mut r: Room, game: str) {
+    r.game = game.clone()
+    for i in 0..r.seats.len() {
+        if r.seats[i].caller == 0 { continue }
+        r.out.push((r.seats[i].caller, .No { code: "other_game", message: "the room has another version of this game now", hint: "`systole reload` brings this one up to date" }))
+        r.seats[i].caller = 0
+    }
+}
+
+/// Has the room go on with another world, whose next tick is `tick`. `here` says for each seat whether somebody plays there in it.
+pub fn Room.move_to(mut r: Room, tick: u64, here: Vec<bool>) {
+    r.tick = tick
+    r.coming = []
+    r.prints = []
+    for i in 0..r.seats.len() {
+        r.seats[i].here = i < here.len() && here[i]
+        r.seats[i].wants_world = r.seats[i].caller != 0
+        // Nobody can be heard from before this world.
+        r.seats[i].early = .None
+    }
+}
+
+/// Who plays in a saved world, for each seat.
+pub fn seats_in(world: str) -> Vec<bool> {
+    let v = std.json.decode<std.json.Value>(world) ?? .Null
+    let .Some(.List { items }) = field(v, "players") else { return [true] }
+    let out: Vec<bool> = []
+    for i in 0..items.len() { out.push(!(field(items[i], "away") is .Some(.Bool { value: true }))) }
+    out
+}
+
+// -- A guest --
+
+/// How many ticks before the room needs it something should get there. More than that only makes for more guessing.
+const EARLY: i64 = 2
+/// The farthest that a guest goes on without the room, in ticks. Then it waits.
+const MOST_AHEAD: u64 = 40
+/// How far a guest may be behind before it takes the world of the room instead of running all ticks since.
+const MOST_BEHIND: u64 = 300
+/// How often a guest says something even if its player does nothing, and how long it looks before it slows down, in ticks.
+const SAY_EVERY: u64 = 6
+const LOOK_FOR: u64 = 60
+
+/// One of those who play in a room, at their own computer.
+pub struct Guest {
+    engine: str
+    game: str
+    /// Whether the guest is ahead of the room and guesses. If not, it runs only what is certain, and its player waits for the room.
+    guesses: bool = true
+    /// So many ticks after it was done, something counts. That gives the others less to guess.
+    delay: u64 = 0
+    player: u64 = 0
+    key: str = ""
+    /// All ticks before `sure` are certain, and `at` is the next one to run.
+    sure: u64 = 0
+    at: u64 = 0
+    /// What the game has to hear of: what the room has decided, and what this player does.
+    turns: Vec<Turn> = []
+    mine: Vec<Turn> = []
+    /// The world that the game has to take instead of its own.
+    world: Option<str> = .None
+    out: Vec<ToRoom> = []
+    /// Why the room doesn't want this guest.
+    no: Option<Refusal> = .None
+    owed: i64 = 0
+    said: u64 = 0
+    /// What the room says about messages for earlier ticks than this is from before the last change of pace.
+    mark: u64 = 0
+    least: Option<i64> = .None
+    looked: u64 = 0
+    /// Whether it waits for the world of the room, because its own is of no use.
+    waits: bool = false
+    /// What was decided in the ticks before `sure`, for a recording.
+    certain: Vec<Turn> = []
+}
+
+/// What to say first on a new connection.
+pub fn Guest.greet(mut g: Guest) {
+    g.out = [.Hello { engine: g.engine.clone(), game: g.game.clone(), key: g.key.clone() }]
+    g.no = .None
+    // What was said on another connection doesn't count any more, so the room gives the world anew.
+    g.waits = true
+}
+
+pub fn Guest.take_out(mut g: Guest) -> Vec<ToRoom> { let all = g.out.clone(); g.out = []; all }
+
+/// The world to load, once. The game has to know who sits at this computer before it does that.
+pub fn Guest.take_world(mut g: Guest) -> Option<str> { let w = g.world.clone(); g.world = .None; w }
+
+/// Whether the guest has a seat and a world.
+pub fn Guest.is_in(g: Guest) -> bool { g.player != 0 && g.no is .None }
+
+/// Whether it plays right now, and doesn't wait for a world.
+pub fn Guest.plays(g: Guest) -> bool { g.is_in() && !g.waits && g.world is .None }
+
+/// Starts with a world of the room.
+fn Guest.begin(mut g: Guest, tick: u64, world: str) {
+    g.world = .Some(world.clone())
+    g.sure = tick
+    g.at = tick
+    g.turns = []
+    g.mine = []
+    g.owed = EARLY * TICK_TIME
+    g.mark = tick
+    g.least = .None
+    g.looked = tick
+    g.said = tick
+    g.waits = false
+    g.certain = []
+}
+
+pub fn Guest.hear(mut g: Guest, m: FromRoom) {
+    match m {
+        .Welcome { player, key, tick, world } => { g.player = player; g.key = key.clone(); g.begin(tick, world) }
+        .World { tick, world } => g.begin(tick, world)
+        .No { code, message, hint } => { g.no = .Some(Refusal { code: code.clone(), message: message.clone(), hint: hint.clone() }) }
+        .Turns { turns, sure, early, heard } => {
+            if g.player == 0 || g.waits || sure <= g.sure { return }
+            for t in turns { if t.tick >= g.sure { g.turns.push(t.clone()) } }
+            // What this player did may have come too late. Then it isn't in the tick for which the game has it.
+            for t in g.mine { if t.tick >= g.sure && t.tick < sure { if [1u64 for x in turns if x.tick == t.tick].len() == 0 { g.turns.push(Turn { tick: t.tick, done: [] }) } } }
+            g.mine.retain { t => t.tick >= sure }
+            for t in turns { if t.tick >= g.sure { g.certain.push(t.clone()) } }
+            g.sure = sure
+            if early is .Some(e) { g.keep_pace(e, heard ?? 0) }
+        }
+    }
+}
+
+/// Goes faster if messages come too late, and slower if they come much too early.
+fn Guest.keep_pace(mut g: Guest, early: i64, heard: u64) {
+    if !g.guesses || heard < g.mark { return }
+    if early < 1 {
+        let more = EARLY + 1 - early
+        g.owed += more * TICK_TIME
+        g.mark = g.at + more.to_u64()
+        g.least = .None
+        g.looked = g.at
+        return
+    }
+    g.least = .Some(std.num.min(g.least ?? early, early))
+    if g.at < g.looked + LOOK_FOR { return }
+    let least = g.least ?? early
+    if least > EARLY + 2 { g.owed -= (if least > EARLY + 8 { least - EARLY } else { 1 }) * TICK_TIME; g.mark = g.at }
+    g.least = .None
+    g.looked = g.at
+}
+
+/// Takes what the player does. The game hears of it with the next roll.
+pub fn Guest.does(mut g: Guest, deeds: Vec<Deed>) {
+    if !g.is_in() || deeds.len() == 0 { return }
+    let done = [d.by(g.player) for d in deeds]
+    if !g.guesses { g.out.push(.Do { tick: 0, done }); g.said = g.at; return }
+    // The game may not have run all that the room has decided already, if pictures take long. What was decided can't be changed.
+    let tick = std.num.max(g.at, g.sure) + g.delay
+    let found = false
+    for i in 0..g.mine.len() { if g.mine[i].tick == tick { found = true; for d in done { g.mine[i].done.push(d.clone()) } } }
+    if !found { g.mine.push(Turn { tick, done: done.clone() }) }
+    g.out.push(.Do { tick, done })
+    g.said = g.at
+}
+
+/// What the game has to do when so many nanoseconds have `passed`, or nothing without a room.
+pub fn Guest.roll(mut g: Guest, passed: u64) -> Option<Request> {
+    if !g.is_in() || g.waits || g.world is .Some(_) { return .None }
+    if g.sure > g.at + MOST_BEHIND { g.want_world(); return .None }
+    let to = g.sure
+    if g.guesses {
+        g.owed += std.num.min(passed, 250000000).to_i64()
+        let due = std.num.max(g.owed + TICK_TIME / 100, 0) / TICK_TIME
+        g.owed -= due * TICK_TIME
+        to = std.num.max(g.at + due.to_u64(), g.sure)
+        if to > g.sure + MOST_AHEAD { to = std.num.max(g.sure + MOST_AHEAD, g.at); g.owed = 0 }
+    }
+    let turns = g.turns.clone()
+    g.turns = []
+    for t in g.mine { turns.push(t.clone()) }
+    if to == g.at && turns.len() == 0 && g.sure == g.at { return .None }
+    .Some(.Roll { turns, sure: g.sure, to })
+}
+
+/// Asks for the world of the room, because this one is of no use any more.
+pub fn Guest.want_world(mut g: Guest) { if !g.waits { g.waits = true; g.out.push(.Again) } }
+
+/// What was decided since the last time, and up to which tick.
+pub fn Guest.take_certain(mut g: Guest) -> (Vec<Turn>, u64) { let all = g.certain.clone(); g.certain = []; (all, g.sure) }
+
+/// Takes what the game answered to that.
+pub fn Guest.rolled(mut g: Guest, r: RollData) {
+    g.at = r.tick
+    for p in r.prints { g.out.push(.Print { tick: p.tick, hash: p.hash.clone() }) }
+    g.does(r.news)
+    if g.at >= g.said + SAY_EVERY { g.out.push(.At { tick: if g.guesses { g.at + g.delay } else { 0 } }); g.said = g.at }
+}

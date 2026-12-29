@@ -49,7 +49,10 @@ fn World.input_of<G: std.Json + Part>(mut w: World<G>, width: u64, height: u64, 
 pub fn advance<G: std.Json + Part + std.Clone + std.Storable>(mut w: World<G>, mut log: Vec<LogLine>, width: u64, height: u64, tick: (mut World<G>, Input, mut Commands) -> ()) needs { Outside } fails { Refusal } {
     let input = w.input_of(width, height, 1)
     for n in 2..w.players.len() + 1 { input.others.push(w.input_of(width, height, n)) }
-    if w.tick == 0 { for n in 1..w.players.len() + 1 { input.joined.push(n) } }
+    for n in 1..w.players.len() + 1 {
+        let fresh = w.players[n - 1].fresh is .Some(true)
+        if w.is_here(n) { if fresh || w.tick == 0 { input.joined.push(n) } } else if fresh { input.gone.push(n) }
+    }
     let cmd = Commands { orders: [] }
     Outside.reached(w.tick)
     tick(mut w, input, mut cmd)
@@ -125,6 +128,7 @@ fn carry_out<G: std.Json + Part + std.Clone>(mut w: World<G>, mut log: Vec<LogLi
             next.sounds = w.sounds.clone()
             next.materials = w.materials.clone()
             next.asked = w.asked.clone()
+            next.apart = w.apart
             next.usual = w.usual
             w = next
         }

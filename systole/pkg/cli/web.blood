@@ -472,7 +472,7 @@ fn pack_page(project: Project, short: str, code: str, root: str) -> (str, Packin
     }
     write_file(std.path.join(root, "game.json"), std.json.encode(project.in_page(title, std.path.join(root, "game.wasm"), files)?))?
     p.licenses(me, std.path.join(root, "licenses"))?
-    write_file(std.path.join(root, MARK), std.json.encode(Mark { systole_export: 1, name: title, engine: version().trim() }).concat("\n"))?
+    write_file(std.path.join(root, MARK), std.json.encode(Mark { systole_export: 1, name: title, engine: version().trim(), identity: project.identity() }).concat("\n"))?
     ("index.html", p)
 }
 
@@ -493,6 +493,7 @@ fn Project.in_page(p: Project, name: str, program: str, files: str) -> systole.I
     }
     systole.InPage {
         name: name.clone(), build: "$seen", width: p.width, height: p.height, stretch: p.stretch_said(), scene: p.scene.clone(), program: size, files: list
+        room: .Some(systole.PageRoom { address: p.room.address.clone(), engine: version().trim(), game: p.identity(), players: p.room.players, guess: p.room.guess, delay: p.room.delay })
         first: [p.opening(), .Assets { models: p.models(), fonts: p.font_info(), sounds: p.sounds(), materials: p.materials() }]
     }
 }
