@@ -279,9 +279,10 @@ want 0 '"different":0' shot "$T/later.png" --compare
 want 0 '' patch sun '{"tones":{"curve":"camera"},"haze":{},"sky":{"real":true},"corners":{"strength":1},"surroundings":{"sky_shadows":true}}'
 want 0 '' patch camera '{"effects":[{"kind":"steady"},{"kind":"bloom"}]}'
 want 0 '' patch lamp '{"light":{"shadows":true,"in_haze":1}}'
-want 0 '' shot "$T/all.png"
+# Smaller, because all of this takes a while without a graphics card.
+want 0 '' shot "$T/all.png" --window 480x270
 want 0 '' patch ghost '{"mesh":{"material":null}}'
-want 1 '"met":false' shot "$T/all.png" --compare
+want 1 '"met":false' shot "$T/all.png" --compare --window 480x270
 # Values from the game's code, and wrong ones.
 want 0 '"steps":5' get other-ball.mesh.material
 want 0 '' input dye
