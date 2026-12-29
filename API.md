@@ -135,6 +135,28 @@ pub fn Place.direction(p: Place, v: Vec3) -> Vec3
 
 `turned(rot).direction(vec3(0.0, 0.0, -1.0))` is where something with that turning looks. `w.place(i).point(v)` is where `v`, given in its own coordinates, is in the world.
 
+### Copies
+
+```blood
+pub fn World.copies<G>(w: World<G>, index: u64, near: Vec3 = Vec3 {}, within: f64 = std.f64.INFINITY) -> Vec<CopyFound>
+```
+
+An entity with [`copies`](DESIGN.md#optional-components) stands for many plants or stones, whose places are in a file. `w.copies(i)` answers all of them, and `w.copies(i, at, 3.0)` only those that are at most 3 meters away from `at`. A `CopyFound` has the `number` of its row in the file and its `kind`, both counted from 0, and its `place` in the world, with the entity's own transform applied.
+
+```blood
+/// How many ferns somebody stands in, if those are the second kind in the file.
+fn ferns(w: systole.World<Parts>, i: u64) -> u64 {
+    let n: u64 = 0
+    for c in w.copies(w.only("copies"), w.place(i).at, 1.0) { if c.kind == 1 { n += 1 } }
+    n
+}
+```
+
+- They have no colliders, so neither `physics` nor `raycast` notices them. What has to be solid is an entity.
+- They can't be changed. If the game has to remember something about one of them, such as that its berries are gone, keep its `number` in a component of your own.
+- Each call looks at every place once. Among 10,000 of them that takes about 0.1 milliseconds, so ask once in a tick and not once for every enemy.
+- The places aren't in the world, but in a file, like the lengths of clips. If the file changes, a recording can end differently.
+
 ### Vectors
 
 ```blood
@@ -406,7 +428,7 @@ fn light() {
 }
 ```
 
-**There is one kind of material for everything that is drawn in the world.** In a scene, a `mesh`, `model`, `sprite`, `particles` and `text` all get it with `material`, and one file can be used for all of them:
+**There is one kind of material for everything that is drawn in the world.** In a scene, a `mesh`, `model`, `sprite`, `particles` and `text` all get it with `material`, and one file can be used for all of them. Only [`copies`](#copies) can't have one yet.
 
 ```json
 { "id": "flag", "transform": {}, "mesh": { "shape": "cube", "material": { "shader": "materials/flag.wgsl", "uniforms": { "strength": 2, "tint": "gold", "gusts": "gusts.png" } } } }

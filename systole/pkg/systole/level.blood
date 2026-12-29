@@ -87,9 +87,9 @@ fn placed_in(scene: std.json.Value, scenes: Option<std.json.Value>, open: Vec<st
 }
 
 /// Takes away what was shown before and shows this scene. Something that can't be seen in the game, such as a camera, gets a
-/// small box to click on, and something that isn't anywhere, such as a score, has only its name. The editor's own entities
-/// stay, and win if an ID is used twice, so start theirs with `editor`. `scenes` has the scenes that are used as prefabs, as
-/// [[Doc]] keeps them. Answers what couldn't be shown, and why.
+/// small box to click on, and so do `copies`, which can only be moved together. Something that isn't anywhere, such as a score,
+/// has only its name. The editor's own entities stay, and win if an ID is used twice, so start theirs with `editor`. `scenes`
+/// has the scenes that are used as prefabs, as [[Doc]] keeps them. Answers what couldn't be shown, and why.
 pub fn World.show_scene<G: std.Json + Part>(mut w: World<G>, scene: std.json.Value, scenes: Option<std.json.Value> = .None) -> Vec<str> {
     let hidden: Vec<str> = []
     // Particles fly on while something is dragged, instead of starting again with every change.
@@ -120,7 +120,7 @@ fn World.show_one<G: std.Json + Part>(mut w: World<G>, id: str, given: std.json.
     let v = empty_object()
     let mistakes: Vec<Problem> = []
     let whole = settled(given, id, mut mistakes)
-    for part in ["parent", "visible", "transform", "transform_2d", "mesh", "model", "animation", "sprite", "particles", "text", "light", "surroundings", "sky", "corners", "tones", "fog", "haze", "bounced", "sound", "collider"] { if field(whole, part) is .Some(x) {
+    for part in ["parent", "visible", "transform", "transform_2d", "mesh", "model", "copies", "animation", "sprite", "particles", "text", "light", "surroundings", "sky", "corners", "tones", "fog", "haze", "bounced", "sound", "collider"] { if field(whole, part) is .Some(x) {
         // What comes out only once would take its entity along.
         v = with_field(v, part, if part == "particles" { with_field(x, "once", .Bool { value: false }) } else { x.clone() })
     } }

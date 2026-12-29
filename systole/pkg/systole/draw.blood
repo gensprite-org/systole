@@ -17,6 +17,10 @@ namespace systole
 /// `paint`, `turns`, `material` and `materials` are those of the [[Model]].
 @derive(std.Json) pub struct ModelShown { file: str, place: Vec<f64>, color: Vec<f32>, lit: bool, shadows: Shadows, clip: str, time: f64, before: str, before_time: f64, mix: f64, glows: bool = false, fogless: bool = false, surface: Surface = .Simple, held: bool = false, @std.Json(omit_empty) hide: Vec<str> = [], @std.Json(omit_empty) paint: Vec<Paint> = [], @std.Json(omit_empty) turns: Vec<BoneTurn> = [], @std.Json(omit_empty) material: Option<Material> = .None, @std.Json(omit_empty) materials: Vec<ModelMaterial> = [], tags: u64 = 0 }
 
+/// Copies of models, as they are to be shown. `file` has their places, seen from `place`, and which models those are. Whoever draws them reads
+/// that, so there is nothing here that grows with the number of copies.
+@derive(std.Json) pub struct CopiesShown { file: str, place: Vec<f64>, color: Vec<f32>, shadows: Shadows, fogless: bool = false, surface: Surface = .Simple, held: bool = false, tags: u64 = 0 }
+
 /// Solid things are in front of each other as they are in the world. Clear ones let through what is behind them, so they come
 /// from far to near. Those over the picture hide everything before them.
 @derive(Copy, Eq, std.Json) @std.Json(rename_all: "snake_case") pub enum Layer { Solid, Clear, Over }
@@ -55,6 +59,7 @@ namespace systole
     /// What happens to the picture of the world before the interface is drawn on it.
     @std.Json(omit_empty) effects: Vec<Effect> = []
     shown: Vec<ModelShown>
+    @std.Json(omit_empty) copies: Vec<CopiesShown> = []
     /// To be drawn in this order.
     groups: Vec<Group>
     models: Vec<ModelData>
@@ -116,6 +121,7 @@ pub struct Draw {
     sprays: Vec<(f64, Group)>
     over: Vec<Pile>
     shown: Vec<ModelShown>
+    copies: Vec<CopiesShown>
     models: Vec<ModelData>
     /// The shapes made by the game that the viewer already has, or is about to get.
     there: Set<str>
@@ -141,7 +147,7 @@ pub struct Draw {
 pub fn Draw.on(move sight: Sight, width: u64, height: u64, known: Vec<str>, fonts: Vec<FontInfo> = []) -> Draw {
     let there: Set<str> = Set.new<str>()
     for name in known { there.insert(name.clone()) }
-    Draw { width: width.to_f64(), height: height.to_f64(), sight, solid: [], clear: [], sprays: [], over: [], shown: [], models: [], there, trouble: .None, cut: .None, round_box: .None, bend: .None, held: false, letters: Look.board(""), fonts: fonts.clone(), used_fonts: [] }
+    Draw { width: width.to_f64(), height: height.to_f64(), sight, solid: [], clear: [], sprays: [], over: [], shown: [], copies: [], models: [], there, trouble: .None, cut: .None, round_box: .None, bend: .None, held: false, letters: Look.board(""), fonts: fonts.clone(), used_fonts: [] }
 }
 
 /// Adds one thing to the world part of the picture.
@@ -331,7 +337,7 @@ fn Draw.sorted_glass(mut d: Draw) -> Vec<Group> {
 fn Draw.world<G>(mut d: Draw, w: World<G>) {
     let asked = w.light_tags()
     for i in 0..w.entities.len() {
-        let has_any = w.entities[i].mesh is .Some(_) || w.entities[i].model is .Some(_) || w.entities[i].sprite is .Some(_) || w.entities[i].text is .Some(_) || w.entities[i].particles is .Some(_)
+        let has_any = w.entities[i].mesh is .Some(_) || w.entities[i].model is .Some(_) || w.entities[i].copies is .Some(_) || w.entities[i].sprite is .Some(_) || w.entities[i].text is .Some(_) || w.entities[i].particles is .Some(_)
         if !has_any || !w.is_shown(i) { continue }
         let p = w.place(i)
         let tags = tag_bits(asked, w.entities[i].tags)
@@ -345,8 +351,11 @@ fn Draw.world<G>(mut d: Draw, w: World<G>) {
             let c = color_of(m.color)
             let a = w.entities[i].animation.clone() ?? Animation { clip: "" }
             let mix = if a.fade > 0.0 { std.f64.clamp(a.fading / a.fade, 0.0, 1.0) } else { 0.0 }
-            let place: Vec<f64> = [p.x.x, p.y.x, p.z.x, p.at.x, p.x.y, p.y.y, p.z.y, p.at.y, p.x.z, p.y.z, p.z.z, p.at.z]
-            d.shown.push(ModelShown { file: m.file.clone(), place, color: [c.r, c.g, c.b, c.a], lit: !m.unlit, shadows: m.shadows, clip: a.clip.clone(), time: a.time, before: a.before.clone(), before_time: a.before_time, mix, glows: m.glow, fogless: m.fogless, surface: m.surface, hide: m.hide.clone(), paint: m.paint.clone(), turns: m.turns.clone(), material: if m.material is .Some(x) { .Some(d.shown_as(x)) } else { .None }, materials: [ModelMaterial { of: x.of.clone(), shader: d.shown_as(Material { shader: x.shader.clone() }).shader, uniforms: x.uniforms.clone() } for x in m.materials], tags, held: d.held })
+            d.shown.push(ModelShown { file: m.file.clone(), place: p.rows(), color: [c.r, c.g, c.b, c.a], lit: !m.unlit, shadows: m.shadows, clip: a.clip.clone(), time: a.time, before: a.before.clone(), before_time: a.before_time, mix, glows: m.glow, fogless: m.fogless, surface: m.surface, hide: m.hide.clone(), paint: m.paint.clone(), turns: m.turns.clone(), material: if m.material is .Some(x) { .Some(d.shown_as(x)) } else { .None }, materials: [ModelMaterial { of: x.of.clone(), shader: d.shown_as(Material { shader: x.shader.clone() }).shader, uniforms: x.uniforms.clone() } for x in m.materials], tags, held: d.held })
+        }
+        if w.entities[i].copies is .Some(m) {
+            let c = color_of(m.color)
+            d.copies.push(CopiesShown { file: m.file.clone(), place: p.rows(), color: [c.r, c.g, c.b, c.a], shadows: m.shadows, fogless: m.fogless, surface: m.surface, held: d.held, tags })
         }
         if w.entities[i].sprite is .Some(s) {
             let look = Look.board(s.image)
@@ -540,7 +549,7 @@ pub fn World.scenery<G: std.Json + Part>(w: World<G>, width: u64, height: u64, k
     for m in d.shown { if m.material is .Some(_) || m.materials.len() > 0 { has_own = true } }
     Scenery {
         width, height, background: [b.r, b.g, b.b, 1.0], eye: d.sight.rows(), lights: w.lights(), surroundings: w.air(), look: w.effects(), full: w.full(), bounced: w.bounces(), effects: w.camera_effects(d.sight.camera)
-        shown: d.shown, groups, models: d.models, fonts: [FontFiles { name: d.fonts[i].name.clone(), files: d.fonts[i].files.clone() } for i in d.used_fonts], sounds: w.heard()
+        shown: d.shown, copies: d.copies, groups, models: d.models, fonts: [FontFiles { name: d.fonts[i].name.clone(), files: d.fonts[i].files.clone() } for i in d.used_fonts], sounds: w.heard()
         holds_mouse: if w.pointer is .Some(p) { p.held is .Some(_) } else { false }
         time: if has_own { .Some((w.tick % (TICKS_PER_SECOND * 3600)).to_f64() / TICKS_PER_SECOND.to_f64()) } else { .None }
         function_keys: w.function_keys()
