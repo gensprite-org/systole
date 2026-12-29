@@ -162,19 +162,20 @@ fn UiState.scroll(mut u: UiState, key: str, by: f64, most: f64) {
 }
 
 /// Does what the mouse and the keyboard ask for, writes the values that controls stand for, and says what was done.
-fn World.use_interface<G: std.Json + Part>(mut w: World<G>, width: f64, height: f64) -> Used {
+fn World.use_interface<G: std.Json + Part>(mut w: World<G>, width: f64, height: f64, player: u64) -> Used {
     let used = Used { acts: [], on_ui: false, typing: false }
-    let any = w.ui is .Some(_)
+    let me = player - 1
+    let any = w.players[me].ui is .Some(_)
     for e in w.entities { if e.ui is .Some(_) { any = true } }
     if !any { return used }
-    let u = w.ui.clone() ?? UiState {}
+    let u = w.players[me].ui.clone() ?? UiState {}
     let d = Doing { acts: u.acts.clone(), stroke: u.stroke }
     u.acts = []
-    let flat = w.interface(width, height)
-    let p = w.pointer ?? Pointer {}
+    let flat = w.interface(width, height, player)
+    let p = w.players[me].pointer ?? Pointer {}
     // A mouse that the game holds is nowhere.
     if p.held is .Some(_) { p.x = -1000.0; p.y = -1000.0 }
-    let sight = (try w.sight(width.to_u64(), height.to_u64())).ok()
+    let sight = (try w.sight(width.to_u64(), height.to_u64(), player)).ok()
     let hit = touched(flat, p.x, p.y)
     used.on_ui = hit is .Some(_) || u.open != ""
     // A control that is gone can't be held or typed in.
@@ -198,7 +199,7 @@ fn World.use_interface<G: std.Json + Part>(mut w: World<G>, width: f64, height: 
     if (p.down || p.pressed) && u.grab != "" { if position_of(flat, u.grab) is .Some(g) { w.drag(flat[g], sight, mut u, mut d, p) } }
     if u.grab != "" { used.on_ui = true }
     if p.released {
-        if u.grab != "" { if position_of(flat, u.grab) is .Some(g) { if flat[g].ui.kind is .Key && flat[g].seen_at(p.x, p.y) { let _known = try w.listen(flat[g].ui.action) } else if flat[g].ui.kind is .Button && flat[g].seen_at(p.x, p.y) {
+        if u.grab != "" { if position_of(flat, u.grab) is .Some(g) { if flat[g].ui.kind is .Key && flat[g].seen_at(p.x, p.y) { let _known = try w.listen(flat[g].ui.action, player) } else if flat[g].ui.kind is .Button && flat[g].seen_at(p.x, p.y) {
             if flat[g].path != "" && flat[g].options.len() > 0 { d.acts.push(Act { id: flat[g].name(), value: fitting<G>(flat[g].path, flat[g].options[0]), path: flat[g].path.clone(), stroke: d.stroke }) }
             else { d.tell(flat[g], .Null) }
         } } }
@@ -211,12 +212,12 @@ fn World.use_interface<G: std.Json + Part>(mut w: World<G>, width: f64, height: 
             if flat[i].over > 0.0 && flat[i].seen_at(p.x, p.y) { u.scroll(flat[i].key, 0.0 - p.scroll * 24.0, flat[i].over); used.on_ui = true; break }
         }
     }
-    if u.focus != "" { used.typing = true; if position_of(flat, u.focus) is .Some(f) { w.type_in(flat[f], mut u, mut d) } }
+    if u.focus != "" { used.typing = true; if position_of(flat, u.focus) is .Some(f) { w.type_in(flat[f], w.players[me].typed, mut u, mut d) } }
 
     for l in flat { if l.ui.kind is .Fly {
         let .Some(i) = w.index_of(l.path) else { continue }
         let (dx, dy) = if p.right && u.last.len() == 2 { (p.x - u.last[0], p.y - u.last[1]) } else { (0.0f64, 0.0f64) }
-        let held = if used.typing { [] } else { [h.action.clone() for h in w.holds()] }
+        let held = if used.typing { [] } else { [h.action.clone() for h in w.holds(player)] }
         if w.flown(i, dx, dy, if used.on_ui { 0.0 } else { p.scroll }, held) is .Some((pos, rot)) {
             let flat = w.entities[i].is_flat()
             let to = with_field(with_field(empty_object(), "pos", handle_value(pos, "move", flat)), "rot", handle_value(rot, "turn", flat))
@@ -232,7 +233,7 @@ fn World.use_interface<G: std.Json + Part>(mut w: World<G>, width: f64, height: 
         used.acts.push(a.clone())
     }
     let idle = UiState { stroke: u.stroke }
-    w.ui = if u.stroke == 0 && std.json.encode(u) == std.json.encode(idle) { .None } else { .Some(u) }
+    w.players[me].ui = if u.stroke == 0 && std.json.encode(u) == std.json.encode(idle) { .None } else { .Some(u) }
     used
 }
 
@@ -335,8 +336,8 @@ fn World.drag<G: std.Json + Part>(w: World<G>, l: Laid, sight: Option<Sight>, mu
 }
 
 /// The keyboard goes to one control.
-fn World.type_in<G: std.Json + Part>(w: World<G>, l: Laid, mut u: UiState, mut d: Doing) {
-    for key in w.typed {
+fn World.type_in<G: std.Json + Part>(w: World<G>, l: Laid, typed: Vec<str>, mut u: UiState, mut d: Doing) {
+    for key in typed {
         match key {
             "enter" | "tab" => {
                 u.stroke += 1
@@ -354,8 +355,8 @@ fn World.type_in<G: std.Json + Part>(w: World<G>, l: Laid, mut u: UiState, mut d
 }
 
 /// Does something to a control by name, as `systole act` asks. The next tick hears of it.
-pub fn World.act<G: std.Json + Part + std.Clone>(mut w: World<G>, id: str, value: std.json.Value, width: f64, height: f64) fails { Refusal } {
-    let flat = w.interface(width, height)
+pub fn World.act<G: std.Json + Part + std.Clone>(mut w: World<G>, id: str, value: std.json.Value, width: f64, height: f64, player: u64 = 1) fails { Refusal } {
+    let flat = w.interface(width, height, player)
     let names: Vec<str> = []
     let found: Option<Laid> = .None
     for l in flat {
@@ -365,13 +366,13 @@ pub fn World.act<G: std.Json + Part + std.Clone>(mut w: World<G>, id: str, value
     }
     let .Some(l) = found else { fail Refusal { code: "unknown_control", at: id.clone(), message: "there is no control `$id` right now", hint: if names.len() == 0 { "nothing in this scene has a `ui` with controls that are shown" } else { hint_for(id, names) } } }
     let given = l.accept<G>(w, value)?
-    if l.ui.kind is .Key { w.listening = .Some(Listening { action: l.ui.action.clone(), key: shown(given) }); return }
+    if l.ui.kind is .Key { w.players[player - 1].listening = .Some(Listening { action: l.ui.action.clone(), key: shown(given) }); return }
     let path = if value is .Object { .. } && l.ui.kind is .Timeline { "" } else { l.path.clone() }
     if path != "" && !(given is .Null) { let trial = w.clone(); trial.write(path, given)? }
-    let u = w.ui.clone() ?? UiState {}
+    let u = w.players[player - 1].ui.clone() ?? UiState {}
     u.stroke += 1
     u.acts.push(Act { id: l.name(), value: given.clone(), path: if given is .Null { "" } else { path }, stroke: u.stroke })
-    w.ui = .Some(u)
+    w.players[player - 1].ui = .Some(u)
 }
 
 fn needs_value(l: Laid, what: str) -> Refusal { Refusal { code: "wrong_value", at: l.name(), message: "`${l.name()}` is a ${wire_name(l.ui.kind)}, so it needs $what", hint: "for example `systole act ${l.name()} VALUE`" } }

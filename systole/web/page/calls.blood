@@ -48,3 +48,21 @@ pub fn systole_play(page: u64, did: [u8], viewer: u64, passed: f64) -> u32 {
     std.hot.box_put<systole_web.Page<PARTS>>(page, move p)
     fresh
 }
+
+/// Tells the game that the connection to its room is there, or that it isn't any more. Gives 1 if the page is to try it again.
+@export("systole_line")
+pub fn systole_line(page: u64, is_open: u32) -> u32 {
+    let .Some(p) = std.hot.try_box_take<systole_web.Page<PARTS>>(page) else { return 0 }
+    let again: u32 = 0
+    provide { std.Unsafe } { provide { systole_web.Keeper } { if p.line(is_open == 1) { again = 1 } } }
+    std.hot.box_put<systole_web.Page<PARTS>>(page, move p)
+    again
+}
+
+/// Brings a message from the room.
+@export("systole_line_says")
+pub fn systole_line_says(page: u64, text: [u8]) {
+    let .Some(p) = std.hot.try_box_take<systole_web.Page<PARTS>>(page) else { return }
+    provide { std.Unsafe } { provide { systole_web.Keeper } { p.hear((try std.text.from_utf8_slice(text)).ok() ?? "") } }
+    std.hot.box_put<systole_web.Page<PARTS>>(page, move p)
+}

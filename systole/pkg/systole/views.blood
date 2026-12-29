@@ -34,52 +34,52 @@ fn ViewSide.title(side: ViewSide) -> str {
 }
 
 /// A box around things that goes along x, y and z.
-@derive(Copy, Eq) struct Room { low: Vec3, high: Vec3 }
+@derive(Copy, Eq) struct Extent { low: Vec3, high: Vec3 }
 
 fn lower(a: Vec3, b: Vec3) -> Vec3 { vec3(std.f64.min(a.x, b.x), std.f64.min(a.y, b.y), std.f64.min(a.z, b.z)) }
 fn higher(a: Vec3, b: Vec3) -> Vec3 { vec3(std.f64.max(a.x, b.x), std.f64.max(a.y, b.y), std.f64.max(a.z, b.z)) }
 
-fn Room.middle(r: Room) -> Vec3 { r.low.add(r.high).times(0.5) }
+fn Extent.middle(r: Extent) -> Vec3 { r.low.add(r.high).times(0.5) }
 /// How far it reaches from its middle in a direction.
-fn Room.reach(r: Room, way: Vec3) -> f64 {
+fn Extent.reach(r: Extent, way: Vec3) -> f64 {
     let half = r.high.sub(r.low).times(0.5)
     std.f64.abs(way.x) * half.x + std.f64.abs(way.y) * half.y + std.f64.abs(way.z) * half.z
 }
 
 /// The box around what is between `low` and `high` at a place that may be turned.
-fn Place.room(p: Place, low: Vec3, high: Vec3) -> Room {
+fn Place.room(p: Place, low: Vec3, high: Vec3) -> Extent {
     let (middle, half) = (p.point(low.add(high).times(0.5)), high.sub(low).times(0.5))
     let far = vec3(
         std.f64.abs(p.x.x) * half.x + std.f64.abs(p.y.x) * half.y + std.f64.abs(p.z.x) * half.z
         std.f64.abs(p.x.y) * half.x + std.f64.abs(p.y.y) * half.y + std.f64.abs(p.z.y) * half.z
         std.f64.abs(p.x.z) * half.x + std.f64.abs(p.y.z) * half.y + std.f64.abs(p.z.z) * half.z
     )
-    Room { low: middle.sub(far), high: middle.add(far) }
+    Extent { low: middle.sub(far), high: middle.add(far) }
 }
 
-fn room_with(a: Option<Room>, b: Room) -> Option<Room> { if a is .Some(r) { .Some(Room { low: lower(r.low, b.low), high: higher(r.high, b.high) }) } else { .Some(b) } }
+fn room_with(a: Option<Extent>, b: Extent) -> Option<Extent> { if a is .Some(r) { .Some(Extent { low: lower(r.low, b.low), high: higher(r.high, b.high) }) } else { .Some(b) } }
 
 /// The box around all corners of a shape that a game has made.
-fn Shape.room(s: Shape) -> Option<Room> {
-    let out: Option<Room> = .None
-    for i in 0..s.corners.len() { let at = s.spot(i); out = room_with(out, Room { low: at, high: at }) }
+fn Shape.room(s: Shape) -> Option<Extent> {
+    let out: Option<Extent> = .None
+    for i in 0..s.corners.len() { let at = s.spot(i); out = room_with(out, Extent { low: at, high: at }) }
     out
 }
 
 /// What a shape fills before it is moved, turned and sized.
-fn Draw.room_of(d: Draw, shape: str) -> Option<Room> {
+fn Draw.room_of(d: Draw, shape: str) -> Option<Extent> {
     let half = vec3(0.5, 0.5, 0.5)
     match shape {
         x if x == BOARD => half.z = 0.0
         "plane" => half.y = 0.0
         _ => { if shape.starts_with(MADE) { for (name, room) in d.rooms { if name == shape { return .Some(room) } }; return .None } }
     }
-    .Some(Room { low: half.times(-1.0), high: half })
+    .Some(Extent { low: half.times(-1.0), high: half })
 }
 
 /// The box around each thing in the world part of the picture.
-fn Draw.boxes<G>(d: Draw, w: World<G>) -> Vec<Room> {
-    let out: Vec<Room> = []
+fn Draw.boxes<G>(d: Draw, w: World<G>) -> Vec<Extent> {
+    let out: Vec<Extent> = []
     for p in d.solid {
         let .Some(own) = d.room_of(p.look.shape) else { continue }
         for i in 0..p.count {
@@ -101,8 +101,8 @@ fn Draw.boxes<G>(d: Draw, w: World<G>) -> Vec<Room> {
 }
 
 /// The box around all of them, or nothing if there are none. What is infinitely far away can't be shown.
-fn room_of_all(boxes: Vec<Room>) -> Option<Room> {
-    let out: Option<Room> = .None
+fn room_of_all(boxes: Vec<Extent>) -> Option<Extent> {
+    let out: Option<Extent> = .None
     for b in boxes { if b.low.is_finite() && b.high.is_finite() { out = room_with(out, b) } }
     out
 }
@@ -113,7 +113,7 @@ const GROUND_PART: f64 = 0.25
 
 /// The part of the world that is worth looking at. That is all of it, but of a ground that is much larger than everything on it only what is
 /// around that, because the rest would be too small to see.
-fn worth_seeing(boxes: Vec<Room>) -> Option<Room> {
+fn worth_seeing(boxes: Vec<Extent>) -> Option<Extent> {
     let all = room_of_all(boxes)
     let largest: Option<u64> = .None
     let most = 0.0
@@ -129,10 +129,10 @@ fn worth_seeing(boxes: Vec<Room>) -> Option<Room> {
     let more = std.f64.max(std.f64.max(size.x, size.z) * GROUND_PART, GROUND_SEEN)
     let edge = vec3(more, 0.0, more)
     // All of the rest, and what is near it of the ground, however far below it that is.
-    let near = Room { low: higher(rest.low.sub(edge), ground.low), high: lower(rest.high.add(edge), ground.high) }
+    let near = Extent { low: higher(rest.low.sub(edge), ground.low), high: lower(rest.high.add(edge), ground.high) }
     near.low.y = ground.low.y
     near.high.y = ground.high.y
-    let part = Room { low: lower(near.low, rest.low), high: higher(near.high, rest.high) }
+    let part = Extent { low: lower(near.low, rest.low), high: higher(near.high, rest.high) }
     let (wide, whole) = (part.high.sub(part.low), ground.high.sub(ground.low))
     if std.f64.max(wide.x, wide.z) < std.f64.max(whole.x, whole.z) * 0.6 { .Some(part) } else { all }
 }
@@ -142,14 +142,14 @@ fn place_of_rows(v: Vec<f64>) -> Place { Place { x: vec3(v[0], v[4], v[8]), y: v
 
 /// What an entity fills together with everything that hangs on it. Of one that nobody can see it is the collider, and of one that has
 /// nothing it is a meter around it each way.
-fn World.room_around<G>(w: World<G>, id: str, move sight: Sight) -> Room fails { Refusal } {
+fn World.room_around<G>(w: World<G>, id: str, move sight: Sight) -> Extent fails { Refusal } {
     let .Some(i) = w.index_of(id) else { fail no_entity(w, id) }
     let d = Draw.on(sight, 1, 1, [], w.fonts)
     d.world(w, id)
     if room_of_all(d.boxes(w)) is .Some(r) { return r }
     if w.box_of(i) is .Some((at, size)) { return at.room(size.times(-0.5), size.times(0.5)) }
     let at = w.place(i).at
-    Room { low: at.sub(ONE), high: at.add(ONE) }
+    Extent { low: at.sub(ONE), high: at.add(ONE) }
 }
 
 /// How far away a camera is that sees as much, for each meter from the middle of the picture to its upper edge. That is one with the usual `fov`.
@@ -170,7 +170,7 @@ pub fn World.views<G: std.Json + Part>(w: World<G>, sides: Vec<ViewSide>, around
     // How large everything is shows only once it is drawn.
     let first = w.drawn(sight.clone(), width, height, [], draw)?
     let boxes = first.boxes(w)
-    let middle: Option<Room> = if around == "" { worth_seeing(boxes) } else { .Some(w.room_around(around, sight.clone())?) }
+    let middle: Option<Extent> = if around == "" { worth_seeing(boxes) } else { .Some(w.room_around(around, sight.clone())?) }
     let .Some(room) = middle else { fail Refusal { code: "nothing_there", message: "nothing in the world can be seen, so it has no sides to look at", hint: "leave out --view for a picture with the interface" } }
     let whole = room_with(room_of_all(boxes), room) ?? room
 

@@ -17,6 +17,10 @@ pub extern service Keeper {
     fn wish(what: [u8]) = "systole_wish"
     /// A message of the game for whoever made it.
     fn log(text: [u8]) = "systole_log"
+    /// Sends something to the room.
+    fn tell(text: [u8]) = "systole_tell"
+    /// Has the page remember the key of a seat for when it is loaded again.
+    fn seat(key: [u8]) = "systole_seat"
 }
 
 /// What a game's page is made of between two calls.
@@ -24,6 +28,11 @@ pub struct Page<G> {
     game: systole.Running<G>
     about: systole.InPage
     hands: systole.Hands = systole.Hands {}
+    /// One, if the game is played in a room, and why it isn't there right now.
+    guest: Vec<systole.Guest> = []
+    why: str = "Looking for the room"
+    /// Whether there was trouble since the last world came.
+    stumbled: bool = false
 }
 
 pub fn Page.new<G>() -> Page<G> { Page { game: systole.Running.new<G>(), about: systole.InPage { name: "", build: "", width: 1280, height: 720, first: [], scene: "", program: 0, files: [] } } }
@@ -31,7 +40,9 @@ pub fn Page.new<G>() -> Page<G> { Page { game: systole.Running.new<G>(), about: 
 /// Starts the game. `about` is what is in `game.json`.
 pub fn Page.start<G: std.Json + systole.Part + std.Clone + std.Storable>(mut p: Page<G>, about: str, tick: (mut systole.World<G>, systole.Input, mut systole.Commands) -> (), draw: (systole.World<G>, mut systole.Draw) -> ()) needs { Keeper } fails { systole.Refusal } {
     p.about = match try std.json.decode<systole.InPage>(about) { .Ok(x) => x, .Err(b) => fail systole.Refusal { code: "bad_reply", at: "game.json", message: b.format() } }
-    for r in p.about.first.clone() { let _ = p.ask(r, tick, draw)? }
+    let room = p.about.room.clone()
+    if room is .Some(r) { if r.address != "" { p.guest = [systole.Guest { engine: r.engine.clone(), game: r.game.clone(), guesses: r.guess, delay: r.delay, key: r.key.clone() }] } }
+    for r in p.about.first.clone() { let _ = p.ask(if p.guest.len() > 0 { r.in_room(if room is .Some(x) { x.players } else { 1 }) } else { r }, tick, draw)? }
     let scene = file(p.about.scene)?
     let _ = p.ask(.Load { scene }, tick, draw)?
 }
@@ -79,6 +90,10 @@ layer Outside.InPage: systole.Outside needs { Keeper } {
         systole.check_save_name(name)?
         taken(Keeper.find(std.bytes.of_str("saves/$name"))) ?? "null"
     }
+    fn peek(name: str) -> str fails { systole.Refusal } {
+        systole.check_save_name(name)?
+        taken(Keeper.find(std.bytes.of_str("saves/$name"))) ?? "null"
+    }
     fn wish(what: str) { Keeper.wish(std.bytes.of_str(what)) }
 }
 
@@ -86,21 +101,71 @@ fn Page.ask<G: std.Json + systole.Part + std.Clone + std.Storable>(mut p: Page<G
     provide { Outside.InPage } { p.game.answer(request, tick, draw)? }
 }
 
+/// The connection to the room is there, or isn't any more. Answers whether the page is to try it again.
+pub fn Page.line<G>(mut p: Page<G>, is_open: bool) -> bool needs { Keeper } {
+    if p.guest.len() == 0 { return false }
+    if is_open { p.guest[0].greet(); p.send(); return true }
+    if p.guest[0].no is .Some(why) { return why.code == "full" }
+    p.why = "Looking for the room"
+    true
+}
+
+/// Takes a message from the room.
+pub fn Page.hear<G>(mut p: Page<G>, text: str) needs { Keeper } {
+    if p.guest.len() == 0 { return }
+    let .Ok(m) = try std.json.decode<systole.FromRoom>(text) else { return }
+    p.guest[0].hear(m)
+    if m is .Welcome { key, .. } { Keeper.seat(std.bytes.of_str(key)) }
+    if m is .No { message, hint, .. } { p.why = "This game can't join the room\n$message${if hint == "" { "" } else { "; $hint" }}" }
+}
+
+fn Page.send<G>(mut p: Page<G>) needs { Keeper } { for m in p.guest[0].take_out() { Keeper.tell(std.bytes.of_str(std.json.encode(m))) } }
+
+/// The same as [[Page.play]] in a room, where the time that passes is that of the room.
+fn Page.play_in_room<G: std.Json + systole.Part + std.Clone + std.Storable>(mut p: Page<G>, mut v: Viewer, b: systole.Beat, passed: f64, tick: (mut systole.World<G>, systole.Input, mut systole.Commands) -> (), draw: (systole.World<G>, mut systole.Draw) -> ()) -> bool needs { Keeper } fails { systole.Refusal } {
+    if p.guest[0].take_world() is .Some(world) {
+        let _ = p.ask(.Sit { player: p.guest[0].player }, tick, draw)?
+        let _ = p.ask(.Load { scene: world }, tick, draw)?
+        p.hands.drop()
+    }
+    if !p.guest[0].plays() { p.send(); v.show(systole.message_picture(p.why, p.about.width, p.about.height)); return true }
+    let me = p.guest[0].player
+    for r in p.hands.before(b) { p.guest[0].does(r.deeds_by(me)) }
+    if p.guest[0].roll((std.f64.max(passed, 0.0) * 1e9).to_u64()) is .Some(request) {
+        match try p.ask(request, tick, draw) {
+            .Ok(said) => { p.stumbled = false; p.guest[0].rolled(std.json.decode<systole.RollData>(said) ?? systole.RollData { tick: 0, logs: 0 }) }
+            // The room may go on with another world. If that one is no better, the game is over.
+            .Err(why) => { p.pass_log(tick, draw)?; if p.stumbled { fail why.clone() }; p.stumbled = true; p.guest[0].want_world() }
+        }
+    }
+    let _noted = p.guest[0].take_certain()
+    p.send()
+    p.pass_log(tick, draw)?
+    v.show(p.game.picture(v.known(), draw, me)?)
+    true
+}
+
+/// Shows the messages of the game to whoever made it.
+fn Page.pass_log<G: std.Json + systole.Part + std.Clone + std.Storable>(mut p: Page<G>, tick: (mut systole.World<G>, systole.Input, mut systole.Commands) -> (), draw: (systole.World<G>, mut systole.Draw) -> ()) needs { Keeper } fails { systole.Refusal } {
+    if p.game.log.len() == 0 { return }
+    let said = std.json.decode<systole.LogData>(p.ask(.Log, tick, draw)?) ?? systole.LogData { messages: [], dropped: 0 }
+    for l in said.messages { Keeper.log(std.bytes.of_str("tick ${l.tick}: ${l.text}")) }
+}
+
 /// Plays for as long as has `passed` since the last time, in seconds. `did` is a [[systole.Beat]], as the page of a session sends them
 /// too: what the player did, and how large the page is. Answers whether `v` has a new picture to draw.
 pub fn Page.play<G: std.Json + systole.Part + std.Clone + std.Storable>(mut p: Page<G>, mut v: Viewer, did: str, passed: f64, tick: (mut systole.World<G>, systole.Input, mut systole.Commands) -> (), draw: (systole.World<G>, mut systole.Draw) -> ()) -> bool needs { Keeper } fails { systole.Refusal } {
     let resized = false
-    if (try std.json.decode<systole.Beat>(did)) is .Ok(b) {
-        for r in p.hands.before(b.fitted(p.about.stretch ?? systole.Stretch {}, p.about.width, p.about.height)) { if r is .Canvas { .. } { resized = true }; let _ = p.ask(r, tick, draw)? }
+    if (try std.json.decode<systole.Beat>(did)) is .Ok(beat) {
+        let b = beat.fitted(p.about.stretch ?? systole.Stretch {}, p.about.width, p.about.height)
+        if p.guest.len() > 0 { return p.play_in_room(mut v, b, passed, tick, draw)? }
+        for r in p.hands.before(b) { if r is .Canvas { .. } { resized = true }; let _ = p.ask(r, tick, draw)? }
     }
     let due = p.hands.due((std.f64.max(passed, 0.0) * 1e9).to_u64())
     if due > 0 {
         let result = try p.ask(.Step { ticks: due }, tick, draw)
         // These may say why it failed.
-        if p.game.log.len() > 0 {
-            let said = std.json.decode<systole.LogData>(p.ask(.Log, tick, draw)?) ?? systole.LogData { messages: [], dropped: 0 }
-            for l in said.messages { Keeper.log(std.bytes.of_str("tick ${l.tick}: ${l.text}")) }
-        }
+        p.pass_log(tick, draw)?
         if result is .Err(why) { fail why.clone() }
     }
     if due == 0 && !resized && v.scene is .Some(_) { return false }

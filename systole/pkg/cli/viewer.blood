@@ -355,9 +355,9 @@ fn open_window(sessions: str, name: str, dir: str) needs { Hosting, std.sys.Stdi
 /// The sides that a shot is taken from instead of through the camera, and the entity that is in the middle, if not everything.
 struct Views { sides: Vec<systole.ViewSide>, around: str }
 
-/// Draws what the camera sees into a PNG file, or compares it with the file that is there. With a `window` it is what one of this size
-/// would show, and with `views` it is the world from its sides.
-fn shot(sessions: str, name: str, file: str, compare: bool, window: Option<(u64, u64)>, views: Option<Views>) -> str needs { systole_view.Painting, Wire } fails { systole.Refusal } {
+/// Draws what the camera of a player sees into a PNG file, or compares it with the file that is there. With a `window` it is what one of
+/// this size would show, and with `views` it is the world from its sides.
+fn shot(sessions: str, name: str, file: str, compare: bool, window: Option<(u64, u64)>, player: Option<u64>, views: Option<Views>) -> str needs { systole_view.Painting, Wire } fails { systole.Refusal } {
     let status = std.json.decode<std.json.Value>(read_reply(call(sessions, name, std.json.encode(Ask.Status))?).data) ?? .Null
     let assets = picture_folders(status)
     let (tick, image, scale): (u64, systole_view.Image, Option<f64>) = if views is .Some(v) {
@@ -376,7 +376,7 @@ fn shot(sessions: str, name: str, file: str, compare: bool, window: Option<(u64,
             let p = Project.open(systole.text_field(status, "dir"))?
             .Some(p.stretch.canvas(p.width, p.height, (size.0.to_f64(), size.1.to_f64())))
         } else { .None }
-        let line = call(sessions, name, std.json.encode(Ask.Game { request: .Picture { known: [], canvas } }))?
+        let line = call(sessions, name, std.json.encode(Ask.Game { request: .Picture { known: [], canvas, player } }))?
         let r = read_reply(line)
         if !r.ok { return line }
         let s = match try std.json.decode<systole.Scenery>(r.data) { .Ok(s) => s, .Err(b) => fail refuse("bad_reply", "", "the picture made no sense: ${b.format()}", "") }

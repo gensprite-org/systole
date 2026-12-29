@@ -1,0 +1,281 @@
+/// Messages between a room and its guests: the WebSocket protocol, RFC 6455. Browsers speak nothing simpler, and like this a guest in a
+/// browser is the same as one on a computer. Only text goes over these lines, and nothing is encrypted. For browsers on pages with
+/// https, a web server in front of the room has to do that.
+namespace systole_cli
+
+/// What comes after the head of a line's first words, and is joined with the key that the caller made up, to show that both speak this.
+const WEBSOCKET: str = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
+/// The longest message that a room takes, and a guest. Worlds come in one.
+const MOST_SAID: u64 = 1 << 18
+const MOST_TOLD: u64 = 1 << 28
+/// The most that may wait to be sent to somebody who doesn't take it, and how long somebody may take to say hello, in nanoseconds.
+const MOST_WAITING: u64 = 1 << 26
+const SLOWEST_HELLO: u64 = 10000000000
+
+/// The answer to the key of whoever calls.
+fn accept_key(key: str) -> str {
+    let h = std.crypto.Sha1.new()
+    h.update(std.bytes.of_str("$key$WEBSOCKET"))
+    std.enc.base64_str(h.finish(), .Standard)
+}
+
+/// Adds a message to what is to be sent. `kind` is 1 for text, 8 for the end, 9 for a ping and 10 for the answer to one. Whoever called
+/// has to mix a `mask` into it.
+fn put_frame(mut out: std.bytes.Bytes, kind: u8, data: [u8], mask: Option<[u8; 4]>) {
+    out.push_byte(0x80 | kind)
+    let bit: u8 = if mask is .Some(_) { 0x80 } else { 0 }
+    if data.len < 126 { out.push_byte(bit | data.len.to_u8()) }
+    else if data.len < 65536 { out.push_byte(bit | 126); out.push_u16_be(data.len.to_u16()) }
+    else { out.push_byte(bit | 127); out.push_u64_be(data.len) }
+    let .Some(m) = mask else { out.push_bytes(data); return }
+    out.push_bytes(m)
+    for i in 0..data.len { out.push_byte(data[i] ^ m[i % 4]) }
+}
+
+/// What has come: a part of a message, a whole one, or something that nobody should send.
+enum Frame { Part, Whole { kind: u8, last: bool, data: Vec<u8> }, Wrong }
+
+/// Takes the next frame off what was received. Those who call have to `mask` theirs, and nobody else may.
+fn take_frame(mut got: std.bytes.Bytes, mask: bool, most: u64) -> Frame {
+    let b = got.view_of()
+    if b.len < 2 { return .Part }
+    let (kind, last) = (b[0] & 0x0F, b[0] & 0x80 != 0)
+    if b[0] & 0x70 != 0 || (b[1] & 0x80 != 0) != mask { return .Wrong }
+    let size = (b[1] & 0x7F).to_u64()
+    let at: u64 = 2
+    if size == 126 { if b.len < 4 { return .Part }; size = b[2].to_u64() << 8 | b[3].to_u64(); at = 4 }
+    else if size == 127 {
+        if b.len < 10 { return .Part }
+        size = 0
+        for i in 2..10u64 { if size >> 56 != 0 { return .Wrong }; size = size << 8 | b[i].to_u64() }
+        at = 10
+    }
+    if size > most || (kind >= 8 && (size > 125 || !last)) { return .Wrong }
+    let from = if mask { at + 4 } else { at }
+    if b.len < from + size { return .Part }
+    let data = b[from..from + size].to_vec()
+    if mask { for i in 0..size { data[i] = data[i] ^ b[at + i % 4] } }
+    got.consume(from + size)
+    .Whole { kind, last, data }
+}
+
+/// The value of a line in the head of a question or an answer.
+fn head_line(head: str, name: str) -> str {
+    for line in head.split("\r\n") {
+        let p = line.split_once(":") ?? std.text.Pair { before: "", after: "" }
+        if std.text.ascii_lower_str(p.before) == name { return p.after.trim() }
+    }
+    ""
+}
+
+/// Where a room is.
+struct Address { host: str, port: u16, path: str }
+
+fn bad_address(text: str, why: str) -> systole.Refusal { refuse("bad_address", text, "`$text` can't be the address of a room: $why", "it looks like ws://localhost:4000") }
+
+fn address_of(text: str) -> Address fails { systole.Refusal } {
+    if text.starts_with("wss://") { fail bad_address(text, "only games in a browser can use wss, because Blood's encryption isn't ready for that") }
+    let rest = text.strip_prefix("ws://") ?? text
+    if rest.contains("://") { fail bad_address(text, "it has to begin with ws://") }
+    let cut = rest.split_once("/") ?? std.text.Pair { before: rest.clone(), after: "" }
+    let (host, port) = (cut.before.clone(), 80u16)
+    // An address with colons in it is in brackets.
+    if !host.ends_with("]") { if (try host.rsplit_once(":")).ok() is .Some(p) {
+        let n = std.num.parse_u64(p.after) ?? 0
+        if n == 0 || n > 65535 { fail bad_address(text, "`${p.after}` isn't the number of a port") }
+        host = p.before.clone()
+        port = n.to_u16()
+    } }
+    host = host.strip_prefix("[") ?? host
+    host = host.strip_suffix("]") ?? host
+    for c in std.bytes.of_str("$host${cut.after}") { if c <= 32 || c == 127 { fail bad_address(text, "it has a space in it") } }
+    if host == "" { fail bad_address(text, "there is no computer in it") }
+    Address { host, port, path: "/${cut.after}" }
+}
+
+@derive(Copy, Eq) enum Stage { Dialing, Greeting, Open }
+
+/// A connection between a room and a guest. `ours` says that this side has called.
+pub linear struct Line {
+    number: u64
+    fd: std.os.Fd
+    ours: bool
+    stage: Stage
+    since: u64
+    /// Which answer proves that the other side speaks the protocol.
+    proof: str = ""
+    got: std.bytes.Bytes
+    /// The beginning of a message that comes in several parts.
+    begun: std.bytes.Bytes
+    out: std.bytes.Bytes
+    sent: u64 = 0
+    /// Whether the poller also tells when there is room for more.
+    pushes: bool = false
+    is_over: bool = false
+    /// Whether somebody only looked at the address, and is told what it is.
+    is_page: bool = false
+    /// Why it ended, if that is worth a word.
+    why: str = ""
+}
+
+fn new_line(number: u64, move fd: std.os.Fd, ours: bool, stage: Stage, now: u64) -> Line {
+    Line { number, fd: move fd, ours, stage, since: now, got: std.bytes.Bytes.new(), begun: std.bytes.Bytes.new(), out: std.bytes.Bytes.new() }
+}
+
+/// Four bytes that nobody can know. They only keep old machines in between from taking a message for something else.
+fn a_mask() -> [u8; 4] needs { std.sys.Random } { let b: Vec<u8> = std.sys.Random.bytes(4) ?? []; if b.len() == 4 { [b[0], b[1], b[2], b[3]] } else { [7, 77, 177, 27] } }
+
+/// Notes a message for the other side. [[Line.push]] sends it.
+fn Line.say(mut l: Line, text: str) needs { std.sys.Random } {
+    if l.is_over { return }
+    put_frame(mut l.out, 1, std.bytes.of_str(text), if l.ours { .Some(a_mask()) } else { .None })
+    if l.out.len() - l.sent > MOST_WAITING { l.is_over = true; l.why = "it took nothing for too long" }
+}
+
+/// Sends as much as the other side takes.
+fn Line.push(mut l: Line, mut waiting: std.sys.Poller) needs { std.sys.Net, std.sys.Poll } {
+    if l.is_over || l.stage is .Dialing { return }
+    while l.sent < l.out.len() {
+        match try std.sys.Net.send_from(l.fd, l.out, l.sent) {
+            .Ok(n) => l.sent += n
+            .Err(e) => { if !(e.kind is .WouldBlock) { l.is_over = true; return }; break }
+        }
+    }
+    if l.sent == l.out.len() { l.out.clear(); l.sent = 0; if l.is_page { l.is_over = true; return } }
+    l.want(l.out.len() > 0, mut waiting)
+}
+
+fn Line.want(mut l: Line, more: bool, mut waiting: std.sys.Poller) needs { std.sys.Poll } {
+    if l.pushes == more { return }
+    l.pushes = more
+    let on = std.sys.Interest.of(.Readable)
+    let _heard = try std.sys.Poll.modify_fd(mut waiting, l.fd.borrow(), std.sys.Token { raw: l.number }, if more { on.with(.Writable) } else { on })
+}
+
+/// Takes what has come, and answers the whole messages in it.
+fn Line.pull(mut l: Line, about: str) -> Vec<str> needs { std.sys.Net, std.sys.Random } {
+    let out: Vec<str> = []
+    if l.is_over { return out }
+    if l.stage is .Dialing {
+        if (try std.sys.Net.connect_finish(l.fd)) is .Err(e) { l.is_over = true; l.why = "nobody answers there: ${io_words(e)}"; return out }
+        l.stage = .Greeting
+        return out
+    }
+    let ended = false
+    loop {
+        match try std.sys.Net.recv_upto(l.fd, mut l.got, 1 << 20) {
+            .Ok(0) => { ended = true; break }
+            .Ok(_) => { if l.got.len() > MOST_TOLD { break } }
+            .Err(e) => { if !(e.kind is .WouldBlock) { ended = true }; break }
+        }
+    }
+    if l.stage is .Greeting { l.greeted(about) }
+    while l.stage is .Open && !l.is_over {
+        match take_frame(mut l.got, !l.ours, if l.ours { MOST_TOLD } else { MOST_SAID }) {
+            .Part => { break }
+            .Wrong => { l.is_over = true; l.why = "it said something that makes no sense" }
+            .Whole { kind, last, data } => match kind {
+                0 | 1 => {
+                    l.begun.push_bytes(data)
+                    if l.begun.len() > (if l.ours { MOST_TOLD } else { MOST_SAID }) { l.is_over = true; l.why = "it says too much at once"; break }
+                    if last { if (try l.begun.to_str()) is .Ok(text) { out.push(text) } else { l.is_over = true; l.why = "it sent something that isn't text" }; l.begun.clear() }
+                }
+                8 => { l.is_over = true }
+                9 => put_frame(mut l.out, 10, data, if l.ours { .Some(a_mask()) } else { .None })
+                10 => {}
+                _ => { l.is_over = true; l.why = "it said something that makes no sense" }
+            }
+        }
+    }
+    if ended { l.is_over = true }
+    out
+}
+
+/// Deals with the head of the first question, or of its answer. Whoever only wants to see a page gets the words `about`.
+fn Line.greeted(mut l: Line, about: str) {
+    let said = std.text.from_utf8_lossy(l.got.view_of())
+    let .Ok(p) = try said.split_once("\r\n\r\n") else { if l.got.len() > LONGEST_QUESTION { l.is_over = true }; return }
+    l.got.consume(p.before.len() + 4)
+    let first = p.before.split("\r\n")[0].clone()
+    if l.ours {
+        if !first.contains(" 101") || head_line(p.before, "sec-websocket-accept") != l.proof { l.is_over = true; l.why = "there is something else at this address: `$first`"; return }
+        l.stage = .Open
+        return
+    }
+    let key = head_line(p.before, "sec-websocket-key")
+    if key == "" || !first.starts_with("GET ") {
+        l.out.push_str("HTTP/1.1 200 OK\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: ${about.len()}\r\nConnection: close\r\n\r\n$about")
+        l.is_page = true
+        return
+    }
+    l.out.push_str("HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: ${accept_key(key)}\r\n\r\n")
+    l.stage = .Open
+}
+
+/// Calls a room. The answer comes later, so nobody has to wait for it.
+fn call_room(a: Address, number: u64, mut waiting: std.sys.Poller) -> Line needs { Hosting } fails { systole.Refusal } {
+    let hosts: Vec<str> = match try std.sys.Dns.resolve(a.host) { .Ok(all) => all, .Err(_) => fail refuse("no_room", a.host, "there is no computer called `${a.host}`", "") }
+    let all: Vec<std.sys.SocketAddr> = std.sys.SocketAddr.from_dns(hosts, a.port) ?? []
+    // Most rooms listen at an address of the old kind.
+    let at: Option<std.sys.SocketAddr> = .None
+    for x in all { if at is .None || (x.is_v4() && !(if at is .Some(y) { y.is_v4() } else { false })) { at = .Some(x) } }
+    let .Some(to) = at else { fail refuse("no_room", a.host, "`${a.host}` has no address", "") }
+    let started = match try std.sys.Net.connect_start(to) { .Ok(s) => move s, .Err(e) => fail refuse("no_room", a.host, "nobody answers at ${a.host}:${a.port}: ${io_words(e)}", "") }
+    let now = std.sys.Clock.now()
+    let l = match move started {
+        .Connected { fd } => new_line(number, move fd, true, .Greeting, now)
+        .InProgress { fd } => new_line(number, move fd, true, .Dialing, now)
+    }
+    let dice: Vec<u8> = std.sys.Random.bytes(16) ?? Vec.filled(16, 7u8)
+    let key = std.enc.base64_str(dice, .Standard)
+    l.proof = accept_key(key)
+    l.out.push_str("GET ${a.path} HTTP/1.1\r\nHost: ${a.host}:${a.port}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: $key\r\nSec-WebSocket-Version: 13\r\n\r\n")
+    l.pushes = true
+    let _heard = try std.sys.Poll.register_fd(mut waiting, l.fd.borrow(), std.sys.Token { raw: number }, std.sys.Interest.of(.Readable).with(.Writable))
+    move l
+}
+
+fn end_line(move l: Line) needs { std.sys.Net } {
+    let Line { fd, .. } = move l
+    let _told = try std.sys.Net.shutdown_write(fd)
+    std.sys.Net.close_quiet(move fd)
+}
+
+test "the key of a caller is answered as the protocol says" { assert accept_key("dGhlIHNhbXBsZSBub25jZQ==") == "s3pPLMBiTxaQ9kYGzzhZRbK+xOo=" }
+
+test "messages of every length arrive, in one piece or in many" {
+    for size in [0u64, 1, 125, 126, 65535, 65536, 200000] { for mask in [Option<[u8; 4]>.None, .Some([1, 2, 3, 200])] {
+        let data: Vec<u8> = []
+        for i in 0..size { data.push((i * 7 % 251).to_u8()) }
+        let all = std.bytes.Bytes.new()
+        put_frame(mut all, 1, data, mask)
+        put_frame(mut all, 9, [5], mask)
+        let got = std.bytes.Bytes.new()
+        let step = std.num.max(all.len() / 3, 1)
+        let (at, whole) = (0u64, 0u64)
+        while at < all.len() {
+            let to = std.num.min(at + step, all.len())
+            got.push_bytes(all.view_range(at, to))
+            at = to
+            loop { match take_frame(mut got, mask is .Some(_), 1 << 20) {
+                .Whole { kind, last, data: d } => { whole += 1; assert last && (if kind == 1 { d == data } else { kind == 9 && d == [5u8] }) }
+                .Part => { break }
+                .Wrong => { assert false }
+            } }
+        }
+        assert whole == 2 && got.len() == 0
+    } }
+}
+
+test "what nobody should send is noticed" {
+    // Without a mask, with one from a room, too long, with bits that mean nothing, a ping in parts, and longer than any number.
+    assert is_wrong([0x81, 0x01, 'a'], true) && is_wrong([0x81, 0x81, 0, 0, 0, 0, 'a'], false) && is_wrong([0x81, 126, 0xFF, 0xFF], false) && is_wrong([0xC1, 0x01, 'a'], false) && is_wrong([0x09, 0x00], false) && is_wrong([0x81, 127, 255, 255, 255, 255, 255, 255, 255, 255], false)
+}
+fn is_wrong(bytes: Vec<u8>, mask: bool) -> bool { let b = std.bytes.Bytes.new(); b.push_bytes(bytes); take_frame(mut b, mask, 1000) is .Wrong }
+
+fn read_address(text: str) -> str { match try address_of(text) { .Ok(a) => "${a.host} ${a.port} ${a.path}", .Err(why) => why.code.clone() } }
+
+test "addresses of rooms" {
+    assert [read_address(x) for x in ["ws://localhost:4000", "example.com", "ws://a.b/c/d?e", "ws://[::1]:5/x", "10.0.0.7:81"]] == ["localhost 4000 /", "example.com 80 /", "a.b 80 /c/d?e", "::1 5 /x", "10.0.0.7 81 /"]
+    for bad in ["wss://x", "http://x", "", "ws://:4000", "ws://x:0", "ws://x:99999", "ws://x:y", "ws://a b"] { assert read_address(bad) == "bad_address" }
+}

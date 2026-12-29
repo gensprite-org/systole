@@ -1,0 +1,179 @@
+/// What can be done to a world between two ticks, by players and by commands. A tick follows from the world before it and from these.
+namespace systole
+
+/// Whatever a player does has the number of the player.
+@derive(std.Json) @std.Json(tag: "do", rename_all: "snake_case", deny_unknown_fields)
+pub enum Deed {
+    Input { action: str, ticks: u64 = 1, player: u64 }
+    Key { key: str, ticks: u64 = 1, player: u64 }
+    Point { x: f64, y: f64, press: bool = false, release: bool = false, right: bool = false, scroll: f64 = 0.0, dx: f64 = 0.0, dy: f64 = 0.0, player: u64 }
+    Type { keys: Vec<str>, player: u64 }
+    Canvas { width: u64, height: u64, taller: f64 = 1.0, player: u64 }
+    Act { id: str, value: std.json.Value = .Null, player: u64 }
+    /// What was kept for a player at their computer. In a room it comes from there, like everything else that they do.
+    Recalled { name: str, text: str, player: u64 }
+    /// Somebody takes a seat in a room, leaves it, or can't be heard for a while and so lets go of everything.
+    Join { player: u64 }
+    Leave { player: u64 }
+    LetGo { player: u64 }
+    /// These come from commands.
+    Patch { id: str, change: std.json.Value }
+    Spawn { prefab: str, pos: Option<Vec3> = .None }
+    Delete { id: str }
+}
+
+/// What was done right before one tick.
+@derive(std.Json) pub struct Turn { tick: u64, done: Vec<Deed> }
+
+/// The player who does it, or 0 for a command.
+pub fn Deed.player(d: Deed) -> u64 {
+    match d {
+        .Input { player, .. } | .Key { player, .. } | .Point { player, .. } | .Type { player, .. } | .Canvas { player, .. } | .Act { player, .. } | .Recalled { player, .. } | .Join { player } | .Leave { player } | .LetGo { player } => player
+        .Patch { .. } | .Spawn { .. } | .Delete { .. } => 0
+    }
+}
+
+/// The same done by another player. Nobody can do as if they were somebody else, so a room says who it was.
+pub fn Deed.by(d: Deed, player: u64) -> Deed {
+    match d {
+        .Input { action, ticks, .. } => .Input { action: action.clone(), ticks, player }
+        .Key { key, ticks, .. } => .Key { key: key.clone(), ticks, player }
+        .Point { x, y, press, release, right, scroll, dx, dy, .. } => .Point { x, y, press, release, right, scroll, dx, dy, player }
+        .Type { keys, .. } => .Type { keys: keys.clone(), player }
+        .Canvas { width, height, taller, .. } => .Canvas { width, height, taller, player }
+        .Act { id, value, .. } => .Act { id: id.clone(), value: value.clone(), player }
+        .Recalled { name, text, .. } => .Recalled { name: name.clone(), text: text.clone(), player }
+        .Join { .. } => .Join { player }
+        .Leave { .. } => .Leave { player }
+        .LetGo { .. } => .LetGo { player }
+        _ => d.clone()
+    }
+}
+
+/// Whether a player may do this themselves. Taking a seat and leaving it is up to the room, and changing the world to whoever runs it.
+pub fn Deed.is_of_player(d: Deed) -> bool { d is .Input { .. } | .Key { .. } | .Point { .. } | .Type { .. } | .Canvas { .. } | .Act { .. } | .Recalled { .. } }
+
+/// The most letters that a value can have which comes from another computer, and the most keys that can be typed at once.
+const MOST_LETTERS: u64 = 65536
+const MOST_TYPED: u64 = 64
+
+/// Whether this isn't too much for one player to do at once. Names of actions, keys and controls are short.
+fn Deed.is_fair(d: Deed) -> bool {
+    match d {
+        .Input { action, .. } => action.len() <= 256
+        .Key { key, .. } => key.len() <= 256
+        .Type { keys, .. } => { if keys.len() > MOST_TYPED { return false }; for k in keys { if k.len() > 256 { return false } }; true }
+        .Act { id, value, .. } => id.len() <= 256 && std.json.encode(value).len() <= MOST_LETTERS
+        .Recalled { name, text, .. } => name.len() <= 256 && text.len() <= MOST_LETTERS
+        _ => true
+    }
+}
+
+/// What a request does to the world before the next tick, or nothing if it is of another kind. Whoever it doesn't name is `player`.
+pub fn Request.deeds_by(r: Request, player: u64) -> Vec<Deed> {
+    match r {
+        .Input { action, ticks, player: n } => [.Input { action: action.clone(), ticks, player: n ?? player }]
+        .Key { key, ticks, player: n } => [.Key { key: key.clone(), ticks, player: n ?? player }]
+        .Point { x, y, press, release, right, scroll, dx, dy, player: n } => [.Point { x, y, press, release, right, scroll, dx, dy, player: n ?? player }]
+        .Type { keys, player: n } => [.Type { keys: keys.clone(), player: n ?? player }]
+        .Act { id, value, player: n } => [.Act { id: id.clone(), value: value.clone(), player: n ?? player }]
+        .Canvas { width, height, taller, player: n } => [.Canvas { width, height, taller, player: n ?? player }]
+        .Patch { id, change } => [.Patch { id: id.clone(), change: change.clone() }]
+        .Spawn { prefab, pos } => [.Spawn { prefab: prefab.clone(), pos }]
+        .Delete { id } => [.Delete { id: id.clone() }]
+        _ => []
+    }
+}
+
+/// The same setup of a project for a game in a room, where everybody has a keyboard of their own and so all have the same keys.
+pub fn Request.in_room(r: Request, players: u64) -> Request {
+    let .Open { actions, width, height, stretch, .. } = r else { return r.clone() }
+    let more_keys: Vec<Vec<Action>> = []
+    for _ in 1..players { more_keys.push([]) }
+    .Open { actions: actions.clone(), width, height, stretch, more_keys, lag: .None, me: .Some(0) }
+}
+
+/// The same request to look, through the eyes of a player if it names none.
+pub fn Request.seen_by(r: Request, player: u64) -> Request {
+    let who: Option<u64> = if player == 0 { .None } else { .Some(player) }
+    match r {
+        .Frame { limit, player: n } => .Frame { limit, player: if n is .Some(_) { n } else { who } }
+        .Picture { known, canvas, player: n } => .Picture { known: known.clone(), canvas, player: if n is .Some(_) { n } else { who } }
+        _ => r.clone()
+    }
+}
+
+/// The same for players who share a computer: a key may be for several of them, and the size of the window is for all.
+pub fn World.deeds_of<G>(w: World<G>, r: Request) -> Vec<Deed> {
+    if r is .Key { key, ticks, player } { if player is .None { return [Deed.Key { key: key.clone(), ticks, player: n } for n in w.players_on(key)] } }
+    if r is .Canvas { width, height, taller, player } { if player is .None {
+        let out: Vec<Deed> = []
+        for i in 0..w.players.len() { out.push(.Canvas { width, height, taller, player: i + 1 }) }
+        return out
+    } }
+    r.deeds_by(1)
+}
+
+/// Does all of them, and answers what there is to say about them. A key says which actions have it.
+fn World.obey_all<G: std.Json + Part + std.Clone>(mut w: World<G>, deeds: Vec<Deed>, usual: Canvas) -> str fails { Refusal } {
+    let said = "{}"
+    let actions: Vec<str> = []
+    for d in deeds {
+        said = w.obey(d, usual)?
+        if d is .Key { .. } {
+            for name in (std.json.decode<KeyData>(said) ?? KeyData { actions: [] }).actions { if !actions.contains(name) { actions.push(name.clone()) } }
+            said = std.json.encode(KeyData { actions: actions.clone() })
+        }
+    }
+    said
+}
+
+/// Does something before the next tick. `usual` is the size of a picture that no window has another one for.
+fn World.obey<G: std.Json + Part + std.Clone>(mut w: World<G>, deed: Deed, usual: Canvas) -> str fails { Refusal } {
+    if deed.player() != 0 || deed.is_of_player() { w.check_player(deed.player())? }
+    match deed {
+        .Input { action, ticks, player } => {
+            if ticks > 0 { check_ticks(ticks)? }
+            check_action(w.actions, action)?
+            w.hold(action, ticks, player)
+            "{}"
+        }
+        .Key { key, ticks, player } => {
+            if ticks > 0 { check_ticks(ticks)? }
+            check_key(key)?
+            let actions = w.actions_on(key, player)
+            if w.players[player - 1].listening is .Some(l) { actions = [l.action.clone()] }
+            w.press_key(key, ticks, player)
+            std.json.encode(KeyData { actions })
+        }
+        .Point { x, y, press, release, right, scroll, dx, dy, player } => {
+            for v in [x, y, scroll, dx, dy] { if !std.f64.is_finite(v) { fail Refusal { code: "bad_request", message: "the mouse can't go there" } } }
+            w.point(x, y, press, release, right, scroll, Vec2 { x: dx, y: dy }, player)
+            "{}"
+        }
+        .Type { keys, player } => { for k in keys { w.players[player - 1].typed.push(k.clone()) }; "{}" }
+        .Act { id, value, player } => {
+            let on = w.players[player - 1].canvas ?? usual
+            w.act(id, value, on.width.to_f64(), on.height.to_f64(), player)?
+            "{}"
+        }
+        .Canvas { width, height, taller, player } => {
+            if width == 0 || height == 0 || width > MOST_PIXELS || height > MOST_PIXELS || !(taller > 0.0) || !std.f64.is_finite(taller) { fail Refusal { code: "bad_request", message: "a picture can't have that size" } }
+            w.players[player - 1].canvas = .Some(Canvas { width, height, taller })
+            "{}"
+        }
+        .Recalled { name, text, player } => { w.recalled(name, text, player); "{}" }
+        .Join { player } => { w.players[player - 1] = Player { fresh: .Some(true) }; "{}" }
+        .Leave { player } => { w.players[player - 1] = Player { away: .Some(true), fresh: .Some(true) }; "{}" }
+        .LetGo { player } => { w.let_go_of_all(player); "{}" }
+        .Patch { id, change } => { w.patch(id, change)?; whole_of(w, id)? }
+        .Spawn { prefab, pos } => {
+            let id = w.spawn(prefab, pos)?
+            std.json.encode(with_field(empty_object(), "id", text_value(id)))
+        }
+        .Delete { id } => {
+            if w.index_of(id) is .None { fail no_entity(w, id) }
+            std.json.encode(with_field(empty_object(), "deleted", to_value(w.delete(id))))
+        }
+    }
+}

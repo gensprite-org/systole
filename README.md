@@ -153,6 +153,17 @@ A game can do the same in a browser as on a computer, and use other Blood packag
 
 It has been tested in Chromium without a graphics card, and in Chrome on Linux with one. Nobody has tried Firefox or Safari.
 
+## With others
+
+Several people can play a game at their own computers, or in browsers. A game made for [several players](API.md#several-players) needs no more code for that:
+
+```bash
+systole host my-game --lan
+systole join ws://192.168.1.20:4000 my-game --window
+```
+
+The first command opens a room, and the second one joins it from another computer in the same network. [Rooms](DESIGN.md#rooms) in the design says how to play over the internet, how it works, and what it can't do.
+
 ## Work on the engine
 
 To build `systole` from this repository instead, install Blood 0.0.23 with [its own installer](https://github.com/anomalyco/blood):

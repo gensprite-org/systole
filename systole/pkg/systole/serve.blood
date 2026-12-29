@@ -1,34 +1,48 @@
 /// The game's side of the conversation with the `systole` program: one JSON request per line in, one reply per line out.
 namespace systole
 
-/// What `systole` can ask a game to do.
+/// What `systole` can ask a game to do. What names no `player` is about player 1, except for a key and the size of the picture: those
+/// are for everybody, because they share a keyboard and a window.
 @derive(std.Json) @std.Json(tag: "do", rename_all: "snake_case", deny_unknown_fields)
 pub enum Request {
-    /// Sets up the project. Comes first.
-    Open { actions: Vec<Action>, width: u64, height: u64, @std.Json(omit_empty) stretch: Option<Stretch> = .None }
+    /// Sets up the project. Comes first. `more_keys` are the keys of player 2 and those after them, so there is one more player than that.
+    /// With a `lag`, what all but player 1 do is known only so many ticks later, as over a network. `me` is for a game in a room, as in
+    /// [[Request.Sit]].
+    Open { actions: Vec<Action>, width: u64, height: u64, @std.Json(omit_empty) stretch: Option<Stretch> = .None, @std.Json(omit_empty) more_keys: Vec<Vec<Action>> = [], @std.Json(omit_empty) lag: Option<u64> = .None, @std.Json(omit_empty) me: Option<u64> = .None }
     /// Tells what is in the project's models, fonts, sounds and materials. Comes before a scene is loaded.
     Assets { models: Vec<ModelInfo>, fonts: Vec<FontInfo>, sounds: Vec<SoundInfo>, @std.Json(omit_empty) materials: Vec<MaterialInfo> = [] }
     Check { scene: str }
     /// With `drop`, fields that this code doesn't have are left out instead of being mistakes.
     Load { scene: str, drop: bool = false }
-    Step { ticks: u64 = 1 }
+    /// With a lag, a step that is `live` leaves what the game doesn't know yet for the next one, as a window needs it. Any other one
+    /// ends when everything is certain.
+    Step { ticks: u64 = 1, @std.Json(omit_empty) live: Option<bool> = .None }
     Until { condition: str, max: u64 }
-    Input { action: str, ticks: u64 = 1 }
+    Input { action: str, ticks: u64 = 1, @std.Json(omit_empty) player: Option<u64> = .None }
     /// The same for a key or a mouse button, whatever actions have it: see [[World.press_key]].
-    Key { key: str, ticks: u64 = 1 }
+    Key { key: str, ticks: u64 = 1, @std.Json(omit_empty) player: Option<u64> = .None }
     /// Moves the mouse. `press` and `release` are for the left button; `right` says whether the right one is down. `dx` and `dy`
     /// are how far it moved, which counts while the game holds it.
-    Point { x: f64, y: f64, press: bool = false, release: bool = false, right: bool = false, scroll: f64 = 0.0, dx: f64 = 0.0, dy: f64 = 0.0 }
-    Type { keys: Vec<str> }
+    Point { x: f64, y: f64, press: bool = false, release: bool = false, right: bool = false, scroll: f64 = 0.0, dx: f64 = 0.0, dy: f64 = 0.0, @std.Json(omit_empty) player: Option<u64> = .None }
+    Type { keys: Vec<str>, @std.Json(omit_empty) player: Option<u64> = .None }
     /// Says how large the picture is from now on, because the window has another shape: see [[Canvas]].
-    Canvas { width: u64, height: u64, taller: f64 = 1.0 }
+    Canvas { width: u64, height: u64, taller: f64 = 1.0, @std.Json(omit_empty) player: Option<u64> = .None }
     /// Does something to a control of the interface.
-    Act { id: str, value: std.json.Value = .Null }
+    Act { id: str, value: std.json.Value = .Null, @std.Json(omit_empty) player: Option<u64> = .None }
+    /// Everything that was done before a tick in a room, as recordings have it.
+    Deeds { done: Vec<Deed> }
+    /// Says that everybody is at a computer of their own, and who is at this one. That is nobody, or 0, in the room itself.
+    Sit { player: u64 }
+    /// For a game in a room: tells what is done in some ticks, and runs on up to the tick `to`. If one of these ticks has run already with
+    /// something else, the game goes back to it. All ticks before `sure` are certain. The others are a guess.
+    Roll { turns: Vec<Turn>, sure: u64, to: u64 }
+    /// Answers what would be said to something that a player does, without doing it.
+    Would { deed: Deed }
     Get { path: str }
     List { filter: Filter = Filter {} }
-    Frame { limit: u64 = 50 }
-    /// Describes what the camera sees for a viewer that already has these shapes. With a `canvas`, only this picture has that size.
-    Picture { known: Vec<str>, @std.Json(omit_empty) canvas: Option<Canvas> = .None }
+    Frame { limit: u64 = 50, @std.Json(omit_empty) player: Option<u64> = .None }
+    /// Describes what the camera of a player sees for a viewer that already has these shapes. With a `canvas`, only this picture has that size.
+    Picture { known: Vec<str>, @std.Json(omit_empty) canvas: Option<Canvas> = .None, @std.Json(omit_empty) player: Option<u64> = .None }
     /// Describes the world from each of these sides, all in pictures of this size: see [[World.views]].
     Views { sides: Vec<ViewSide>, @std.Json(omit_empty) around: str = "", width: u64, height: u64 }
     Log
@@ -72,8 +86,16 @@ const MAX_LOG: u64 = 1000
 
 @derive(std.Json) struct CheckData { entities: u64, warnings: Vec<Problem>, pictures: Vec<Picture>, @std.Json(omit_empty) dropped: Vec<str> = [] }
 @derive(std.Json) struct KeepData { hash: str, @std.Json(raw) world: str }
-/// `rebound` has the actions for which the player has chosen other keys, and `listening` is the one that waits for a key.
-@derive(std.Json) struct StatusData { entities: u64, held: Vec<Hold>, @std.Json(omit_empty) rebound: Vec<Action> = [], @std.Json(omit_empty) listening: str = "" }
+/// `rebound` has the actions for which the player has chosen other keys, and `listening` is the one that waits for a key. If there are
+/// several players, `players` has this for each of them, and what is beside it is that of player 1.
+@derive(std.Json) struct StatusData { entities: u64, held: Vec<Hold>, @std.Json(omit_empty) rebound: Vec<Action> = [], @std.Json(omit_empty) listening: str = "", @std.Json(omit_empty) players: Vec<PlayerData> = [] }
+/// What a game in a room answers to a [[Request.Roll]]: the tick that it got to, how many new messages there are, what its player has to
+/// tell the room, and the fingerprints of the world at some ticks that are certain now.
+@derive(std.Json) pub struct RollData { tick: u64, logs: u64, @std.Json(omit_empty) news: Vec<Deed> = [], @std.Json(omit_empty) prints: Vec<Print> = [] }
+@derive(std.Json) pub struct Print { tick: u64, hash: str }
+/// How often a game with a lag went back, how many ticks ran again for that, and the most at once.
+@derive(Copy, std.Json) struct GuessedData { times: u64, ticks: u64, most: u64 }
+@derive(std.Json) struct PlayerData { player: u64, @std.Json(omit_empty) away: Option<bool> = .None, held: Vec<Hold>, @std.Json(omit_empty) rebound: Vec<Action> = [], @std.Json(omit_empty) listening: str = "" }
 @derive(std.Json) struct KeyData { actions: Vec<str> }
 @derive(Copy, std.Json) struct StepData { steps: u64, logs: u64 }
 @derive(std.Json) struct UntilData { met: bool, steps: u64, actual: std.json.Value, @std.Json(omit_empty) why: str = "" }
@@ -87,6 +109,7 @@ pub struct Running<G> {
     log: Vec<LogLine>
     dropped: u64
     actions: Vec<Action>
+    more_keys: Vec<Vec<Action>> = []
     /// The size of the picture until a window says something else.
     canvas: Canvas
     stretch: Stretch = Stretch {}
@@ -94,6 +117,9 @@ pub struct Running<G> {
     fonts: Vec<FontInfo>
     sounds: Vec<SoundInfo>
     materials: Vec<MaterialInfo> = []
+    guess: Guess<G> = Guess {}
+    /// Who is at this computer, if the players are at different ones. See [[Request.Sit]].
+    me: Option<u64> = .None
     /// What was read from the files that `copies` name. The world only has it while a request is answered: see [[Running.answer]].
     copy_files: Vec<CopyFile> = []
 }
@@ -109,8 +135,11 @@ fn check_ticks(n: u64) fails { Refusal } {
 /// Answers one request with the JSON of its data. If it fails, the world is as it was before.
 pub fn Running.answer<G: std.Json + Part + std.Clone + std.Storable>(mut r: Running<G>, request: Request, tick: (mut World<G>, Input, mut Commands) -> (), draw: (World<G>, mut Draw) -> ()) -> str needs { Outside } fails { Refusal } {
     match request {
-        .Open { actions, width, height, stretch } => {
+        .Open { actions, width, height, stretch, more_keys, lag, me } => {
+            r.guess.lag = lag ?? 0
+            r.me = me
             r.actions = actions.clone()
+            r.more_keys = more_keys.clone()
             r.stretch = stretch ?? Stretch {}
             r.canvas = r.stretch.canvas(width, height, (width.to_f64(), height.to_f64()))
             return "{}"
@@ -133,11 +162,18 @@ pub fn Running.answer<G: std.Json + Part + std.Clone + std.Storable>(mut r: Runn
             w.materials = r.materials.clone()
             w.usual = if r.stretch.is_usual() { .None } else { .Some(r.canvas) }
             // It comes from other settings.
-            if !r.stretch.varies() { w.canvas = .None }
+            if !r.stretch.varies() { for i in 0..w.players.len() { w.players[i].canvas = .None } }
+            w.more_keys = r.more_keys.clone()
+            // How many seats a room has is in its world.
+            if (r.me ?? 0) == 0 { while w.players.len() < r.more_keys.len() + 1 { w.players.push(Player {}) } }
             let n = w.entities.len()
+            w.apart = r.me is .Some(_)
+            // A room begins without anybody in it.
+            if r.me is .Some(0) && w.tick == 0 { for i in 0..w.players.len() { w.players[i] = Player { away: .Some(true) } } }
             w.read_copies()
             r.copy_files = std.mem.take(mut w.copy_files)
             r.world = .Some(w)
+            r.guess = Guess { lag: r.guess.lag }
             return std.json.encode(CheckData { entities: n, warnings: e.warnings.clone(), pictures: e.pictures.clone(), dropped: d.dropped.clone() })
         }
         .Log => {
@@ -149,6 +185,10 @@ pub fn Running.answer<G: std.Json + Part + std.Clone + std.Storable>(mut r: Runn
         }
         _ => {}
     }
+
+    if request is .Sit { player } { r.me = .Some(player); if r.world is .Some(w) { let same = w.clone(); same.apart = true; r.world = .Some(same) }; return "{}" }
+    if r.me is .Some(_) { if r.answer_in_room(request, tick)? is .Some(data) { return data.clone() } }
+    if r.guess.lag > 0 { if r.answer_late(request, tick, draw)? is .Some(data) { return data.clone() } }
 
     // Everything below works on a copy, so a request that fails halfway leaves no trace.
     let .Some(w) = r.world.clone() else { fail nothing_loaded() }
@@ -164,13 +204,12 @@ pub fn Running.answer<G: std.Json + Part + std.Clone + std.Storable>(mut r: Runn
 /// Answers a request that needs a world, and says whether it has changed it.
 fn Running.answer_in<G: std.Json + Part + std.Clone + std.Storable>(mut r: Running<G>, mut w: World<G>, request: Request, tick: (mut World<G>, Input, mut Commands) -> (), draw: (World<G>, mut Draw) -> ()) -> (str, bool) needs { Outside } fails { Refusal } {
     let changed = true
-    let on = w.canvas ?? r.canvas
     let data = match request {
-        .Step { ticks } => {
+        .Step { ticks, .. } => {
             check_ticks(ticks)?
             let log: Vec<LogLine> = []
             // Messages are kept even when a tick fails, because they may say why.
-            for i in 0..ticks { if (try advance(mut w, mut log, on.width, on.height, tick)) is .Err(why) { r.keep_log(move log); fail why.clone() } }
+            for i in 0..ticks { if (try advance(mut w, mut log, r.canvas.width, r.canvas.height, tick)) is .Err(why) { r.keep_log(move log); fail why.clone() } }
             let logs = log.len()
             r.keep_log(move log)
             std.json.encode(StepData { steps: ticks, logs })
@@ -182,76 +221,53 @@ fn Running.answer_in<G: std.Json + Part + std.Clone + std.Storable>(mut r: Runni
             let v = w.judge(c)?
             let steps: u64 = 0
             while !v.met && steps < max {
-                if (try advance(mut w, mut log, on.width, on.height, tick)) is .Err(why) { r.keep_log(move log); fail why.clone() }
+                if (try advance(mut w, mut log, r.canvas.width, r.canvas.height, tick)) is .Err(why) { r.keep_log(move log); fail why.clone() }
                 steps += 1
                 v = w.judge(c)?
             }
             r.keep_log(move log)
             std.json.encode(UntilData { met: v.met, steps, actual: v.actual.clone(), why: v.why.clone() })
         }
-        .Input { action, ticks } => {
-            if ticks > 0 { check_ticks(ticks)? }
-            check_action(r.actions, action)?
-            w.hold(action, ticks)
-            "{}"
+        .Deeds { done } => { for d in done { let _nothing = try w.obey(d, r.canvas) }; "{}" }
+        .Would { deed } => { changed = false; w.obey(deed, r.canvas)? }
+        .Picture { known, canvas, player } => {
+            changed = false
+            let who = player ?? 1
+            w.check_player(who)?
+            if canvas is .Some(_) { w.players[who - 1].canvas = canvas }
+            std.json.encode(r.seen(w, known, draw, who)?)
         }
-        .Key { key, ticks } => {
-            if ticks > 0 { check_ticks(ticks)? }
-            check_key(key)?
-            let actions = w.actions_on(key)
-            if w.listening is .Some(l) { actions = [l.action.clone()] }
-            w.press_key(key, ticks)
-            std.json.encode(KeyData { actions })
-        }
-        .Point { x, y, press, release, right, scroll, dx, dy } => {
-            for v in [x, y, scroll, dx, dy] { if !std.f64.is_finite(v) { fail Refusal { code: "bad_request", message: "the mouse can't go there" } } }
-            w.point(x, y, press, release, right, scroll, Vec2 { x: dx, y: dy })
-            "{}"
-        }
-        .Type { keys } => { for k in keys { w.typed.push(k.clone()) }; "{}" }
-        .Act { id, value } => { w.act(id, value, on.width.to_f64(), on.height.to_f64())?; "{}" }
-        .Canvas { width, height, taller } => {
-            if width == 0 || height == 0 || width > MOST_PIXELS || height > MOST_PIXELS || !(taller > 0.0) || !std.f64.is_finite(taller) { fail Refusal { code: "bad_request", message: "a picture can't have that size" } }
-            w.canvas = .Some(Canvas { width, height, taller })
-            "{}"
-        }
-        .Picture { known, canvas } => { changed = false; if canvas is .Some(_) { w.canvas = canvas }; std.json.encode(r.seen(w, known, draw)?) }
         .Views { sides, around, width, height } => {
             changed = false
             if sides.len() == 0 || sides.len() > VIEW_SIDES.len() || width == 0 || height == 0 || width > MOST_PIXELS || height > MOST_PIXELS { fail Refusal { code: "bad_request", message: "there are no such views" } }
             std.json.encode(w.views(sides, around, width, height, draw)?)
         }
-        .Patch { id, change } => { w.patch(id, change)?; whole_of(w, id)? }
-        .Spawn { prefab, pos } => {
-            let id = w.spawn(prefab, pos)?
-            std.json.encode(with_field(empty_object(), "id", text_value(id)))
+        other => {
+            let deeds = w.deeds_of(other)
+            if deeds.len() == 0 { changed = false; look_only(w, other, r.canvas)? } else { w.obey_all(deeds, r.canvas)? }
         }
-        .Delete { id } => {
-            if w.index_of(id) is .None { fail no_entity(w, id) }
-            std.json.encode(with_field(empty_object(), "deleted", to_value(w.delete(id))))
-        }
-        other => { changed = false; look_only(w, other, on.width, on.height)? }
     }
     // The change may have brought copies from a file that nobody has read yet.
     if changed { w.read_copies() }
     (data, changed)
 }
 
-/// What the camera sees, for a viewer in the same program. [[Request.Picture]] is the same for one in another program.
-pub fn Running.picture<G: std.Json + Part + std.Clone + std.Storable>(mut r: Running<G>, known: Vec<str>, draw: (World<G>, mut Draw) -> ()) -> Scenery fails { Refusal } {
+/// What the camera of a player sees, for a viewer in the same program. [[Request.Picture]] is the same for one in another program.
+pub fn Running.picture<G: std.Json + Part + std.Clone + std.Storable>(mut r: Running<G>, known: Vec<str>, draw: (World<G>, mut Draw) -> (), player: u64 = 1) -> Scenery fails { Refusal } {
     let .Some(w) = r.world else { fail nothing_loaded() }
-    if r.copy_files.len() == 0 { return r.seen(w, known, draw)? }
+    w.check_player(player)?
+    if r.copy_files.len() == 0 { return r.seen(w, known, draw, player)? }
     // `draw` may want to know where the copies are.
     let own = w.clone()
     own.copy_files = std.mem.take(mut r.copy_files)
-    let seen = try r.seen(own, known, draw)
+    let seen = try r.seen(own, known, draw, player)
     r.copy_files = std.mem.take(mut own.copy_files)
     seen?
 }
 
-fn Running.seen<G: std.Json + Part + std.Clone + std.Storable>(r: Running<G>, w: World<G>, known: Vec<str>, draw: (World<G>, mut Draw) -> ()) -> Scenery fails { Refusal } {
-    let on = w.canvas ?? r.canvas
-    let s = w.scenery(on.width, on.height, known, draw)?
+fn Running.seen<G: std.Json + Part + std.Clone + std.Storable>(r: Running<G>, w: World<G>, known: Vec<str>, draw: (World<G>, mut Draw) -> (), player: u64) -> Scenery fails { Refusal } {
+    let on = w.players[player - 1].canvas ?? r.canvas
+    let s = w.scenery(on.width, on.height, known, draw, player)?
     if !r.stretch.is_usual() { s.stretch = .Some(r.stretch) }
     s
 }
@@ -267,14 +283,19 @@ fn whole_of<G: std.Json>(w: World<G>, id: str) -> str fails { Refusal } {
 }
 
 /// The requests that can't change anything.
-fn look_only<G: std.Json + Part>(w: World<G>, request: Request, width: u64, height: u64) -> str fails { Refusal } {
+fn look_only<G: std.Json + Part>(w: World<G>, request: Request, usual: Canvas) -> str fails { Refusal } {
     match request {
         .Get { path } => match w.look(path)? {
             .Here { value } => std.json.encode(value)
             .Absent { why, hint } => fail Refusal { code: "not_found", at: path.clone(), message: why.clone(), hint: hint.clone() }
         }
         .List { filter } => std.json.encode(w.list(filter)?)
-        .Frame { limit } => std.json.encode(w.frame(width, height, limit)?)
+        .Frame { limit, player } => {
+            let who = player ?? 1
+            w.check_player(who)?
+            let on = w.players[who - 1].canvas ?? usual
+            std.json.encode(w.frame(on.width, on.height, limit, who)?)
+        }
         .Expect { condition: text } => {
             let v = w.judge(condition<G>(text)?)?
             std.json.encode(ExpectData { met: v.met, actual: v.actual.clone(), why: v.why.clone() })
@@ -285,7 +306,11 @@ fn look_only<G: std.Json + Part>(w: World<G>, request: Request, width: u64, heig
             std.json.encode(KeepData { hash: fingerprint_of(world), world })
         }
         .Hash => std.json.encode(with_field(empty_object(), "hash", text_value(fingerprint(w))))
-        .Status => std.json.encode(StatusData { entities: w.entities.len(), held: w.holds(), rebound: w.rebound.clone(), listening: if w.listening is .Some(l) { l.action.clone() } else { "" } })
+        .Status => {
+            let all: Vec<PlayerData> = []
+            for i in 0..w.players.len() { let p = w.players[i].clone(); all.push(PlayerData { player: i + 1, away: p.away, held: w.holds(i + 1), rebound: p.rebound.clone(), listening: if p.listening is .Some(l) { l.action.clone() } else { "" } }) }
+            std.json.encode(StatusData { entities: w.entities.len(), held: all[0].held.clone(), rebound: all[0].rebound.clone(), listening: all[0].listening.clone(), players: if all.len() > 1 { all.clone() } else { [] } })
+        }
         _ => fail Refusal { code: "bad_request", message: "the game can't do that" }
     }
 }
@@ -378,7 +403,13 @@ pub fn check_json(path: str, text: str) fails { Refusal } {
     /// How many bytes its program has, and its files, by their paths from the game's folder.
     program: u64
     files: Vec<PageFile>
+    /// What it takes to join a room.
+    @std.Json(omit_empty) room: Option<PageRoom> = .None
 }
+
+/// The `address` of a room is the one of the exported game, or the one that the page was opened with, or nothing if the game is played
+/// alone. `key` is the one of a seat that this page had before it was loaded again.
+@derive(std.Json) pub struct PageRoom { address: str, engine: str, game: str, players: u64, guess: bool, delay: u64, @std.Json(omit_empty) key: str = "" }
 
 @derive(std.Json) pub struct PageFile { path: str, bytes: u64 }
 
@@ -400,6 +431,7 @@ pub layer Outside.Pipe: Outside needs { std.sys.Stdio } {
     fn save(path: str, text: str) fails { Refusal } { let _done = ask_outside(Wanted { want: "save", file: path.clone(), text: text.clone() })? }
     fn remember(name: str, text: str) fails { Refusal } { let _done = ask_outside(Wanted { want: "remember", file: name.clone(), text: text.clone() })? }
     fn recall(name: str) -> str fails { Refusal } { ask_outside(Wanted { want: "recall", file: name.clone() })? }
+    fn peek(name: str) -> str fails { Refusal } { ask_outside(Wanted { want: "peek", file: name.clone() })? }
     fn wish(what: str) { let _done = try ask_outside(Wanted { want: "window", file: what.clone() }) }
 }
 

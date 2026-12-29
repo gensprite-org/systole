@@ -13,8 +13,9 @@ const APP_PROGRAM: str = "game"
 /// The folders of a game that are packed.
 const SHIPPED: [str; 3] = ["scenes", "data", "assets"]
 
-/// `name` is the name of the folder for what the game remembers on a player's computer.
-@derive(std.Json) struct Mark { systole_export: u32, name: str, engine: str }
+/// `name` is the name of the folder for what the game remembers on a player's computer, and `identity` says for rooms which game exactly
+/// this is: see [[Project.identity]].
+@derive(std.Json) struct Mark { systole_export: u32, name: str, engine: str, @std.Json(omit_empty) identity: str = "" }
 
 /// Where the parts of a packed game are: its data, and the program made from its code.
 struct Packed { data: str, code: str }
@@ -279,7 +280,7 @@ fn pack(project: Project, short: str, code: str, root: str) -> (str, Packing) ne
     p.game(project, to.data)?
     p.licenses(me, std.path.join(to.data, "licenses"))?
     let mark = std.path.join(to.data, MARK)
-    if (try std.sys.write_text(mark, std.json.encode(Mark { systole_export: 1, name: name.clone(), engine: version().trim() }).concat("\n"))) is .Err(e) { fail cant_write(mark, e) }
+    if (try std.sys.write_text(mark, std.json.encode(Mark { systole_export: 1, name: name.clone(), engine: version().trim(), identity: project.identity() }).concat("\n"))) is .Err(e) { fail cant_write(mark, e) }
     if is_mac {
         let about = std.path.join(root, "$start/Contents/Info.plist")
         if (try std.sys.write_text(about, info_plist(name, short))) is .Err(e) { fail cant_write(about, e) }
@@ -308,10 +309,67 @@ fn player_folder(name: str) -> str needs { std.sys.Env } {
     if base == "" { "" } else { std.path.join(base, name) }
 }
 
+/// How an exported game was started. It plays by itself, or in the room that project.json names, but with `--join ADDRESS` in another one
+/// and with `--alone` in none. `--host` makes it a room, without a window, for a server for example. `proof` is for testing.
+struct Started { proof: str = "", way: Way = Way {}, alone: bool = false }
+
+fn started(given: Vec<str>) -> Started needs { std.sys.Fs } fails { systole.Refusal } {
+    let s = Started {}
+    let i: u64 = 0
+    while i < given.len() {
+        let value = if i + 1 < given.len() { given[i + 1].clone() } else { "" }
+        i += 2
+        match given[i - 2] {
+            "--proof" => { s.proof = full_path(value) }
+            "--join" => { let _good = address_of(value)?; s.way.join = value }
+            "--port" => { s.way.door = .Some(std.num.parse_u64(value) ?? fail refuse("bad_request", "--port", "`$value` isn't the number of a port", "")) }
+            "--players" => { s.way.players = std.num.clamp(std.num.parse_u64(value) ?? fail refuse("bad_request", "--players", "`$value` isn't a number", ""), 1, systole.MOST_PLAYERS) }
+            "--alone" => { s.alone = true; i -= 1 }
+            "--lan" => { s.way.lan = true; i -= 1 }
+            "--host" => { if s.way.door is .None { s.way.door = .Some(ROOM_PORT) }; i -= 1 }
+            // Systems add words of their own to programs that people start with a click.
+            _ => { i -= 1 }
+        }
+    }
+    s
+}
+
+test "an exported game can be a room, a guest, or alone" {
+    provide { std.sys.MemFs } {
+        let room = started(["--host", "--port", "81", "--lan", "--players", "99"])?.way
+        assert room.door == .Some(81) && room.lan && room.players == systole.MOST_PLAYERS && started(["--port", "7", "--host"])?.way.door == .Some(7)
+        assert started(["--join", "ws://a:5"])?.way.join == "ws://a:5" && started(["-psn_0_1", "--alone"])?.alone
+        assert !started([])?.way.is_in_room() && (try started(["--join", "nowhere://"])).is_err() && (try started(["--host", "--port"])).is_err()
+    }
+}
+
+/// Runs an exported game as a room, until somebody stops the program or it has trouble again and again.
+fn play_room(p: Packed, way: Way) -> u8 needs { Hosting, std.sys.Stdio } fails { systole.Refusal } {
+    std.sys.Process.ignore_sigpipe()
+    let project = Project.open(p.data)?
+    project.known_as = mark_of(p).identity
+    let folder = std.path.join(std.sys.Env.var("TMPDIR") ?? std.sys.Env.var("TEMP") ?? "/tmp", "systole-room-${std.sys.Process.pid()}")
+    let first = project.scene.clone()
+    let h = new_host(mark_of(p).name, project.played(way), p.code, folder, "", false)
+    h.way = way.clone()
+    let ready = try h.load(first)
+    if ready is .Ok(_) { if (try h.enter_room()) is .Err(why) { ready = .Err(why.clone()) } }
+    if ready is .Err(why) { Host.leave(move h); fail why.clone() }
+    print_line(std.json.encode(h.with[0].told()))
+    while !h.with[0].stopped {
+        h.play_together(h.with[0].patience())
+        for l in h.log { print_line("tick ${l.tick}: ${l.text}") }
+        h.log = []
+    }
+    let why = h.live.trouble.clone() ?? refuse("crashed", "", "the room has stopped", "")
+    Host.leave(move h)
+    fail why
+}
+
 /// Plays the packed game in a window until that is closed. With `proof`, the first picture also goes to that PNG file.
 /// Nobody reads JSON here, so what goes wrong is told in words. Answers how the program ends.
-fn play_packed(p: Packed, proof: str) -> u8 needs { Showing } {
-    match try play_or_why(p, proof) {
+fn play_packed(p: Packed, given: Vec<str>) -> u8 needs { Showing } {
+    match try play_or_why(p, given) {
         .Ok(is_good) => if is_good { 0 } else { 1 }
         .Err(why) => {
             let words = "${why.message}${if why.hint == "" { "" } else { " (${why.hint})" }}\n"
@@ -330,7 +388,9 @@ fn mark_of(p: Packed) -> Mark needs { std.sys.Fs } {
 /// The file beside a player's saves that says why the game stopped by itself the last time.
 const TROUBLE: str = "trouble.txt"
 
-fn play_or_why(p: Packed, proof: str) -> bool needs { Showing } fails { systole.Refusal } {
+fn play_or_why(p: Packed, given: Vec<str>) -> bool needs { Showing } fails { systole.Refusal } {
+    let s = started(given)?
+    if s.way.door is .Some(_) { return play_room(p, s.way)? == 0 }
     std.sys.Process.ignore_sigpipe()
     let mark = mark_of(p)
     let folder = player_folder(mark.name)
@@ -340,14 +400,20 @@ fn play_or_why(p: Packed, proof: str) -> bool needs { Showing } fails { systole.
     let entries: Vec<std.sys.DirEntry> = std.sys.Fs.list(folder) ?? []
     for e in entries { if e.name.starts_with("running-") { let _gone = try std.sys.Fs.remove(std.path.join(folder, e.name)) } }
     let project = Project.open(p.data)?
+    if s.way.join == "" && !s.alone { s.way.join = project.room.address.clone() }
+    project = project.played(s.way)
+    project.known_as = mark.identity.clone()
     project.edits = .Some(Edited { dir: p.data.clone(), program: p.code.clone() })
     let first = project.scene.clone()
     let h = new_host(mark.name, project.clone(), p.code, std.path.join(folder, "running-${std.sys.Process.pid()}"), std.path.join(folder, "saves"), true)
     h.report = std.path.join(folder, TROUBLE)
-    if (try h.load(first)) is .Err(why) { Host.leave(move h); fail why }
+    h.way = s.way.clone()
+    let ready = try h.load(first)
+    if ready is .Ok(_) { if (try h.enter_room()) is .Err(why) { ready = .Err(why.clone()) } }
+    if ready is .Err(why) { Host.leave(move h); fail why.clone() }
     let behind = Behind { sessions: "", name: mark.name.clone(), here: [] }
     behind.here.push(move h)
-    let shown = try show_window(mut behind, project, proof)
+    let shown = try show_window(mut behind, project, s.proof)
     let is_good = behind.here[0].live.trouble is .None
     Behind.leave(move behind)
     shown?
@@ -368,7 +434,8 @@ fn Host.sorry(mut h: Host) -> str needs { std.sys.Fs } {
 /// Ends the game, whose program stays.
 fn Host.leave(move h: Host) needs { Hosting } {
     h.end_game()
-    let Host { game, tab, .. } = move h
+    let Host { game, tab, with, .. } = move h
+    close_together(move with)
     game.drain_with { move g => forget_game(move g) }
     close_tab(move tab)
 }

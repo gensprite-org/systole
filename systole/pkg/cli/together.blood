@@ -1,0 +1,427 @@
+/// What makes a session a room, or a guest in one: the connections, the clock, and what goes from one to the other. What a room and a
+/// guest do with the messages is in pkg/systole/room.blood.
+///
+/// In both, time passes by itself. A session that isn't in a room does nothing between two commands.
+namespace systole_cli
+
+/// How `systole start`, `host` and `join` were asked to play a game. `players` is 0 if project.json decides that. A room has a `door`, the
+/// number of a port, that only this computer can reach unless `lan` says otherwise. A guest has the address of a room to `join`.
+@derive(std.Json) pub struct Way { players: u64 = 0, lag: u64 = 0, @std.Json(omit_empty) door: Option<u64> = .None, lan: bool = false, @std.Json(omit_empty) join: str = "" }
+
+fn Way.is_in_room(w: Way) -> bool { w.door is .Some(_) || w.join != "" }
+
+/// Which port a room has if nobody says so.
+const ROOM_PORT: u64 = 4000
+/// How long a guest waits before it calls again, and before `systole join` gives up, in nanoseconds.
+const CALL_AGAIN: u64 = 1000000000
+const LONGEST_CALL: u64 = 10000000000
+/// A room that has trouble twice in this time stops.
+const TROUBLE_AGAIN: u64 = 5000000000
+/// The most entries that the recording of a room has before it starts over, so that a room can run for weeks.
+const MOST_DONE: u64 = 100000
+
+pub linear struct Together {
+    waiting: std.sys.Poller
+    /// The room's door, or nothing for a guest.
+    door: Vec<std.os.Fd>
+    lines: Vec<Line>
+    last: u64 = COMMANDS
+    /// One of these two has one.
+    room: Vec<systole.Room> = []
+    guest: Vec<systole.Guest> = []
+    address: str
+    /// What somebody gets to read who opens the address in a browser.
+    about: str
+    /// What was heard and who has hung up since the last time.
+    heard: Vec<(u64, str)> = []
+    ended: Vec<(u64, str)> = []
+    before: u64 = 0
+    owed: u64 = 0
+    stopped: bool = false
+    /// When a guest calls again, and why it isn't in the room.
+    again: u64 = 0
+    why: str = ""
+    /// Up to which tick everything is in the recording.
+    noted: u64 = 0
+    /// When there was trouble the last time.
+    trouble: u64 = 0
+    commands: Option<i32> = .None
+    knocked: bool = false
+}
+
+/// What two computers have to have in common to play together, besides the engine: a number that stands for the game's code, scenes
+/// and assets. An exported game has no code to look at, so it brings the number along.
+fn Project.identity(p: Project) -> str needs { std.sys.Fs } {
+    if p.known_as != "" { return p.known_as.clone() }
+    let sum: u64 = 0
+    let all: Vec<str> = ["project.json", "package.lock"]
+    for folder in ["src", "scenes", "data", "assets"] { for name in files_below(std.path.join(p.dir, folder)) { all.push("$folder/$name") } }
+    all.sort()
+    for name in all {
+        if name.starts_with(".") || name.contains("/.") { continue }
+        // Git may change how lines end on Windows.
+        if (try std.sys.Fs.read(std.path.join(p.dir, name))) is .Ok(data) { if name.ends_with(".blood") || name.ends_with(".json") || name.ends_with(".wgsl") || name.ends_with(".lock") { data.retain { c => c != '\r' } }; sum = std.hash.xxh64(data, std.hash.xxh64(std.bytes.of_str(name), sum)) }
+    }
+    "$sum"
+}
+
+fn no_wire(e: std.sys.IoError) -> systole.Refusal { refuse("no_socket", "", "can't wait for messages: ${io_words(e)}", "") }
+
+/// Opens a room for this game, whose `identity` was taken when it was built.
+fn open_room(project: Project, identity: str, way: Way) -> Together needs { Hosting } fails { systole.Refusal } {
+    let port = way.door ?? ROOM_PORT
+    if port > 65535 { fail refuse("bad_request", "--port", "there is no port $port", "ports go from 1 to 65535") }
+    let at = if way.lan { std.sys.SocketAddr.unspecified(port.to_u16()) } else { std.sys.SocketAddr.localhost(port.to_u16()) }
+    let door = match try std.sys.Net.listen(at, std.sys.ListenOptions { reuse_addr: true, reuse_port: false, backlog: 128 }) { .Ok(fd) => move fd, .Err(e) => fail refuse("no_socket", "$port", "can't open a room at port $port: ${io_words(e)}", "another program may have it; choose one with --port") }
+    let real = std.sys.Net.local_port(door) ?? port.to_u16()
+    let waiting = match try std.sys.Poll.open() { .Ok(w) => w, .Err(e) => { std.sys.Net.close_quiet(move door); fail no_wire(e) } }
+    let _heard = try std.sys.Poll.register_fd(mut waiting, door.borrow(), std.sys.Token { raw: DOOR }, std.sys.Interest.of(.Readable))
+    let doors: Vec<std.os.Fd> = Vec.new_linear<std.os.Fd>()
+    doors.push_linear(move door)
+    let title = if project.title.trim() == "" { last_name(project.dir) } else { project.title.clone() }
+    let room = systole.Room.new(version().trim(), identity, project.more_keys.len() + 1)
+    Together { waiting, door: move doors, lines: Vec.new_linear<Line>(), room: [room], address: "ws://localhost:$real", about: "This is a room for \"$title\", a game made with Systole. Join it with `systole join`.\n", before: std.sys.Clock.now() }
+}
+
+/// Gets ready to call a room.
+fn join_room(project: Project, identity: str, address: str) -> Together needs { Hosting } fails { systole.Refusal } {
+    let _good = address_of(address)?
+    let waiting = match try std.sys.Poll.open() { .Ok(w) => w, .Err(e) => fail no_wire(e) }
+    let guest = systole.Guest { engine: version().trim(), game: identity.clone(), guesses: project.room.guess, delay: project.room.delay }
+    Together { waiting, door: Vec.new_linear<std.os.Fd>(), lines: Vec.new_linear<Line>(), guest: [guest], address: address.clone(), about: "", before: std.sys.Clock.now() }
+}
+
+fn Together.close(move t: Together) needs { Hosting } {
+    // Then the others needn't wait for this player.
+    if t.guest.len() > 0 { t.tell(0, std.json.encode(systole.ToRoom.Bye)); t.send() }
+    let Together { waiting, door, lines, .. } = move t
+    let _closed = try std.sys.Poll.close(mut waiting)
+    lines.drain_with({ move l => end_line(move l) })
+    door.drain_with({ move fd => std.sys.Net.close_quiet(move fd) })
+}
+
+fn close_together(move all: Vec<Together>) needs { Hosting } { all.drain_with({ move t => Together.close(move t) }) }
+
+/// Also notices commands that come to the session's socket, as [[Tab.watch]] does.
+fn Together.watch(mut t: Together, commands: Link) needs { std.sys.Poll } {
+    t.knocked = false
+    if t.commands is .Some(_) { return }
+    if commands is .Fd(fd) {
+        t.commands = .Some(fd.borrow().raw_fd())
+        let _heard = try std.sys.Poll.register_fd(mut t.waiting, fd.borrow(), std.sys.Token { raw: COMMANDS }, std.sys.Interest.of(.Readable))
+    }
+}
+
+/// Waits for whatever comes next, for at most so many nanoseconds, and takes it.
+fn Together.wait(mut t: Together, most: u64) needs { Hosting } {
+    let events: Vec<std.sys.PollEvent> = []
+    let _got = try std.sys.Poll.wait(mut t.waiting, mut events, .Some(most))
+    let now = std.sys.Clock.now()
+    for e in events {
+        if e.token.raw == COMMANDS {
+            t.knocked = true
+            if t.commands is .Some(raw) { let _quiet = try std.sys.Poll.deregister(mut t.waiting, raw) }
+            t.commands = .None
+            continue
+        }
+        if e.token.raw == DOOR {
+            let .Ok(fd) = try std.sys.Net.accept_nonblocking(t.door[0]) else { continue }
+            t.last += 1
+            let _heard = try std.sys.Poll.register_fd(mut t.waiting, fd.borrow(), std.sys.Token { raw: t.last }, std.sys.Interest.of(.Readable))
+            t.lines.push_linear(new_line(t.last, move fd, false, .Greeting, now))
+            continue
+        }
+        for i in 0..t.lines.len() { if t.lines[i].number == e.token.raw {
+            let come = t.lines[i].pull(t.about)
+            for text in come { t.heard.push((e.token.raw, text.clone())) }
+            t.lines[i].push(mut t.waiting)
+        } }
+    }
+    let at: u64 = 0
+    while at < t.lines.len() {
+        if !(t.lines[at].stage is .Open) && now > t.lines[at].since + SLOWEST_HELLO { t.lines[at].is_over = true; t.lines[at].why = "nobody answers there" }
+        if !t.lines[at].is_over { at += 1; continue }
+        t.ended.push((t.lines[at].number, t.lines[at].why.clone()))
+        let _quiet = try std.sys.Poll.deregister_fd(mut t.waiting, t.lines[at].fd.borrow())
+        if (try t.lines.swap_remove(at)) is .Ok(l) { end_line(move l) }
+    }
+}
+
+/// Sends a message on the line with this number, or on every line if that is 0.
+fn Together.tell(mut t: Together, number: u64, text: str) needs { Hosting } { for i in 0..t.lines.len() { if number == 0 || t.lines[i].number == number { t.lines[i].say(text) } } }
+
+/// Sends what the room or the guest has to say.
+fn Together.send(mut t: Together) needs { Hosting } {
+    if t.room.len() > 0 {
+        for (caller, m) in t.room[0].take_out() {
+            t.tell(caller, std.json.encode(m))
+            // Whoever can't stay hears why, and then the line ends.
+            if m is .No { .. } { for i in 0..t.lines.len() { if t.lines[i].number == caller { t.lines[i].is_page = true } } }
+        }
+    }
+    if t.guest.len() > 0 { for m in t.guest[0].take_out() { t.tell(0, std.json.encode(m)) } }
+    for i in 0..t.lines.len() { t.lines[i].push(mut t.waiting) }
+}
+
+/// A key for a seat that nobody can guess.
+fn seat_key() -> str needs { std.sys.Random } {
+    let dice: Vec<u8> = std.sys.Random.bytes(16) ?? []
+    let key = ""
+    for b in dice { for x in [b / 16, b % 16] { key.push_byte(if x < 10 { '0' + x } else { 'a' + (x - 10) }) } }
+    key
+}
+
+/// How long nothing has to be done if no message comes.
+fn Together.patience(t: Together) -> u64 needs { std.sys.Clock } {
+    let due = if t.room.len() > 0 { if t.stopped || t.room[0].is_empty() { return 1000000000 }; TICK_NS } else { if t.lines.len() == 0 { return 50000000 }; TICK_NS / 2 }
+    let gone = std.sys.Clock.now() - std.num.min(t.before, std.sys.Clock.now()) + t.owed
+    if gone >= due { 0 } else { due - gone }
+}
+
+const TICK_NS: u64 = 1000000000 / systole.TICKS_PER_SECOND
+
+/// The player at this computer: in a room there is none, which is 0.
+fn Host.at_home(h: Host) -> Option<u64> { if h.with.len() == 0 { .None } else if h.with[0].guest.len() > 0 { .Some(h.with[0].guest[0].player) } else { .Some(0) } }
+
+fn Host.is_room(h: Host) -> bool { h.with.len() > 0 && h.with[0].room.len() > 0 }
+
+/// Lets time pass for a session in a room, for at most so many nanoseconds until something comes.
+fn Host.play_together(mut h: Host, most: u64) needs { Hosting } {
+    h.with[0].wait(most)
+    let now = std.sys.Clock.now()
+    let passed = now - std.num.min(h.with[0].before, now)
+    h.with[0].before = now
+    let went = if h.is_room() { try h.run_room(now, passed) } else { try h.run_guest(now, passed) }
+    if went is .Err(why) { h.stumble(why, now) }
+    h.with[0].send()
+}
+
+/// Something went wrong in the game. A room goes on with the world as it was before, unless that happens again and again, and a guest
+/// takes the world of the room.
+fn Host.stumble(mut h: Host, why: systole.Refusal, now: u64) needs { Hosting } {
+    h.live.trouble = .Some(why.clone())
+    h.pull_log()
+    let often = h.with[0].trouble != 0 && now < h.with[0].trouble + TROUBLE_AGAIN
+    h.with[0].trouble = now
+    if !h.is_room() { if !often { h.with[0].guest[0].want_world() }; return }
+    if often || h.game.len() == 0 { h.with[0].stopped = true; h.live.playing = false; return }
+    let _ = try h.go_from_here()
+}
+
+/// Has the room take the game's world as it is now, and give it to everybody.
+fn Host.go_from_here(mut h: Host) needs { Hosting } fails { systole.Refusal } {
+    h.begin_history()?
+    h.with[0].room[0].move_to(h.tick, systole.seats_in(h.now))
+    h.with[0].noted = h.tick
+    h.with[0].owed = 0
+}
+
+fn Host.run_room(mut h: Host, now: u64, passed: u64) needs { Hosting } fails { systole.Refusal } {
+    let heard = h.with[0].heard.clone()
+    h.with[0].heard = []
+    for (caller, text) in heard {
+        match try std.json.decode<systole.ToRoom>(text) {
+            .Ok(m) => h.with[0].room[0].hear(caller, m, now, seat_key())
+            .Err(_) => { for i in 0..h.with[0].lines.len() { if h.with[0].lines[i].number == caller { h.with[0].lines[i].is_over = true } } }
+        }
+    }
+    let ended = h.with[0].ended.clone()
+    h.with[0].ended = []
+    for (caller, _why) in ended { h.with[0].room[0].hang_up(caller) }
+    if h.game.len() == 0 { return }
+    if h.with[0].room[0].wants_world() { h.keep()?; h.with[0].room[0].show(h.now) }
+    if h.with[0].stopped || h.with[0].room[0].is_empty() { h.with[0].owed = 0; return }
+    // A computer that is too slow for more plays slower, and the guests with it.
+    let owed = std.num.min(h.with[0].owed + passed, TICK_NS * 8)
+    let due = owed / TICK_NS
+    h.with[0].owed = owed - due * TICK_NS
+    if due == 0 { return }
+    let turns = h.with[0].room[0].go_on(due, now)
+    let to = h.with[0].room[0].tick
+    let d = std.json.decode<systole.RollData>(h.data(.Roll { turns: turns.clone(), sure: to, to })?) ?? systole.RollData { tick: to, logs: 0 }
+    h.with[0].room[0].compare_with(d.prints)
+    h.live.stamp += 1
+    if d.logs > 0 { h.pull_log() }
+    h.note(turns, to)?
+}
+
+/// Adds what was decided in some ticks to the recording.
+fn Host.note(mut h: Host, turns: Vec<systole.Turn>, to: u64) needs { Hosting } fails { systole.Refusal } {
+    // What the game asked for on the way is in the turns already.
+    if h.game.len() > 0 { let _files = h.game[0].take_files() }
+    let all = turns.clone()
+    all.sort_by { a, b => a.tick.cmp(b.tick) }
+    let at = h.with[0].noted
+    // A player needs no recording.
+    if h.for_player { h.with[0].noted = std.num.max(at, to); return }
+    for t in all { if t.tick >= at {
+        h.did_steps(t.tick - at, t.tick)
+        h.history.push(Done { request: .Deeds { done: t.done.clone() }, tick: t.tick })
+        at = t.tick
+    } }
+    if to > at { h.did_steps(to - at, to) }
+    h.with[0].noted = std.num.max(at, to)
+    if h.loose >= systole.TICKS_PER_SECOND { h.keep()?; let last = h.history.len(); if last > 0 { h.history[last - 1].hash = h.hash.clone() } }
+    if h.history.len() > MOST_DONE { h.begin_history()? }
+}
+
+/// Notes that ticks have run, up to `tick`. Those after the last time that the world was kept become one step.
+fn Host.did_steps(mut h: Host, n: u64, tick: u64) {
+    if n == 0 { return }
+    h.loose += n
+    let last = h.history.len()
+    if last > h.kept { if h.history[last - 1].request is .Step { ticks, .. } { h.history[last - 1].request = .Step { ticks: ticks + n }; h.history[last - 1].tick = tick; return } }
+    h.history.push(Done { request: .Step { ticks: n }, tick })
+}
+
+fn Host.run_guest(mut h: Host, now: u64, passed: u64) needs { Hosting } fails { systole.Refusal } {
+    let heard = h.with[0].heard.clone()
+    h.with[0].heard = []
+    for (_line, text) in heard { if (try std.json.decode<systole.FromRoom>(text)) is .Ok(m) { h.with[0].guest[0].hear(m) } }
+    let ended = h.with[0].ended.clone()
+    h.with[0].ended = []
+    for (_line, why) in ended { h.with[0].again = now + CALL_AGAIN; h.with[0].why = if why == "" { "the connection to the room was lost" } else { why.clone() } }
+    if h.with[0].guest[0].no.clone() is .Some(why) {
+        h.with[0].why = "${why.message}${if why.hint == "" { "" } else { "; ${why.hint}" }}"
+        // A seat may become free. Nothing else changes by itself.
+        h.with[0].stopped = why.code != "full"
+    } else if h.with[0].guest[0].plays() && h.with[0].lines.len() > 0 { h.with[0].why = "" }
+    if h.with[0].lines.len() == 0 && !h.with[0].stopped && now >= h.with[0].again {
+        h.with[0].last += 1
+        h.with[0].again = now + CALL_AGAIN
+        let a = address_of(h.with[0].address)?
+        let number = h.with[0].last
+        match try call_room(a, number, mut h.with[0].waiting) {
+            .Ok(l) => { h.with[0].lines.push_linear(move l); h.with[0].guest[0].greet() }
+            .Err(why) => { h.with[0].why = why.message.clone() }
+        }
+    }
+    if h.with[0].guest[0].take_world() is .Some(world) {
+        let me = h.with[0].guest[0].player
+        h.project.me = .Some(me)
+        h.revive()?
+        h.data(.Sit { player: me })?
+        h.data(.Load { scene: world })?
+        h.begin_history()?
+        h.with[0].noted = h.with[0].guest[0].at
+        h.live.playing = true
+        h.live.trouble = .None
+        h.live.stamp += 1
+    }
+    let .Some(request) = h.with[0].guest[0].roll(passed) else { return }
+    let d = std.json.decode<systole.RollData>(h.data(request)?) ?? systole.RollData { tick: 0, logs: 0 }
+    h.with[0].guest[0].rolled(d)
+    let (turns, sure) = h.with[0].guest[0].take_certain()
+    h.live.stamp += 1
+    if d.logs > 0 { h.pull_log() }
+    h.note(turns, std.num.min(sure, d.tick))?
+}
+
+/// Has the player at this computer do something.
+fn Host.do_here(mut h: Host, deeds: Vec<systole.Deed>) needs { Hosting } { h.with[0].guest[0].does(deeds); h.with[0].send() }
+
+fn not_here(what: str) -> systole.Refusal { refuse("in_room", "", "$what", "") }
+
+/// Carries out a command for the game in a room. Whoever only looks sees the world as it is at this moment.
+fn Host.play_in_room(mut h: Host, request: systole.Request) -> str needs { Hosting } fails { systole.Refusal } {
+    if request is .Step { .. } | .Until { .. } { fail refuse("in_room", "", "in a room, time passes by itself", "wait, or use `systole until`") }
+    let me = h.at_home() ?? 0
+    let deeds = request.deeds_by(me)
+    if deeds.len() == 0 { return h.data(if request is .Frame { .. } | .Picture { .. } { request.seen_by(me) } else { request })? }
+    for d in deeds {
+        let who = d.player()
+        if me == 0 {
+            if d.is_of_player() { if !h.with[0].room[0].is_here(who) { fail refuse("unknown_player", "$who", "nobody is there as player ${std.num.max(who, 1)}", "name one with --player; `systole status` says how many there are") } }
+        } else if who != me { fail not_here(if who == 0 { "only the room can change the world of everybody" } else { "here is player $me, and nobody can play for somebody else" }) }
+    }
+    let said = "{}"
+    for d in deeds { said = h.data(.Would { deed: d.clone() })? }
+    if me != 0 { h.do_here(deeds) } else { for d in deeds { h.with[0].room[0].command(d) } }
+    said
+}
+
+/// What a room or a guest has to say about itself, for `systole status`.
+@derive(std.Json) struct RoomData { address: str, @std.Json(omit_empty) state: str = "", players: u64, seats: u64, tick: u64, repaired: u64 }
+@derive(std.Json) struct GuestData { address: str, state: str, @std.Json(omit_empty) why: str = "", player: u64, sure: u64, ahead: u64 }
+
+fn Together.told(t: Together) -> std.json.Value {
+    if t.room.len() > 0 { return systole.to_value(RoomData { address: t.address.clone(), state: if t.stopped { "stopped" } else if t.room[0].is_empty() { "empty" } else { "playing" }, players: t.room[0].count(), seats: t.room[0].seats.len(), tick: t.room[0].tick, repaired: t.room[0].repaired }) }
+    let g = t.guest[0].clone()
+    systole.to_value(GuestData { address: t.address.clone(), state: if g.no is .Some(_) { "refused" } else if g.plays() && t.lines.len() > 0 { "playing" } else { "calling" }, why: t.why.clone(), player: g.player, sure: g.sure, ahead: g.at - std.num.min(g.sure, g.at) })
+}
+
+/// What a window shows of a session in a room. It gets pictures of this player, and what they do goes to the room.
+fn Host.beat_in_room(mut h: Host, b: systole.Beat) -> BeatData needs { Hosting } fails { systole.Refusal } {
+    // An exported game has nobody else to let time pass.
+    if h.for_player { h.play_together(0) }
+    h.live.watched = std.sys.Clock.now()
+    if h.for_player && h.game.len() == 0 { fail h.live.trouble.clone() ?? refuse("crashed", "", "the game isn't running", "") }
+    let me = h.at_home() ?? 0
+    let plays = if h.is_room() { !h.with[0].stopped } else { h.with[0].guest[0].plays() }
+    let asks: Vec<systole.Request> = []
+    if plays { asks = h.live.hands.before(b) }
+    if b.gone { for r in h.live.hands.let_go() { asks.push(r.clone()) }; h.live.watched = 0 }
+    if me != 0 { for r in asks { h.do_here(r.deeds_by(me)) } }
+    if h.with[0].why != "" && !plays {
+        let p = systole.message_picture("${if h.with[0].stopped { "This game can't join the room" } else { "Looking for the room" }}\n${h.with[0].why}", h.project.width, h.project.height)
+        return BeatData { playing: false, code: h.code, stamp: h.live.stamp, picture: std.json.encode(p), wish: "" }
+    }
+    let picture = if b.seen == h.live.stamp || b.gone { "null" } else { h.data(.Picture { known: b.known.clone(), canvas: b.canvas, player: .Some(std.num.max(me, 1)) })? }
+    let wish = if h.game.len() > 0 { h.game[0].take_wish() } else { "" }
+    BeatData { playing: plays, code: h.code, stamp: h.live.stamp, picture, wish }
+}
+
+/// Waits a moment for messages, a tab or a command, and lets time pass. Answers a command if there is one.
+fn Host.attend_room(mut h: Host, listener: Link) -> Option<Link> needs { Hosting, Wire } {
+    if h.tab.len() > 0 {
+        let come = h.attend(listener, 4000000)
+        h.play_together(0)
+        return move come
+    }
+    h.with[0].watch(listener)
+    let is_windows = std.os.target() is std.os.Os.Windows
+    let most = h.with[0].patience()
+    // As in [[Host.attend]], commands have to be looked for on Windows.
+    h.play_together(if is_windows { std.num.min(most, 10000000) } else { most })
+    if is_windows || h.with[0].knocked { listener.accept() } else { .None }
+}
+
+/// Opens the door of a room, or goes to one and waits until it has let this guest in.
+fn Host.enter_room(mut h: Host) needs { Hosting } fails { systole.Refusal } {
+    if !h.way.is_in_room() { return }
+    let identity = h.project.identity()
+    if h.way.door is .Some(_) {
+        h.with.push_linear(open_room(h.project, identity, h.way)?)
+        h.live.playing = true
+        return
+    }
+    h.with.push_linear(join_room(h.project, identity, h.way.join)?)
+    // An exported game shows meanwhile what it is waiting for.
+    if h.for_player { return }
+    let until = std.sys.Clock.now() + LONGEST_CALL
+    while !h.with[0].guest[0].plays() {
+        h.play_together(20000000)
+        if h.with[0].stopped || std.sys.Clock.now() > until { fail refuse("no_room", h.way.join, "can't join the room: ${h.with[0].why}", "") }
+    }
+}
+
+fn Host.check_not_guest(h: Host) fails { systole.Refusal } { if h.with.len() > 0 && !h.is_room() { fail refuse("in_room", "", "only the room can change the world of everybody", "use the session of the room") } }
+
+/// After a reload, only those with the same new code can be in a room together.
+fn Host.game_changed(mut h: Host) needs { Hosting } fails { systole.Refusal } {
+    if h.with.len() == 0 { return }
+    let identity = h.project.identity()
+    if h.is_room() {
+        if h.with[0].room[0].game != identity { h.with[0].room[0].change_game(identity) }
+        h.with[0].send()
+        h.with[0].stopped = false
+        h.go_from_here()?
+        return
+    }
+    h.with[0].guest[0].game = identity
+    h.with[0].guest[0].no = .None
+    h.with[0].guest[0].waits = true
+    h.with[0].stopped = false
+    h.with[0].again = 0
+    for i in 0..h.with[0].lines.len() { h.with[0].lines[i].is_over = true }
+}

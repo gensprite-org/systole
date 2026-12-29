@@ -8,6 +8,29 @@ import { openScreen } from './screen.js'
 const at = id => document.querySelector(id)
 let over = false, screen
 
+// The address of the room that this page is to join: `?room=` in its own address, or the one that the game came with.
+function roomOf(about) {
+  const address = new URLSearchParams(location.search).get('room') ?? about.room?.address ?? ''
+  if (address !== '' && !/^wss?:\/\//.test(address)) throw new Error(`"${address}" isn't the address of a room. It has to begin with ws:// or wss://.`)
+  return address
+}
+
+// The connection to a room. If it is lost, the page calls again every second, for as long as `lost` says so.
+class Line {
+  constructor(address, { open, hear, lost }) {
+    const call = () => {
+      if (over) return
+      const line = this.line = new WebSocket(address)
+      line.onopen = open
+      line.onmessage = e => hear(e.data)
+      line.onclose = () => { this.line = undefined; if (lost()) setTimeout(call, 1000) }
+    }
+    call()
+  }
+
+  tell(text) { if (this.line?.readyState === WebSocket.OPEN) this.line.send(text) }
+}
+
 // Ends the game, and says why.
 function finish(words) {
   if (over) return
@@ -68,11 +91,14 @@ async function gathered() {
   // A browser has only so many ways to a site, and hundreds of questions at once make it lose some.
   const some = async () => { for (let f; (f = left.shift());) files.set(f.path, await fetched(`files/${f.path.split('/').map(encodeURIComponent).join('/')}`, came)) }
   const [program] = await Promise.all([fetched('game.wasm', came), ...Array.from({ length: 8 }, some)])
-  return { said, about, files, module: await WebAssembly.compile(program) }
+  return { about, files, module: await WebAssembly.compile(program) }
 }
 
 async function run() {
-  const [gpu, { said, about, files, module }] = await Promise.all([openGpu(), gathered()])
+  const [gpu, { about, files, module }] = await Promise.all([openGpu(), gathered()])
+  // The key of a seat belongs to this tab, so that two tabs can be two players.
+  const address = roomOf(about), seat = `systole-seat/${address}`
+  if (address !== '' && about.room) { about.room.address = address; about.room.key = sessionStorage.getItem(seat) ?? '' }
   gpu.device.addEventListener('uncapturederror', e => stop(e.error))
   gpu.device.lost.then(why => { if (why.reason !== 'destroyed') stop(`The browser lost the graphics card. Load the page again to play. (${why.message})`) })
 
@@ -80,13 +106,15 @@ async function run() {
   const assets = new Map(), sounds = new Map()
   for (const [path, data] of files) if (path.startsWith('assets/')) (/\.(wav|ogg)$/.test(path) ? sounds : assets).set(path.slice(7), data)
   const kept = new Kept(about.name, about.build), text = (from, n) => screen.program.text(from, n)
-  let answer, wish = ''
+  let answer, wish = '', line
   screen = await openScreen({
     gpu, module, sounds, canvas: at('canvas'), hint: at('#hint'),
     imports: {
       systole_say: (from, n) => stop(text(from, n)),
       systole_log: (from, n) => console.log(text(from, n)),
       systole_wish: (from, n) => { wish = text(from, n) },
+      systole_tell: (from, n) => line?.tell(text(from, n)),
+      systole_seat: (from, n) => sessionStorage.setItem(seat, text(from, n)),
       systole_find(from, n) {
         const name = text(from, n), own = kept.get(name)
         answer = own === undefined ? files.get(name.replace(/^files\//, '')) : toBytes(own)
@@ -101,14 +129,20 @@ async function run() {
   const { program, viewer } = screen
   const page = program.exports.systole_open()
   const guarded = what => { try { return what() } catch (e) { stop(program.explained(e)); return undefined } }
-  if (!guarded(() => program.call('systole_start', page, [said]))) return
+  if (!guarded(() => program.call('systole_start', page, [toBytes(JSON.stringify(about))]))) return
+  if (address !== '') line = new Line(address, {
+    open: () => guarded(() => program.exports.systole_line(page, 1)),
+    hear: words => guarded(() => program.call('systole_line_says', page, [toBytes(words)])),
+    lost: () => !over && guarded(() => program.exports.systole_line(page, 0)) === 1,
+  })
 
   let before
+  const play = now => program.call('systole_play', page, [toBytes(JSON.stringify(screen.beat()))], viewer, (now - (before ?? now)) / 1000)
   const frame = now => {
     if (over) return
     guarded(() => {
       screen.fit()
-      if (program.call('systole_play', page, [toBytes(JSON.stringify(screen.beat()))], viewer, (now - (before ?? now)) / 1000)) {
+      if (play(now)) {
         screen.turn(true)
         for (let names; (names = screen.missing()).length > 0;) for (const name of names) screen.bring(name, assets.get(name))
       }
@@ -122,6 +156,8 @@ async function run() {
     if (!over) requestAnimationFrame(frame)
   }
   requestAnimationFrame(frame)
+  // Browsers ask for no pictures of a page that nobody sees. The others in a room still see its player, so the game goes on there.
+  if (line) setInterval(() => { if (document.hidden && !over) { const now = performance.now(); guarded(() => play(now)); before = now } }, 500)
 }
 
 run().catch(stop)

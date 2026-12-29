@@ -213,14 +213,14 @@ fn Ui.is_control(u: Ui) -> bool { u.kind is .Timeline | .Curve | .Key | .Button 
 /// The name that a control's acts have: its `id`, or else the path of its value.
 fn Laid.name(l: Laid) -> str { if l.ui.id != "" { l.ui.id.clone() } else { l.path.clone() } }
 
-fn World.lay<G: std.Json + Part>(w: World<G>, mut r: Reader, u: Ui, key: str, c: Inside, state: UiState, mut out: Vec<Laid>) {
+fn World.lay<G: std.Json + Part>(w: World<G>, mut r: Reader, u: Ui, key: str, c: Inside, state: UiState, player: u64, mut out: Vec<Laid>) {
     if u.show != "" {
         let text = r.fill(w, c, u.show)
         if c.deep && text.starts_with("item") { text = c.path(text) }
         if !r.holds(w, text) { return }
     }
     let action = r.fill(w, c, u.action)
-    let waits = if w.listening is .Some(on) { u.kind is .Key && on.action == action } else { false }
+    let waits = if w.players[player - 1].listening is .Some(on) { u.kind is .Key && on.action == action } else { false }
     let style = style_of(u.kind, r.fill(w, c, u.class), Moment { active: waits || state.grab == key || state.open == key, focus: state.focus == key, real: w.fonts.len() > 0 })
     if style.hidden { return }
     let l = Laid { key: key.clone(), ui: u.clone(), style, lines: [], waits, words: 0.0, bend: .None, path: c.path(r.fill(w, c, u.value)), value: .Null, options: u.options.clone(), marks: [], items: [], box: NOWHERE, cut: NOWHERE, over: 0.0, wants: (0.0, 0.0) }
@@ -244,17 +244,17 @@ fn World.lay<G: std.Json + Part>(w: World<G>, mut r: Reader, u: Ui, key: str, c:
     if u.kind is .Handles && w.index_of(l.ui.target) is .Some(i) { l.path = w.entities[i].handle_path(l.ui.mode); if l.path != "" { l.value = r.find(w, l.path) } }
     if u.kind is .Fly { l.path = l.ui.target.clone() }
     if u.kind is .Key {
-        let keys = w.keys_of(action)
+        let keys = w.keys_of(action, player)
         l.lines = [if waits { "..." } else { keys_label(keys) }]
         l.value = to_value(keys)
     }
     if l.options.len() == 0 && u.kind is .Choice | .List && l.path != "" { l.options = choices<G>(l.path) }
     if u.each == "" {
-        for i in 0..u.items.len() { w.lay(mut r, u.items[i], "$key.$i", c, state, mut l.items) }
+        for i in 0..u.items.len() { w.lay(mut r, u.items[i], "$key.$i", c, state, player, mut l.items) }
     } else {
         let from_ = c.path(r.fill(w, c, u.each))
         if r.find(w, from_) is .List { items } {
-            for n in 0..items.len() { for i in 0..u.items.len() { w.lay(mut r, u.items[i], "$key.$n.$i", Inside { item: "$from_.$n", index: n, deep: true }, state, mut l.items) } }
+            for n in 0..items.len() { for i in 0..u.items.len() { w.lay(mut r, u.items[i], "$key.$n.$i", Inside { item: "$from_.$n", index: n, deep: true }, state, player, mut l.items) } }
         }
     }
     out.push(move l)
@@ -468,18 +468,18 @@ fn Laid.flatten(move l: Laid, cut: ScreenBox, mut out: Vec<Laid>) {
     for i in items { i.clone().flatten(inner, mut out) }
 }
 
-/// The whole interface as it is now, on a screen of this size. Nothing has `items` any more, and the last ones are on top.
-fn World.interface<G: std.Json + Part>(w: World<G>, width: f64, height: f64) -> Vec<Laid> {
+/// The whole interface as a player has it now, on a screen of this size. Nothing has `items` any more, and the last ones are on top.
+fn World.interface<G: std.Json + Part>(w: World<G>, width: f64, height: f64, player: u64 = 1) -> Vec<Laid> {
     let out: Vec<Laid> = []
     let any = false
     for e in w.entities { if e.ui is .Some(_) { any = true } }
     if !any { return out }
     let r = w.reader()
-    let state = w.ui.clone() ?? UiState {}
+    let state = w.players[player - 1].ui.clone() ?? UiState {}
     for i in 0..w.entities.len() {
         let .Some(u) = w.entities[i].ui else { continue }
-        if !w.is_shown(i) { continue }
-        w.lay(mut r, u, w.entities[i].id, Inside { item: "", index: 0, deep: false }, state, mut out)
+        if !w.is_shown(i) || !w.is_for(i, player) { continue }
+        w.lay(mut r, u, w.entities[i].id, Inside { item: "", index: 0, deep: false }, state, player, mut out)
     }
     for i in 0..out.len() {
         out[i].measure(.Some(width), w.fonts)
