@@ -289,7 +289,7 @@ almost "$T/hazy.png"
 want 0 '' patch lamp '{"light":{"in_haze":0}}'
 want 1 '"met":false' shot "$T/hazy.png" --compare
 # Some that are between two models, or about to vanish. Every picture leaves out the same dots.
-FROM_LINUX=yes
+MOST=1
 want 0 '' load scenes/between.json
 want 0 '"met":true' shot tests/forest/checks/between.png --compare
 want 0 '' shot "$T/between.png"
