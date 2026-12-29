@@ -103,6 +103,23 @@ test "what a game draws itself is there too, but nothing that lies over the pict
     if (try w.views([.Front], "", 100, 100, draw_wrong)) is .Err(why) { assert why.code == "bad_mesh" && why.at == "rock" } else { assert false }
 }
 
+fn draw_a_pond(_w: World<TParts>, mut d: Draw) { d.made("pond", place_at(Vec3 {}), material: .Some(material("wave.wgsl"))) { s => s.box(Vec3 {}, ONE) } }
+fn draw_a_mistake(_w: World<TParts>, mut d: Draw) { d.made("pond", place_at(Vec3 {}), material: .Some(material("wave.wgsl").with("spede", 1.0f64))) { s => s.box(Vec3 {}, ONE) } }
+
+test "materials are known from the sides as through the camera" {
+    let w = load<TParts>(scene("{\"id\":\"eye\",\"transform\":{\"pos\":{\"z\":9}},\"camera\":{}}"))?
+    let info = wavy()
+    info.clear = true
+    w.materials = [info]
+    // It says itself that one can see through it.
+    for s in [w.scenery(100, 100, [], draw_a_pond)?, w.views([.Top], "", 100, 100, draw_a_pond)?.pictures[0].clone()] {
+        assert [g.layer is .Clear for g in s.groups if g.look.material is .Some(_)] == [true]
+    }
+    let through = if (try w.scenery(100, 100, [], draw_a_mistake)) is .Err(why) { why.message.clone() } else { "" }
+    let side = if (try w.views([.Top], "", 100, 100, draw_a_mistake)) is .Err(why) { why.message.clone() } else { "" }
+    assert through.contains("the mesh `pond`") && side == through
+}
+
 test "copies count too, and all of them are shown as if they were as far away" {
     // The trees are 2 meters high and 1 wide, and the entity makes everything twice as large. The last one is at 61.
     let w = grove("a.json")?

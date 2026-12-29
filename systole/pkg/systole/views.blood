@@ -70,7 +70,7 @@ fn Shape.room(s: Shape) -> Option<Room> {
 fn Draw.room_of(d: Draw, shape: str) -> Option<Room> {
     let half = vec3(0.5, 0.5, 0.5)
     match shape {
-        "quad" => half.z = 0.0
+        x if x == BOARD => half.z = 0.0
         "plane" => half.y = 0.0
         _ => { if shape.starts_with(MADE) { for (name, room) in d.rooms { if name == shape { return .Some(room) } }; return .None } }
     }
@@ -168,10 +168,7 @@ pub fn World.views<G: std.Json + Part>(w: World<G>, sides: Vec<ViewSide>, around
     let sight = Sight { camera: "", eye: ViewSide.Front.eye(), flat: true, width: wide, height: high, half_wide: 1.0, half_high: 1.0, near: 0.0, far: 1.0, background }
 
     // How large everything is shows only once it is drawn.
-    let first = Draw.on(sight.clone(), width, height, [], w.fonts)
-    first.world(w)
-    draw(w, mut first)
-    if first.trouble is .Some(why) { fail why.clone() }
+    let first = w.drawn(sight.clone(), width, height, [], draw)?
     let boxes = first.boxes(w)
     let middle: Option<Room> = if around == "" { worth_seeing(boxes) } else { .Some(w.room_around(around, sight.clone())?) }
     let .Some(room) = middle else { fail Refusal { code: "nothing_there", message: "nothing in the world can be seen, so it has no sides to look at", hint: "leave out --view for a picture with the interface" } }
@@ -192,10 +189,7 @@ pub fn World.views<G: std.Json + Part>(w: World<G>, sides: Vec<ViewSide>, around
         // Right before what is to be seen, so that nothing is in the way.
         own.eye = Eye { at: room.middle().sub(e.forward.times(room.reach(e.forward) + half_high * 0.05)), right: e.right, up: e.up, forward: e.forward }
         own.far = std.f64.max(whole.middle().sub(own.eye.at).dot(e.forward) + whole.reach(e.forward), half_high * 0.05) + half_high * 0.05
-        let d = Draw.on(own, width, height, known, w.fonts)
-        d.world(w)
-        draw(w, mut d)
-        if d.trouble is .Some(why) { fail why.clone() }
+        let d = w.drawn(own, width, height, known, draw)?
         // From the side nothing is nearer than anything else, so all copies get the model that is good enough for this scale.
         for i in 0..d.copies.len() { d.copies[i].away = .Some(half_high * AS_FAR) }
         // The score and the like would only be in the way.
