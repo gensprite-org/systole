@@ -1,10 +1,12 @@
-/// Goes to a scene full of shaders, and sets values in one of them.
+/// Goes to a scene full of shaders, sets values in one of them, and draws things in code that have some, too.
 namespace materials
 
-@derive(std.Json, systole.Part) @std.Json(deny_unknown_fields) pub struct Parts {}
+@derive(std.Json, systole.Part) @std.Json(deny_unknown_fields) pub struct Drawn { steps: u64 = 3, wrong: str = "" }
+@derive(std.Json, systole.Part) @std.Json(deny_unknown_fields) pub struct Parts { @std.Json(omit_empty) drawn: Option<Drawn> = .None }
 
 pub fn tick(mut w: systole.World<Parts>, input: systole.Input, mut cmd: systole.Commands) {
     if input.was_pressed("go") { cmd.load_scene("scenes/shaders.json") }
+    if input.was_pressed("more") { cmd.load_scene("scenes/all.json") }
     let .Some(i) = w.index_of("other-ball") else { return }
     if input.was_pressed("dye") {
         w.set_uniform(i, "paint", "gold")
@@ -13,4 +15,25 @@ pub fn tick(mut w: systole.World<Parts>, input: systole.Input, mut cmd: systole.
     if input.was_pressed("misdye") { w.set_uniform(i, "pant", "gold") }
 }
 
-pub fn main() -> u8 needs { std.sys.Stdio } { systole.run<Parts>(tick) }
+pub fn draw(w: systole.World<Parts>, mut d: systole.Draw) {
+    let .Some(i) = w.index_of("maker") else { return }
+    let .Some(m) = w.entities[i].game.drawn else { return }
+    // The right half of the picture has holes, and so do the shadows.
+    for x in [-0.6f64, 0.3, 1.2] {
+        d.made("plant", systole.place_at(systole.vec3(x, 0.0, 1.6)), texture: "plant.png", material: .Some(systole.material("materials/sway.wgsl"))) { s =>
+            s.tile(1, 2, 1)
+            s.quad([systole.vec3(-0.35, 0.0, 0.0), systole.vec3(0.35, 0.0, 0.0), systole.vec3(0.35, 1.2, 0.0), systole.vec3(-0.35, 1.2, 0.0)])
+        }
+    }
+    d.made("crate", systole.place_at(systole.vec3(-0.4, 0.05, -1.6)), color: "white", material: .Some(systole.material("materials/lattice.wgsl").with("open", 7u64))) { s => s.box(systole.vec3(0.0, 0.0, 0.0), systole.vec3(1.4, 1.4, 1.4)) }
+    d.made("pond", systole.place_at(systole.vec3(1.6, 0.25, 1.4)), material: .Some(systole.material("materials/water.wgsl"))) { s =>
+        for z in 0..17u64 { for x in 0..17u64 { let _n = s.corner(systole.vec3(x.to_f64() * 0.15, 0.0, z.to_f64() * 0.12), 0.0, 0.0, systole.vec3(0.0, 1.0, 0.0)) } }
+        for z in 0..16u64 { for x in 0..16u64 { let n = z * 17 + x; s.triangle(n, n + 17, n + 18); s.triangle(n, n + 18, n + 1) } }
+    }
+    d.shape(.Sphere, systole.place_at(systole.vec3(-3.2, 0.6, 2.2)), systole.vec3(1.2, 1.2, 1.2), "white", false, .Some(systole.material("materials/toon.wgsl").with("paint", "#80ff60").with("steps", m.steps)))
+    let up = systole.place_at(systole.vec3(2.6, 2.4, -1.5))
+    d.words("in code", up, 0.4, "white", "sans", 400, .Some(systole.material("materials/flame.wgsl")))
+    if m.wrong != "" { d.made("mistake", systole.place_at(systole.vec3(0.0, 0.0, 0.0)), material: .Some(systole.material(if m.wrong == "file" { "materials/swoy.wgsl" } else { "materials/sway.wgsl" }).with("strenght", 1.0f64))) { s => s.box(systole.vec3(0.0, 0.0, 0.0), systole.vec3(1.0, 1.0, 1.0)) } }
+}
+
+pub fn main() -> u8 needs { std.sys.Stdio } { systole.run_drawn<Parts>(tick, draw) }

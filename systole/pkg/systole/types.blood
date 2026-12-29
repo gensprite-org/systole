@@ -70,9 +70,10 @@ pub struct Copies { file: str, color: str = "white", fogless: bool = false, shad
 /// A `picture` from `assets/` for a material of a model, instead of its own: another face, or a shirt of another color.
 @derive(Eq, std.Json, Part) @std.Json(deny_unknown_fields)
 pub struct Paint { material: str, picture: str }
-/// A material that the game wrote itself: a file in `assets/` that says with `vertex()`, `fragment()` and `light()` how something moves,
-/// what its surface is like and how light falls on it. `uniforms` has values for what the file calls a `uniform`: numbers, `true` or
-/// `false`, colors, objects such as {"x": 1, "y": 0}, and names of pictures. What is left out has the default from the file.
+/// A material that the game wrote itself, for anything that is drawn in the world: a file in `assets/` that says with `vertex()`,
+/// `fragment()` and `light()` how something moves, what its surface is like and how light falls on it. `uniforms` has values for what the
+/// file calls a `uniform`: numbers, `true` or `false`, colors, objects such as {"x": 1, "y": 0}, and names of pictures. What is left out
+/// has the default from the file.
 @derive(Eq, std.Json, Part) @std.Json(deny_unknown_fields)
 pub struct Material { shader: str, uniforms: std.json.Value = .Null }
 /// The same for only one of the materials that a model came with, the one with the name `of`.
@@ -129,11 +130,12 @@ pub struct Particles {
     /// How many seconds it has been there, and how many came out, which the engine counts.
     time: f64 = 0.0, born: f64 = 0.0
     @std.Json(omit_empty) path: Vec<Birth> = []
+    @std.Json(omit_empty) material: Option<Material> = .None
 }
 /// Words in the world, `size` meters high from line to line. `font` is one of the fonts in `project.json`, and `weight` is 400 for
 /// normal and 700 for bold letters, if the font has several.
 @derive(std.Json, Part) @std.Json(deny_unknown_fields)
-pub struct Text { value: str, size: f64 = 0.5, color: str = "white", font: str = "sans", weight: u64 = 400 }
+pub struct Text { value: str, size: f64 = 0.5, color: str = "white", font: str = "sans", weight: u64 = 400, @std.Json(omit_empty) material: Option<Material> = .None }
 /// What is seen, and how.
 @derive(std.Json, Part) @std.Json(deny_unknown_fields)
 pub struct Camera { kind: CameraKind = .Perspective, fov: f64 = 60.0, height: f64 = 10.0, near: f64 = 0.1, far: f64 = 1000.0, look_at: str = "", background: str = "#a9c1d6" }
