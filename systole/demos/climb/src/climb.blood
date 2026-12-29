@@ -1,0 +1,71 @@
+/// Climb up to the golden ball: stairs, a ramp, a lift and a ferry lead there. The arrow keys walk, and the space bar jumps.
+namespace climb
+
+/// Walks and jumps, by this many meters per second.
+@derive(Copy, std.Json, systole.Part) @std.Json(deny_unknown_fields)
+pub struct Runner { speed: f64 = 5.0, jump: f64 = 5.5 }
+
+/// Goes to a place and back again, once in so many seconds.
+@derive(Copy, std.Json, systole.Part) @std.Json(deny_unknown_fields)
+pub struct Shuttle { from: systole.Vec3, to: systole.Vec3, seconds: f64 = 6.0 }
+
+/// How it is going: in which tick the ball was reached, and how often the runner fell.
+@derive(Copy, std.Json, systole.Part) @std.Json(deny_unknown_fields)
+pub struct Course { done_at: u64 = 0, falls: u64 = 0 }
+
+@derive(std.Json, systole.Part) @std.Json(deny_unknown_fields)
+pub struct Parts {
+    @std.Json(omit_empty) runner: Option<Runner> = .None
+    @std.Json(omit_empty) shuttle: Option<Shuttle> = .None
+    @std.Json(omit_empty) course: Option<Course> = .None
+}
+
+const START: systole.Vec3 = systole.Vec3 { x: 0.0, y: 1.0, z: 4.0 }
+const FULL_TURN: f64 = 6.283185307179586
+
+pub fn tick(mut w: systole.World<Parts>, input: systole.Input, mut cmd: systole.Commands) {
+    // What moves by itself goes first, and `physics` takes along who stands on it.
+    for i in 0..w.entities.len() {
+        if w.entities[i].game.shuttle is .Some(s) {
+            let part = 0.5 - 0.5 * std.f64.cos(w.tick.to_f64() * systole.TICK / s.seconds * FULL_TURN)
+            w.entities[i].set_pos(s.from.add(s.to.sub(s.from).times(part)))
+        }
+    }
+
+    let me = w.only("runner")
+    let r = w.entities[me].game.runner ?? Runner {}
+    let way = input.vector("left", "right", "down", "up")
+    let vel = w.entities[me].vel()
+    vel.x = way.x * r.speed
+    vel.z = 0.0 - way.y * r.speed
+    if input.was_pressed("jump") && w.entities[me].is_on_floor() { vel.y = r.jump }
+    w.entities[me].set_vel(vel)
+    if way.x != 0.0 || way.y != 0.0 { w.entities[me].set_rot(systole.vec3(0.0, std.f64.atan2(0.0 - way.x, way.y) * 57.29577951308232, 0.0)) }
+
+    let course = w.only("course")
+    let now = w.tick
+    for hit in systole.physics(mut w) {
+        if hit.is_between("player", "ball") {
+            cmd.delete("ball")
+            cmd.log("reached the ball after ${now / systole.TICKS_PER_SECOND} seconds")
+            systole.change(mut w.entities[course].game.course) { c => c.done_at = now }
+        }
+    }
+    if w.entities[me].pos().y < -8.0 {
+        w.entities[me].set_pos(START)
+        w.entities[me].set_vel(systole.Vec3 {})
+        systole.change(mut w.entities[course].game.course) { c => c.falls += 1 }
+    }
+
+    // The camera follows a little behind.
+    let eye = w.only("camera")
+    let goal = w.entities[me].pos().add(systole.vec3(0.0, 4.5, 8.5))
+    w.entities[eye].set_pos(w.entities[eye].pos().add(goal.sub(w.entities[eye].pos()).times(0.12)))
+}
+
+pub fn draw(w: systole.World<Parts>, mut d: systole.Draw) {
+    let .Some(c) = w.entities[w.only("course")].game.course else { return }
+    if c.done_at > 0 { d.label("You made it in ${c.done_at / systole.TICKS_PER_SECOND} seconds!", 24.0, 20.0) } else { d.label("Climb up to the golden ball", 24.0, 20.0) }
+}
+
+pub fn main() -> u8 needs { std.sys.Stdio } { systole.run_drawn<Parts>(tick, draw) }

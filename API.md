@@ -2,7 +2,7 @@
 
 The functions that games need, by topic. Two other lists come from the engine itself: `systole schema` prints every component with its fields and defaults, and `systole help` every command. [DESIGN.md](DESIGN.md) explains the ideas behind them.
 
-Three small games to copy from: [coins](systole/demos/coins/src/game.blood) is in 3D, [meteors](systole/demos/meteors/src/game.blood) is flat, with the mouse, shots, random numbers and a menu, and [blocks](systole/demos/blocks/src/land.blood) is a world of blocks to dig and build in, whose meshes are made in code.
+Four small games to copy from: [coins](systole/demos/coins/src/game.blood) is in 3D, in [climb](systole/demos/climb/src/climb.blood) somebody walks up stairs and rides on a lift, [meteors](systole/demos/meteors/src/game.blood) is flat, with the mouse, shots, random numbers and a menu, and [blocks](systole/demos/blocks/src/land.blood) is a world of blocks to dig and build in, whose meshes are made in code.
 
 In the signatures, `G` is your own `Parts`. `World.pick(w: World<G>, ...)` is called as `w.pick(...)`. A function that `fails { Refusal }` is called with `try`:
 
@@ -313,11 +313,48 @@ pub fn Hit.is_between(h: Hit, a: str, b: str) -> bool
 pub fn Hit.is_ground(h: Hit) -> bool
 ```
 
-Call `physics` or `physics_2d` once in a tick. It moves everything with a `body` and answers what touched. Without the call, nothing moves by itself. Speeds are in meters per second.
+Call `physics` or `physics_2d` once in a tick. It moves everything with a `body` or a `character` and answers what touched. Without the call, nothing moves by itself. Speeds are in meters per second.
 
 A `Hit` has `id` and `other`, their tags in `id_tags` and `other_tags`, a `normal` that points from `other` to `id`, and `trigger`, which is true if they don't block each other. **Every touch is reported twice, once from each side, and again in every tick that it lasts.** `hit.is_between("player", "coin")` is true for one of the two sides, and takes IDs or tags. `is_ground` tells whether `id` stands on `other`.
 
 For a game seen from above, give each body `"gravity": 0`. A collider is a box, a ball, a capsule or [something convex](DESIGN.md#what-colliders-can-be), and [layers](DESIGN.md#layers) say which of them touch each other.
+
+### Characters
+
+```blood
+pub fn Entity.is_on_floor<G>(e: Entity<G>) -> bool
+pub fn Entity.is_on_wall<G>(e: Entity<G>) -> bool
+pub fn Entity.is_on_ceiling<G>(e: Entity<G>) -> bool
+```
+
+Give whoever walks a [`character`](DESIGN.md#optional-components) instead of a `body`, and a `collider`, best a capsule. Say with `set_vel` where it wants to go, and `physics` does the rest: gravity, walls, slopes, steps, moving floors, and pushing crates.
+
+```blood
+let vel = w.entities[i].vel()
+vel.x = input.axis("left", "right") * 5.0
+if input.was_pressed("jump") && w.entities[i].is_on_floor() { vel.y = 5.5 }
+w.entities[i].set_vel(vel)
+for hit in systole.physics(mut w) { if hit.is_between("player", "coin") { cmd.delete(hit.other) } }
+```
+
+Start from the `vel` that it has, as here. Its `y` is how fast it falls, and nobody would ever land if that were 0 in every tick.
+
+For those who know Godot:
+
+| Here | In Godot |
+|---|---|
+| `systole.physics(mut w)`, once for all | `move_and_slide()`, for each |
+| `vel()`, `set_vel(...)` | `velocity` |
+| `is_on_floor()`, `is_on_wall()`, `is_on_ceiling()` | the same |
+| The hits that `physics` answers | `get_slide_collision()` |
+| `character.slope`, in degrees | `floor_max_angle` |
+| `character.step` | There is none. It is also how far it stays on the floor on the way down, as with `floor_snap_length`. |
+| `character.floor_normal` | `get_floor_normal()` |
+| `"gravity": 0` | `MOTION_MODE_FLOATING` |
+
+Gravity is built in, so don't take it from `vel.y` yourself. These functions tell what the last call of `physics` found, so before it they are about the tick before. A character is in the hits like anything else, also those with what it stands on.
+
+To move a lift, set its place before `physics`, as in [`demos/climb`](systole/demos/climb/src/climb.blood).
 
 ### Rays
 
