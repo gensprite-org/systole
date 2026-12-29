@@ -154,9 +154,13 @@ async function main() {
     const after = (await run()).held
     check('a key is held until it goes up', after - before === 12, [before, after])
     await page.keyboard.up('ArrowUp')
+    const pad = a => page.evaluate(a => { navigator.getGamepads = () => [{ connected: true, mapping: 'standard', buttons: Array.from({ length: 17 }, (_, i) => ({ value: i ? 0 : a })), axes: [0, 0, 0, 0] }] }, a)
+    await pass(page, 1)
+    await pad(1); await pass(page, 2); await pad(0); await pass(page, 2)
+    check('a button of a gamepad is a press', (await run()).presses === 3, await run())
     await page.keyboard.type('Hi!')
     const typed = (await run()).words
-    check('letters are typed', typed === 'ctupttHi!t', typed)
+    check('letters are typed', typed === 'ctupttttHi!t', typed)
 
     // The game is 800 by 600 pixels, and the page has room for 240 by 180 of them in its middle.
     await page.mouse.move(100, 60)

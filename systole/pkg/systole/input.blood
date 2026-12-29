@@ -4,7 +4,7 @@ namespace systole
 /// `typed` has the letters typed since the last tick, and `enter`, `backspace`, `tab`, `escape`, `left`, `right`, `up` and
 /// `down` for those keys. `acts` is what was done to controls of the interface. While the mouse is over the interface, `on_ui` is
 /// true and `pointer` reports no presses; while something is being typed in, `typed` is empty.
-pub struct Input { held: Vec<str>, pressed: Vec<str>, released: Vec<str> = [], pointer: Pointer = Pointer {}, typed: Vec<str> = [], acts: Vec<Act> = [], on_ui: bool = false }
+pub struct Input { held: Vec<str>, pressed: Vec<str>, released: Vec<str> = [], pointer: Pointer = Pointer {}, typed: Vec<str> = [], acts: Vec<Act> = [], on_ui: bool = false, partly: Vec<Lean> = [] }
 
 /// Whether the action is down during this tick.
 pub fn Input.is_held(i: Input, action: str) -> bool { i.held.contains(action) }
@@ -13,9 +13,17 @@ pub fn Input.was_pressed(i: Input, action: str) -> bool { i.pressed.contains(act
 /// Whether the action was down in the last tick and no longer is.
 pub fn Input.was_released(i: Input, action: str) -> bool { i.released.contains(action) }
 
-/// Two actions that go opposite ways, as a number: -1, 0 or 1. It is 0 if both are down.
-pub fn Input.axis(i: Input, negative: str, positive: str) -> f64 { (if i.is_held(positive) { 1.0 } else { 0.0 }) - (if i.is_held(negative) { 1.0 } else { 0.0 }) }
-/// Four actions as a direction, with x to the right and y up. It is never longer than 1, so going diagonally isn't faster.
+/// How far the action is down, from 0 to 1. A key is down or not, but the stick or the trigger of a gamepad can be anywhere in between.
+/// Such an action counts as held from about half of its way on.
+pub fn Input.strength(i: Input, action: str) -> f64 {
+    for a in i.partly { if a.key == action { return a.strength } }
+    if i.is_held(action) { 1.0 } else { 0.0 }
+}
+
+/// Two actions that go opposite ways, as a number from -1 to 1. With keys it is -1, 0 or 1. It is 0 if both are down.
+pub fn Input.axis(i: Input, negative: str, positive: str) -> f64 { i.strength(positive) - i.strength(negative) }
+/// Four actions as a direction, with x to the right and y up. It is never longer than 1, so going diagonally isn't faster. With the stick
+/// of a gamepad it is as long as that is pushed.
 pub fn Input.vector(i: Input, left: str, right: str, down: str, up: str) -> Vec2 {
     let (x, y) = (i.axis(left, right), i.axis(down, up))
     let long = std.f64.max(std.f64.sqrt(x * x + y * y), 1.0)
@@ -81,8 +89,8 @@ pub fn Commands.toggle_full_screen(mut c: Commands) { c.orders.push(.Window { wi
 pub fn Commands.bind(mut c: Commands, action: str, keys: Vec<str>) { c.orders.push(.Bind { action: action.clone(), keys: keys.clone() }) }
 /// Gives an action the keys of project.json again, or all actions if none is named.
 pub fn Commands.reset_keys(mut c: Commands, action: str = "") { c.orders.push(.ResetKeys { action: action.clone() }) }
-/// Makes the next key or mouse button that the player presses the only one for this action. Until then no action and no control hears
-/// of keys. The game is told with the act `bound`, which has the `action` and the `key`. Escape changes nothing, and `key` is `null` then.
+/// Makes the next key or button that the player presses the only one for this action. If the action also has buttons of a gamepad, a key
+/// leaves those alone, and a button of a gamepad leaves the keys alone. Until then no action and no control hears of keys. The game is told with the act `bound`, which has the `action` and the `key`. Escape changes nothing, and `key` is `null` then.
 pub fn Commands.listen(mut c: Commands, action: str) { c.orders.push(.Listen { action: action.clone() }) }
 /// Keeps the keys that the player has chosen for the next time that the game is started.
 pub fn Commands.save_keys(mut c: Commands) { c.orders.push(.SaveKeys) }

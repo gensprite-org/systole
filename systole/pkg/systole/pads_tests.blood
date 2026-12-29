@@ -1,0 +1,170 @@
+/// Gamepads: how they become keys, and actions that are down a little.
+namespace systole
+
+/// A gamepad with these buttons down, by their numbers, and its sticks.
+fn pad(down: Vec<(u64, f64)>, axes: [f64; 4] = [0.0, 0.0, 0.0, 0.0]) -> Pad {
+    let p = Pad { buttons: Vec.filled(17, 0.0f64), axes: [axes[0], axes[1], axes[2], axes[3]] }
+    for (i, x) in down { p.buttons[i] = x }
+    p
+}
+
+fn said(all: Vec<Request>) -> Vec<str> {
+    let out: Vec<str> = []
+    for r in all { if r is .Key { key, ticks, strength } { out.push(if ticks == 0 { "$key up" } else if strength is .Some(x) { "$key $x" } else { "$key down" }) } }
+    out
+}
+fn feels(mut h: Hands, pads: Vec<Pad>) -> Vec<str> { said(h.before(Beat { pads: .Some(pads.clone()) })) }
+
+fn pushes() -> World<TParts> fails { Refusal } {
+    let w = load<TParts>(scene("{\"id\":\"a\"}"))?
+    w.actions = [Action { name: "right", keys: ["d", "pad_left_stick_right"] }, Action { name: "left", keys: ["a", "pad_left_stick_left"] }, Action { name: "gas", keys: ["pad_right_trigger"] }, Action { name: "jump", keys: ["space", "pad_a"] }]
+    w
+}
+
+/// What a tick hears of these two actions.
+fn hears(mut w: World<TParts>, input: Input, mut cmd: Commands) {
+    let out: Vec<str> = []
+    for name in ["right", "gas"] {
+        out.push("${input.strength(name)}${if input.was_pressed(name) { " pressed" } else { "" }}${if input.is_held(name) { " held" } else { "" }}${if input.was_released(name) { " released" } else { "" }}")
+    }
+    if input.act("bound") is .Some(v) { out.push(text_field(v, "key")) }
+    w.entities[0].tags = out
+    if w.entities[0].visible { return }
+    w.entities[0].visible = true
+    cmd.listen("gas")
+}
+fn hear_tick(mut w: World<TParts>) -> Vec<str> fails { Refusal } {
+    let log: Vec<LogLine> = []
+    provide { Outside.None } { advance(mut w, mut log, 1280, 720, hears)? }
+    w.entities[0].tags.clone()
+}
+
+test "the buttons of a gamepad are keys" {
+    let h = Hands {}
+    assert feels(mut h, [pad([(0, 1.0), (12, 1.0)])]) == ["pad_a down", "pad_up down"]
+    // Nothing new.
+    assert feels(mut h, [pad([(0, 1.0), (12, 1.0)])]).len() == 0 && h.keys == ["pad_a", "pad_up"]
+    assert feels(mut h, [pad([(12, 1.0)])]) == ["pad_a up"]
+    // One that is unplugged lets go of everything.
+    assert feels(mut h, []) == ["pad_up up"] && h.keys.len() == 0
+    // A beat that says nothing about gamepads changes nothing.
+    let _ = feels(mut h, [pad([(3, 1.0)])])
+    assert h.before(Beat {}).len() == 0 && h.keys == ["pad_y"]
+}
+
+test "sticks and triggers are keys that can be down a little" {
+    let h = Hands {}
+    // Around the middle a stick rests, and close to its end it is there.
+    assert feels(mut h, [pad([], [0.1, -0.1, 0.0, 0.0])]).len() == 0
+    assert feels(mut h, [pad([], [0.55, 0.0, 0.0, 0.0])]) == ["pad_left_stick_right 0.5"]
+    assert feels(mut h, [pad([], [0.96, 0.0, 0.0, 0.0])]) == ["pad_left_stick_right 1.0"]
+    assert feels(mut h, [pad([], [0.96, 0.01, 0.0, 0.0])]) == ["pad_left_stick_down 0.01"]
+    assert feels(mut h, [pad([], [-1.0, 0.0, 0.0, -1.0])]) == ["pad_left_stick_right up", "pad_left_stick_down up", "pad_left_stick_left 1.0", "pad_right_stick_up 1.0"]
+    assert feels(mut h, [pad([(6, 0.03), (7, 0.525)])]) == ["pad_left_stick_left up", "pad_right_stick_up up", "pad_right_trigger 0.5"]
+    // Pushed between two ways, it isn't farther than its end.
+    let (x, y) = stick_at(0.8, 0.8)
+    assert close(std.f64.sqrt(x * x + y * y), 1.0) && close(x, y)
+    // What makes no sense is no push.
+    assert stick_at(std.f64.NAN, 0.0) == (0.0, 0.0) && stick_at(std.f64.INFINITY, 1.0) == (0.0, 0.0)
+    assert pad_keys([Pad { buttons: [1.0], axes: [1.0] }]) == [Lean { key: "pad_a", strength: 1.0 }]
+}
+
+test "several gamepads count as one" {
+    let h = Hands {}
+    assert feels(mut h, [pad([(0, 1.0)], [0.55, 0.0, 0.0, 0.0]), pad([(0, 1.0)], [1.0, 0.0, 0.0, 0.0])]) == ["pad_a down", "pad_left_stick_right 1.0"]
+    assert feels(mut h, [pad([(0, 1.0)], [0.55, 0.0, 0.0, 0.0])]) == ["pad_left_stick_right 0.5"]
+}
+
+test "after a pause, buttons have to be pressed again, but sticks go on" {
+    let h = Hands {}
+    let _ = feels(mut h, [pad([(0, 1.0)], [1.0, 0.0, 0.0, 0.0])])
+    assert said(h.let_go()) == ["pad_a up", "pad_left_stick_right up"]
+    assert feels(mut h, [pad([(0, 1.0)], [1.0, 0.0, 0.0, 0.0])]) == ["pad_left_stick_right 1.0"]
+    assert feels(mut h, [pad([], [1.0, 0.0, 0.0, 0.0])]).len() == 0
+    assert feels(mut h, [pad([(0, 1.0)], [1.0, 0.0, 0.0, 0.0])]) == ["pad_a down"]
+}
+
+test "an action is held from half of the way on, and presses once" {
+    let w = pushes()?
+    w.press_key("pad_left_stick_right", FOR_LONG, .Some(0.3))
+    assert hear_tick(mut w)?[0] == "0.3"
+    w.press_key("pad_left_stick_right", FOR_LONG, .Some(0.5))
+    assert hear_tick(mut w)?[0] == "0.5 pressed held"
+    // A little less is no reason to let go, and a little more no other press.
+    for x in [0.45f64, 0.55, 0.42, 1.0] { w.press_key("pad_left_stick_right", FOR_LONG, .Some(x)); assert hear_tick(mut w)?[0] == "$x held" }
+    w.press_key("pad_left_stick_right", FOR_LONG, .Some(0.39))
+    assert hear_tick(mut w)?[0] == "0.39 released"
+    w.press_key("pad_left_stick_right", FOR_LONG, .Some(0.45))
+    assert hear_tick(mut w)?[0] == "0.45"
+    w.press_key("pad_left_stick_right", 0)
+    assert hear_tick(mut w)?[0] == "0.0" && w.keys_down.len() == 0
+}
+
+test "a push that is over before a tick is still a press" {
+    let w = pushes()?
+    w.press_key("pad_right_trigger", FOR_LONG, .Some(1.0))
+    w.press_key("pad_right_trigger", FOR_LONG, .Some(0.1))
+    assert hear_tick(mut w)?[1] == "0.1 pressed held" && hear_tick(mut w)?[1] == "0.1 released" && hear_tick(mut w)?[1] == "0.1"
+    w.press_key("pad_right_trigger", 0)
+    w.press_key("pad_right_trigger", FOR_LONG, .Some(0.8))
+    w.press_key("pad_right_trigger", 0)
+    assert hear_tick(mut w)?[1] == "0.8 pressed held" && hear_tick(mut w)?[1] == "0.0 released"
+}
+
+test "a key and a stick for the same action" {
+    let w = pushes()?
+    w.press_key("pad_left_stick_right", FOR_LONG, .Some(0.3))
+    w.press_key("d", FOR_LONG)
+    assert hear_tick(mut w)?[0] == "1.0 pressed held"
+    w.press_key("d", 0)
+    assert hear_tick(mut w)?[0] == "0.3 released"
+    w.hold("right", 1)
+    assert hear_tick(mut w)?[0] == "1.0 pressed held"
+}
+
+test "a direction is as long as the stick is pushed" {
+    let i = Input { held: ["right"], pressed: [], partly: [Lean { key: "right", strength: 0.6 }, Lean { key: "up", strength: 0.3 }] }
+    let v = i.vector("left", "right", "down", "up")
+    assert v == Vec2 { x: 0.6, y: 0.3 } && i.axis("right", "left") == -0.6
+}
+
+test "a trigger that was chosen for an action does nothing until it is let go of" {
+    let w = pushes()?
+    w.entities[0].visible = false
+    let _ = hear_tick(mut w)?
+    // Not far enough to be meant.
+    w.press_key("pad_left_trigger", FOR_LONG, .Some(0.3))
+    assert w.listening is .Some(l) && l.key == ""
+    w.press_key("pad_left_trigger", FOR_LONG, .Some(0.6))
+    w.press_key("pad_left_trigger", FOR_LONG, .Some(1.0))
+    assert hear_tick(mut w)? == ["0.0", "0.0", "pad_left_trigger"]
+    w.press_key("pad_left_trigger", FOR_LONG, .Some(0.9))
+    assert hear_tick(mut w)?[1] == "0.0"
+    w.press_key("pad_left_trigger", 0)
+    w.press_key("pad_left_trigger", FOR_LONG, .Some(0.9))
+    assert hear_tick(mut w)?[1] == "0.9 pressed held"
+    // One that was let go of before the tick is ready at once.
+    w.press_key("pad_left_trigger", 0)
+    w.entities[0].visible = false
+    let _ = hear_tick(mut w)?
+    w.press_key("pad_right_trigger", FOR_LONG, .Some(1.0))
+    w.press_key("pad_right_trigger", 0)
+    assert hear_tick(mut w)?[2] == "pad_right_trigger" && w.keys_down.len() == 0
+}
+
+test "another key leaves the gamepad alone, and the other way around" {
+    let w = pushes()?
+    assert w.keys_with("jump", "w") == ["w", "pad_a"] && w.keys_with("jump", "pad_b") == ["space", "pad_b"]
+    assert w.keys_with("gas", "e") == ["e", "pad_right_trigger"] && w.keys_with("gas", "pad_x") == ["pad_x"]
+}
+
+test "how keys of a gamepad are called" {
+    assert [key_label(k) for k in ["pad_a", "pad_left_stick_up", "pad_start"]] == ["Pad A", "Pad left stick up", "Pad start"]
+    assert is_key("pad_right_stick_left") && !is_key("pad_c") && key_hint("pad_lef_trigger").contains("pad_left_trigger")
+}
+
+test "a world without gamepads is written as before" {
+    let w = pushes()?
+    w.press_key("d", FOR_LONG)
+    assert std.json.encode(w.keys_down) == "[{\"key\":\"d\",\"ticks\":1000000,\"fresh\":true}]"
+}

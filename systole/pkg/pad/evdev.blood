@@ -1,0 +1,134 @@
+/// Gamepads on Linux: the kernel has a file in `/dev/input` for each, which can be asked what is down.
+///
+/// Its names for buttons and axes come from its document "Linux Gamepad Specification", and the numbers from `input-event-codes.h`.
+namespace systole_pad
+
+struct Evdev { open: u64 = 0, close: u64 = 0, control: u64 = 0, files: Vec<Device> = [] }
+
+/// An open gamepad. `number` is the one in the name of its file.
+struct Device { number: u64, file: i32, vendor: u64, axes: Vec<u32> }
+
+/// Where an axis is, and from where to where it goes.
+@derive(Copy) struct Axis { code: u32, value: i32, low: i32, high: i32 }
+
+/// Those that gamepads have: X, Y, Z, RX, RY, RZ, GAS, BRAKE, HAT0X, HAT0Y, HAT2X and HAT2Y.
+const AXES: [u32; 12] = [0x00, 0x01, 0x02, 0x03, 0x04, 0x05, 0x09, 0x0a, 0x10, 0x11, 0x14, 0x15]
+/// `BTN_SOUTH`, which everything has that calls itself a gamepad.
+const SOUTH: u64 = 0x130
+
+fn Evdev.open() -> Evdev needs { Drivers } {
+    if std.os.target() is std.os.Os.Linux {
+        let c = Drivers.dlopen(c"libc.so.6", 2)
+        if c == 0 { return Evdev {} }
+        return Evdev { open: Drivers.dlsym(c, c"open"), close: Drivers.dlsym(c, c"close"), control: Drivers.dlsym(c, c"ioctl") }
+    }
+    Evdev {}
+}
+
+fn Evdev.read(mut e: Evdev, looks: bool) -> Vec<Pad> needs { Drivers, std.sys.Fs } {
+    if e.open == 0 || e.close == 0 || e.control == 0 { return [] }
+    if looks { e.look() }
+    let out: Vec<Pad> = []
+    let gone: Vec<u64> = []
+    for d in e.files {
+        // `EVIOCGKEY` for 96 bytes, which are the bits of all buttons.
+        let buttons: [u8; 96] = [0; 96]
+        if Drivers.ask_buttons(e.control, d.file, 0x8060_4518, mut buttons) < 0 { gone.push(d.number); continue }
+        let axes: Vec<Axis> = []
+        for code in d.axes {
+            // `EVIOCGABS`: its value, its limits, and how much it trembles, rests and resolves.
+            let a: [i32; 6] = [0; 6]
+            if Drivers.ask_axis(e.control, d.file, 0x8018_4540 + code.to_u64(), mut a) >= 0 { axes.push(Axis { code, value: a[0], low: a[1], high: a[2] }) }
+        }
+        out.push(linux_pad(buttons, axes, d.vendor))
+    }
+    for number in gone { e.forget(number) }
+    out
+}
+
+fn Evdev.forget(mut e: Evdev, number: u64) needs { Drivers } {
+    for d in e.files { if d.number == number { let _ = Drivers.close_file(e.close, d.file) } }
+    e.files.retain { d => d.number != number }
+}
+
+fn Evdev.close(mut e: Evdev) needs { Drivers } {
+    for d in e.files { let _ = Drivers.close_file(e.close, d.file) }
+    e.files = []
+}
+
+/// Opens the gamepads that are new. What a device can do is in the files of `/sys`, so keyboards and mice needn't be opened for it.
+fn Evdev.look(mut e: Evdev) needs { Drivers, std.sys.Fs } {
+    for entry in std.sys.Fs.list("/sys/class/input") ?? [] {
+        let .Some(digits) = (try entry.name.strip_prefix("event")).ok() else { continue }
+        let .Some(number) = (try std.num.parse_u64(digits)).ok() else { continue }
+        if (e.files.any { d => d.number == number }) { continue }
+        let about = "/sys/class/input/${entry.name}/device"
+        if !has_bit(std.sys.Fs.read_text("$about/capabilities/key") ?? "", SOUTH) { continue }
+        let file: i32 = -1
+        provide { std.mem.Arena } {
+            // To read, without waiting, and not for programs that are started from here.
+            if (try std.ffi.CStr.from_str("/dev/input/${entry.name}")).ok() is .Some(path) { file = Drivers.open_file(e.open, path, 0x80800) }
+        }
+        // Usually only whoever sits at the computer may read it.
+        if file < 0 { continue }
+        let has = std.sys.Fs.read_text("$about/capabilities/abs") ?? ""
+        let vendor = from_hex((std.sys.Fs.read_text("$about/id/vendor") ?? "").trim()) ?? 0
+        e.files.push(Device { number, file, vendor, axes: [code for code in AXES if has_bit(has, code.to_u64())] })
+    }
+}
+
+fn from_hex(text: str) -> Option<u64> {
+    if text.len() == 0 || text.len() > 16 { return .None }
+    let out: u64 = 0
+    for c in std.bytes.of_str(text) {
+        let digit = if c >= '0' && c <= '9' { c - '0' } else if c >= 'a' && c <= 'f' { c - 'a' + 10 } else { return .None }
+        out = (out << 4) | digit.to_u64()
+    }
+    .Some(out)
+}
+
+/// Whether a bit is set in a text of `/sys`: numbers of 64 bits, the highest first.
+fn has_bit(text: str, bit: u64) -> bool {
+    let words = [w.clone() for w in text.trim().split(" ") if w != ""]
+    if words.len() <= bit / 64 { return false }
+    let word = from_hex(words[words.len() - 1 - bit / 64]) ?? 0
+    word >> bit % 64 & 1 == 1
+}
+
+/// What the kernel tells of a gamepad, in our order.
+fn linux_pad(buttons: [u8; 96], axes: Vec<Axis>, vendor: u64) -> Pad {
+    let p = Pad {}
+    let put = [
+        (0x130u64, A), (0x131, B), (0x136, LEFT_SHOULDER), (0x137, RIGHT_SHOULDER), (0x138, LEFT_TRIGGER), (0x139, RIGHT_TRIGGER), (0x13a, BACK), (0x13b, START), (0x13c, HOME)
+        (0x13d, LEFT_STICK), (0x13e, RIGHT_STICK), (0x220, UP), (0x221, DOWN), (0x222, LEFT), (0x223, RIGHT)
+        // The upper and the left one of the four. The drivers for gamepads by Sony and Nintendo go by where they are. That for Xbox, which
+        // most others pretend to be, goes by the letters that Linux once gave to these numbers: X and Y, which there are the other way around.
+        (0x133, if vendor == 0x054c || vendor == 0x057e { Y } else { X }), (0x134, if vendor == 0x054c || vendor == 0x057e { X } else { Y })
+    ]
+    for (code, place) in put { if buttons[code / 8] >> (code % 8).to_u8() & 1 == 1 { p.buttons[place] = 1.0 } }
+    let has_right = axes.any { a => a.code == 0x03 }
+    for a in axes {
+        if a.high <= a.low { continue }
+        // From 0 to 1, and from -1 to 1.
+        let part = std.f64.max(0.0, std.f64.min(1.0, (a.value.to_f64() - a.low.to_f64()) / (a.high.to_f64() - a.low.to_f64())))
+        let both = part * 2.0 - 1.0
+        match a.code {
+            0x00 => p.axes[0] = both
+            0x01 => p.axes[1] = both
+            0x03 => p.axes[2] = both
+            0x04 => p.axes[3] = both
+            // Without RX and RY, as over Bluetooth, the right stick has the axes that are the triggers of others.
+            0x02 => if has_right { p.pull(LEFT_TRIGGER, part) } else { p.axes[2] = both }
+            0x05 => if has_right { p.pull(RIGHT_TRIGGER, part) } else { p.axes[3] = both }
+            0x0a | 0x15 => p.pull(LEFT_TRIGGER, part)
+            0x09 | 0x14 => p.pull(RIGHT_TRIGGER, part)
+            0x10 => if both < -0.5 { p.buttons[LEFT] = 1.0 } else if both > 0.5 { p.buttons[RIGHT] = 1.0 }
+            0x11 => if both < -0.5 { p.buttons[UP] = 1.0 } else if both > 0.5 { p.buttons[DOWN] = 1.0 }
+            _ => {}
+        }
+    }
+    p
+}
+
+/// A trigger that says how far it is pulled. Many are a button too, which is down long before the end.
+fn Pad.pull(mut p: Pad, trigger: u64, part: f64) { p.buttons[trigger] = part }

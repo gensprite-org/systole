@@ -1,0 +1,69 @@
+namespace systole_pad
+
+fn bits(down: Vec<u64>) -> [u8; 96] { let b: [u8; 96] = [0; 96]; for n in down { b[n / 8] = b[n / 8] | 1u8 << (n % 8).to_u8() }; b }
+fn down(p: Pad) -> Vec<u64> { [i for i in 0..17u64 if p.buttons[i] >= 0.5] }
+fn stick(code: u32, value: i32) -> Axis { Axis { code, value, low: -32768, high: 32767 } }
+fn trigger(code: u32, value: i32) -> Axis { Axis { code, value, low: 0, high: 255 } }
+fn near(a: f64, b: f64) -> bool { (a - b).abs() < 0.01 }
+
+test "what a device of Linux can do" {
+    // Of a gamepad for Xbox, a keyboard and a mouse.
+    let pad = "7cdb000000000000 0 0 0 0\n"
+    assert has_bit(pad, SOUTH) && has_bit(pad, 0x13e) && !has_bit(pad, 0x132) && !has_bit(pad, 0x220)
+    assert !has_bit("402000000 3803078f800d001 feffffdfffefffff fffffffffffffffe\n", SOUTH)
+    assert !has_bit("ff0000 0 0 0 0\n", SOUTH) && !has_bit("", 0) && !has_bit("no number", 3)
+    let axes = "3003f\n"
+    assert [code for code in AXES if has_bit(axes, code.to_u64())] == [0x00, 0x01, 0x02, 0x03, 0x04, 0x05, 0x10, 0x11]
+    assert from_hex("054c") == .Some(0x054c) && from_hex("") is .None && from_hex("5g") is .None
+}
+
+test "a gamepad of an Xbox on Linux" {
+    let still: Vec<Axis> = [stick(0, 0), stick(1, 0), trigger(2, 0), stick(3, 0), stick(4, 0), trigger(5, 0), Axis { code: 0x10, value: 0, low: -1, high: 1 }, Axis { code: 0x11, value: 0, low: -1, high: 1 }]
+    let p = linux_pad(bits([]), still, 0x045e)
+    assert down(p).len() == 0
+    for x in p.axes { assert near(x, 0.0) }
+    // Its X says that it is the upper one, but it isn't.
+    assert down(linux_pad(bits([0x130, 0x133, 0x13b]), still, 0x045e)) == [A, X, START]
+    let moved: Vec<Axis> = [stick(0, 32767), stick(1, -32768), trigger(2, 255), stick(3, -32768), stick(4, 32767), trigger(5, 51), Axis { code: 0x10, value: -1, low: -1, high: 1 }, Axis { code: 0x11, value: 1, low: -1, high: 1 }]
+    let q = linux_pad(bits([]), moved, 0x045e)
+    assert q.axes == [1.0, -1.0, -1.0, 1.0] && down(q) == [LEFT_TRIGGER, DOWN, LEFT] && near(q.buttons[RIGHT_TRIGGER], 0.2)
+}
+
+test "gamepads of others on Linux" {
+    // Those of Sony and Nintendo say where a button is.
+    assert down(linux_pad(bits([0x133]), [], 0x054c)) == [Y] && down(linux_pad(bits([0x134]), [], 0x057e)) == [X]
+    // Triggers that are only buttons, and a cross that is four of them.
+    assert down(linux_pad(bits([0x138, 0x139, 0x220, 0x223, 0x13c]), [], 0x057e)) == [LEFT_TRIGGER, RIGHT_TRIGGER, UP, RIGHT, HOME]
+    // One for Xbox over Bluetooth.
+    let p = linux_pad(bits([]), [stick(2, 32767), stick(5, -32768), trigger(9, 255), trigger(10, 0)], 0x045e)
+    assert p.axes[2] == 1.0 && p.axes[3] == -1.0 && down(p) == [RIGHT_TRIGGER]
+    // One that has no idea of its own limits.
+    assert linux_pad(bits([]), [Axis { code: 0, value: 5, low: 0, high: 0 }], 0) == Pad {}
+}
+
+test "a gamepad on Windows" {
+    let s: [u8; 16] = [0; 16]
+    assert windows_pad(s) == Pad {}
+    // X and up, the left trigger pulled all the way, and the left stick pushed up and to the left.
+    s[4] = 0x01
+    s[5] = 0x40
+    s[6] = 255
+    s[8] = 0x00
+    s[9] = 0x80
+    s[10] = 0xff
+    s[11] = 0x7f
+    let p = windows_pad(s)
+    assert down(p) == [X, LEFT_TRIGGER, UP] && p.axes == [-1.0, -1.0, 0.0, 0.0]
+}
+
+fn ask_thrice() -> u64 needs { Drivers, std.sys.Fs } {
+    let r = Reader.open()
+    let n = r.read(5).len() + r.read(6).len() + r.read(5 + LOOK).len()
+    r.close()
+    n
+}
+
+test "a computer without gamepads has none" {
+    let n = provide { std.Unsafe } { provide { std.sys.Host, Drivers } { ask_thrice() } }
+    assert n < 100
+}

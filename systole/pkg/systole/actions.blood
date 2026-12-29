@@ -5,13 +5,15 @@ namespace systole
 /// Something that the player can do, and the keys and mouse buttons for it.
 @derive(Eq, std.Json, Part) @std.Json(deny_unknown_fields) pub struct Action { name: str, keys: Vec<str> }
 
-/// A key or a mouse button that is down for the next `ticks` ticks. `fresh` until its first tick has run.
+/// A key or a mouse button that is down for the next `ticks` ticks. `fresh` until its first tick has run. The sticks and triggers of a
+/// gamepad say how far they are `leaning`.
 @derive(std.Json, Part) @std.Json(deny_unknown_fields)
-pub struct KeyDown { key: str, ticks: u64, fresh: bool = false }
+pub struct KeyDown { key: str, ticks: u64, fresh: bool = false, @std.Json(omit_empty) leaning: Option<Leaning> = .None }
 
-/// The next key is for `action`, and does nothing else. `key` is the one that was pressed, until a tick has heard of it.
+/// The next key is for `action`, and does nothing else. `key` is the one that was pressed, until a tick has heard of it. If it `leans`, it
+/// is a stick or a trigger that is still held.
 @derive(std.Json, Part) @std.Json(deny_unknown_fields)
-pub struct Listening { action: str, @std.Json(omit_empty) key: str = "" }
+pub struct Listening { action: str, @std.Json(omit_empty) key: str = "", @std.Json(omit_empty) leans: Option<bool> = .None }
 
 /// The names of keys besides letters, digits and [[SIGNS]]. Those that text can be written with come first.
 const KEYS: [str; 35] = [
@@ -24,8 +26,9 @@ const SIGNS: str = ",./-=;'[]\\`"
 /// The keys with a name that `input.typed` has. A space is typed as the letter that it is.
 const TYPED: [str; 8] = ["enter", "backspace", "tab", "escape", "left", "right", "up", "down"]
 
-/// Whether an action can have this key or mouse button.
+/// Whether an action can have this key or button.
 pub fn is_key(name: str) -> bool {
+    if is_pad_key(name) { return true }
     for k in KEYS { if k == name { return true } }
     if name.len() != 1 { return false }
     let c = std.text.byte(name, 0)
@@ -36,15 +39,20 @@ pub fn is_key(name: str) -> bool {
 pub fn is_typed(name: str) -> bool { for k in TYPED { if k == name { return true } }; false }
 
 /// What to say about a key that there isn't.
-pub fn key_hint(name: str) -> str { hint_for(name, [k.clone() for k in KEYS]).concat("; letters are lowercase, like `a`") }
+pub fn key_hint(name: str) -> str {
+    let all = [k.clone() for k in KEYS]
+    if name.starts_with("pad") { all = [k.clone() for k in PAD_BUTTONS]; for k in PAD_WAYS { all.push(k.clone()) } }
+    hint_for(name, all).concat("; letters are lowercase, like `a`")
+}
 
 fn is_function_key(key: str) -> bool { key.len() > 1 && std.text.byte(key, 0) == 'f' && is_key(key) }
 
 fn is_on_mouse(key: str) -> bool { key.starts_with("mouse_") || key.starts_with("wheel_") }
 
-/// A key as people read it: `Space`, `W`, `Page up`, `Mouse left`.
+/// A key as people read it: `Space`, `W`, `Page up`, `Mouse left`, `Pad A`.
 pub fn key_label(key: str) -> str {
     if !is_key(key) { return key.clone() }
+    if is_pad_key(key) { return pad_label(key) }
     let out = ""
     for c in std.bytes.of_str(key) { if out == "" { out.push_byte(std.text.ascii_upper(c)) } else { out.push_byte(if c == '_' { ' ' } else { c }) } }
     out
@@ -132,6 +140,16 @@ fn World.tell_bound<G>(mut w: World<G>, action: str, key: str) {
     w.ui = .Some(u)
 }
 
+/// The keys for an action once a player has chosen this one. It takes the place of those on the same device: whoever chooses another key on
+/// the keyboard can still use the gamepad, and the other way around.
+fn World.keys_with<G>(w: World<G>, action: str, key: str) -> Vec<str> {
+    let others = [k.clone() for k in w.keys_of(action) if is_pad_key(k) != is_pad_key(key)]
+    if is_pad_key(key) { others.push(key.clone()); return others }
+    let out = [key.clone()]
+    for k in others { out.push(k.clone()) }
+    out
+}
+
 /// Gives the action that waits for a key the one that was pressed. Nothing else hears of that key, nor of any while it waits.
 fn World.hear_key<G>(mut w: World<G>) {
     let .Some(l) = w.listening.clone() else { return }
@@ -145,14 +163,18 @@ fn World.hear_key<G>(mut w: World<G>) {
         p.scroll = 0.0
         w.pointer = .Some(p)
     }
-    let is_taken = if l.key == "escape" { false } else { (try w.bind(l.action, [l.key.clone()])).is_ok() }
+    let is_taken = if l.key == "escape" { false } else { (try w.bind(l.action, w.keys_with(l.action, l.key))).is_ok() }
+    if is_taken && l.leans is .Some(true) { w.keys_down.push(KeyDown { key: l.key.clone(), ticks: FOR_LONG, leaning: .Some(Leaning { strength: 0.0, spent: true }) }) }
     w.tell_bound(l.action, if is_taken { l.key } else { "" })
 }
 
 /// Holds a key or a mouse button down for the next `ticks` ticks, and 0 lets go. Each call is a new press. One that is let go of
-/// before a tick has seen it stays down for that tick, so that a short press isn't lost. Keys that no action has do nothing.
-pub fn World.press_key<G>(mut w: World<G>, key: str, ticks: u64) {
+/// before a tick has seen it stays down for that tick, so that a short press isn't lost. Keys that no action has do nothing. With a
+/// `strength` from 0 to 1 it is down only so far, as a stick can be, and calling it again changes that without another press.
+pub fn World.press_key<G>(mut w: World<G>, key: str, ticks: u64, strength: Option<f64> = .None) {
+    if ticks > 0 { if strength is .Some(x) { w.lean_on(key, ticks, x); return } }
     if ticks == 0 {
+        if w.listening is .Some(l) { if l.key == key { w.listening = .Some(Listening { action: l.action.clone(), key: key.clone() }) } }
         for i in 0..w.keys_down.len() { if w.keys_down[i].key == key && w.keys_down[i].fresh { w.keys_down[i].ticks = 1; return } }
         let before = w.seen_actions()
         w.keys_down.retain { k => k.key != key }
@@ -184,7 +206,7 @@ pub fn World.hold<G>(mut w: World<G>, action: str, ticks: u64) {
 /// Every action that is down, by its name or by one of its keys, with how long it still is. It is `fresh` if any of them is.
 fn World.holds<G>(w: World<G>) -> Vec<Hold> {
     let out = [h.clone() for h in w.held]
-    for k in w.keys_down { for name in w.actions_on(k.key) {
+    for k in w.keys_down { if !k.is_down() { continue }; for name in w.actions_on(k.key) {
         let i: u64 = 0
         while i < out.len() && out[i].action != name { i += 1 }
         if i == out.len() { out.push(Hold { action: name.clone(), ticks: k.ticks, fresh: k.fresh }); continue }
@@ -197,7 +219,7 @@ fn World.holds<G>(w: World<G>) -> Vec<Hold> {
 /// The actions that were down in the last tick already and still are.
 fn World.seen_actions<G>(w: World<G>) -> Vec<str> {
     let out = [h.action.clone() for h in w.held if !h.fresh]
-    for k in w.keys_down { if !k.fresh { for name in w.actions_on(k.key) { if !out.contains(name) { out.push(name.clone()) } } } }
+    for k in w.keys_down { if !k.fresh && k.is_down() { for name in w.actions_on(k.key) { if !out.contains(name) { out.push(name.clone()) } } } }
     out
 }
 
@@ -213,5 +235,7 @@ fn World.drop_clicks<G>(mut w: World<G>) { w.keys_down.retain { k => !(k.fresh &
 /// What is still down after a tick that saw it.
 fn World.after_tick<G>(mut w: World<G>) {
     w.held = [Hold { action: h.action.clone(), ticks: h.ticks - 1, fresh: false } for h in w.held if h.ticks > 1]
-    w.keys_down = [KeyDown { key: k.key.clone(), ticks: k.ticks - 1, fresh: false } for k in w.keys_down if k.ticks > 1]
+    w.keys_down = [KeyDown { key: k.key.clone(), ticks: k.ticks - 1, fresh: false, leaning: k.leaning } for k in w.keys_down if k.ticks > 1]
+    // One that was pushed far enough only for a moment has been seen now.
+    for i in 0..w.keys_down.len() { if w.keys_down[i].leaning is .Some(l) { if l.is_down && l.strength < LET_GO { w.keys_down[i].leaning = .Some(Leaning { strength: l.strength }) } } }
 }

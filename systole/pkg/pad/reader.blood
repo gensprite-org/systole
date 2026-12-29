@@ -1,0 +1,65 @@
+/// Gamepads that are plugged in, or near and awake. Whoever asks gets how they are held right now, so nothing has to be collected in
+/// between. On Linux the kernel is asked, on Windows XInput, and on macOS its GameController framework. The libraries are loaded at run
+/// time, so that programs link and run without them.
+namespace systole_pad
+
+pub extern service Drivers {
+    @target(os: "linux", os: "macos") priv fn dlopen(name: std.ffi.CStr, flags: i32) -> u64 = "dlopen"
+    @target(os: "linux", os: "macos") priv fn dlsym(library: u64, name: std.ffi.CStr) -> u64 = "dlsym"
+    @target(os: "windows") priv fn load_library(name: std.ffi.CStr) -> u64 = "LoadLibraryA"
+    @target(os: "windows") priv fn find(library: u64, name: std.ffi.CStr) -> u64 = "GetProcAddress"
+    // Of the C library on Linux.
+    @indirect priv fn open_file(fp: u64, path: std.ffi.CStr, flags: i32) -> i32
+    @indirect priv fn close_file(fp: u64, file: i32) -> i32
+    @indirect priv fn ask_buttons(fp: u64, file: i32, what: u64, @ptr mut into: [u8]) -> i32
+    @indirect priv fn ask_axis(fp: u64, file: i32, what: u64, @ptr mut into: [i32]) -> i32
+    // Of XInput.
+    @indirect priv fn ask_state(fp: u64, which: u32, @ptr mut into: [u8]) -> u32
+    // Messages of Objective-C, by what they take and give.
+    @indirect priv fn plain(fp: u64) -> u64
+    @indirect priv fn look_up(fp: u64, name: std.ffi.CStr) -> u64
+    @indirect priv fn drop_pool(fp: u64, pool: u64)
+    @indirect priv fn get(fp: u64, to: u64, selector: u64) -> u64
+    @indirect priv fn get_at(fp: u64, to: u64, selector: u64, x: u64) -> u64
+    @indirect priv fn get_f32(fp: u64, to: u64, selector: u64) -> f32
+}
+
+/// How a gamepad is held, in the order that browsers give to all of them. The buttons go from 0 to 1. The axes are x and y of the left
+/// and of the right stick, from -1 to 1, to the right and down.
+@derive(Copy, Eq) pub struct Pad { pub buttons: [f64; 17] = [0.0; 17], pub axes: [f64; 4] = [0.0; 4] }
+
+// The places of the buttons in that order.
+const A: u64 = 0
+const B: u64 = 1
+const X: u64 = 2
+const Y: u64 = 3
+const LEFT_SHOULDER: u64 = 4
+const RIGHT_SHOULDER: u64 = 5
+const LEFT_TRIGGER: u64 = 6
+const RIGHT_TRIGGER: u64 = 7
+const BACK: u64 = 8
+const START: u64 = 9
+const LEFT_STICK: u64 = 10
+const RIGHT_STICK: u64 = 11
+const UP: u64 = 12
+const DOWN: u64 = 13
+const LEFT: u64 = 14
+const RIGHT: u64 = 15
+const HOME: u64 = 16
+
+/// How often it is looked for gamepads that have been plugged in since, in nanoseconds. That takes longer than asking those that are there.
+const LOOK: u64 = 2000000000
+
+/// What is needed to ask, and which gamepads there are.
+pub struct Reader { evdev: Evdev = Evdev {}, xinput: XInput = XInput {}, apple: Apple = Apple {}, looked: Option<u64> = .None }
+
+pub fn Reader.open() -> Reader needs { Drivers } { Reader { evdev: Evdev.open(), xinput: XInput.open(), apple: Apple.open() } }
+
+/// How all gamepads are held. `now` is the time in nanoseconds, by any clock that only goes forward.
+pub fn Reader.read(mut r: Reader, now: u64) -> Vec<Pad> needs { Drivers, std.sys.Fs } {
+    let looks = if r.looked is .Some(t) { now - std.num.min(t, now) >= LOOK } else { true }
+    if looks { r.looked = .Some(now) }
+    match std.os.target() { .Linux => r.evdev.read(looks), .Windows => r.xinput.read(looks), .MacOs => r.apple.read(), _ => [] }
+}
+
+pub fn Reader.close(mut r: Reader) needs { Drivers } { r.evdev.close() }

@@ -1,0 +1,53 @@
+/// Gamepads on macOS, through messages to its GameController framework. It knows those of Xbox, PlayStation and Nintendo and many others,
+/// and only tells the program that is in front.
+namespace systole_pad
+
+/// The addresses that messages need, or zeros.
+@derive(Copy) struct Apple { send: u64 = 0, register: u64 = 0, class: u64 = 0, push: u64 = 0, pop: u64 = 0 }
+
+fn Apple.open() -> Apple needs { Drivers } {
+    if std.os.target() is std.os.Os.MacOs {
+        let library = Drivers.dlopen(c"/System/Library/Frameworks/GameController.framework/GameController", 2)
+        let runtime = Drivers.dlopen(c"/usr/lib/libobjc.A.dylib", 2)
+        if library == 0 || runtime == 0 { return Apple {} }
+        let find = Drivers.dlsym(runtime, c"objc_getClass")
+        let a = Apple { send: Drivers.dlsym(runtime, c"objc_msgSend"), register: Drivers.dlsym(runtime, c"sel_registerName"), push: Drivers.dlsym(runtime, c"objc_autoreleasePoolPush"), pop: Drivers.dlsym(runtime, c"objc_autoreleasePoolPop") }
+        if find == 0 || a.send == 0 || a.register == 0 || a.push == 0 || a.pop == 0 { return Apple {} }
+        a.class = Drivers.look_up(find, c"GCController")
+        return a
+    }
+    Apple {}
+}
+
+fn Apple.get(a: Apple, to: u64, name: std.ffi.CStr) -> u64 needs { Drivers } { Drivers.get(a.send, to, Drivers.look_up(a.register, name)) }
+/// How far a part of a gamepad is pressed or pushed. One that it doesn't have is at 0.
+fn Apple.value(a: Apple, part: u64) -> f64 needs { Drivers } { if part == 0 { 0.0 } else { Drivers.get_f32(a.send, part, Drivers.look_up(a.register, c"value")).to_f64() } }
+
+fn Apple.read(a: Apple) -> Vec<Pad> needs { Drivers } {
+    if a.class == 0 { return [] }
+    let pool = Drivers.plain(a.push)
+    let all = a.get(a.class, c"controllers")
+    let out: Vec<Pad> = []
+    for i in 0..(if all == 0 { 0 } else { a.get(all, c"count") }) {
+        let one = Drivers.get_at(a.send, all, Drivers.look_up(a.register, c"objectAtIndex:"), i)
+        // Remote controls and the like have no such thing.
+        let pad = a.get(one, c"extendedGamepad")
+        if pad == 0 { continue }
+        let p = Pad {}
+        for (name, place) in [
+            (c"buttonA", A), (c"buttonB", B), (c"buttonX", X), (c"buttonY", Y), (c"leftShoulder", LEFT_SHOULDER), (c"rightShoulder", RIGHT_SHOULDER), (c"leftTrigger", LEFT_TRIGGER), (c"rightTrigger", RIGHT_TRIGGER)
+            (c"buttonOptions", BACK), (c"buttonMenu", START), (c"leftThumbstickButton", LEFT_STICK), (c"rightThumbstickButton", RIGHT_STICK), (c"buttonHome", HOME)
+        ] { p.buttons[place] = a.value(a.get(pad, name)) }
+        let cross = a.get(pad, c"dpad")
+        for (name, place) in [(c"up", UP), (c"down", DOWN), (c"left", LEFT), (c"right", RIGHT)] { if cross != 0 { p.buttons[place] = a.value(a.get(cross, name)) } }
+        for (name, at) in [(c"leftThumbstick", 0u64), (c"rightThumbstick", 2)] {
+            let stick = a.get(pad, name)
+            if stick == 0 { continue }
+            p.axes[at] = a.value(a.get(stick, c"xAxis"))
+            p.axes[at + 1] = 0.0 - a.value(a.get(stick, c"yAxis"))
+        }
+        out.push(p)
+    }
+    Drivers.drop_pool(a.pop, pool)
+    out
+}

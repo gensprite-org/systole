@@ -551,7 +551,7 @@ Limits: a `body` can't have a parent, piles stay steady up to about 15 boxes, an
 "sound": { "file": "music/room.ogg", "volume": 0.5, "loops": true }
 ```
 
-`file` is a WAV or Ogg Vorbis file in `assets/`. `pitch` 2 is twice as fast and as high. `playing` and `time`, in seconds, can be read and changed like everything else. `low_pass` 500 leaves little of what vibrates more than 500 times a second, as if the sound came through a wall. A sound comes from both sides equally, wherever its entity is.
+`file` is a WAV or Ogg Vorbis file in `assets/`. `pitch` 2 is twice as fast and as high. `playing` and `time`, in seconds, can be read and changed like everything else. `low_pass` 500 leaves little of what vibrates more than 500 times a second, as if the sound came through a wall.
 
 With a `range` the sound comes from its entity. Without one, like music, it is as loud everywhere:
 
@@ -798,6 +798,7 @@ The names of keys are
 - `space`, `enter`, `escape`, `tab`, `backspace`, `shift`, `control`, `alt`
 - `left`, `right`, `up`, `down`, `home`, `end`, `page_up`, `page_down`, `insert`, `delete`
 - `f1` to `f12`. In a browser, those that no action has stay with the browser.
+- those of a [gamepad](#gamepads), such as `pad_a`
 - `mouse_left`, `mouse_right`, `mouse_middle`, `wheel_up` and `wheel_down`. A turn of the wheel is down for two ticks, and one that goes on is one press.
 
 `input` offers `is_held`, `was_pressed`, `was_released`, `axis` and `vector` for actions, `pointer` for the mouse, `typed` for letters, and `did(id)` and `act(id)` for controls. `w.sight(width, height)` turns a pixel into a place in the world, see [API.md](API.md#from-the-mouse-to-the-world). A click on the interface doesn't also count as a click in the world. Each `systole input` counts as a new press. People press keys and agents send actions, and the game can't tell the difference.
@@ -806,7 +807,30 @@ The names of keys are
 
 The world itself turns keys into actions, not the window. So `systole press space` does what the space bar does, also while the game waits for a new key, and a window, a tab and an exported page can't differ.
 
-There are no gamepads yet, and no combinations such as Control and S.
+There are no combinations of keys yet, such as Control and S.
+
+### Gamepads
+
+A gamepad needs no setup: it is there as soon as it is plugged in or connected, also while a game runs. Its buttons are keys, with the names of an Xbox gamepad. On others, the button in the same place has that name, so `pad_a` is always the lowest of the four, and on a PlayStation the cross.
+
+- `pad_a`, `pad_b`, `pad_x`, `pad_y`, `pad_up`, `pad_down`, `pad_left`, `pad_right`
+- `pad_left_shoulder`, `pad_right_shoulder`, `pad_left_trigger`, `pad_right_trigger`, `pad_back`, `pad_start`, `pad_home`
+- `pad_left_stick` and `pad_right_stick`, for pressing on a stick, and `pad_left_stick_up`, `_down`, `_left` and `_right` for pushing it, the same for the right one
+
+**Sticks and triggers can be down a little.** The world keeps how far, in steps of a hundredth, and `input.strength`, `axis` and `vector` tell it. An action counts as held from half of the way on, and until less than 0.4 is left, so that a stick that is held there doesn't press again and again. Around the middle of a stick, up to 0.15, nothing happens, and from 0.95 on it is at its end.
+
+**It is the same for agents:** `systole press pad_a`, and `systole press pad_left_stick_right --ticks 30 --strength 0.6`. Recordings have what a gamepad did as such presses.
+
+All gamepads count as one, so two players can't have one each yet. They don't rumble, and can't move from control to control in an interface.
+
+| System | How | What works |
+|---|---|---|
+| Linux | Files of the kernel in `/dev/input` | All that the kernel knows as a gamepad, if the person at the computer may read them, as is usual |
+| Windows | XInput | Those that work like an Xbox gamepad. One of a PlayStation needs a program such as Steam that makes it look like one. |
+| macOS | GameController | Those of Xbox, PlayStation, Nintendo and others that macOS supports, while the game's window is in front |
+| Browser | The Gamepad API | Those that the browser gives its standard layout, after somebody has pressed a button on it |
+
+Nobody has tried any of them with a real gamepad yet. Tests cover how the numbers of each system are read, and pretend to be a gamepad in a window and in Chromium.
 
 ## 7. Same input, same result
 
@@ -863,7 +887,7 @@ Use `--session NAME` when more than one game is running. `systole help COMMAND` 
 | `systole until CONDITION --max N` | Steps until something is true, or exits with 1 after N ticks |
 | `systole play` / `systole pause` | Runs in real time in a window, with keyboard and mouse. Other commands keep working. |
 | `systole input ACTION [--ticks N]` | Holds an action for the next N ticks, 1 by default; 0 lets go |
-| `systole press KEY [--ticks N]` | Holds a key or a mouse button in the same way, for whatever actions have it now |
+| `systole press KEY [--ticks N] [--strength X]` | Holds a key, or a button of the mouse or of a gamepad, in the same way, for whatever actions have it now. `--strength` is how far a stick or a trigger is pushed, from 0 to 1. |
 | `systole act CONTROL [VALUE]` | Uses a control by name, as if by hand: `systole act volume 0.5` |
 | `systole point X,Y [--click]` | Moves the mouse. Also `--press`, `--release`, `--right` and `--scroll N`. |
 | `systole type TEXT [--key KEY]` | Types letters, or a key such as `enter` |
@@ -1072,7 +1096,7 @@ Without `bounced`, light doesn't bounce: `inside` is one number for the whole sc
 | Windows | bgpu, Direct3D 12 or Vulkan | Built, and tested by programs only; Blood on Windows is experimental |
 | Browser | WebGPU, through our own `web/bgpu` | Everything that games have elsewhere. Tested by programs only, in Chromium |
 
-bgpu handles windows, keyboard and mouse. It has no text drawing, gamepads or sound. Letters are drawn from TrueType files by our own `pkg/type`, once in each size that is needed. Sound files are read and mixed by our own `pkg/sound`, and go to the speakers through the sound queues of macOS, on Linux through ALSA, which PipeWire and PulseAudio answer too, and on Windows through `waveOut`. Nobody has listened to it on Windows yet.
+bgpu handles windows, keyboard and mouse. It has no text drawing, gamepads or sound. Gamepads are read by our own `pkg/pad`. Letters are drawn from TrueType files by our own `pkg/type`, once in each size that is needed. Sound files are read and mixed by our own `pkg/sound`, and go to the speakers through the sound queues of macOS, on Linux through ALSA, which PipeWire and PulseAudio answer too, and on Windows through `waveOut`. Nobody has listened to it on Windows yet.
 
 Commands reach a session through a Unix socket. Windows 10 and newer have these too, but Blood's library doesn't use them there, so `pkg/cli/wire.blood` calls Windows itself.
 

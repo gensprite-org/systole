@@ -852,6 +852,31 @@ want 0 '' step
 want 0 '' act reset
 want 0 '' step 2
 want 0 '{"actions":["jump"]}' press enter
+want 0 '' step 2
+# Gamepads: a trigger presses from half of its way on, and a stick moves the ship as fast as it is pushed.
+want 2 'did you mean `pad_left_trigger`' press pad_lef_trigger
+want 2 'a strength must be from 0 to 1' press pad_left_trigger --strength 1.5
+want 0 '' act key-jump pad_left_trigger
+want 0 '' step
+want 0 '' act key-right pad_left_stick_right
+want 0 '' step 2
+want 0 '"rebound":[{"name":"jump","keys":["enter","pad_left_trigger"]},{"name":"right","keys":["right","d","pad_left_stick_right"]}]' status
+want 0 '' patch ship '{"transform_2d":{"pos":{"x":0,"y":0}},"play":{"jumps":0,"is_open":false}}'
+want 0 '{"actions":["jump"]}' press pad_left_trigger --ticks 2 --strength 0.3
+want 0 '' step 2
+want 0 '"jumps":0' get ship.play
+want 0 '' press pad_left_trigger --ticks 9 --strength 0.8
+want 0 '' step 2
+want 0 '' press pad_left_trigger --ticks 9 --strength 0.6
+want 0 '' step 2
+want 0 '"jumps":1' get ship.play
+want 0 '"met":true' expect 'ship.transform_2d.pos.x == 0'
+want 0 '' press pad_left_stick_right --ticks 10 --strength 0.5
+want 0 '' step 10
+want 0 '"met":true' expect 'ship.transform_2d.pos.x > 0.499'
+want 0 '"met":true' expect 'ship.transform_2d.pos.x < 0.501'
+want 0 '' record "$T/pads.json"
+want 0 '"same":true' replay "$T/pads.json"
 want 0 '' stop
 want 0 '' start $K
 want 0 '' step
@@ -1026,6 +1051,15 @@ want 0 '' step 60
 want 0 '"entities":2' status
 want 0 '' patch music '{"sound":{"playing":false}}'
 want 0 '"items":[],"off_screen"' frame
+# One that comes from a place: on the right of the camera, and then too far away.
+want 0 '' input knock
+want 0 '"tick":64' step 2
+want 0 '"pitch":3.0,"loops":false,"time":0.1,"low_pass":0.0,"left":0.2,"right":1.0' frame
+want 0 '' patch eye '{"transform":{"pos":{"x":3,"z":10}}}'
+want 0 '"left":0.556,"right":0.556' frame
+want 0 '' patch eye '{"transform":{"pos":{"x":3,"z":40}}}'
+want 0 '"items":[],"off_screen"' frame
+want 2 '"at":"music.sound.range"' patch music '{"sound":{"range":0}}'
 want 0 '' input wrong
 want 2 'did you mean `beep.wav`' step
 want 0 '' stop
@@ -1051,15 +1085,6 @@ want 0 '"tick":30' step 30
 want 0 '45.0' get guard-1/arm.transform.rot.z
 want 0 '"data":0.0' get boss/arm.transform.rot.z
 # Each bell lifts the lamp of its own guard.
-# One that comes from a place: on the right of the camera, and then too far away.
-want 0 '' input knock
-want 0 '"tick":64' step 2
-want 0 '"pitch":3.0,"loops":false,"time":0.1,"low_pass":0.0,"left":0.2,"right":1.0' frame
-want 0 '' patch eye '{"transform":{"pos":{"x":3,"z":10}}}'
-want 0 '"left":0.556,"right":0.556' frame
-want 0 '' patch eye '{"transform":{"pos":{"x":3,"z":40}}}'
-want 0 '"items":[],"off_screen"' frame
-want 2 '"at":"music.sound.range"' patch music '{"sound":{"range":0}}'
 want 0 '' patch guard-2/bell '{"bell":null}'
 want 0 '' input ring --ticks 10
 want 0 '' step 10

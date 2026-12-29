@@ -37,6 +37,7 @@ pub fn advance<G: std.Json + Part + std.Clone + std.Storable>(mut w: World<G>, m
         typed: if used.typing { [] } else { w.typed.clone() }
         acts: used.acts.clone()
         on_ui: used.on_ui
+        partly: w.partly()
     }
     let cmd = Commands { orders: [] }
     Outside.reached(w.tick)
@@ -188,8 +189,8 @@ fn check_places<G>(w: World<G>) fails { Refusal } {
                 fail Refusal { code: "wrong_value", at: "${e.id}.collider.points", message: "the game gave `${e.id}` a `convex` collider with ${c.points.len()} points, at tick ${w.tick}", hint: "it needs $right" }
             } }
         }
-        if e.body is .Some(b) { if !b.vel.is_finite() { bad = "body.vel" } else if !b.spin.is_finite() { bad = "body.spin" } }
         if e.sound is .Some(s) { if !std.f64.is_finite(s.volume + s.pitch + s.time + s.low_pass + (s.range ?? 0.0)) { bad = "sound" } }
+        if e.body is .Some(b) { if !b.vel.is_finite() { bad = "body.vel" } else if !b.spin.is_finite() { bad = "body.spin" } }
         if bad != "" {
             fail Refusal { code: "broken_number", at: "${e.id}.$bad", message: "the game set `${e.id}.$bad` to something that isn't a normal number, at tick ${w.tick}", hint: "look for a division by zero in `tick`" }
         }

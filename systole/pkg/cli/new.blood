@@ -142,7 +142,7 @@ fn new_game(a: Args) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Env } f
     let dir = match try std.sys.Fs.resolve(asked) { .Ok(d) => d, .Err(e) => fail refuse("no_project", asked, "can't open the folder `$asked`: ${io_words(e)}", "") }
     let files: Vec<(str, str)> = [
         ("package.blood", "Package {\n    name: \"game\"\n    src: \"src\"\n    entry: \"game.main\"\n    toolchain: \"$BLOOD\"\n    caps: [.Stdio]\n    deps: [Dep { name: \"systole\", source: .Git { url: ${std.json.encode(url)}, $kind: \"$name\", path: \"systole/pkg/systole\" }, caps: [.Stdio] }]\n}\n")
-        ("project.json", "{\n  \"title\": ${std.json.encode(title_of(dir))},\n  \"width\": 1280,\n  \"height\": 720,\n  \"scene\": \"scenes/main.json\",\n  \"actions\": { \"left\": [\"left\", \"a\"], \"right\": [\"right\", \"d\"] }\n}\n")
+        ("project.json", "{\n  \"title\": ${std.json.encode(title_of(dir))},\n  \"width\": 1280,\n  \"height\": 720,\n  \"scene\": \"scenes/main.json\",\n  \"actions\": { \"left\": [\"left\", \"a\", \"pad_left_stick_left\"], \"right\": [\"right\", \"d\", \"pad_left_stick_right\"] }\n}\n")
         ("scenes/main.json", NEW_SCENE.clone())
         ("src/game.blood", NEW_CODE.clone())
     ]

@@ -26,10 +26,11 @@ def check(what, good, got=""):
         wrong += 1
         print("WRONG:", what, str(got)[:400])
 
-def beat(pressed=(), released=(), point=None, typed=(), gone=False, seen=0, window=None, session="trouble"):
+def beat(pressed=(), released=(), point=None, typed=(), gone=False, seen=0, window=None, pads=None, session="trouble"):
     c = wire.connect(tmp.name, session)
     b = {"seen": seen, "known": [], "pressed": list(pressed), "released": list(released), "point": point, "typed": list(typed), "gone": gone}
     if window: b["window"] = {"width": window[0], "height": window[1]}
+    if pads is not None: b["pads"] = pads
     c.sendall((json.dumps({"ask": "beat", "beat": b}) + "\n").encode())
     data = b""
     while not data.endswith(b"\n"):
@@ -94,6 +95,16 @@ try:
     st = run("get", "match.run")[1]
     check("click, drag, scroll and typing", (st["clicks"], st["drag"], st["scrolled"], st["words"]) == (1, 300, 2, "hi"), st)
 
+    # A gamepad: A, and the stick to the right, which presses once however it trembles.
+    def pad(a=0.0, x=0.0): return [{"buttons": [a] + [0.0] * 16, "axes": [x, 0.0, 0.0, 0.0]}]
+    presses = lambda: run("get", "match.run.presses")[1]
+    before = presses()
+    keep_going(0.1, pads=pad(a=1.0)); keep_going(0.1, pads=pad())
+    check("a button of a gamepad is one press", presses() == before + 1, (before, presses()))
+    for x in (0.3, 0.9, 0.55, 0.52, 0.58, 1.0): beat(pads=pad(x=x)); keep_going(0.05)
+    check("a stick is one press, too", presses() == before + 2, (before, presses()))
+    keep_going(0.1, pads=[]); check("a gamepad that is gone holds nothing", run("status")[1]["held"] == [], run("status"))
+
     # Commands work while it plays, and everything can be repeated.
     check("patching while playing", run("patch", "match", '{"run": {"level": 5}}')[0] == 0)
     keep_going(1.3, pressed=["c"])
@@ -103,7 +114,7 @@ try:
     check("recording", run("record", file)[0] == 0)
     code, r = run("replay", file)
     check("a played game can be replayed exactly", code == 0 and r["same"] and r["tick"] > 100, r)
-    check("a recording of playing is short", len(json.load(open(file))["commands"]) < 45, len(json.load(open(file))["commands"]))
+    check("a recording of playing is short", len(json.load(open(file))["commands"]) < 60, len(json.load(open(file))["commands"]))
     check("going back", run("restore", "begin")[0] == 0 and run("get", "match.run.presses")[1] == 0)
 
     # What a game wants of its window is said once. F11 is a key like others.
