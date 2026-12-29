@@ -1057,6 +1057,7 @@ want 0 '"text":"Player 1 wants to play again"},{"tick":56,"text":"Ann waves"}' l
 want 0 '"hero.name":"Player 1"},{"id":"hero-5","hero.name":"Ann"}' list --has hero --fields hero.name
 want 0 '' shot "$T/one.png"
 want 1 '"met":false' shot "$T/one.png" --compare --player 2
+want 2 'leave the camera out' shot "$T/side.png" --view top --player 2
 # The mouse and the letters belong to one player, and so does the next key that is chosen.
 want 0 '' point 480,270 --click --player 2
 want 0 '' step
@@ -1119,7 +1120,6 @@ for late in 0 130; do
   want 0 '' stop
 done
 want 2 'this game has only one. Add `--players 2`' start tests/players --players 1 --lag 100
-want 2 'leave the camera out' shot "$T/side.png" --view top --player 2
 want 2 'a lag can be 1000 milliseconds at most' start tests/players --lag 1001
 want 2 'from 1 to 16 players' start tests/players --players 0
 want 2 'from 1 to 16 players' start tests/players --players 17
