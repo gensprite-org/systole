@@ -352,7 +352,8 @@ materials() {
 mkdir -p "$T/w/pkg" "$T/w/tests/materials" && cp -R pkg/systole pkg/box pkg/bbox3d "$T/w/pkg/" && cp -R tests/materials/* "$T/w/tests/materials/" && cd "$T/w" || exit 1
 echo 'Workspace { members: ["pkg/*", "tests/*"] }' > workspace.blood; M=tests/materials; A=$M/assets/materials
 want 0 '' start $M
-# The game goes to a scene with materials by itself. `tests/browser.cjs` does the same.
+# The game goes to a scene with materials by itself. `tests/browser.cjs` does the same, with as many ticks.
+want 0 '' step
 want 0 '' input go
 want 0 '' step
 want 0 '"entities":17' status
@@ -360,6 +361,21 @@ want 0 '"met":true' shot $M/checks/start.png --compare
 want 0 '' input dye
 want 0 '' step
 want 0 '"met":true' shot $M/checks/dyed.png --compare
+# The same kind of material on particles, smoke in the light, words, a sprite, and what the game draws in code.
+want 0 '"entities":11,"warnings":[]' check $M/scenes/all.json
+want 0 '' input more
+want 0 '' step 71
+MOST=1
+want 0 '"met":true' shot $M/checks/all.png --compare
+MOST=0
+want 0 '' patch rings '{"particles":{"material":null}}'
+want 1 '"met":false' shot $M/checks/all.png --compare
+want 2 'did you mean `materials/ring.wgsl`' patch rings '{"particles":{"material":{"shader":"materials/rings.wgsl"}}}'
+want 2 'the material `materials/flame.wgsl` has no uniform `hot`' patch words '{"text":{"material":{"uniforms":{"hot":1}}}}'
+want 0 '' patch maker '{"drawn":{"wrong":"file"}}'
+want 2 'draw the mesh `mistake`: there was no material `materials/swoy.wgsl`' shot "$T/mistake.png"
+want 0 '' patch maker '{"drawn":{"wrong":"uniform"}}'
+want 2 'did you mean `strength`' shot "$T/mistake.png"
 want 0 '' stop
 want 0 '' start $M
 want 0 '"entities":17,"warnings":[]' load scenes/shaders.json
@@ -378,9 +394,10 @@ want 0 '"different":0' shot "$T/later.png" --compare
 want 0 '' patch sun '{"tones":{"curve":"camera"},"haze":{},"sky":{"real":true},"corners":{"strength":1},"surroundings":{"sky_shadows":true}}'
 want 0 '' patch camera '{"effects":[{"kind":"steady"},{"kind":"bloom"}]}'
 want 0 '' patch lamp '{"light":{"shadows":true,"in_haze":1}}'
-want 0 '' shot "$T/all.png"
+# Smaller, because all of this takes a while without a graphics card.
+want 0 '' shot "$T/all.png" --window 480x270
 want 0 '' patch ghost '{"mesh":{"material":null}}'
-want 1 '"met":false' shot "$T/all.png" --compare
+want 1 '"met":false' shot "$T/all.png" --compare --window 480x270
 # Values from the game's code, and wrong ones.
 want 0 '"steps":5' get other-ball.mesh.material
 want 0 '' input dye

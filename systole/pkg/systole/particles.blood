@@ -188,11 +188,13 @@ fn Luck.side(mut l: Luck) -> f64 { l.unit() * 2.0 - 1.0 }
 
 fn World.spray<G>(w: World<G>, i: u64, p: Particles, sight: Sight) -> Spray {
     let at = w.place(i)
-    Spray { of: p.clone(), seed: w.luck_of(i, p), flat: w.entities[i].is_flat(), at: at.at, x: at.x, y: at.y, z: at.z, eye: sight.eye.at, right: sight.eye.right, up: sight.eye.up, forward: sight.eye.forward, even: sight.flat }
+    let of = p.clone()
+    of.material = .None
+    Spray { of, seed: w.luck_of(i, p), flat: w.entities[i].is_flat(), at: at.at, x: at.x, y: at.y, z: at.z, eye: sight.eye.at, right: sight.eye.right, up: sight.eye.up, forward: sight.eye.forward, even: sight.flat }
 }
 
 /// One particle as it is now: where its middle is, its two sides, as long as they are, and how far away it is.
-@derive(Copy) struct Fleck { n: u64, away: f64, at: Vec3, x: Vec3, y: Vec3, color: Rgba, part: Part4 }
+@derive(Copy) struct Fleck { n: u64, away: f64, at: Vec3, x: Vec3, y: Vec3, color: Rgba, part: Part4, chance: f64, time: f64, life: f64 }
 
 /// How far something has come after `t` seconds, and how fast it is by then. `pull` speeds it up, and the air slows it down.
 fn flown(vel: Vec3, pull: Vec3, wind: Vec3, drag: f64, t: f64) -> (Vec3, Vec3) {
@@ -294,7 +296,7 @@ fn Spray.flecks(s: Spray) -> Vec<Fleck> {
             let cell = std.num.min((through * cells.to_f64()).to_u32(), cells - 1)
             let (x, y, longer) = s.sides(at, now, turn)
             let to = at.sub(s.eye)
-            out.push(Fleck { n: n.to_u64(), away: if s.even { to.dot(s.forward) } else { to.length() }, at, x: x.times(size * wide), y: y.times(size * high + longer), color, part: cell_part(columns, rows, cell) })
+            out.push(Fleck { n: n.to_u64(), away: if s.even { to.dot(s.forward) } else { to.length() }, at, x: x.times(size * wide), y: y.times(size * high + longer), color, part: cell_part(columns, rows, cell), chance: luck.unit(), time: t, life })
         }
     }
     if !s.of.glow { out.sort_by { a, b => if a.away > b.away { .Less } else if a.away < b.away { .Greater } else if a.n < b.n { .Less } else { .Greater } } }
@@ -314,11 +316,12 @@ fn Spray.sides(s: Spray, at: Vec3, vel: Vec3, turn: f64) -> (Vec3, Vec3, f64) {
     (s.right.times(cosine).add(s.up.times(sine)), s.up.times(cosine).sub(s.right.times(sine)), 0.0)
 }
 
-/// The 20 numbers for each of them, as in a [[Group]].
-pub fn Spray.rows(s: Spray) -> Vec<u8> {
+/// The 20 numbers for each of them, as in a [[Group]]. A material may want to know more about each: a number by chance, how many seconds
+/// it has been there, and how many it will be. As all of them look at the camera, that can take the place of the direction they face.
+pub fn Spray.rows(s: Spray, for_material: bool = false) -> Vec<u8> {
     let pile = Pile.of(Look.board(""))
     let back = s.forward.times(-1.0)
-    for f in s.flecks() { pile.add(Place { at: f.at, x: f.x, y: f.y, z: back }, f.color, f.part) }
+    for f in s.flecks() { pile.add(Place { at: f.at, x: f.x, y: f.y, z: if for_material { vec3(f.chance, f.time, f.life) } else { back } }, f.color, f.part) }
     pile.data
 }
 

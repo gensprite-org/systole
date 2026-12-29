@@ -306,6 +306,12 @@ async function main() {
     await looksLike(page, 'tests/materials/checks/start.png', [960, 540])
     await page.keyboard.down('KeyD'); await pass(page, 1); await page.keyboard.up('KeyD')
     await looksLike(page, 'tests/materials/checks/dyed.png', [960, 540])
+    // Particles, words, and what the game draws in code.
+    await page.keyboard.down('KeyP'); await pass(page, 1); await page.keyboard.up('KeyP')
+    await settled(() => page.evaluate(() => picture()))
+    // As many ticks as in `tests/commands.sh`.
+    await pass(page, 70)
+    await looksLike(page, 'tests/materials/checks/all.png', [960, 540])
     check('nothing went wrong', page.said.length === 0 && await trouble(page) === '', [page.said, await trouble(page)])
     await page.close()
   }
