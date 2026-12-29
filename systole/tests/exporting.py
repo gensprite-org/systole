@@ -30,6 +30,11 @@ try:
     for f in ("package.blood", "src/exported.blood"): write(f"{G}/{f}", read(f"{G}/{f}").replace("exported", "taken"))
     write(G + "/assets/.hidden", "x"); write(G + "/notes.txt", "x"); write(G + "/assets/deep/er/Übung.txt", "x")
 
+    # Copies name their models in a file of their own.
+    plants = ["few.copies.json", "spruce.glb", "spruce-far.glb", "rock.glb", "rock-far.glb", "fern.glb"]
+    for f in plants: shutil.copy(f"tests/forest/assets/{f}", G + "/assets/" + f)
+    write(G + "/scenes/plants.json", '{ "version": 1, "entities": [{ "id": "eye", "camera": {} }, { "id": "plants", "copies": { "file": "few.copies.json" } }] }')
+
     code, d = export(G); short = os.path.basename(G)
     check("it exports", code == 0, d)
     if code: sys.exit(1)
@@ -40,6 +45,7 @@ try:
     inside = f"{NAME}.app/Contents/Resources/game.data" if MAC else "game.data"
     has = {os.path.relpath(os.path.join(a, f), os.path.join(folder, inside)).replace("\\", "/") for a, _, fs in os.walk(os.path.join(folder, inside)) for f in fs}
     check("what the game needs is in it", {"project.json", "scenes/main.json", "scenes/two.json", "data/words.json", "assets/ship.png", "assets/beep.wav", "assets/deep/er/Übung.txt"} <= has, has)
+    check("so are copies and all of their models", {"scenes/plants.json", *("assets/" + f for f in plants)} <= has, has)
     check("nothing else is in it", not [f for f in has if f.endswith(("notes.txt", ".hidden", ".blood", ".lock", "dist"))], has)
     ours = subprocess.run(["git", "ls-files", "..", "--full-name"], capture_output=True, text=True).stdout.split("\n")
     ours = {f.replace("/", "-") for f in ours if os.path.basename(f).startswith("LICENSE") or f.endswith("THIRD-PARTY-NOTICES.md")}
@@ -52,6 +58,9 @@ try:
     code, d = export(G); check("a mistake in any scene is found", code == 2 and "scenes/later/bad.json" in d["message"] and "gone.png" in str(d), d)
     check("and the last export stays", sorted(os.listdir(dist)) == [".gitignore", os.path.basename(folder)] and os.path.exists(folder), os.listdir(dist))
     shutil.rmtree(G + "/scenes/later")
+    shutil.move(G + "/assets/spruce-far.glb", T + "/away.glb")
+    code, d = export(G); check("so is a model that only copies need", code == 2 and "scenes/plants.json" in d["message"] and "spruce-far.glb" in str(d), d)
+    shutil.move(T + "/away.glb", G + "/assets/spruce-far.glb")
     code, d = export(G, "--to", G + "/assets"); check("it can't be in what is packed", code == 2 and d["code"] == "bad_path", d)
     write(f"{T}/mine/{os.path.basename(folder)}/letter.txt", "dear")
     code, d = export(G, "--to", T + "/mine"); check("a folder of somebody else stays", code == 2 and d["code"] == "conflict" and read(f"{T}/mine/{os.path.basename(folder)}/letter.txt") == "dear", d)

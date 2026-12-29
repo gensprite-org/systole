@@ -103,6 +103,18 @@ test "what a game draws itself is there too, but nothing that lies over the pict
     if (try w.views([.Front], "", 100, 100, draw_wrong)) is .Err(why) { assert why.code == "bad_mesh" && why.at == "rock" } else { assert false }
 }
 
+test "copies count too, and all of them are shown as if they were as far away" {
+    // The trees are 2 meters high and 1 wide, and the entity makes everything twice as large. The last one is at 61.
+    let w = grove("a.json")?
+    provide { Outside.Plants } { w.read_copies() }
+    let whole = w.views([.Front, .Top], "", 100, 100, draw_no_more)?
+    assert std.f64.abs(whole.pixels_per_meter - 100.0 / 68.2) < 0.001
+    for s in whole.pictures { assert s.copies.len() == 1 && std.f64.abs((s.copies[0].away ?? 0.0) - 34.1 * 1.7320508) < 0.001 }
+    assert w.views([.Front], "grove", 100, 100, draw_no_more)?.pixels_per_meter == whole.pixels_per_meter
+    // Through the camera it is still their distance that counts.
+    assert w.scenery(100, 100, [], draw_no_more)?.copies[0].away is .None
+}
+
 test "fog, haze and what the camera does are left out, and the night is brighter" {
     let w = load<TParts>(scene("{\"id\":\"eye\",\"transform\":{\"pos\":{\"z\":9}},\"camera\":{\"background\":\"navy\"},\"effects\":[{\"kind\":\"bloom\"}],\"fog\":{},\"haze\":{},\"tones\":{\"curve\":\"camera\"},\"surroundings\":{\"top\":\"black\",\"bottom\":\"black\"}},{\"id\":\"cube\",\"transform\":{},\"mesh\":{\"shape\":\"cube\"}}"))?
     let (through, side) = (w.scenery(100, 100, [], draw_no_more)?, w.views([.Front], "", 100, 100, draw_no_more)?.pictures[0].clone())
