@@ -79,22 +79,27 @@ async function main() {
 
   async function coins() {
     const address = await exported('demos/coins')
-    // A graphics card that is too slow gets no more than two pictures at once, but the game goes on meanwhile.
+    // The slower a graphics card is, the fewer pictures wait for it, but the game goes on meanwhile: the player falls. The clock is the
+    // test's own. This comes after the other pages, because all that is drawn here keeps them waiting.
     const slowly = async () => {
       const page = await open(address)
-      await pass(page, 61)
       const before = await page.evaluate(() => {
-        window.drawn = 0; window.undone = []
+        window.drawn = 0; window.clock = 0; performance.now = () => clock
         const next = GPUCanvasContext.prototype.getCurrentTexture
         GPUCanvasContext.prototype.getCurrentTexture = function () { drawn++; return next.call(this) }
+        // Draws one picture that takes so long. Answers how many are drawn in the ten ticks after it.
+        window.after = async took => {
+          window.undone = []; pass(1); clock += took
+          undone.splice(0).forEach(done => done()); await undefined
+          drawn = 0; pass(10); return drawn
+        }
         return picture()
       })
-      await page.keyboard.down('ArrowRight')
-      for (let i = 0; i < 30; i++) await pass(page, 1)
-      check('only two pictures wait for the graphics card', await page.evaluate(() => drawn) === 2, await page.evaluate(() => [drawn, undone.length]))
-      const after = await page.evaluate(async () => { undone.splice(0).forEach(done => done()); await undefined; window.undone = undefined; return picture() })
-      const moved = await page.evaluate(differences, [before, after])
-      check('the next one shows what has happened since', moved > 1000 && await page.evaluate(() => drawn) === 3, [moved, await page.evaluate(() => drawn)])
+      const counts = []
+      for (const took of [5, 30, 80]) { counts.push(await page.evaluate(took => after(took), took)); await page.evaluate(async () => { clock += 1000; undone.splice(0).forEach(done => done()); await undefined }) }
+      check('a slower graphics card gets fewer pictures at once', counts.join() === '10,2,1', counts)
+      const moved = await page.evaluate(differences, [before, await page.evaluate(() => picture())])
+      check('the next one shows what has happened since', moved > 1000, moved)
       check('nothing went wrong', page.said.length === 0, page.said)
       await page.close()
     }
@@ -150,12 +155,13 @@ async function main() {
     }
 
     await Promise.all([
-      plays(), letsGo(), slowly(), loses(),
+      plays(), letsGo(), loses(),
       says('a browser without WebGPU is told so', page => page.addInitScript(() => Object.defineProperty(Navigator.prototype, 'gpu', { get: () => undefined })), ['no WebGPU']),
       says('a file that is missing is named', page => page.route('**/scenes/main.json', route => route.fulfill({ status: 404 })), ['scenes/main.json', '404']),
       says('a file that never comes is named', page => page.route('**/scenes/main.json', route => route.abort('failed')), ['scenes/main.json could not be loaded']),
       says('a scene with a mistake is named', page => page.route('**/scenes/main.json', route => route.fulfill({ body: '{ "entities": [{ "id": "a", "colour": 1 }] }' })), ['`version` is required', 'no field `colour`']),
     ])
+    await slowly()
   }
 
   // What a player does. The game tells what it knows of that when `t` is pressed.

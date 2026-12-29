@@ -21,14 +21,17 @@ export async function openScreen({ gpu, module, canvas, hint, imports = {}, soun
   return s
 }
 
-// How many pictures may wait for a graphics card that is too slow for them. With more, everything that is done is seen later, and other
-// pages of the browser may not get to draw at all: on macOS without a graphics card, new ones waited for it for as long as this one played.
-const MOST_WAITING = 2
+// How many pictures may wait for the graphics card, if one takes it so many milliseconds. Browsers let up to five wait. If they are slow,
+// everything that is done is seen late then, and other pages of the browser may not get to draw at all: on macOS without a graphics card,
+// new ones waited for it for as long as this one played. A graphics card that keeps up with the screen needs no limit.
+const mostWaiting = took => took > 50 ? 1 : took > 17 ? 2 : Infinity
 
 class Screen {
   sounds = []
   tried = new Set()
   waiting = 0
+  took = 0
+  lastDone = 0
 
   constructor(gpu, canvas) {
     this.canvas = canvas
@@ -83,10 +86,17 @@ class Screen {
 
   // Draws, if that changes what is there. If too many pictures still wait, this one is left out, and the next one shows what is new.
   paint() {
-    if (this.waiting >= MOST_WAITING) return
+    if (this.waiting >= mostWaiting(this.took)) return
+    const began = performance.now()
     if (this.program.call('systole_paint', this.viewer, [], this.canvas.width, this.canvas.height) === 0) return
     this.waiting++
-    const done = () => { this.waiting-- }
+    // A picture that had to wait for the one before it began only when that was done.
+    const done = () => {
+      const now = performance.now()
+      this.took = now - Math.max(began, this.lastDone)
+      this.lastDone = now
+      this.waiting--
+    }
     this.queue.onSubmittedWorkDone().then(done, done)
   }
 
