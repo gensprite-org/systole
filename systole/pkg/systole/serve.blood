@@ -29,6 +29,8 @@ pub enum Request {
     Frame { limit: u64 = 50 }
     /// Describes what the camera sees for a viewer that already has these shapes. With a `canvas`, only this picture has that size.
     Picture { known: Vec<str>, @std.Json(omit_empty) canvas: Option<Canvas> = .None }
+    /// Describes the world from each of these sides, all in pictures of this size: see [[World.views]].
+    Views { sides: Vec<ViewSide>, @std.Json(omit_empty) around: str = "", width: u64, height: u64 }
     Log
     Schema
     Patch { id: str, change: std.json.Value }
@@ -199,6 +201,11 @@ pub fn Running.answer<G: std.Json + Part + std.Clone + std.Storable>(mut r: Runn
             "{}"
         }
         .Picture { known, canvas } => { changed = false; if canvas is .Some(_) { w.canvas = canvas }; std.json.encode(r.seen(w, known, draw)?) }
+        .Views { sides, around, width, height } => {
+            changed = false
+            if sides.len() == 0 || sides.len() > VIEW_SIDES.len() || width == 0 || height == 0 || width > MOST_PIXELS || height > MOST_PIXELS { fail Refusal { code: "bad_request", message: "there are no such views" } }
+            std.json.encode(w.views(sides, around, width, height, draw)?)
+        }
         .Patch { id, change } => { w.patch(id, change)?; whole_of(w, id)? }
         .Spawn { prefab, pos } => {
             let id = w.spawn(prefab, pos)?

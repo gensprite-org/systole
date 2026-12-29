@@ -28,12 +28,13 @@ pub fn model_file(folders: Vec<str>, name: str) -> ModelFile needs { std.sys.Fs,
     missing_model()
 }
 
-/// Draws the picture that `s` describes, as a window of this `size` shows it. `assets` are the folders with the game's pictures.
-pub fn draw_image(s: systole.Scenery, assets: Vec<str>, size: (u64, u64)) -> Image needs { Painting } fails { Trouble } {
-    try { draw_off_screen(s, assets, size)? } catch { bgpu.Error { message, .. } => fail Trouble { message: message.clone() } }
+/// Draws the picture that each of `all` describes, as a window of this `size` shows it. Shapes that a game has made only need to be in the
+/// first of them. `assets` are the folders with the game's pictures.
+pub fn draw_images(all: Vec<systole.Scenery>, assets: Vec<str>, size: (u64, u64)) -> Vec<Image> needs { Painting } fails { Trouble } {
+    try { draw_off_screen(all, assets, size)? } catch { bgpu.Error { message, .. } => fail Trouble { message: message.clone() } }
 }
 
-fn draw_off_screen(s: systole.Scenery, assets: Vec<str>, size: (u64, u64)) -> Image needs { Painting } fails { bgpu.Error } {
+fn draw_off_screen(all: Vec<systole.Scenery>, assets: Vec<str>, size: (u64, u64)) -> Vec<Image> needs { Painting } fails { bgpu.Error } {
     let instance = bgpu.Instance.from_env()
     defer instance.close()
     let adapter = instance.request_adapter()?
@@ -43,12 +44,44 @@ fn draw_off_screen(s: systole.Scenery, assets: Vec<str>, size: (u64, u64)) -> Im
     let (width, height) = (size.0.to_u32(), size.1.to_u32())
     let format = bgpu_types.TextureFormat.Rgba8UnormSrgb
     let p = Painter.new(d, format)
-    p.bring(d, s, assets)
     let target = d.create_texture(size: .{ width: width, height: height }, format: format, usage: bgpu_types.TextureUsages.RENDER_ATTACHMENT | bgpu_types.TextureUsages.COPY_SRC, view_formats: [format.remove_srgb_suffix()])
     let (on, flat) = (d.create_view(target), d.create_view(target, format: .Some(format.remove_srgb_suffix())))
-    for i in 0..turns(s) { if i > 0 { p.repeat() }; p.paint(d, s, on, flat, width, height) }
+    let out: Vec<Image> = []
+    for s in all {
+        p.start_over()
+        p.bring(d, s, assets)
+        for i in 0..turns(s) { if i > 0 { p.repeat() }; p.paint(d, s, on, flat, width, height) }
+        out.push(read_back(d, target, width.to_u64(), height.to_u64())?)
+    }
+    out
+}
 
-    read_back(d, target, width.to_u64(), height.to_u64())?
+/// How many pixels are between the four pictures of [[in_fours]].
+const GAP: u64 = 2
+
+/// How large each of four pictures is that fill one of this size.
+pub fn quarter(size: (u64, u64)) -> (u64, u64) { (std.num.max((std.num.max(size.0, GAP) - GAP) / 2, 1), std.num.max((std.num.max(size.1, GAP) - GAP) / 2, 1)) }
+
+/// Four pictures of the same size in one, two above and two below, with a dark line between them.
+pub fn in_fours(four: Vec<Image>) -> Image {
+    let (w, h) = (four[0].width, four[0].height)
+    let (width, height) = (w * 2 + GAP, h * 2 + GAP)
+    let pixels: Vec<u8> = Vec.with_capacity(width * height * 4)
+    for i in 0..width * height { for c in [20u8, 23, 28, 255] { pixels.push(c) } }
+    for n in 0..4u64 {
+        let (left, top) = (n % 2 * (w + GAP), n / 2 * (h + GAP))
+        for y in 0..h { for x in 0..w * 4 { pixels[((top + y) * width + left) * 4 + x] = four[n].pixels[y * w * 4 + x] } }
+    }
+    Image { width, height, pixels }
+}
+
+test "four pictures become one" {
+    let four = [Image { width: 2, height: 1, pixels: [(n * 8 + i).to_u8() for i in 0..8u64] } for n in 0..4u64]
+    let m = in_fours(four)
+    assert m.width == 6 && m.height == 4 && m.pixels.len() == 96
+    for (n, x, y) in [(0u64, 0u64, 0u64), (1, 4, 0), (2, 0, 3), (3, 4, 3)] { for i in 0..8u64 { assert m.pixels[(y * 6 + x) * 4 + i] == (n * 8 + i).to_u8() } }
+    assert m.pixels[8] == 20 && m.pixels[24 + 3] == 255
+    assert quarter((1280, 720)) == (639, 359) && quarter((6, 4)) == (2, 1) && quarter((1, 1)) == (1, 1)
 }
 
 /// The pixels of a texture that the GPU has drawn on.

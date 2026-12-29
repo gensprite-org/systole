@@ -864,7 +864,7 @@ Use `--session NAME` when more than one game is running. `systole help COMMAND` 
 | `systole get PATH` | One entity, component or value: `player`, `player.transform.pos.x`, `match.score` |
 | `systole list [filters]` | Entities matching all filters: `--has mesh`, `--tag coin`, `--near player 5`, `--where "health.hp < 5"`. Each comes with its position, tags and component names; `--fields health.hp,tags` picks others. |
 | `systole frame` | What would be drawn, as text: each object, its color, distance and box on the screen, nearest first, and every element of the interface. What the game's `draw` function adds is only in `systole shot`. |
-| `systole shot FILE` | Saves a PNG. `--window 2560x1080` draws what a window of that size would show. `--compare` compares with that file instead, and exits with 1 if more than one pixel in a thousand differs. |
+| `systole shot FILE` | Saves a PNG. `--view SIDE` and `--around ID` show the world [from its sides](#pictures-from-the-sides) instead of through the camera. `--window 2560x1080` draws what a window of that size would show. `--compare` compares with that file instead, and exits with 1 if more than one pixel in a thousand differs. |
 | `systole bake [--rays N] [--without FILE,FILE]` | Follows light through the scene as it is now, for its `bounced` light, and saves it. `--without` leaves out models that move. It needs a GPU. |
 | `systole log` | Messages from the game since the last call |
 | `systole schema` | Every component and field, including the game's own |
@@ -872,6 +872,23 @@ Use `--session NAME` when more than one game is running. `systole help COMMAND` 
 `systole frame` needs no GPU. It says whether something is on the screen, but not whether something else covers it; use `systole shot` for that.
 
 `systole list` returns at most 50 entities unless told otherwise, and always gives the full count.
+
+#### Pictures from the sides
+
+Whether a crate stands on the floor or floats behind the table is hard to see through the camera of a game. `--view` leaves that out and shows the world from its sides:
+
+```text
+systole shot sides.png --view quad
+systole shot table.png --view top --around table
+```
+
+- The sides are `front`, `back`, `left`, `right`, `top`, `bottom` and `iso`, which is from above a corner. `quad` is front, right, top and iso in one picture. In `front`, x goes right and y up, and each picture says in its corner which way is which.
+- Nothing gets smaller with the distance, and all four pictures of a `quad` have the same scale. The reply says it as `pixels_per_meter`, so distances can be measured.
+- `--around ID` puts one entity in the middle, with everything that hangs on it. **What is in front of it is cut away,** so a roof or a wall doesn't hide what is in a room. Without `--view` it is a `quad`.
+- Without `--around`, everything is in the picture that is drawn in the world, also meshes made in code. Of a ground that is much larger than what stands on it, only the part around that is shown.
+- The interface, whatever a `draw` function puts over the picture, fog, haze and the effects of the camera are left out, and dark scenes get a little more light. No camera is needed.
+
+Looking changes nothing, so it isn't in recordings. Moving the camera with `systole patch` to see more would be.
 
 ### Change
 
@@ -1208,9 +1225,9 @@ Animation and generated shapes used to be a step here. They were taken out on 24
 With Blood 0.0.22 on an M2 Pro:
 
 - The player of the coin game falls, lands, walks and reaches a score of 3 at tick 113, using commands only. Replaying it, and going back to a snapshot and playing on, both give the same fingerprint. The recording is `systole/demos/coins/checks/three-coins.json`.
-- 199 tests of the libraries cover meshes made in code, fonts, also damaged ones, sound files, mixing, sounds in the world, glTF files, clips, shadow maps, surfaces, shaders of a game, what can be seen from where, which lamps show in haze, scenes, transforms in 2D and 3D, data that exists once and is kept, messages about the old form, checking, saving, random numbers, the camera math, physics, pictures, Tailwind classes, layout, controls, particles, undo and editing scenes.
+- 206 tests of the libraries cover meshes made in code, the world from its sides, fonts, also damaged ones, sound files, mixing, sounds in the world, glTF files, clips, shadow maps, surfaces, shaders of a game, what can be seen from where, which lamps show in haze, scenes, transforms in 2D and 3D, data that exists once and is kept, messages about the old form, checking, saving, random numbers, the camera math, physics, pictures, Tailwind classes, layout, controls, particles, undo and editing scenes.
 - 38 physics scenes have to go exactly as recorded, to the last bit after every one of 600 to 900 ticks: 24 flat ones and 14 in 3D. They fall, tip, slide over tiles, roll, bounce, stand as a tower and a pyramid, pass triggers, hit thin walls with up to 3,000 meters per second, touch 70 to 80 others at once, and pile up in heaps of 150 mixed things. The flat ones gave the same numbers in the C code of Box2D before it was taken out. 16 of them have new numbers since then: things turned in 2D are now found where they really are, and balls no longer catch on the edges between tiles. For the same reason and because fast things in 3D are now stopped where they really are, 4 of those in 3D have new numbers too.
-- `systole/tests/commands.sh` runs 942 commands through the real program, in parts that run at the same time: playing in 3D and flat, scenes as prefabs, digging and building in a world of blocks, comparing pictures with saved ones, meshes made in code and mistakes in them, misspellings, broken scenes, code that doesn't compile, crashes, endless loops, changing code while the game runs, an interface, a player who chooses other keys, models with their clips and shadows, each effect alone and all together, lamps that shine through haze past a pillar, particles, shaders that a game wrote, also changed or broken while it runs, and the level editor.
+- `systole/tests/commands.sh` runs 971 commands through the real program, in parts that run at the same time: playing in 3D and flat, scenes as prefabs, digging and building in a world of blocks, comparing pictures with saved ones, looking at the world from its sides, meshes made in code and mistakes in them, misspellings, broken scenes, code that doesn't compile, crashes, endless loops, changing code while the game runs, an interface, a player who chooses other keys, models with their clips and shadows, each effect alone and all together, lamps that shine through haze past a pillar, particles, shaders that a game wrote, also changed or broken while it runs, and the level editor.
 - In the level editor, a coin is moved once with the mouse and once with commands. Both save the same file, with one line changed. Undoing everything gives the first file again, letter for letter. Scenes with mistakes and files outside the game's folder are refused.
 - `systole/tests/busy.sh`, which `commands.sh` also runs, sends 40 commands at once, reloads twice at the same moment while more commands arrive, kills a caller in the middle of a request, starts one session twice at the same moment, stops a session while another folder has one with the same name, and kills sessions.
 - Two commands may build the same game at the same moment. The new program replaces the old one in a single step, so a game that starts just then always finds one.

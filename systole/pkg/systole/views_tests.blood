@@ -1,0 +1,112 @@
+/// Pictures of the world from its sides.
+namespace systole
+
+/// A box of 2 by 4 by 6 meters whose middle is at 10, 20, 30, and a camera that sees nothing of it.
+const TALL: str = "{\"id\":\"eye\",\"transform\":{},\"camera\":{\"background\":\"navy\"}},{\"id\":\"box\",\"transform\":{\"pos\":{\"x\":10,\"y\":20,\"z\":30}},\"mesh\":{\"shape\":\"cube\",\"size\":{\"x\":2,\"y\":4,\"z\":6}}}"
+
+fn draw_no_more(_w: World<TParts>, mut _d: Draw) {}
+
+/// Where a place is in a picture, in pixels, and how deep: 0 is where it begins, and 1 is the farthest that it shows.
+fn spot_in(s: Scenery, at: Vec3) -> Vec3 {
+    let r = [s.eye[i * 4].to_f64() * at.x + s.eye[i * 4 + 1].to_f64() * at.y + s.eye[i * 4 + 2].to_f64() * at.z + s.eye[i * 4 + 3].to_f64() for i in 0..4u64]
+    vec3((r[0] / r[3] + 1.0) * 0.5 * s.width.to_f64(), (1.0 - r[1] / r[3]) * 0.5 * s.height.to_f64(), r[2] / r[3])
+}
+fn is_near(a: Vec3, x: f64, y: f64) -> bool { std.f64.abs(a.x - x) < 0.01 && std.f64.abs(a.y - y) < 0.01 }
+
+test "each side has its axes where its title says" {
+    let w = load<TParts>(scene(TALL))?
+    let seen = w.views([s for s in VIEW_SIDES], "", 400, 200, draw_no_more)?
+    let by = seen.pixels_per_meter
+    let middle = vec3(10.0, 20.0, 30.0)
+    for i in 0..VIEW_SIDES.len() {
+        let s = seen.pictures[i].clone()
+        let title = VIEW_SIDES[i].title()
+        assert title.starts_with("${wire_name(VIEW_SIDES[i])}: ") && is_near(spot_in(s, middle), 200.0, 100.0)
+        if VIEW_SIDES[i] is .Iso {
+            // Up is up, x comes from the middle to the right and z to the left, both a bit down.
+            let (x, y, z) = (spot_in(s, middle.add(vec3(1.0, 0.0, 0.0))), spot_in(s, middle.add(vec3(0.0, 1.0, 0.0))), spot_in(s, middle.add(vec3(0.0, 0.0, 1.0))))
+            assert x.x > 200.0 && x.y > 100.0 && z.x < 200.0 && z.y > 100.0 && std.f64.abs(y.x - 200.0) < 0.01 && y.y < 100.0
+            continue
+        }
+        for (name, way) in [("x", vec3(1.0, 0.0, 0.0)), ("y", vec3(0.0, 1.0, 0.0)), ("z", vec3(0.0, 0.0, 1.0))] {
+            let at = spot_in(s, middle.add(way))
+            let (x, y): (f64, f64) = if title.contains("$name right") { (200.0 + by, 100.0) } else if title.contains("$name left") { (200.0 - by, 100.0) } else if title.contains("$name up") { (200.0, 100.0 - by) } else if title.contains("$name down") { (200.0, 100.0 + by) } else { (200.0, 100.0) }
+            assert is_near(at, x, y)
+        }
+        // All of the box is in the picture, also in its depth.
+        for x in [9.0f64, 11.0] { for y in [18.0f64, 22.0] { for z in [27.0f64, 33.0] { let at = spot_in(s, vec3(x, y, z)); assert at.x > 0.0 && at.x < 400.0 && at.y > 0.0 && at.y < 200.0 && at.z > 0.0 && at.z < 1.0 } } }
+    }
+}
+
+test "one side fills its picture, and several have the same scale" {
+    let w = load<TParts>(scene(TALL))?
+    // From the front it is 2 meters wide and 4 high, and from above 6 high. A tenth more is left around it.
+    let (front, top) = (w.views([.Front], "", 400, 200, draw_no_more)?, w.views([.Top], "", 400, 200, draw_no_more)?)
+    assert std.f64.abs(front.pixels_per_meter - 200.0 / 4.4) < 0.001 && std.f64.abs(top.pixels_per_meter - 200.0 / 6.6) < 0.001
+    // In a narrow picture its width counts.
+    assert std.f64.abs(w.views([.Front], "", 20, 200, draw_no_more)?.pixels_per_meter - 20.0 / 2.2) < 0.001
+    let both = w.views([.Front, .Top], "", 400, 200, draw_no_more)?
+    assert both.pixels_per_meter == top.pixels_per_meter && both.pictures.len() == 2
+    for s in both.pictures { let (a, b) = (spot_in(s, vec3(9.0, 20.0, 30.0)), spot_in(s, vec3(11.0, 20.0, 30.0))); assert std.f64.abs(b.x - a.x - both.pixels_per_meter * 2.0) < 0.01 }
+}
+
+test "around an entity is what hangs on it, and what is in front of it is cut away" {
+    let w = load<TParts>(scene("$TALL,{\"id\":\"lid\",\"parent\":\"box\",\"transform\":{\"pos\":{\"y\":3}},\"mesh\":{\"shape\":\"cube\",\"size\":{\"x\":1,\"y\":1,\"z\":1}}},{\"id\":\"wall\",\"transform\":{\"pos\":{\"x\":10,\"y\":20,\"z\":60}},\"mesh\":{\"shape\":\"cube\",\"size\":{\"x\":90,\"y\":90,\"z\":1}}},{\"id\":\"gate\",\"transform\":{\"pos\":{\"x\":-7}},\"collider\":{\"size\":{\"x\":3,\"y\":2,\"z\":1},\"trigger\":true}},{\"id\":\"mark\",\"transform\":{\"pos\":{\"x\":50}}}"))?
+    let whole = w.views([.Front], "", 100, 100, draw_no_more)?
+    assert std.f64.abs(whole.pixels_per_meter - 100.0 / 99.0) < 0.001 && spot_in(whole.pictures[0], vec3(10.0, 20.0, 60.0)).z > 0.0
+    // The box and its lid reach from 18 to 23.5.
+    let near = w.views([.Front], "box", 100, 100, draw_no_more)?
+    assert std.f64.abs(near.pixels_per_meter - 100.0 / 6.05) < 0.001 && is_near(spot_in(near.pictures[0], vec3(10.0, 20.75, 0.0)), 50.0, 50.0)
+    assert spot_in(near.pictures[0], vec3(10.0, 20.0, 60.0)).z < 0.0 && spot_in(near.pictures[0], vec3(10.0, 20.0, 33.0)).z > 0.0
+    // From the back, the wall is behind it and stays.
+    let back = spot_in(w.views([.Back], "box", 100, 100, draw_no_more)?.pictures[0], vec3(10.0, 20.0, 60.0)).z
+    assert back > 0.0 && back < 1.0
+    // Of what nobody can see it is the collider, and otherwise a meter each way.
+    assert std.f64.abs(w.views([.Front], "gate", 100, 100, draw_no_more)?.pixels_per_meter - 100.0 / 3.3) < 0.001
+    assert std.f64.abs(w.views([.Front], "mark", 100, 100, draw_no_more)?.pixels_per_meter - 100.0 / 2.2) < 0.001
+    if (try w.views([.Front], "bx", 100, 100, draw_no_more)) is .Err(why) { assert why.code == "not_found" && why.at == "bx" } else { assert false }
+}
+
+/// Two cubes on a ground of this width.
+fn on_ground(wide: f64) -> str { scene("{\"id\":\"ground\",\"transform\":{},\"mesh\":{\"shape\":\"plane\",\"size\":{\"x\":$wide,\"y\":1,\"z\":$wide}}},{\"id\":\"a\",\"transform\":{\"pos\":{\"x\":-1,\"y\":0.5}},\"mesh\":{\"shape\":\"cube\"}},{\"id\":\"b\",\"transform\":{\"pos\":{\"x\":1,\"y\":0.5}},\"mesh\":{\"shape\":\"cube\"}}") }
+
+test "of a ground that is much larger than what stands on it only a part is shown" {
+    // Both cubes together are 3 meters wide, and there are 4 more on each side.
+    assert std.f64.abs(load<TParts>(on_ground(200.0))?.views([.Front], "", 100, 100, draw_no_more)?.pixels_per_meter - 100.0 / 12.1) < 0.001
+    assert std.f64.abs(load<TParts>(on_ground(12.0))?.views([.Front], "", 100, 100, draw_no_more)?.pixels_per_meter - 100.0 / 13.2) < 0.001
+    // The ground is still there under something that floats 9 meters above it, so that this can be seen.
+    let floating = load<TParts>(on_ground(200.0).replace("\"y\":0.5", "\"y\":9.5"))?.views([.Front], "", 100, 100, draw_no_more)?
+    let (floor, crate) = (spot_in(floating.pictures[0], Vec3 {}), spot_in(floating.pictures[0], vec3(1.0, 9.5, 0.0)))
+    assert floor.y < 100.0 && crate.y > 0.0 && std.f64.abs(floor.y - crate.y - floating.pixels_per_meter * 9.5) < 0.01
+    // One that is alone is all there is.
+    let alone = load<TParts>(scene("{\"id\":\"ground\",\"transform\":{},\"mesh\":{\"shape\":\"plane\",\"size\":{\"x\":200,\"y\":1,\"z\":200}}}"))?
+    assert std.f64.abs(alone.views([.Top], "", 100, 100, draw_no_more)?.pixels_per_meter - 100.0 / 220.0) < 0.001
+}
+
+fn draw_a_rock(_w: World<TParts>, mut d: Draw) {
+    d.made("rock", place_at(vec3(0.0, 5.0, 0.0))) { s => s.box(vec3(0.0, 0.0, 0.0), vec3(1.0, 10.0, 1.0)) }
+    d.label("points: 3", 10.0, 10.0)
+}
+
+test "what a game draws itself is there too, but nothing that lies over the picture" {
+    // There is no camera, and none is needed.
+    let w = load<TParts>("{\"version\":1,\"entities\":[{\"id\":\"menu\",\"ui\":{\"text\":\"Hello\"}}]}")?
+    let seen = w.views([.Front, .Right], "", 100, 100, draw_a_rock)?
+    assert std.f64.abs(seen.pixels_per_meter - 100.0 / 11.0) < 0.001 && is_near(spot_in(seen.pictures[0], vec3(0.5, 10.0, 0.0)), 50.0, 50.0)
+    // The shape is only sent once.
+    assert [s.models.len() for s in seen.pictures] == [1, 0]
+    // Over the picture are only the title and the dark box behind it.
+    let title = VIEW_SIDES[0].title()
+    let over = [g.count for g in seen.pictures[0].groups if g.layer is .Over]
+    assert over == [1, [c for c in letters_of(title) if c != ' '].len()]
+    if (try w.views([.Front], "", 100, 100, draw_no_more)) is .Err(why) { assert why.code == "nothing_there" } else { assert false }
+    if (try w.views([.Front], "", 100, 100, draw_wrong)) is .Err(why) { assert why.code == "bad_mesh" && why.at == "rock" } else { assert false }
+}
+
+test "fog, haze and what the camera does are left out, and the night is brighter" {
+    let w = load<TParts>(scene("{\"id\":\"eye\",\"transform\":{\"pos\":{\"z\":9}},\"camera\":{\"background\":\"navy\"},\"effects\":[{\"kind\":\"bloom\"}],\"fog\":{},\"haze\":{},\"tones\":{\"curve\":\"camera\"},\"surroundings\":{\"top\":\"black\",\"bottom\":\"black\"}},{\"id\":\"cube\",\"transform\":{},\"mesh\":{\"shape\":\"cube\"}}"))?
+    let (through, side) = (w.scenery(100, 100, [], draw_no_more)?, w.views([.Front], "", 100, 100, draw_no_more)?.pictures[0].clone())
+    assert through.effects.len() == 1 && through.surroundings[9] == 1.0 && through.full[6] > 0.0 && through.surroundings[0] == 0.0
+    assert side.effects.len() == 0 && side.surroundings.len() == 12 && side.surroundings[9] == 0.0 && side.full.len() == through.full.len() && side.full[6] == 0.0
+    assert side.surroundings[0] == 0.3 && side.surroundings[3] == 0.15 && side.background == through.background
+}
