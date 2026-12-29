@@ -313,7 +313,7 @@ fn Draw.sorted_glass(mut d: Draw) -> Vec<Group> {
 fn Draw.world<G>(mut d: Draw, w: World<G>) {
     let asked = w.light_tags()
     for i in 0..w.entities.len() {
-        let has_any = w.entities[i].mesh is .Some(_) || w.entities[i].model is .Some(_) || w.entities[i].sprite is .Some(_) || w.entities[i].text is .Some(_) || w.entities[i].particles is .Some(_)
+        let has_any = w.entities[i].mesh is .Some(_) || w.entities[i].model is .Some(_) || w.entities[i].sprite is .Some(_) || w.entities[i].tiles is .Some(_) || w.entities[i].text is .Some(_) || w.entities[i].particles is .Some(_)
         if !has_any || !w.is_shown(i) { continue }
         let p = w.place(i)
         let tags = tag_bits(asked, w.entities[i].tags)
@@ -336,6 +336,7 @@ fn Draw.world<G>(mut d: Draw, w: World<G>) {
             if s.material is .Some(x) { look.material = .Some(w.drawn_as(x)) }
             d.put(look, sized(if s.faces_camera { d.sight.facing(p) } else { p }, vec3(s.width, s.height, 1.0), false), color_of(s.color), sprite_part(s), true)
         }
+        if w.entities[i].tiles is .Some(t) { d.tiles(w, i, t, p) }
         if w.entities[i].text is .Some(t) { d.words(t.value, p, t.size, t.color, t.font, t.weight) }
         if w.entities[i].particles is .Some(x) {
             if !x.is_empty() {

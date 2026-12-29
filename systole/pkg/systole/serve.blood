@@ -131,6 +131,7 @@ pub fn Running.answer<G: std.Json + Part + std.Clone + std.Storable>(mut r: Runn
             // It comes from other settings.
             if !r.stretch.varies() { w.canvas = .None }
             let n = w.entities.len()
+            w.bring_early()
             r.world = .Some(w)
             return std.json.encode(CheckData { entities: n, warnings: e.warnings.clone(), pictures: e.pictures.clone(), dropped: d.dropped.clone() })
         }
@@ -144,12 +145,31 @@ pub fn Running.answer<G: std.Json + Part + std.Clone + std.Storable>(mut r: Runn
         _ => {}
     }
 
-    // Everything below works on a copy, so a request that fails halfway leaves no trace. The meshes of colliders are large, and no request
-    // changes them, so they go along instead. If it fails they are brought again.
-    let solids = r.swap_solids(Solids {})
+    // Everything below works on a copy, so a request that fails halfway leaves no trace. The meshes and maps that were read from files are
+    // large, and no request changes them, so they go along instead.
+    let read = r.swap_solids(Solids {})
     let .Some(w) = r.world.clone() else { fail nothing_loaded() }
-    solids.in_prefabs = w.solids.in_prefabs.clone()
-    w.solids = solids
+    w.solids.take_from(mut read)
+    let result = try r.answer_in(mut w, request, tick, draw)
+    if result is .Ok(got) { if got.1 {
+        // The change may have brought something with a file that nobody has read yet.
+        w.bring_early()
+        r.world = .Some(w)
+        return got.0.clone()
+    } }
+    let _none = r.swap_solids(std.mem.replace(mut w.solids, Solids {}))
+    result?.0
+}
+
+/// Reads the files that the world needs already now, so that the next picture can show what is in them. What is wrong with them comes up in
+/// the next tick.
+fn World.bring_early<G>(mut w: World<G>) needs { Outside } {
+    let _solids = try w.bring_solids()
+    let _tiles = try w.bring_tiles()
+}
+
+/// Answers a request that needs a world, and says whether it has changed it.
+fn Running.answer_in<G: std.Json + Part + std.Clone + std.Storable>(mut r: Running<G>, mut w: World<G>, request: Request, tick: (mut World<G>, Input, mut Commands) -> (), draw: (World<G>, mut Draw) -> ()) -> (str, bool) needs { Outside } fails { Refusal } {
     let changed = true
     let on = w.canvas ?? r.canvas
     let data = match request {
@@ -215,15 +235,15 @@ pub fn Running.answer<G: std.Json + Part + std.Clone + std.Storable>(mut r: Runn
         }
         other => { changed = false; look_only(w, other, on.width, on.height)? }
     }
-    if changed { r.world = .Some(w) } else { let _none = r.swap_solids(std.mem.replace(mut w.solids, Solids {})) }
-    data
+    (data, changed)
 }
 
-/// Takes the meshes out of the world and puts others there, without copying any.
+/// Takes what was read from files out of the world and puts something else there, without copying any.
 fn Running.swap_solids<G: std.Storable>(mut r: Running<G>, move others: Solids) -> Solids {
     let .Some(w) = std.mem.replace(mut r.world, .None) else { return Solids {} }
-    if others.files.len() == 0 { others.in_prefabs = w.solids.in_prefabs.clone() }
-    let mine = std.mem.replace(mut w.solids, others)
+    let mine = Solids {}
+    mine.take_from(mut w.solids)
+    w.solids.take_from(mut others)
     r.world = .Some(w)
     mine
 }

@@ -5,7 +5,7 @@ namespace systole
 pub service Outside {
     /// Tells it that a tick is about to run, so that it knows which one a crash was in.
     fn reached(tick: u64);
-    /// Reads one of the project's scene files.
+    /// Reads one of the project's scene files, or a file of `assets/` that `tiles` name.
     fn read(path: str) -> str fails { Refusal };
     /// Brings the triangles of a model in `assets/`, as a [[SolidText]].
     fn solid(file: str) -> str fails { Refusal };
@@ -27,6 +27,7 @@ pub struct LogLine { tick: u64, text: str }
 pub fn advance<G: std.Json + Part + std.Clone + std.Storable>(mut w: World<G>, mut log: Vec<LogLine>, width: u64, height: u64, tick: (mut World<G>, Input, mut Commands) -> ()) needs { Outside } fails { Refusal } {
     w.hear_key()
     w.bring_solids()?
+    w.bring_tiles()?
     let used = w.use_interface(width.to_f64(), height.to_f64())
     let pointer = w.pointer ?? Pointer {}
     if used.on_ui { pointer.pressed = false; pointer.scroll = 0.0; w.drop_clicks() }
@@ -126,8 +127,7 @@ fn carry_out<G: std.Json + Part + std.Clone>(mut w: World<G>, mut log: Vec<LogLi
             next.canvas = w.canvas
             next.usual = w.usual
             // Those that the next scene needs too stay.
-            next.solids.files = std.mem.replace(mut w.solids.files, [])
-            next.solids.meshes = std.mem.replace(mut w.solids.meshes, [])
+            next.solids.take_from(mut w.solids)
             w = next
         }
     }
@@ -193,6 +193,9 @@ fn check_places<G>(w: World<G>) fails { Refusal } {
             if !c.points_are_finite() { bad = "collider.points" }
             if c.shape is .Mesh && (e.body is .Some(_) || c.trigger || e.is_flat()) {
                 fail Refusal { code: "conflict", at: "${e.id}.collider", message: "the game gave `${e.id}` a `mesh` collider and ${if c.trigger { "made it a trigger" } else if e.is_flat() { "a `transform_2d`" } else { "a `body`" }}, at tick ${w.tick}", hint: MESH_INSTEAD }
+            }
+            if c.shape is .Tiles && (e.body is .Some(_) || !e.is_flat() || e.tiles is .None) {
+                fail Refusal { code: "conflict", at: "${e.id}.collider", message: "the game gave `${e.id}` a `tiles` collider and ${if e.body is .Some(_) { "a `body`" } else if e.tiles is .None { "no `tiles`" } else { "no `transform_2d`" }}, at tick ${w.tick}", hint: "it is for the ground of a flat game, which never moves by itself" }
             }
             if c.shape is .Convex { if wrong_count(c.points.len(), e.is_flat()) is .Some(right) {
                 fail Refusal { code: "wrong_value", at: "${e.id}.collider.points", message: "the game gave `${e.id}` a `convex` collider with ${c.points.len()} points, at tick ${w.tick}", hint: "it needs $right" }

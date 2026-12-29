@@ -3,8 +3,8 @@
 namespace systole
 
 /// Meshes that were made for colliders, and the files that they come from, in the same order. `in_prefabs` are the files that prefabs
-/// name, which may be needed at any time.
-pub struct Solids { files: Vec<str> = [], meshes: Vec<systole_box.SolidMesh> = [], in_prefabs: Vec<str> = [] }
+/// name, which may be needed at any time. `tiles` are the files that [[Tiles]] name.
+pub struct Solids { files: Vec<str> = [], meshes: Vec<systole_box.SolidMesh> = [], in_prefabs: Vec<str> = [], tiles: Vec<TileFile> = [], tiles_in_prefabs: Vec<str> = [] }
 
 /// The triangles of a model as `systole` sends them: three numbers for each corner, and three corners for each triangle, both packed.
 @derive(std.Json) pub struct SolidText { corners: str, order: str }
@@ -59,6 +59,13 @@ fn World.bring_solids<G>(mut w: World<G>) needs { Outside } fails { Refusal } {
         w.solids.meshes.push(brought(wanted[k], whose[k])?)
         w.solids.files.push(wanted[k].clone())
     }
+}
+
+/// Takes what was read out of another world, without copying any. Which files its prefabs name stays.
+fn Solids.take_from(mut s: Solids, mut old: Solids) {
+    s.files = std.mem.replace(mut old.files, [])
+    s.meshes = std.mem.replace(mut old.meshes, [])
+    s.tiles = std.mem.replace(mut old.tiles, [])
 }
 
 fn brought(file: str, whose: str) -> systole_box.SolidMesh needs { Outside } fails { Refusal } {

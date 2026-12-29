@@ -329,6 +329,53 @@ Game code uses `play("Walk")`, which goes over from the last clip within 0.2 sec
 | `fogless` | false | Can be seen through the `fog` |
 | `material` | none | A shader that the game wrote, as for a `mesh` |
 
+**`tiles`: a level made of tiles**
+
+The ground of a platformer, a dungeon, a town. One entity holds a whole level:
+
+```json
+{ "id": "level", "transform_2d": {}, "tiles": { "file": "level.json" }, "collider": { "shape": "tiles" } }
+```
+
+| Field | Default | Meaning |
+|---|---|---|
+| `file` | required | A JSON file in `assets/` with the tiles |
+| `map` | the first one | Which map of that file |
+| `color` | `white` | Tint |
+| `changed` | none | The tiles that are not as in the file: `{ "x": 6, "y": 3, "to": "" }`. `w.set_tile` writes them. |
+
+The file has a picture, what each letter stands for, and the level as rows of letters:
+
+```json
+{
+  "image": "tiles.png", "columns": 4, "rows": 2, "size": 1,
+  "kinds": {
+    "#": { "frame": 0, "solid": true },
+    "o": { "frame": 4 },
+    "P": {}
+  },
+  "maps": {
+    "main": [
+      "........oo....",
+      "..P....####...",
+      "##########..##"
+    ]
+  }
+}
+```
+
+- **A letter is a kind of tile.** `frame` is the cell of the picture, counted as for a `sprite`. `solid` ones block, if the entity has a `tiles` collider. A kind without a `frame` can't be seen: it marks a place that the game looks for, such as where the player begins. `.` and a space are no tile. A letter can be any single sign, also `é` or `╔`.
+- **`size` is how many meters a tile is wide and high.** The lower left corner of the map is where the entity is. Cells are counted from there, from 0: `x` to the right and `y` up. The entity can also be moved, turned and stretched.
+- **A sheet needs no edges between its tiles.** Nothing of a neighbor shows, whatever the camera does.
+- **What a tile does is up to the game.** It asks for the one at a place, and changes it: see [Tiles](API.md#tiles) in the API. The file stays as it is. The world only remembers what is different, so a snapshot of a large level is small.
+- **Tiles look like sprites:** no light falls on them, and dots can be half clear. What has the same `layer` is drawn in the order of the scene, so put the level first, or on a lower layer than who walks there. For something in front of the player use a second entity with another `map`.
+- **`systole check` reads the file.** It names mistakes by their place: `maps.main.3` is the fourth row from the top.
+- **Large levels cost nothing extra.** Only tiles that the camera sees are drawn, and only those near something that moves take part in physics. A tick took as long with 1,000,000 tiles, the most that a map can have, as with 864. A map can be 4,096 tiles wide or high.
+
+As with a [`mesh` collider](#what-colliders-can-be), the file is not in a snapshot or a recording, so an old recording may go another way after a change of the level. The game reads the file again after `systole reload` or `load`.
+
+Not built: platforms that one can jump through from below, slopes, tiles that choose the right edge by their neighbors, tiles that move by themselves, files of the editor Tiled, and a `material` for tiles. That last one needs materials for meshes made in code, because tiles are drawn in the same way.
+
 **`particles`: many small pictures that fly and fade**
 
 Sparks, smoke, fire, rain, a trail. One entity holds all of its particles:
@@ -496,7 +543,7 @@ For `motion_blur`, `strength` is the part of the time between two pictures for w
 
 | Field | Default | Meaning |
 |---|---|---|
-| `shape` | `box` | Or `sphere`, `capsule`, `convex` or `mesh` |
+| `shape` | `box` | Or `sphere`, `capsule`, `convex`, `mesh` or `tiles` |
 | `size` | 1, 1, 1 | Matches `mesh.size`, so a default cube fits a default box. Multiplied by `scale`. |
 | `trigger` | false | Reports touches without blocking |
 | `points` | none | The corners of a `convex` one, around the entity |
@@ -530,6 +577,8 @@ Something with dents that moves takes several entities, each with a convex part 
 - **It costs little.** In a game built as usual, a tick with a mesh of 1,154 triangles took 0.15 milliseconds, and one with 100,352 took 0.6. Reading that large one took a third of a second, once.
 
 The world only has the name of the file. `systole` reads it, and the game makes a tree of the triangles that finds those near something. Neither is in a snapshot or a recording, so after a change of the file an old recording may go another way. The game reads the file again after `systole reload` or `load`.
+
+- `tiles` are the solid ones of the entity's [`tiles`](#optional-components), for flat games. They have no `size` of their own and can't have a `body`. Neighbors count as one piece, so nothing catches on the edges between them, and something that touches the ground and a wall touches the level twice. As a `trigger`, the solid ones are touched without blocking.
 
 A `convex` body turns around the middle of its weight, wherever its points are. Its `vel` is the speed of that middle.
 
@@ -661,7 +710,7 @@ One thing differs from a browser: the outermost elements are always placed on th
 
 ### Later
 
-Tile maps. Better light and effects have their own plan in section 10. A tile map will be one component that holds many items, as `particles` is, because an entity per tile would be wasteful. Until then, a game can draw one with a [mesh that it makes itself](#meshes-made-in-code).
+Better light and effects have their own plan in section 10.
 
 ## 6. Game code
 
@@ -1251,7 +1300,7 @@ Animation and generated shapes used to be a step here. They were taken out on 24
 | Bounced light is hard to get both fast and free of flicker | It comes last, stays optional, and is dropped if it can't meet its test |
 | Large drawing features make the engine hard to follow | Each one is separate. A game without effects runs the same few steps as before there were any. |
 | bbox3d is at version 0.2.3 and young | Keep a fixed copy, with 352 of its tests. It gave the same results bit for bit as the Box3D version it was made from: see section 14. |
-| Every entity reserves room for every component | Fine for thousands. `particles` are a single component, and so will be tile maps. |
+| Every entity reserves room for every component | Fine for thousands. `particles` are a single component, and so are `tiles`. |
 | Rebuild time grows with the engine | About 2 seconds for the coin game today, also with `--opt 1`, up from 1 before physics and interfaces. Measure again after each step. |
 
 ## 14. What has been tested
@@ -1390,7 +1439,7 @@ Typical time for one tick with 1,000 bodies, in milliseconds. At 60 ticks per se
 
 Not tested: browsers with a graphics card, Firefox and Safari, and Windows with a graphics card or speakers. The workflow `test` on GitHub runs all tests on macOS, Linux and Windows for every pull request. On Windows, `playing.py` hung once and `hearing.py` once got no recording from its window. Neither happened again in more than 100 repetitions each, and we don't know why they did. Both tests now say more if it happens again. The saved pictures of `models` were made on a Mac. On Linux, 1 pixel in 100 may differ from them instead of 1 in 1,000, because drivers there smooth textures a little differently.
 
-To run the tests, with `blood` on the PATH and from the `systole/` folder: `tests/commands.sh`, then `blood test pkg/box pkg/bbox3d pkg/systole pkg/view pkg/type pkg/sound pkg/web pkg/printed`, `python3 tests/playing.py`, `python3 tests/hearing.py`, `python3 tests/blurring.py`, `python3 tests/exporting.py`, `python3 tests/pages.py`, `python3 tests/api.py` and `tests/installing.sh`. Together they take about two minutes, building included. `node tests/browser.cjs`, `node tests/tab.cjs` and `node tests/in-tabs.cjs tests/commands.sh coins` need Playwright with its Chromium.
+To run the tests, with `blood` on the PATH and from the `systole/` folder: `tests/commands.sh`, then `blood test pkg/box pkg/bbox3d pkg/systole pkg/view pkg/type pkg/sound pkg/pad pkg/web pkg/printed`, `python3 tests/playing.py`, `python3 tests/hearing.py`, `python3 tests/blurring.py`, `python3 tests/exporting.py`, `python3 tests/pages.py`, `python3 tests/api.py` and `tests/installing.sh`. Together they take about two minutes, building included. `node tests/browser.cjs`, `node tests/tab.cjs` and `node tests/in-tabs.cjs tests/commands.sh coins` need Playwright with its Chromium.
 
 **Making a release.** Set `VERSION` in `systole/pkg/cli/new.blood` and get that into `main`. Then start the workflow `release` on GitHub, under Actions. It runs `tools/release.sh` on macOS, Linux and Windows, which builds `systole` from that commit and packs it with all licenses and with the code that pages are built from. What comes out is collected in a draft under Releases, and nobody else sees it until you publish it there. `tools/release.sh` also works by hand, for the system that it runs on. The tag has to be `v` and the version, because `systole new` writes it into the `package.blood` of new games, and into the links to the documentation in their `AGENTS.md`. A new version of Blood has to be set in `workspace.blood`, `new.blood`, `install.sh` and `install.ps1`; the script refuses if they differ.
 

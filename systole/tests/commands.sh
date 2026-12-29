@@ -6,7 +6,7 @@ cd "$(dirname "$0")/.." || exit 1
 S="${SYSTOLE_UNDER_TEST:-$PWD/bin/systole}"; HOME_DIR="$PWD"
 if [ -z "$1" ]; then
   mkdir -p bin && blood build systole_cli.main -o bin/systole || exit 1
-  pids=""; for part in coins meteors particles pictures made blocks solid models materials trouble files reload parts menu keys graphite words sounds prefabs editor busy; do "$0" $part & pids="$pids $!"; done
+  pids=""; for part in coins meteors particles pictures made blocks solid tiles models materials trouble files reload parts menu keys graphite words sounds prefabs editor busy; do "$0" $part & pids="$pids $!"; done
   wrong=0; for p in $pids; do wait $p || wrong=1; done
   exit $wrong
 fi
@@ -14,7 +14,7 @@ fi
 T=$(mktemp -d); export TMPDIR="$T"; unset XDG_RUNTIME_DIR; bad=0; n=0
 # Without this, `ln -s` makes copies on Windows.
 export MSYS=winsymlinks:nativestrict
-trap 'for s in solid coins meteors particles trouble models materials looks beams grove made blocks menu keys graphite mouse words sounds prefabs places; do "$S" stop --session $s >/dev/null 2>&1; done; rm -rf "$T"' EXIT
+trap 'for s in solid tiles coins meteors particles trouble models materials looks beams grove made blocks menu keys graphite mouse words sounds prefabs places; do "$S" stop --session $s >/dev/null 2>&1; done; rm -rf "$T"' EXIT
 # The saved pictures were made on a Mac. Drivers on Linux smooth textures a little differently, so there 1 pixel in 100 may
 # differ, instead of 1 in 1000. MOST says how many in 100 may differ on every system: 1 for pictures that were made on Linux, because
 # another version of the same driver draws edges differently too, and more for one that is harder than others.
@@ -1069,7 +1069,7 @@ solid() {
 # Colliders with the triangles of a model: a hill to walk over, a wall, and bowls that come while the game runs.
 want 0 '"warnings":[]' check tests/solid/scenes/main.json
 want 0 '"entities":6' start tests/solid
-WRONG=tests/solid/.systole/wrong.json
+WRONG=tests/solid/.systole/wrong-$$.json
 echo '{"version":1,"entities":[{"id":"a","collider":{"shape":"mesh","file":"lnd.glb"},"body":{}},{"id":"b","collider":{"shape":"mesh"}}]}' > $WRONG
 want 2 '"code":"missing_field","at":"b.collider.file"' check $WRONG
 want 2 'never moves by itself' check $WRONG
@@ -1109,6 +1109,66 @@ want 0 '' patch land '{"collider":null}'
 want 0 '' step 60
 want 0 '"met":true' expect 'crate.transform.pos.y < -3'
 want 0 '' stop
+}
+
+tiles() {
+# Levels made of tiles: walking over them, collecting and digging, another map, and files with mistakes.
+want 0 '"warnings":[]' check tests/tiles/scenes/main.json
+want 0 '"entities":3' start tests/tiles
+want 0 '' step 40
+MOST=1; want 0 '"met":true' shot tests/tiles/checks/start.png --compare; MOST=0
+want 0 '"draws":"tiles level.json"' frame
+want 0 '"met":true' expect 'player.hero.on_ground == true'
+want 0 '' input right --ticks 500
+want 0 '' step 100
+want 0 '"changed":[{"x":6,"y":3,"to":""},{"x":7,"y":3,"to":""},{"x":8,"y":3,"to":""}]' get level.tiles
+want 0 '"met":true' expect 'player.hero.coins == 3'
+want 0 '' step 200
+want 0 '"met":true' expect 'player.transform_2d.pos.x < 19.61'
+want 0 '"met":true' expect 'player.hero.stuck > 50'
+MOST=1; want 0 '"met":true' shot tests/tiles/checks/wall.png --compare; MOST=0
+want 0 '' snapshot wall
+# Over the wall, from the first block of tiles into the second, and into the pit.
+want 0 '' input jump
+want 0 '' step 200
+want 0 '' input jump
+want 0 '' input right --ticks 600
+want 0 '"met":true' until 'player.hero.hurt == true' --max 600
+want 0 '"met":true' expect 'player.transform_2d.pos.x > 43'
+want 0 '"met":true' expect 'player.hero.coins == 4'
+want 0 '' record "$T/tiles.json"
+want 0 '"same":true' replay "$T/tiles.json"
+want 0 '' restore wall
+want 0 '' input dig
+want 0 '' step 60
+want 0 '"met":true' expect 'player.transform_2d.pos.y < 2.81'
+want 0 '' input cave
+want 0 '' step 30
+want 0 '"met":true' expect 'player.transform_2d.pos.y < 1.81'
+want 0 '' input wrong
+want 2 'did you mean `cave`' step 2
+want 0 '' restore wall
+want 0 '' stop
+# A level that changes while the game runs is there after a reload. That is done to a copy of the game.
+mkdir -p "$T/w/pkg" "$T/w/demos/tiles" && cp -R pkg/systole pkg/box pkg/bbox3d "$T/w/pkg/" && cp -R tests/tiles/* "$T/w/demos/tiles/"
+cd "$T/w" || exit 1
+echo 'Workspace { members: ["pkg/*", "demos/*"] }' > workspace.blood; P=demos/tiles
+want 0 '' start $P
+want 0 '' step 60
+want 0 '"met":true' expect 'player.transform_2d.pos.y > 3.79'
+sed -i.old 's/"frame": 0, "solid": true/"frame": 0, "solid": false/' $P/assets/level.json
+want 0 '' reload
+want 0 '' step 60
+want 0 '"met":true' expect 'player.transform_2d.pos.y < 2.81'
+want 0 '' stop
+# Mistakes in such files.
+echo '{"version":1,"entities":[{"id":"a","transform_2d":{},"tiles":{"file":"bad.json","map":"man"}},{"id":"b","tiles":{"file":"levl.json"}}]}' > $P/scenes/wrong.json
+echo '{ "image": "tils.png", "kinds": { "#": {} }, "maps": { "main": ["#"] } }' > $P/assets/bad.json
+want 2 'in `assets/bad.json`, `image`: there is no picture `assets/tils.png`' check $P/scenes/wrong.json
+want 2 '"at":"a.tiles.map","message":"there is no map `man`' check $P/scenes/wrong.json
+want 2 'there are no tiles `assets/levl.json`' check $P/scenes/wrong.json
+echo '{ "image": "tiles.png", "kinds": { "#": {} }, "maps": { "main": ["#?"] } }' > $P/assets/bad.json
+want 2 '`maps.main.0`: `?` isn' check $P/scenes/wrong.json
 }
 
 prefabs() {
@@ -1223,6 +1283,6 @@ want 0 '"same":true' replay "$T/places.json" --session places
 want 0 '' stop --session places
 }
 
-case "$1" in coins|meteors|particles|pictures|made|blocks|solid|models|materials|trouble|files|reload|parts|menu|keys|graphite|words|sounds|prefabs|editor) "$1";; busy) exec tests/busy.sh;; *) echo "parts: coins, meteors, particles, pictures, made, blocks, solid, models, materials, trouble, files, reload, parts, menu, keys, graphite, words, sounds, prefabs, editor, busy"; exit 2;; esac
+case "$1" in coins|meteors|particles|pictures|made|blocks|solid|tiles|models|materials|trouble|files|reload|parts|menu|keys|graphite|words|sounds|prefabs|editor) "$1";; busy) exec tests/busy.sh;; *) echo "parts: coins, meteors, particles, pictures, made, blocks, solid, tiles, models, materials, trouble, files, reload, parts, menu, keys, graphite, words, sounds, prefabs, editor, busy"; exit 2;; esac
 echo "$1: $n commands, $bad wrong"
 [ $bad = 0 ]

@@ -31,7 +31,7 @@ pub fn Vec3.unit(a: Vec3) -> Vec3 {
 pub fn Vec3.is_finite(a: Vec3) -> bool { std.f64.is_finite(a.x) && std.f64.is_finite(a.y) && std.f64.is_finite(a.z) }
 
 @derive(Copy, Eq, std.Json, Part) @std.Json(rename_all: "snake_case") pub enum MeshShape { Cube, Sphere, Plane, Cylinder }
-@derive(Copy, Eq, std.Json, Part) @std.Json(rename_all: "snake_case") pub enum ColliderShape { Box, Sphere, Capsule, Convex, Mesh }
+@derive(Copy, Eq, std.Json, Part) @std.Json(rename_all: "snake_case") pub enum ColliderShape { Box, Sphere, Capsule, Convex, Mesh, Tiles }
 @derive(Copy, Eq, std.Json, Part) @std.Json(rename_all: "snake_case") pub enum CameraKind { Perspective, Orthographic }
 @derive(Copy, Eq, std.Json, Part) @std.Json(rename_all: "snake_case") pub enum LightKind { Sun, Point, Spot }
 /// What is used of a material: only its colors (`simple`), or its bumps, roughness, metal and glass too (`full`).
@@ -85,6 +85,11 @@ pub struct Animation { clip: str, time: f64 = 0.0, speed: f64 = 1.0, once: bool 
 /// A flat picture. It can turn to face the camera all by itself, and it can `glow`: add its light to what is behind it.
 @derive(std.Json, Part) @std.Json(deny_unknown_fields)
 pub struct Sprite { image: str, width: f64 = 1.0, height: f64 = 1.0, color: str = "white", columns: u32 = 1, rows: u32 = 1, frame: u32 = 0, flip_x: bool = false, faces_camera: bool = false, glow: bool = false, fogless: bool = false, @std.Json(omit_empty) material: Option<Material> = .None }
+/// A level made of tiles, such as the ground of a platformer. `file` is a JSON file in `assets/` with a picture of tiles, what each letter
+/// stands for, and one or more maps as rows of letters, which [[read_tiles]] reads. `map` is the name of one of them, or the first one without
+/// it. The lower left corner of the map is where the entity is. `changed` has what is different from the file: [[World.set_tile]] writes it.
+@derive(std.Json, Part) @std.Json(deny_unknown_fields)
+pub struct Tiles { file: str, map: str = "", color: str = "white", @std.Json(omit_empty) changed: Vec<TileChange> = [] }
 /// What a particle without an `image` looks like: a dot with a soft edge, one with a sharp edge, or a small square.
 @derive(Copy, Eq, std.Json, Part) @std.Json(rename_all: "snake_case") pub enum Dot { Soft, Round, Square }
 /// What the cells of a particle's picture are for: a particle shows one after the other in its `life`, or a `random` one all the time.
@@ -196,7 +201,8 @@ pub struct Bounced { file: str, size: Vec3 = Vec3 { x: 40.0, y: 16.0, z: 40.0 },
 pub struct Sound { file: str, volume: f64 = 1.0, pitch: f64 = 1.0, loops: bool = false, playing: bool = true, time: f64 = 0.0, low_pass: f64 = 0.0, once: bool = false, @std.Json(omit_empty) range: Option<f64> = .None }
 /// Takes up space. A `capsule` stands along y: `size.x` is how wide it is, and `size.y` how high with its round ends. A `convex` one
 /// is wrapped tightly around `points`, which are multiplied with `size`: 4 to 32 of them, or 3 to 8 in a flat game. A `mesh` has the
-/// triangles of the entity's `model`, or of another model `file`, also multiplied with `size`. It never moves by itself. It is on all of
+/// triangles of the entity's `model`, or of another model `file`, also multiplied with `size`. It never moves by itself, and neither do `tiles`, which
+/// are the solid ones of the entity's `tiles`, in a flat game. It is on all of
 /// its `layers`, or on `default` if it has none, and touches only what is on a layer in its `mask`, or everything without one. Two
 /// things touch if the masks of both allow it.
 @derive(std.Json, Part) @std.Json(deny_unknown_fields)
@@ -222,6 +228,7 @@ pub struct Entity<G> {
     model: Option<Model> = .None
     animation: Option<Animation> = .None
     sprite: Option<Sprite> = .None
+    tiles: Option<Tiles> = .None
     particles: Option<Particles> = .None
     text: Option<Text> = .None
     camera: Option<Camera> = .None
@@ -253,9 +260,9 @@ pub struct Pointer { x: f64 = 0.0, y: f64 = 0.0, down: bool = false, pressed: bo
 
 /// How two things press on each other, which the next tick's physics starts from. Physics writes these; without them piles
 /// would wobble after loading. Something can press on a mesh on several sides. Each is a contact of its own, which says which way it faces
-/// and of which triangles its points are.
+/// and of which triangles its points are. With tiles, `part` says at which of them the piece of ground begins.
 @derive(std.Json, Part) @std.Json(deny_unknown_fields)
-pub struct Contact { a: str, b: str, points: Vec<u32>, push: Vec<f64>, rub: Vec3 = Vec3 {}, twist: f64 = 0.0, @std.Json(omit_empty) normal: Option<Vec3> = .None, @std.Json(omit_empty) triangles: Vec<u32> = [] }
+pub struct Contact { a: str, b: str, points: Vec<u32>, push: Vec<f64>, rub: Vec3 = Vec3 {}, twist: f64 = 0.0, @std.Json(omit_empty) normal: Option<Vec3> = .None, @std.Json(omit_empty) triangles: Vec<u32> = [], @std.Json(omit_empty) part: Option<u32> = .None }
 
 /// A sound file, and how many seconds it lasts.
 @derive(std.Json) pub struct SoundInfo { file: str, seconds: f64 }
@@ -373,6 +380,7 @@ pub fn Entity.has<G: Part>(e: Entity<G>, component: str) -> bool {
         "model" => e.model is .Some(_)
         "animation" => e.animation is .Some(_)
         "sprite" => e.sprite is .Some(_)
+        "tiles" => e.tiles is .Some(_)
         "particles" => e.particles is .Some(_)
         "text" => e.text is .Some(_)
         "camera" => e.camera is .Some(_)

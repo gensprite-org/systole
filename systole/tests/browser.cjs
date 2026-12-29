@@ -315,6 +315,18 @@ async function main() {
     await page.close()
   }
 
+  // The file with the tiles comes with the page, and what is drawn from it goes from one block of them to the next.
+  async function tiles() {
+    const address = await exported('tests/tiles')
+    const page = await open(address)
+    await pass(page, 40)
+    await looksLike(page, 'tests/tiles/checks/start.png', [640, 360])
+    await page.keyboard.down('KeyD'); await pass(page, 300); await page.keyboard.up('KeyD')
+    await looksLike(page, 'tests/tiles/checks/wall.png', [640, 360])
+    check('nothing went wrong', page.said.length === 0 && await trouble(page) === '', [page.said, await trouble(page)])
+    await page.close()
+  }
+
   // A player who chooses other keys. The page is 320 by 180, and the game 800 by 600 in its middle.
   async function keys() {
     const address = await exported('tests/keys')
@@ -370,7 +382,7 @@ async function main() {
     check('nothing went wrong', again.said.length === 0 && await trouble(again) === '', [again.said, await trouble(again)])
   }
 
-  const parts = { coins, trouble: troubled, exported: twice, stretched, courtyard, materials, solid, keys }
+  const parts = { coins, trouble: troubled, exported: twice, stretched, courtyard, materials, solid, tiles, keys }
   const wanted = process.argv.length > 2 ? process.argv.slice(2) : Object.keys(parts)
   // In twos, because each one builds its game first.
   const next = async () => { for (let name; (name = wanted.shift());) await parts[name]().catch(e => { wrong++; console.log(`WRONG: ${name} stopped:`, e) }) }

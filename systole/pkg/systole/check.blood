@@ -147,7 +147,7 @@ fn check_colors(entity: std.json.Value, at: str, mut out: Vec<Problem>) {
         let file = text_field(b, "file")
         if file != "" && !is_light_name(file) { out.push(problem("wrong_value", "$at.bounced.file", "`$file` can't hold light", "use a name in `assets/` that ends with `.light`")) }
     }
-    for (part, name) in [("mesh", "color"), ("model", "color"), ("sprite", "color"), ("text", "color"), ("light", "color"), ("camera", "background"), ("surroundings", "top"), ("surroundings", "bottom"), ("sky", "top"), ("sky", "horizon"), ("sky", "ground"), ("fog", "color"), ("haze", "color")] {
+    for (part, name) in [("mesh", "color"), ("model", "color"), ("sprite", "color"), ("tiles", "color"), ("text", "color"), ("light", "color"), ("camera", "background"), ("surroundings", "top"), ("surroundings", "bottom"), ("sky", "top"), ("sky", "horizon"), ("sky", "ground"), ("fog", "color"), ("haze", "color")] {
         if field(entity, part) is .Some(v) {
             if field(v, name) is .Some(.Str { value }) {
                 // The surroundings can take theirs from the sky.
@@ -165,6 +165,7 @@ fn check_together(whole: std.json.Value, at: str, mut out: Vec<Problem>) {
     if field(whole, "collider") is .Some(c) {
         check_collider(c, is_flat_value(whole), "$at.collider", mut out)
         if text_field(c, "shape") == "mesh" { check_solid(whole, c, "$at.collider", mut out) }
+        if text_field(c, "shape") == "tiles" { check_tiled(whole, c, "$at.collider", mut out) }
     }
     if field(whole, "sound") is .Some(s) { if field(s, "range") is .Some(r) { if (try std.json.decode<f64>(std.json.encode(r))).ok() is .Some(x) { if !(x > 0.0) { out.push(problem("wrong_value", "$at.sound.range", "a sound's `range` must be more than 0 meters", "leave it out for a sound that is as loud everywhere")) } } } }
     if has_part(whole, "effects") && !has_part(whole, "camera") { out.push(problem("conflict", "$at.effects", "`effects` need a `camera` whose picture they change", "move them to the entity with the camera")) }
@@ -178,6 +179,15 @@ fn check_solid(whole: std.json.Value, c: std.json.Value, at: str, mut out: Vec<P
     if field(c, "trigger") is .Some(.Bool { value }) { if value { out.push(problem("conflict", "$at.trigger", "a `mesh` collider can't be a trigger, because there is nothing between its triangles", MESH_INSTEAD)) } }
 }
 const MESH_INSTEAD: str = "use a box, a sphere, a capsule, or a `convex` one with `points`"
+
+/// The same for one that is made of tiles.
+fn check_tiled(whole: std.json.Value, c: std.json.Value, at: str, mut out: Vec<Problem>) {
+    if !has_part(whole, "tiles") { out.push(problem("conflict", "$at.shape", "a `tiles` collider needs `tiles`, whose solid ones it takes", "add \"tiles\": { \"file\": \"level.json\" }")) }
+    if !is_flat_value(whole) { out.push(problem("conflict", at, "a `tiles` collider is only for flat games", "give the entity a `transform_2d`")) }
+    if has_part(whole, "body") { out.push(problem("conflict", "$at.shape", "a `tiles` collider can't have a `body`: it never moves by itself", "give the things that move entities of their own")) }
+    // A saved world has the usual size in it.
+    if (try std.json.decode<Collider>(std.json.encode(c))).ok() is .Some(own) && own.size != ONE { out.push(problem("conflict", "$at.size", "a `tiles` collider is as large as its tiles", "remove the `size`; the file says how large a tile is")) }
+}
 
 /// Whether a collider has the points that its shape needs.
 fn check_collider(v: std.json.Value, flat: bool, at: str, mut out: Vec<Problem>) {

@@ -337,6 +337,37 @@ fn height(w: systole.World<Parts>, i: u64) -> f64 {
 
 Each ray looks at every collider once. Among 1,000 of them that takes about 0.1 milliseconds.
 
+## Tiles
+
+A level made of tiles is one entity with [`tiles`](DESIGN.md#optional-components). `i` is where it is in `w.entities`, as from `w.index_of("level")`. A tile is the letter that it has in the file.
+
+```blood
+pub fn World.cell_at<G>(w: World<G>, i: u64, pos: Vec3) -> Cell
+pub fn World.cell_middle<G>(w: World<G>, i: u64, cell: Cell) -> Vec3
+pub fn World.tile<G>(w: World<G>, i: u64, cell: Cell) -> str
+pub fn World.set_tile<G>(mut w: World<G>, i: u64, cell: Cell, to: str) fails { Refusal }
+pub fn World.cells_with<G>(w: World<G>, i: u64, letter: str) -> Vec<Cell>
+pub fn World.map_size<G>(w: World<G>, i: u64) -> Cell
+```
+
+A `Cell` has an `x` and a `y`: the column from the left and the row from the bottom, both counted from 0. `tile` answers an empty text where there is none, also beyond the edge of the map.
+
+```blood
+/// Collects the coin tile where the player's feet are.
+fn collect(mut w: systole.World<Parts>, player: u64, level: u64) -> bool {
+    let cell = w.cell_at(level, w.entities[player].pos().sub(systole.vec3(0.0, 0.7, 0.0)))
+    if w.tile(level, cell) != "o" { return false }
+    let _taken = try w.set_tile(level, cell, "")
+    true
+}
+```
+
+- `set_tile` puts a tile into a cell, and an empty text takes it away. It is solid, or not any more, from the next `physics_2d` on. It refuses cells beyond the edge of the map and letters that the file doesn't have.
+- `cells_with(level, "P")` finds the places that a letter marks, and `cell_middle` says where they are in the world.
+- `map_size` has the number of columns and rows, for example to keep the camera inside of the level.
+- A hit with the level says that something touched solid tiles, but not which. Look at the cells around it for that.
+- The file is read before the first tick, and before the tick after one that spawns a level or gives it another `file`. Until then there are no tiles.
+
 ## Interface
 
 Interfaces are part of the scene and need almost no code: texts show values of the world with `{match.score.points}`, controls change the value at their `value` path, and `input.did(id)` tells of buttons. [Section 5 of the design](DESIGN.md#interfaces) lists the elements.

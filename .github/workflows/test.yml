@@ -53,14 +53,14 @@ jobs:
         if: success() || failure()
         run: |
           # The towers in 3D take 15 s on a fast computer and are not alone here. The usual limit is 30 s.
-          blood test --timeout 120 pkg/box pkg/bbox3d pkg/systole pkg/view pkg/type pkg/sound pkg/web pkg/printed
+          blood test --timeout 120 pkg/box pkg/bbox3d pkg/systole pkg/view pkg/type pkg/sound pkg/pad pkg/web pkg/printed
           blood test pkg/cli bgpu/bgpu-window
       - name: The commands
         if: success() || failure()
         run: |
           # In twos, because every game is also built here.
           set +e; mkdir -p "$RUNNER_TEMP/out"; export OUT="$RUNNER_TEMP/out"
-          printf '%s\n' coins trouble models materials editor meteors particles pictures made blocks solid files reload parts menu keys graphite words sounds prefabs |
+          printf '%s\n' coins trouble models materials editor meteors particles pictures made blocks solid tiles files reload parts menu keys graphite words sounds prefabs |
             xargs -P 2 -I{} sh -c 'tests/commands.sh {} > "$OUT/{}.txt" 2>&1 || touch "$OUT/wrong"; tail -n 1 "$OUT/{}.txt"'
           for f in "$OUT"/*.txt; do grep -q ', 0 wrong$' "$f" || { echo "=== $f"; head -n 60 "$f" | cut -c1-600; }; done
           [ ! -e "$OUT/wrong" ]
@@ -96,7 +96,7 @@ jobs:
         timeout-minutes: 20
         run: |
           set +e; export OUT="$RUNNER_TEMP/tabs" NODE_PATH="$RUNNER_TEMP/browser/node_modules"; mkdir -p "$OUT"
-          printf '%s\n' coins trouble models materials editor meteors particles pictures made blocks solid files reload parts menu keys graphite words sounds prefabs |
+          printf '%s\n' coins trouble models materials editor meteors particles pictures made blocks solid tiles files reload parts menu keys graphite words sounds prefabs |
             xargs -P 2 -I{} sh -c 'node tests/in-tabs.cjs tests/commands.sh {} > "$OUT/{}.txt" 2>&1 || touch "$OUT/wrong"; tail -n 1 "$OUT/{}.txt"'
           node tests/in-tabs.cjs tests/busy.sh > "$OUT/busy.txt" 2>&1 || touch "$OUT/wrong"
           for f in "$OUT"/*.txt; do grep -q ' 0 wrong$' "$f" || { echo "=== $f"; head -n 60 "$f" | cut -c1-600; }; done
