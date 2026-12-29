@@ -110,7 +110,7 @@ fn seen_from(x: f64) -> systole.Scenery {
 
 fn key_of(x: PatchSeen, from: f64, for_: For = .Lamp) -> Vec<u8> {
     let out: Vec<u8> = []
-    Caster { ball: EVERYWHERE, patch: .Some(x) }.describe(mut out, seen_from(from), [], [], Wardrobe { all: [], groups: [], shown: [] }, for_)
+    Caster { ball: EVERYWHERE, patch: .Some(x) }.describe(mut out, seen_from(from), [], [], Wardrobe { all: [], groups: [], shown: [], copies: [] }, for_)
     out
 }
 
@@ -131,8 +131,22 @@ test "a shadow map is good until copies in it come or go" {
     other.patch = 5
     moved.number = 2
     assert key_of(whole, 3.0) != key_of(other, 3.0) && key_of(whole, 3.0) != key_of(moved, 3.0)
+    // A material that changes their shape, such as wind.
+    let (calm, windy) = (whole, whole)
+    calm.shape = 5
+    windy.shape = 6
+    assert key_of(calm, 3.0) != key_of(windy, 3.0) && key_of(calm, 3.0) != key_of(whole, 3.0)
     // However many copies there are, that takes the same time.
     assert key_of(whole, 3.0).len() == 24 && key_of(some, 3.0).len() == 36
+}
+
+test "copies that a material moves are drawn a little longer when they leave the picture" {
+    // A plant of half a meter, and views that end next to it.
+    let b = Ball { at: systole.vec3(0.0, 0.0, 0.0), radius: 0.5 }
+    let ends_at: fn(f64) -> Edges = { x => Edges { sides: [Side { way: systole.vec3(1.0, 0.0, 0.0), more: 0.0 - x, long: 1.0 }] } }
+    let (still, windy) = (Shaped {}, Shaped { moves: true, key: 1 })
+    assert ends_at(0.4).sees(still.around(b)) && !ends_at(0.6).sees(still.around(b))
+    assert ends_at(0.4 + MOVED_ROOM).sees(windy.around(b)) && !ends_at(0.6 + MOVED_ROOM).sees(windy.around(b))
 }
 
 test "the box around copies is not the one around their ball" {

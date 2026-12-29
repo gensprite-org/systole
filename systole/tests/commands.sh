@@ -248,7 +248,7 @@ want 0 '"count":1,' list --has copies
 want 0 '"copies"' schema
 want 2 'there is no field `hide`' patch undergrowth '{"copies":{"hide":["bark"]}}'
 want 2 'is not a color' patch undergrowth '{"copies":{"color":"leafy"}}'
-want 2 'the scene has 10 problems' check tests/forest/checks/broken.json
+want 2 'the scene has 12 problems' check tests/forest/checks/broken.json
 want 2 '`places.1`: a place has 8 numbers, not 7' check tests/forest/checks/broken.json
 want 2 '`places.3`: there is no kind 5' check tests/forest/checks/broken.json
 want 2 '`places.5`: its size must be more than 0' check tests/forest/checks/broken.json
@@ -257,6 +257,8 @@ want 2 'did you mean `fern.glb`' check tests/forest/checks/broken.json
 want 2 'the model `mill.glb` has a skeleton or clips' check tests/forest/checks/broken.json
 want 2 '`line 2, column 16`: this isn'"'"'t valid JSON' check tests/forest/checks/broken.json
 want 2 'there is no file `assets/gone.copies.json`' check tests/forest/checks/broken.json
+want 2 'has a material `leafs`","hint":"did you mean `leaves`?' check tests/forest/checks/broken.json
+want 2 '"at":"wrong-name.copies.materials.1.uniforms.strenght"' check tests/forest/checks/broken.json
 want 0 '"warnings":[]' check tests/forest/scenes/few.json
 # Copies that an entity moves, turns and colors look like entities whose parent does that.
 want 0 '' load scenes/as-entities.json
@@ -288,7 +290,21 @@ want 0 '' patch plants '{"copies":{"fogless":false}}'
 almost "$T/hazy.png"
 want 0 '' patch lamp '{"light":{"in_haze":0}}'
 want 1 '"met":false' shot "$T/hazy.png" --compare
-# Some that are between two models, or about to vanish. Every picture leaves out the same dots.
+# Shaders of the game do the same to copies as to entities: plants bend in the wind, and stones with moss have holes, also in their shadows.
+want 0 '"warnings":[]' load scenes/windy-entities.json
+want 0 '' step 30
+want 0 '' shot "$T/windy.png"
+want 0 '"warnings":[]' load scenes/windy-copies.json
+want 0 '' step 30
+almost "$T/windy.png"
+want 0 '' shot "$T/windy.png"
+want 0 '' step 15
+want 1 '"met":false' shot "$T/windy.png" --compare
+want 0 '' load scenes/windy-copies.json
+want 2 'has no uniform `strong`' patch plants '{"copies":{"material":{"uniforms":{"strong":2}}}}'
+want 2 'did you mean `materials/wind.wgsl`' patch plants '{"copies":{"material":{"shader":"materials/wnd.wgsl"}}}'
+want 0 '' patch plants '{"copies":{"material":null,"materials":[]}}'
+want 0 '"different":0' shot "$T/copies.png" --compare
 MOST=1
 want 0 '' load scenes/between.json
 want 0 '"met":true' shot tests/forest/checks/between.png --compare
@@ -296,6 +312,13 @@ want 0 '' shot "$T/between.png"
 want 0 '"different":0' shot "$T/between.png" --compare
 want 0 '' patch camera '{"transform":{"pos":{"z":-1}}}'
 want 1 '"met":false' shot "$T/between.png" --compare
+want 0 '' patch camera '{"transform":{"pos":{"z":0}}}'
+want 0 '' patch plants '{"copies":{"material":{"shader":"materials/wind.wgsl"},"materials":[{"of":"stone","shader":"materials/moss.wgsl"},{"of":"leaves","shader":"materials/wind.wgsl","uniforms":{"strength":2,"through":0.6}}]}}'
+want 0 '' step 30
+want 0 '"met":true' shot tests/forest/checks/windy.png --compare
+want 0 '' shot "$T/windy.png"
+want 0 '"different":0' shot "$T/windy.png" --compare
+want 0 '' patch plants '{"copies":{"material":null,"materials":[]}}'
 want 0 '' patch camera '{"transform":{"pos":{"z":0}},"effects":[{"kind":"steady"}]}'
 want 0 '' patch air '{"tones":{"curve":"camera"}}'
 want 0 '' shot "$T/steady.png"

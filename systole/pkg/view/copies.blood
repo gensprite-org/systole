@@ -27,14 +27,26 @@ struct Common { buffer: bgpu.Buffer, room: u64, group: bgpu.BindGroup, sent: Vec
 
 /// The copies of one entity in one picture. `seen` says for each patch which models are drawn of it, see [[shows]]: first for the picture, then for
 /// the maps of lamps, and then for those of the sky, as [[place_for]] numbers them. `common` is where the first model of each kind has its
-/// numbers for the picture. Those for the maps of lamps are `step` places farther on, and those for the sky as many again.
-struct Grove { shown: u64, laid: u64, seen: Vec<Vec<u32>>, common: Vec<u64>, step: u64, throws: bool, clear: bool }
+/// numbers for the picture. Those for the maps of lamps are `step` places farther on, and those for the sky as many again. `worn` says for each
+/// kind what the materials of the game do to its shape.
+struct Grove { shown: u64, laid: u64, seen: Vec<Vec<u32>>, common: Vec<u64>, step: u64, throws: bool, clear: bool, worn: Vec<Shaped> }
+
+/// Whether materials of the game move the corners of copies, and a number that stands for all that their shape depends on. It is 0 if that
+/// is nothing but the model.
+@derive(Copy) struct Shaped { moves: bool = false, key: u64 = 0 }
+
+/// How many meters a copy can be out of a view until it isn't drawn anymore, if a material moves its corners. Nobody knows how far that is.
+/// Other things with such a material are always drawn, but there can be thousands of copies.
+const MOVED_ROOM: f64 = 2.0
+
+/// The ball around copies wherever such a material moves their corners.
+fn Shaped.around(x: Shaped, b: Ball) -> Ball { if x.moves { Ball { at: b.at, radius: b.radius + MOVED_ROOM } } else { b } }
 
 /// The place of the camera that counts for what is drawn: the real one, or one of those in steps.
 fn place_for(for_: For) -> u64 { match for_ { .Lamp => 1, .Sky => 2, _ => 0 } }
 
 /// A patch for shadow maps that are kept: which one it is, and what is drawn of it for lamps and for the sky.
-@derive(Copy) struct PatchSeen { number: u64, patch: u64, for_lamps: u32, for_sky: u32, low: systole.Vec3, high: systole.Vec3 }
+@derive(Copy) struct PatchSeen { number: u64, patch: u64, for_lamps: u32, for_sky: u32, low: systole.Vec3, high: systole.Vec3, shape: u64 = 0 }
 
 /// Copies of a model that are drawn in one go. Those that go over to another model take more work, so they are apart.
 struct Row { kind: u64, model: u64, goes_over: bool, ranges: Vec<(u64, u64)> }
@@ -189,6 +201,7 @@ fn eye_for(s: systole.Scenery, for_: For) -> systole.Vec3 {
 fn PatchSeen.describe(x: PatchSeen, mut out: Vec<u8>, s: systole.Scenery, for_: For) {
     let which = if for_ is .Lamp { x.for_lamps } else { x.for_sky }
     for n in [x.number, x.patch, which.to_u64()] { out.push_u64_le(n) }
+    if x.shape != 0 { out.push_u64_le(x.shape) }
     if is_going_over(which) { let eye = eye_for(s, for_); for v in [eye.x, eye.y, eye.z] { out.push_u32_le(v.to_f32().to_bits()) } }
 }
 
@@ -217,7 +230,7 @@ fn Painter.ready_laid(mut p: Painter, d: bgpu.Device, c: systole.CopiesShown, ta
 }
 
 /// The copies that a description shows, with what is drawn of them for this place of the camera.
-fn Painter.groves(mut p: Painter, d: bgpu.Device, s: systole.Scenery) -> Vec<Grove> needs { Gpu } {
+fn Painter.groves(mut p: Painter, d: bgpu.Device, s: systole.Scenery, worn: Wardrobe) -> Vec<Grove> needs { Gpu } {
     let out: Vec<Grove> = []
     if s.copies.len() == 0 { return out }
     let taken: Vec<u64> = []
@@ -232,7 +245,7 @@ fn Painter.groves(mut p: Painter, d: bgpu.Device, s: systole.Scenery) -> Vec<Gro
         let .Some(at) = p.ready_laid(d, c, taken) else { continue }
         if !taken.contains(at) { taken.push(at) }
         let .Some(f) = p.copy_file(c.file) else { continue }
-        let g = Grove { shown: n, laid: at, seen: [], common: [], step: 0, throws: throws(c.shadows) && c.color[3] >= 1.0, clear: c.color[3] < 1.0 }
+        let g = Grove { shown: n, laid: at, seen: [], common: [], step: 0, throws: throws(c.shadows) && c.color[3] >= 1.0, clear: c.color[3] < 1.0, worn: [p.shaped(k, worn.copies[n], worn) for k in p.copy_files[f].kinds] }
         for eye in eyes {
             let which: Vec<u32> = []
             for x in p.laid[at].patches {
@@ -257,6 +270,21 @@ fn Painter.groves(mut p: Painter, d: bgpu.Device, s: systole.Scenery) -> Vec<Gro
     out
 }
 
+/// What the materials that copies of this kind have do to their shape.
+fn Painter.shaped(p: Painter, k: systole.CopyKind, own: Outfit, worn: Wardrobe) -> Shaped {
+    let moves = false
+    let key = std.bytes.Bytes.new()
+    for m in k.models {
+        let .Some(b) = p.built(m.file) else { continue }
+        for x in p.models[b].file.materials { if own.of(x.name) is .Some(n) {
+            if worn.all[n].moves { moves = true }
+            key.push_str("${x.name}|${worn.all[n].key.len()}|")
+            key.push_bytes(worn.all[n].key)
+        } }
+    }
+    Shaped { moves, key: if key.len() > 0 { std.num.max(std.hash.xxh64(key.view_of(), 0), 1) } else { 0 } }
+}
+
 /// Adds what throws shadows, which is each patch as a whole.
 fn Painter.add_casters(p: Painter, mut out: Vec<Caster>, g: Grove) {
     if !g.throws { return }
@@ -264,7 +292,10 @@ fn Painter.add_casters(p: Painter, mut out: Vec<Caster>, g: Grove) {
     for i in 0..g.seen[0].len() {
         if g.seen[0][i] == 0 && g.seen[1][i] == 0 && g.seen[2][i] == 0 { continue }
         let x = p.laid[g.laid].patches[i]
-        out.push(Caster { ball: x.ball, patch: .Some(PatchSeen { number: l, patch: i, for_lamps: g.seen[1][i], for_sky: g.seen[2][i], low: x.low, high: x.high }) })
+        let own = g.worn[x.kind]
+        let more = if own.moves { MOVED_ROOM } else { 0.0 }
+        let room = systole.vec3(more, more, more)
+        out.push(Caster { ball: own.around(x.ball), patch: .Some(PatchSeen { number: l, patch: i, for_lamps: g.seen[1][i], for_sky: g.seen[2][i], low: x.low.sub(room), high: x.high.add(room), shape: own.key }) })
     }
 }
 
@@ -300,7 +331,7 @@ fn Painter.rows_in(p: Painter, g: Grove, for_: For, view_: Edges) -> Vec<Row> {
         let which = seen[i]
         if which == 0 { continue }
         let x = p.laid[g.laid].patches[i]
-        if !view_.sees(x.ball) { continue }
+        if !view_.sees(g.worn[x.kind].around(x.ball)) { continue }
         for n in 0..MAX_SHOWN {
             let how = (which >> (n * 2).to_u32()) & 3
             if how == 0 { continue }
@@ -328,24 +359,28 @@ fn Painter.draw_row(mut p: Painter, mut pass: bgpu.RenderPass, g: Grove, r: Row,
 }
 
 /// Draws copies for the picture: first those parts that are solid, and later those that are `clear`.
-fn Painter.draw_grove(mut p: Painter, d: bgpu.Device, mut pass: bgpu.RenderPass, s: systole.Scenery, g: Grove, light: Light, view_: Edges, clear: bool) needs { Gpu } {
+fn Painter.draw_grove(mut p: Painter, d: bgpu.Device, mut pass: bgpu.RenderPass, s: systole.Scenery, g: Grove, worn: Wardrobe, light: Light, view_: Edges, clear: bool) needs { Gpu } {
     let c = s.copies[g.shown].clone()
     let (full, lamps) = (is_full(s), has_hazy_lamps(s))
     for r in p.rows_in(g, .Picture, view_) {
         if r.ranges.len() == 0 && p.laid[g.laid].is_drawn { continue }
         if !clear { for (a, b) in r.ranges { p.work.add(.Picture, b - a, 0) } }
-        for piece in p.models[p.models_of(g, r.kind)[r.model]].pieces.clone() {
+        let built = p.models_of(g, r.kind)[r.model]
+        for piece in p.models[built].pieces.clone() {
+            let own: Option<Worn> = if worn.copies[g.shown].of(p.models[built].file.materials[piece.material].name) is .Some(n) { .Some(worn.all[n].clone()) } else { .None }
+            let (own_file, own_surface, own_clear) = if own is .Some(w) { (w.file.clone(), w.surface, w.clear) } else { ("", false, false) }
             // Without its bones a model that moves would only be a heap of pieces.
-            if (piece.clear || g.clear) != clear || piece.bones is .Some(_) { continue }
+            if (piece.clear || g.clear || own_clear) != clear || piece.bones is .Some(_) { continue }
             let fragment = if piece.lit { "lit" } else { "plain" }
             let how = p.pipeline(d, Kind {
-                vertex: if r.goes_over { "copy_going_over" } else { "copy_in_world" }, fragment: fragment.clone(), light: light.on(piece.lit, gets(c.shadows), c.surface is .Full)
+                vertex: if r.goes_over { "copy_going_over" } else { "copy_in_world" }, fragment: fragment.clone(), light: light.on(piece.lit, gets(c.shadows), c.surface is .Full || own_surface)
                 mix: if clear { .Through } else { .Solid }, holes: piece.holes, fogless: c.fogless, hidden: p.laid[g.laid].hidden_side(piece), tags: if piece.lit { c.tags } else { 0 }
-                full, haze: full && has_haze(s), lamps, held: c.held && full, goes_over: r.goes_over
+                full, haze: full && has_haze(s), lamps, held: c.held && full, goes_over: r.goes_over, own: own_file
             })
             if r.ranges.len() == 0 { continue }
             pass.set_pipeline(how)
             pass.set_bind_group(1, piece.stuff)
+            if own is .Some(w) { pass.set_bind_group(3, w.group, [w.at]) }
             p.draw_row(mut pass, g, r, piece, .Picture)
         }
     }
@@ -353,17 +388,25 @@ fn Painter.draw_grove(mut p: Painter, d: bgpu.Device, mut pass: bgpu.RenderPass,
 }
 
 /// Draws only how deep they are, for a shadow map or before the picture.
-fn Painter.draw_grove_deep(mut p: Painter, d: bgpu.Device, mut pass: bgpu.RenderPass, g: Grove, for_: For, view_: Edges) needs { Gpu } {
+fn Painter.draw_grove_deep(mut p: Painter, d: bgpu.Device, mut pass: bgpu.RenderPass, g: Grove, worn: Wardrobe, for_: For, view_: Edges) needs { Gpu } {
     let is_ahead = for_ is .Ahead
     if g.clear || (!is_ahead && !g.throws) { return }
     for r in p.rows_in(g, for_, view_) {
         if r.ranges.len() == 0 && p.laid[g.laid].is_drawn { continue }
         for (a, b) in r.ranges { p.work.add(for_, b - a, 0) }
-        for piece in p.models[p.models_of(g, r.kind)[r.model]].pieces.clone() {
+        let built = p.models_of(g, r.kind)[r.model]
+        for piece in p.models[built].pieces.clone() {
             if piece.clear || (is_ahead && piece.holes) || piece.bones is .Some(_) { continue }
-            let how = p.pipeline(d, Kind { vertex: if r.goes_over { "copy_thrown_going_over" } else { "copy_thrown" }, fragment: if r.goes_over { "some_dots" } else { "" }, mix: .Hide, hidden: if is_ahead { p.laid[g.laid].hidden_side(piece) } else { .Nothing }, for_ })
+            let hidden: Hidden = if is_ahead { p.laid[g.laid].hidden_side(piece) } else { .Nothing }
+            let own: Option<Worn> = if worn.copies[g.shown].of(p.models[built].file.materials[piece.material].name) is .Some(n) { .Some(worn.all[n].clone()) } else { .None }
+            if own is .Some(w) { if w.clear || (is_ahead && w.cuts) { continue } }
+            let how = p.pipeline(d, if own is .Some(w) { w.deep_copy_kind(r, piece.holes, hidden, for_) } else { Kind { vertex: if r.goes_over { "copy_thrown_going_over" } else { "copy_thrown" }, fragment: if r.goes_over { "some_dots" } else { "" }, mix: .Hide, hidden, for_ } })
             if r.ranges.len() == 0 { continue }
             pass.set_pipeline(how)
+            if own is .Some(w) {
+                pass.set_bind_group(3, w.group, [w.at])
+                if w.cuts || piece.holes { pass.set_bind_group(1, piece.stuff) }
+            }
             p.draw_row(mut pass, g, r, piece, for_)
         }
     }
