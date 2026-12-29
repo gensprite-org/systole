@@ -53,6 +53,22 @@ pub fn Deed.by(d: Deed, player: u64) -> Deed {
 /// Whether a player may do this themselves. Taking a seat and leaving it is up to the room, and changing the world to whoever runs it.
 pub fn Deed.is_of_player(d: Deed) -> bool { d is .Input { .. } | .Key { .. } | .Point { .. } | .Type { .. } | .Canvas { .. } | .Act { .. } | .Recalled { .. } }
 
+/// The most letters that a value can have which comes from another computer, and the most keys that can be typed at once.
+const MOST_LETTERS: u64 = 65536
+const MOST_TYPED: u64 = 64
+
+/// Whether this isn't too much for one player to do at once. Names of actions, keys and controls are short.
+fn Deed.is_fair(d: Deed) -> bool {
+    match d {
+        .Input { action, .. } => action.len() <= 256
+        .Key { key, .. } => key.len() <= 256
+        .Type { keys, .. } => { if keys.len() > MOST_TYPED { return false }; for k in keys { if k.len() > 256 { return false } }; true }
+        .Act { id, value, .. } => id.len() <= 256 && std.json.encode(value).len() <= MOST_LETTERS
+        .Recalled { name, text, .. } => name.len() <= 256 && text.len() <= MOST_LETTERS
+        _ => true
+    }
+}
+
 /// What a request does to the world before the next tick, or nothing if it is of another kind. Whoever it doesn't name is `player`.
 pub fn Request.deeds_by(r: Request, player: u64) -> Vec<Deed> {
     match r {

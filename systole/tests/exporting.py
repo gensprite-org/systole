@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Exports a game, moves it somewhere else, and plays it there without Blood and without `systole`. Its window is open for a few
 seconds, silently. Needs `bin/systole`, `blood` on the PATH, and a screen."""
-import glob, json, os, shutil, subprocess, sys, tempfile, time
+import glob, json, os, shutil, socket, subprocess, sys, tempfile, time
 import wire
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__))); os.chdir(ROOT)
@@ -23,7 +23,7 @@ def write(path, text):
     with open(path, "w", encoding="utf-8") as f: f.write(text)
 
 # A copy inside this repository, so that it finds the engine.
-G = os.path.join(ROOT, "tests", f"exported-{os.getpid()}"); NAME = "Salz & Übung the test"
+G = os.path.join(ROOT, "tests", f"exported-{os.getpid()}"); NAME = "Salz & Übung the test"; H = os.path.join(ROOT, "tests", f"visitors-{os.getpid()}"); running = []
 try:
     shutil.copytree("tests/exported", G, ignore=shutil.ignore_patterns(".*", "dist"))
     # Blood wants each name only once in a repository.
@@ -90,5 +90,29 @@ try:
     check("a crash leaves its reason in a file", "crashed during tick 29" in why and "this is run 2" in why, why)
     check("and the window stays", p.poll() is None, p.poll())
     p.kill(); p.communicate()
-finally: shutil.rmtree(G, ignore_errors=True)
+
+    # A game for several people. The exported program is a room, too, and joins the one that project.json names by itself.
+    shutil.copytree("tests/players", H, ignore=shutil.ignore_patterns(".*", "dist"))
+    for f in ("package.blood", "src/game.blood"): write(f"{H}/{f}", read(f"{H}/{f}").replace("players", "visitors"))
+    with socket.create_server(("127.0.0.1", 0)) as x: port = x.getsockname()[1]
+    write(H + "/project.json", read(H + "/project.json").replace('"scene":', f'"room": {{ "players": 3, "address": "ws://localhost:{port}" }}, "scene":'))
+    code, d = export(H, "--to", T + "/visitors"); check("it exports", code == 0, d)
+    start = os.path.join(d["folder"], "Players.app/Contents/MacOS/game" if MAC else "Players.exe" if WINDOWS else os.path.basename(H))
+    room = play("--host", "--port", str(port)); running = [room]
+    line = room.stdout.readline(); check("an exported game can be a room", json.loads(line or "{}").get("seats") == 3, line)
+    def cli(*a):
+        r = subprocess.run([S, *a, "--session", "visitor"], capture_output=True, text=True, encoding="utf-8", env={**os.environ, "TMPDIR": T}); reply = json.loads(r.stdout)
+        return reply.get("data", reply.get("error"))
+    d = cli("join", f"ws://localhost:{port}", H); check("whoever has its code can join it", d.get("room", {}).get("state") == "playing", d)
+    running.append(play()); end = time.time() + 40
+    while cli("list", "--has", "hero").get("count") != 2 and time.time() < end: time.sleep(0.2)
+    check("so does the exported game, by itself", cli("list", "--has", "hero").get("count") == 2, (cli("list", "--has", "hero"), running[1].poll()))
+    running.append(play("--alone")); time.sleep(3); check("unless it is to play alone", cli("list", "--has", "hero").get("count") == 2 and running[2].poll() is None)
+    tick = cli("status")["room"]["sure"]
+    while cli("status")["room"]["sure"] < tick + 250 and time.time() < end + 20: time.sleep(0.2)
+    d = cli("status")["room"]; check("both have the same world as the room", d["state"] == "playing" and d["sure"] >= tick + 250, d)
+    cli("stop")
+finally:
+    for p in running: p.kill(); p.communicate()
+    for folder in (G, H): shutil.rmtree(folder, ignore_errors=True)
 print(f"exporting: {checks} checks, {wrong} wrong"); sys.exit(1 if wrong else 0)

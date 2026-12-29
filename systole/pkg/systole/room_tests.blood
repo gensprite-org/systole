@@ -129,6 +129,23 @@ test "everybody in a room has the same world, near or far" {
     assert n.room.prints.len() > 3
 }
 
+test "a guest finds its pace again without standing still" {
+    let n = net()
+    let i = n.enter(20, 5, 0)
+    n.pass(3000)
+    // For a while everything takes longer, and then no more.
+    for slow in [90u64, 20] {
+        n.sides[i].slow = slow
+        let (at, stood, longest) = (n.sides[i].guest.at, 0u64, 0u64)
+        for _ in 0..2000u64 / 5 { n.pass(5); if n.sides[i].guest.at == at { stood += 5; longest = std.num.max(longest, stood) } else { stood = 0; at = n.sides[i].guest.at } }
+        assert longest <= 40
+        n.pass(3000)
+        let ahead = n.sides[i].guest.at - n.room.tick
+        assert if slow == 90 { ahead >= 5 && ahead <= 12 } else { ahead >= 1 && ahead <= 7 }
+    }
+    assert n.agree() && n.room.repaired == 0
+}
+
 test "a computer that draws slowly has the same world, too" {
     let n = net()
     let _ = n.enter(10, 5, 0)
@@ -260,4 +277,32 @@ test "nobody can act as somebody else, or change the world" {
     // No more than so much in one tick, and none of it far away.
     for _ in 0..200u64 { r.hear(8, .Do { tick: 1000000, done: [.Type { keys: ["a"], player: 2 }] }, 0, "") }
     assert r.coming.len() == 1 && r.coming[0].tick == r.tick + MOST_EARLY && r.coming[0].done.len() == MOST_DEEDS
+    // Nor anything huge.
+    let long = std.text.join(["a" for _ in 0..70000u64], "")
+    r.hear(7, .Do { tick: 0, done: [.Type { keys: ["a" for _ in 0..65u64], player: 1 }, .Act { id: "name", value: text_value(long), player: 1 }, .Recalled { name: "x", text: long.clone(), player: 1 }, .Input { action: long, player: 1 }] }, 0, "")
+    assert r.coming.len() == 1
+}
+
+test "what is kept for a player comes from their computer" {
+    let n = net()
+    let a = n.enter(20, 5, 0)
+    let b = n.enter(20, 5, 0)
+    n.pass(1000, false)
+    n.sides[b].guest.does([.Type { keys: ["r"], player: 2 }])
+    n.pass(1000, false)
+    // Everybody hears the answer, and only as player 2 has it.
+    for i in [a, b] { assert asked(mut n.sides[i].game, .Log).contains("2 had {\\\"name\\\":\\\"best\\\",\\\"value\\\":{\\\"level\\\":3}}") }
+    assert n.agree() && n.room.repaired == 0
+}
+
+test "whoever says goodbye is gone at once" {
+    let n = net()
+    let a = n.enter(5, 0, 0)
+    let _ = n.enter(5, 0, 0)
+    n.pass(500, false)
+    n.room.hear(n.sides[a].caller, .Bye, n.now, "")
+    n.sides[a].is_on = false
+    n.pass(50, false)
+    if n.game.world is .Some(w) { assert !w.is_here(1) && w.is_here(2) }
+    assert n.room.count() == 1 && n.agree()
 }

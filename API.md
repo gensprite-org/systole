@@ -162,7 +162,7 @@ pub fn Random.below(mut r: Random, n: u32) -> u32
 ## Input
 
 ```blood
-pub struct Input { held: Vec<str>, pressed: Vec<str>, released: Vec<str> = [], pointer: Pointer = Pointer {}, typed: Vec<str> = [], acts: Vec<Act> = [], on_ui: bool = false, joined: Vec<u64> = [], others: Vec<Input> = [] }
+pub struct Input { held: Vec<str>, pressed: Vec<str>, released: Vec<str> = [], pointer: Pointer = Pointer {}, typed: Vec<str> = [], acts: Vec<Act> = [], on_ui: bool = false, joined: Vec<u64> = [], gone: Vec<u64> = [], others: Vec<Input> = [] }
 pub fn Input.is_held(i: Input, action: str) -> bool
 pub fn Input.was_pressed(i: Input, action: str) -> bool
 pub fn Input.was_released(i: Input, action: str) -> bool
@@ -192,10 +192,11 @@ These take the names of actions from `project.json`. They are for those who know
 ```blood
 pub struct Seat { number: u64 = 1 }
 pub fn World.player_of<G>(w: World<G>, index: u64) -> Option<u64>
+pub fn World.is_here<G>(w: World<G>, player: u64) -> bool
 pub const MOST_PLAYERS: u64
 ```
 
-`input.of(2)` is the input of player 2, and has everything that `input` has. `input` itself is that of player 1, so a game for one needs none of this. For somebody who isn't there it is empty. `input.joined` has the numbers of those who are new in this tick, which is everybody in the first one, and `w.players.len()` is how many there are.
+`input.of(2)` is the input of player 2, and has everything that `input` has. `input` itself is that of player 1, so a game for one needs none of this. For somebody who isn't there it is empty. `input.joined` has the numbers of those who are new in this tick, which is everybody in the first one, and `input.gone` those who have just left a [room](DESIGN.md#rooms). `w.players.len()` is how many seats there are, and `w.is_here(2)` says whether somebody has the second one.
 
 The component `seat` says whom an entity belongs to. So a game gives everybody who joins a hero, and steers each hero with the input of its player:
 
@@ -203,6 +204,7 @@ The component `seat` says whom an entity belongs to. So a game gives everybody w
 for player in input.joined {
     if (try w.spawn("hero", .Some(start))) is .Ok(id) { if w.index_of(id) is .Some(i) { w.entities[i].seat = .Some(systole.Seat { number: player }) } }
 }
+for e in w.entities { if e.seat is .Some(s) && input.gone.contains(s.number) { cmd.delete(e.id) } }
 for i in 0..w.entities.len() {
     let .Some(seat) = w.entities[i].seat else { continue }
     let way = input.of(seat.number).vector("left", "right", "down", "up")
@@ -211,7 +213,7 @@ for i in 0..w.entities.len() {
 
 A camera or an interface with a `seat`, or with a parent that has one, is only for that player. `player_of` finds whom something belongs to, by its own seat or that of its nearest parent with one. In `draw`, `d.player` is the player who gets to see the picture. `tick` can't ask who sits at this computer, because it has to do the same on all of them.
 
-What concerns the keys or the mouse of a player takes their number at the end, and is about player 1 without it: `cmd.hold_mouse(true, 2)`, `w.sight(1280, 720, 2)`. The game in `systole/tests/players` is a small example, and [Several players](DESIGN.md#several-players) in the design says how it works.
+What concerns the keys or the mouse of a player takes their number at the end, and is about player 1 without it: `cmd.hold_mouse(true, 2)`, `w.sight(1280, 720, 2)`. With `systole host` and `systole join`, the same game is played at several computers. The game in `systole/tests/players` is a small example, and [Several players](DESIGN.md#several-players) in the design says how it works.
 
 ### Keys that the player chooses
 
