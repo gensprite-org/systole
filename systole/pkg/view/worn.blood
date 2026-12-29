@@ -6,14 +6,15 @@ struct Own { written: Written, module: bgpu.ShaderModule }
 
 /// A material as something in a picture has it: where its values are in their buffer, its textures, and what it changes.
 struct Worn { file: str, at: u32, group: bgpu.BindGroup, key: Vec<u8>, moves: bool, cuts: bool, clear: bool, surface: bool }
-/// All of them in a picture, and which of them each group has, each model, and single materials of each model.
-struct Wardrobe { all: Vec<Worn>, groups: Vec<Option<u64>>, shown: Vec<(Option<u64>, Vec<(str, u64)>)> }
+/// All of them in a picture, and which of them each group has, each model, and the copies of each entity.
+struct Wardrobe { all: Vec<Worn>, groups: Vec<Option<u64>>, shown: Vec<Outfit>, copies: Vec<Outfit> }
+/// Which ones a model has: the one for all of it, and those that are each only for one of the materials that it came with.
+struct Outfit { whole: Option<u64> = .None, single: Vec<(str, u64)> = [] }
 
 /// The one of a material of a model. The one that is only for it goes before the one for the whole model.
-fn Wardrobe.of(w: Wardrobe, shown: u64, material: str) -> Option<u64> {
-    if w.all.len() == 0 { return .None }
-    for (name, n) in w.shown[shown].1 { if name == material { return .Some(n) } }
-    w.shown[shown].0
+fn Outfit.of(o: Outfit, material: str) -> Option<u64> {
+    for (name, n) in o.single { if name == material { return .Some(n) } }
+    o.whole
 }
 
 /// What the bindings of a material are. Textures that it doesn't have are white.
@@ -31,8 +32,8 @@ fn own_layout(d: bgpu.Device) -> bgpu.BindGroupLayout needs { Gpu } {
 fn Painter.layout_with_own(p: Painter, d: bgpu.Device, k: Kind) -> bgpu.PipelineLayout needs { Gpu } {
     let is_deep = !(k.for_ is .Picture)
     d.create_pipeline_layout(bind_group_layouts: [
-        .Some(if is_deep { p.looker_layout } else { p.scene_layout }), .Some(if is_deep && k.fragment == "" { p.nothing } else { p.picture_layout })
-        .Some(if k.vertex.ends_with("bones") { p.pose_layout } else { p.nothing }), .Some(p.own_layout)
+        .Some(if is_deep { p.looker_layout } else { p.scene_layout }), .Some(if is_deep && k.fragment != "holes" { p.nothing } else { p.picture_layout })
+        .Some(if k.vertex.ends_with("bones") { p.pose_layout } else if k.is_copy() { p.common_layout } else { p.nothing }), .Some(p.own_layout)
     ])
 }
 
@@ -44,11 +45,14 @@ pub fn Painter.wanted_materials(p: Painter, s: systole.Scenery) -> Vec<str> { [m
 fn used_materials(s: systole.Scenery) -> Vec<systole.Material> {
     let out: Vec<systole.Material> = []
     for g in s.groups { if g.look.material is .Some(m) { let _n = place_of(mut out, m) } }
-    for x in s.shown {
-        if x.material is .Some(m) { let _n = place_of(mut out, m) }
-        for m in x.materials { let _n = place_of(mut out, systole.Material { shader: m.shader.clone(), uniforms: m.uniforms.clone() }) }
-    }
+    for x in s.shown { note_all(x.material, x.materials, mut out) }
+    for x in s.copies { note_all(x.material, x.materials, mut out) }
     out
+}
+
+fn note_all(whole: Option<systole.Material>, single: Vec<systole.ModelMaterial>, mut out: Vec<systole.Material>) {
+    if whole is .Some(m) { let _n = place_of(mut out, m) }
+    for m in single { let _n = place_of(mut out, m.alone()) }
 }
 
 fn found_in(all: Vec<systole.Material>, m: systole.Material) -> Option<u64> {
@@ -103,19 +107,22 @@ fn Image.half_data(m: Image) -> Image {
     Image { width, height, pixels }
 }
 
+fn outfit(used: Vec<systole.Material>, whole: Option<systole.Material>, single: Vec<systole.ModelMaterial>) -> Outfit {
+    let out = Outfit { whole: if whole is .Some(m) { found_in(used, m) } else { .None } }
+    for m in single { if found_in(used, m.alone()) is .Some(n) { out.single.push((m.of.clone(), n)) } }
+    out
+}
+
 /// Brings the values of all materials in a picture to the GPU. `drawn` is the part of the target that the picture has.
 fn Painter.wear(mut p: Painter, d: bgpu.Device, s: systole.Scenery, drawn: (f64, f64, f64, f64)) -> Wardrobe needs { Gpu } {
-    let out = Wardrobe { all: [], groups: [], shown: [] }
+    let out = Wardrobe { all: [], groups: [], shown: [], copies: [] }
     // The game knows that this one can't be used.
     for m in used_materials(s) { if m.shader == systole.BROKEN_MATERIAL && !p.owns.contains(m.shader) { p.add_material(d, m.shader, NO_MATERIAL) } }
     let used = [m.clone() for m in used_materials(s) if p.owns.contains(m.shader)]
-    if used.len() == 0 { out.groups = [.None for _ in s.groups]; return out }
+    if used.len() == 0 { out.groups = [.None for _ in s.groups]; out.shown = [Outfit {} for _ in s.shown]; out.copies = [Outfit {} for _ in s.copies]; return out }
     for g in s.groups { out.groups.push(if g.look.material is .Some(m) { found_in(used, m) } else { .None }) }
-    for x in s.shown {
-        let single: Vec<(str, u64)> = []
-        for m in x.materials { if found_in(used, systole.Material { shader: m.shader.clone(), uniforms: m.uniforms.clone() }) is .Some(n) { single.push((m.of.clone(), n)) } }
-        out.shown.push((if x.material is .Some(m) { found_in(used, m) } else { .None }, single))
-    }
+    out.shown = [outfit(used, x.material, x.materials) for x in s.shown]
+    out.copies = [outfit(used, x.material, x.materials) for x in s.copies]
 
     let size = used.len() * OWN_SIZE
     if size > p.own_room {

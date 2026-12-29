@@ -96,8 +96,8 @@ pub fn wrong_uniforms(known: Vec<Uniform>, file: str, given: std.json.Value, at:
     out
 }
 
-/// The components that can have a `material`. A model also has `materials`, each for one of those that it came with.
-const COMPONENTS_WITH_MATERIAL: [str; 6] = ["mesh", "sprite", "tiles", "model", "particles", "text"]
+/// The components that can have a `material`. Models and copies of them also have `materials`, each for one of those that they came with.
+const COMPONENTS_WITH_MATERIAL: [str; 7] = ["mesh", "sprite", "tiles", "model", "copies", "particles", "text"]
 
 /// Each material of an entity in JSON: where it is, its file, and what it says for its uniforms.
 fn materials_in(whole: std.json.Value) -> Vec<(str, str, std.json.Value)> {
@@ -115,10 +115,10 @@ fn check_materials(whole: std.json.Value, at: str, mut pictures: Vec<Picture>) {
     for (part, shader, uniforms) in materials_in(whole) {
         if shader != "" { pictures.push(Picture { at: "$at.$part.shader", file: shader.clone(), uniforms: if uniforms is .Null { "" } else { std.json.encode(uniforms) } }) }
     }
-    if field(whole, "model") is .Some(m) { if field(m, "materials") is .Some(.List { items }) {
+    for name in ["model", "copies"] { if field(whole, name) is .Some(m) { if field(m, "materials") is .Some(.List { items }) {
         let file = text_field(m, "file")
-        for i in 0..items.len() { let part = text_field(items[i], "of"); if file != "" && part != "" { pictures.push(Picture { at: "$at.model.materials.$i.of", file: file.clone(), part }) } }
-    } }
+        for i in 0..items.len() { let part = text_field(items[i], "of"); if file != "" && part != "" { pictures.push(Picture { at: "$at.$name.materials.$i.of", file: file.clone(), part }) } }
+    } } }
 }
 
 /// The same for an entity that is there.
@@ -129,14 +129,22 @@ fn Entity.materials<G>(e: Entity<G>) -> Vec<(str, Material)> {
     if e.tiles is .Some(c) { if c.material is .Some(m) { out.push(("tiles.material", m.clone())) } }
     if e.model is .Some(c) {
         if c.material is .Some(m) { out.push(("model.material", m.clone())) }
-        for i in 0..c.materials.len() { out.push(("model.materials.$i", Material { shader: c.materials[i].shader.clone(), uniforms: c.materials[i].uniforms.clone() })) }
+        for i in 0..c.materials.len() { out.push(("model.materials.$i", c.materials[i].alone())) }
+    }
+    if e.copies is .Some(c) {
+        if c.material is .Some(m) { out.push(("copies.material", m.clone())) }
+        for i in 0..c.materials.len() { out.push(("copies.materials.$i", c.materials[i].alone())) }
     }
     if e.particles is .Some(c) { if c.material is .Some(m) { out.push(("particles.material", m.clone())) } }
     if e.text is .Some(c) { if c.material is .Some(m) { out.push(("text.material", m.clone())) } }
     out
 }
 
+/// The material without what it is for.
+pub fn ModelMaterial.alone(m: ModelMaterial) -> Material { Material { shader: m.shader.clone(), uniforms: m.uniforms.clone() } }
+
 fn Material.put_uniform(mut m: Material, files: Vec<str>, name: str, v: std.json.Value) { if files.contains(m.shader) { m.uniforms = with_field(m.uniforms, name, v.clone()) } }
+fn put_uniforms(mut all: Vec<ModelMaterial>, files: Vec<str>, name: str, v: std.json.Value) { for k in 0..all.len() { if files.contains(all[k].shader) { all[k].uniforms = with_field(all[k].uniforms, name, v.clone()) } } }
 
 /// Gives another value to a uniform of all its materials from one of these files.
 fn Entity.put_uniform<G>(mut e: Entity<G>, files: Vec<str>, name: str, v: std.json.Value) {
@@ -145,7 +153,11 @@ fn Entity.put_uniform<G>(mut e: Entity<G>, files: Vec<str>, name: str, v: std.js
     change(mut e.tiles) { c => change(mut c.material) { m => m.put_uniform(files, name, v) } }
     change(mut e.model) { c =>
         change(mut c.material) { m => m.put_uniform(files, name, v) }
-        for k in 0..c.materials.len() { if files.contains(c.materials[k].shader) { c.materials[k].uniforms = with_field(c.materials[k].uniforms, name, v.clone()) } }
+        put_uniforms(mut c.materials, files, name, v)
+    }
+    change(mut e.copies) { c =>
+        change(mut c.material) { m => m.put_uniform(files, name, v) }
+        put_uniforms(mut c.materials, files, name, v)
     }
     change(mut e.particles) { c => change(mut c.material) { m => m.put_uniform(files, name, v) } }
     change(mut e.text) { c => change(mut c.material) { m => m.put_uniform(files, name, v) } }
@@ -162,6 +174,9 @@ pub const BROKEN_MATERIAL: str = "systole:broken"
 
 /// A material as it is drawn.
 fn Draw.shown_as(d: Draw, m: Material) -> Material { if known_material(d.materials, m.shader) is .Some(x) { if x.trouble != "" { return Material { shader: BROKEN_MATERIAL } } }; m.clone() }
+
+/// The same for those that are each for one material of a model.
+fn Draw.each_shown_as(d: Draw, all: Vec<ModelMaterial>) -> Vec<ModelMaterial> { [ModelMaterial { of: x.of.clone(), shader: d.shown_as(x.alone()).shader, uniforms: x.uniforms.clone() } for x in all] }
 
 /// Puts a material on something that is to be drawn, whatever that is. Answers whether what is behind it can be seen then.
 fn Draw.dress(d: Draw, mut look: Look, m: Option<Material>) -> bool {

@@ -323,6 +323,18 @@ fn Project.copy_problems(p: Project, picture: systole.Picture) -> Vec<systole.Pr
     out
 }
 
+/// What is wrong with the name of a material that copies are to have another one for: one of their models has to come with it.
+fn Project.part_problem(p: Project, picture: systole.Picture, f: systole.CopyFile) -> Option<systole.Problem> needs { std.sys.Fs } {
+    let names: Vec<str> = []
+    for k in f.kinds { for m in k.models {
+        // One that can't be read is told, too.
+        let .Some(own) = (try systole_view.read_model((try p.file("assets/${m.file}")).ok() ?? "", false)).ok() else { return .None }
+        for x in own.materials { if x.name != "" && !names.contains(x.name) { names.push(x.name.clone()) } }
+    } }
+    if names.contains(picture.part) { return .None }
+    .Some(systole.Problem { code: "unknown_part", at: picture.at.clone(), message: "no model in `assets/${picture.file}` has a material `${picture.part}`", hint: if names.len() == 0 { "they have none with a name" } else { systole.hint_for(picture.part, names) } })
+}
+
 fn read_copies_in(path: str, shown: str) -> systole.CopyFile needs { std.sys.Fs } fails { systole.Refusal } { systole.read_copies(read_text(path, shown)?)? }
 
 /// A problem for each picture or model that a scene uses and that isn't there or can't be used.
@@ -347,6 +359,14 @@ pub fn Project.missing_pictures(p: Project, pictures: Vec<systole.Picture>) -> V
             if seen.contains(known) { continue }
             seen.push(known)
             for why in p.tile_problems(picture) { problems.push(why.clone()) }
+            continue
+        }
+        if picture.part != "" && picture.at.contains(".copies.materials.") {
+            let known = "${picture.file} copies of ${picture.part}"
+            if seen.contains(known) { continue }
+            seen.push(known)
+            // What is wrong with the file itself is told where that is named.
+            if (try read_copies_in(path, picture.file)).ok() is .Some(f) { if p.part_problem(picture, f) is .Some(why) { problems.push(why.clone()) } }
             continue
         }
         if picture.at.ends_with(".model.file") || picture.at.ends_with(".collider.file") || picture.clip != "" || picture.part != "" {

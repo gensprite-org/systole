@@ -123,6 +123,9 @@ KINDS = [
 ]
 
 
+WIND = {"shader": "materials/wind.wgsl"}
+
+
 def places(n, side, seed):
     """`n` places in a square, with a clearing in the middle for the camera."""
     r, out = random.Random(seed), []
@@ -192,7 +195,16 @@ def same():
     scene("as-copies.json", all_ + [{"id": "plants", "tags": ["plant"], "transform": moved, "copies": {"file": "same.copies.json", **look}}])
     scene("grove.json", [{"id": "grove", "transform": {}}, {"id": "plants", "parent": "grove", "tags": ["plant"], "copies": {"file": "same.copies.json"}}])
     scene("as-prefab.json", all_ + [{"id": "grove", "prefab": "grove", "transform": moved, "parts": {"plants": {"copies": look}}}], prefabs='"prefabs":{"grove":"scenes/grove.json"},')
-    scene("as-entities.json", all_ + [{"id": "plants", "transform": moved}] + [entity(i, row, parent="plants", tags=["plant"], look=look) for i, row in enumerate(spots)])
+    entities = lambda look: [{"id": "plants", "transform": moved}] + [entity(i, row, parent="plants", tags=["plant"], look=look) for i, row in enumerate(spots)]
+    scene("as-entities.json", all_ + entities(look))
+    # Both once more with shaders of the game: one for everything, and others for what has these names in the models. An entity only gets those that its model has.
+    windy = {**look, "material": WIND, "materials": [{"of": "leaves", **WIND, "uniforms": {"strength": 2, "through": 0.6}}, {"of": "stone", "shader": "materials/moss.wgsl"}]}
+    def fits(e):
+        of = {"spruce.glb": "", "rock.glb": "stone", "fern.glb": "leaves"}[e["model"]["file"]]
+        e["model"]["materials"] = [m for m in windy["materials"] if m["of"] == of]
+        return e
+    scene("windy-copies.json", all_ + [{"id": "plants", "tags": ["plant"], "transform": moved, "copies": {"file": "same.copies.json", **windy}}])
+    scene("windy-entities.json", all_ + [e if "model" not in e else fits(e) for e in entities(windy)])
 
 
 def broken():
@@ -201,7 +213,8 @@ def broken():
     copies("wrong-places.copies.json", [fine, fine[:7], fine, [5, *fine[1:]], [0.5, *fine[1:]], [*fine[:7], 0]], [kind(("fern.glb", 26)), kind(("rock.glb", 18), ("rock-far.glb", 12))])
     copies("wrong-models.copies.json", [fine], [kind(("fren.glb", 26)), kind(("mill.glb", 20)), kind(("few.copies.json", 20))])
     write("assets/no-json.copies.json", '{"kinds":[],\n"places":[[1,2,]]}\n')
-    scene("broken.json", [{"id": "camera", "camera": {}}] + [{"id": name, "copies": {"file": name + ".copies.json"}} for name in ("wrong-places", "wrong-models", "no-json", "gone")], "checks/")
+    scene("broken.json", [{"id": "camera", "camera": {}}] + [{"id": name, "copies": {"file": name + ".copies.json"}} for name in ("wrong-places", "wrong-models", "no-json", "gone")]
+          + [{"id": "wrong-name", "copies": {"file": "few.copies.json", "materials": [{"of": "leafs", **WIND}, {"of": "bark", "shader": "materials/wind.wgsl", "uniforms": {"strenght": 1}}]}}], "checks/")
 
 
 if __name__ == "__main__":

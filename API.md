@@ -153,7 +153,7 @@ fn ferns(w: systole.World<Parts>, i: u64) -> u64 {
 ```
 
 - They have no colliders, so neither `physics` nor `raycast` notices them. What has to be solid is an entity.
-- They can't be changed. If the game has to remember something about one of them, such as that its berries are gone, keep its `number` in a component of your own.
+- They can't be changed one by one. A [material](#your-own-materials) can move all of them, such as plants in the wind, but `w.copies` doesn't know of that. If the game has to remember something about one of them, such as that its berries are gone, keep its `number` in a component of your own.
 - Each call looks at every place once. Among 10,000 of them that takes about 0.1 milliseconds, so ask once in a tick and not once for every enemy.
 - The places aren't in the world, but in a file, like the lengths of clips. If the file changes, a recording can end differently.
 
@@ -509,13 +509,13 @@ fn light() {
 }
 ```
 
-**There is one kind of material for everything that is drawn in the world.** In a scene, a `mesh`, `model`, `sprite`, `tiles`, `particles` and `text` all get it with `material`, and one file can be used for all of them. Only [`copies`](#copies) can't have one yet.
+**There is one kind of material for everything that is drawn in the world.** In a scene, a `mesh`, `model`, `copies`, `sprite`, `tiles`, `particles` and `text` all get it with `material`, and one file can be used for all of them.
 
 ```json
 { "id": "flag", "transform": {}, "mesh": { "shape": "cube", "material": { "shader": "materials/flag.wgsl", "uniforms": { "strength": 2, "tint": "gold", "gusts": "gusts.png" } } } }
 ```
 
-For one of the materials that a model came with, a `model` has `"materials": [{ "of": "Leaves", "shader": "materials/tree.wgsl" }]`. The file still gets the colors and pictures of the model.
+For one of the materials that a model came with, a `model` has `"materials": [{ "of": "Leaves", "shader": "materials/tree.wgsl" }]`. The file still gets the colors and pictures of the model. `copies` have the same, for all of their models with a material of that name.
 
 What a game draws in code gets the same one. `systole.material` makes it, and `with` sets its values:
 
@@ -553,7 +553,7 @@ You can add functions, structs and constants of your own. The names in capitals 
 | `VERTEX`, `NORMAL` | `vec3<f32>` | `fragment`, `light` | Where the surface is in the world, and where it faces. `fragment` can change `NORMAL`. |
 | `UV`, `COLOR` | `vec2<f32>`, `vec4<f32>` | all | The place in a picture, and the color of the thing times that of the corner |
 | `TIME` | `f32` | all | Seconds that the game has played. It stands still while the game is paused, and starts over after an hour. |
-| `MODEL_MATRIX`, `NODE_POSITION_WORLD` | `mat4x4<f32>`, `vec3<f32>` | `vertex` | Where the thing is, or this one particle |
+| `MODEL_MATRIX`, `NODE_POSITION_WORLD` | `mat4x4<f32>`, `vec3<f32>` | `vertex` | Where the thing is, or this one particle or copy |
 | `INSTANCE_CUSTOM` | `vec4<f32>` | `vertex` | For particles. `x` is a number by chance from 0 to 1 that stays the same for each, `y` the part of its life that is over, from 0 to 1, `z` how many seconds it has been there, and `w` how many it lives. A `varying` brings them to `fragment()`. For everything else all are 0. |
 | `CAMERA_POSITION_WORLD` | `vec3<f32>` | all | Where the camera is, also while a shadow is drawn |
 | `VIEW` | `vec3<f32>` | `fragment`, `light` | The direction to the camera |
@@ -574,10 +574,11 @@ What differs from Godot:
 - `fragment` and `light` work in the space of the world, not in that of the camera.
 - There is no `render_mode`. `unlit`, `glow`, `shadows` and `surface` are fields in the scene. On something `unlit` or with `glow`, `light()` isn't used.
 - Light doesn't fall on sprites, tiles, particles and words, unless their material has a `light()`. Then they also get shadows, but throw none.
+- There is no `extra_cull_margin`. Whatever a `vertex()` moves is always drawn, except for [`copies`](#copies), of which there can be thousands: those are left out when they are 2 meters outside of the picture. What moves farther than that needs entities with a `model`.
 
 A file can have 3 textures, 61 other uniforms and 8 `varying`. `systole check` reports a mistake with its file and line, and `systole reload` reads the files again while the game goes on. If one of them has a mistake, everything keeps running as before. `systole shot` reads the files each time, and draws in pink what has a shader that can't be used.
 
-`demos/grove` has four of them: trees, grass, a pond, and leaves that the wind takes along, which are particles. `tests/materials` has one on everything that can have one.
+`demos/grove` has four of them: trees, grass, a pond, and leaves that the wind takes along, which are particles. Most of the grass is one entity with `copies`. `tests/materials` and `tests/forest` have them on everything that can have one.
 
 ## Meshes made in code
 

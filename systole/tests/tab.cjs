@@ -271,16 +271,16 @@ async function main() {
     await show(['start', 'tests/forest', '--web'])
     // The edges of so many leaves differ between two drivers, but not in the same browser. So copies are compared with entities there. In
     // between there is something else, or nobody could tell whether the second picture has come.
-    await systole(['load', 'scenes/as-entities.json'])
+    await systole(['load', 'scenes/windy-entities.json'])
     await looksRight('the tab shows some plants', 960, 540)
     const entities = path.join(temporary, 'entities.png')
     fs.writeFileSync(entities, await page.screenshot())
     await systole(['load', 'scenes/between.json'])
     const other = await until(() => differ(entities), n => n > 960 * 540 / 10, 30)
     check('and other ones', other > 960 * 540 / 10, `${other} pixels differ`)
-    await systole(['load', 'scenes/as-copies.json'])
+    await systole(['load', 'scenes/windy-copies.json'])
     const same = await until(() => differ(entities), n => n < 960 * 540 / 10000, 30)
-    check('copies look the same as entities', same < 960 * 540 / 10000, `${same} pixels differ`)
+    check('copies look the same as entities, also in the wind', same < 960 * 540 / 10000, `${same} pixels differ`)
     // The game in its worker has read their file as well.
     await systole(['load', 'scenes/few.json'])
     await systole(['step'])
