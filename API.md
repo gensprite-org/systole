@@ -357,8 +357,8 @@ pub fn Draw.picture(mut d: Draw, file: str, x: f64, y: f64, width: f64, height: 
 In the world:
 
 ```blood
-pub fn Draw.shape(mut d: Draw, shape: MeshShape, at: Place, size: Vec3, color: str, unlit: bool = false)
-pub fn Draw.words(mut d: Draw, text: str, at: Place, size: f64, color: str, font: str = "sans", weight: u64 = 400)
+pub fn Draw.shape(mut d: Draw, shape: MeshShape, at: Place, size: Vec3, color: str, unlit: bool = false, material: Option<Material> = .None)
+pub fn Draw.words(mut d: Draw, text: str, at: Place, size: f64, color: str, font: str = "sans", weight: u64 = 400, material: Option<Material> = .None)
 pub fn Draw.world_line(mut d: Draw, from_: Vec3, to: Vec3, thick: f64, color: str)
 pub fn Draw.on_screen(d: Draw, p: Vec3) -> Option<Vec3>
 ```
@@ -406,7 +406,7 @@ fn light() {
 }
 ```
 
-A `mesh`, `sprite` or `model` gets it with `material`:
+**There is one kind of material for everything that is drawn in the world.** In a scene, a `mesh`, `model`, `sprite`, `particles` and `text` all get it with `material`, and one file can be used for all of them:
 
 ```json
 { "id": "flag", "transform": {}, "mesh": { "shape": "cube", "material": { "shader": "materials/flag.wgsl", "uniforms": { "strength": 2, "tint": "gold", "gusts": "gusts.png" } } } }
@@ -414,7 +414,20 @@ A `mesh`, `sprite` or `model` gets it with `material`:
 
 For one of the materials that a model came with, a `model` has `"materials": [{ "of": "Leaves", "shader": "materials/tree.wgsl" }]`. The file still gets the colors and pictures of the model.
 
-Game code can change the values:
+What a game draws in code gets the same one. `systole.material` makes it, and `with` sets its values:
+
+```blood
+pub fn material(shader: str) -> Material
+pub fn Material.with<T: std.Json>(m: Material, name: str, value: T) -> Material
+```
+
+```blood
+d.made("pond", at, material: .Some(systole.material("materials/water.wgsl").with("strength", p.wind))) { s => fill(mut s) }
+d.shape(.Sphere, at, size, "gold", false, .Some(systole.material("materials/toon.wgsl")))
+d.words("Danger", at, 0.5, "red", "sans", 400, .Some(systole.material("materials/flame.wgsl")))
+```
+
+Game code can change the values that a scene has set:
 
 ```blood
 pub fn World.set_uniform<G: Part, T: std.Json>(mut w: World<G>, i: u64, name: str, value: T)
@@ -437,7 +450,8 @@ You can add functions, structs and constants of your own. The names in capitals 
 | `VERTEX`, `NORMAL` | `vec3<f32>` | `fragment`, `light` | Where the surface is in the world, and where it faces. `fragment` can change `NORMAL`. |
 | `UV`, `COLOR` | `vec2<f32>`, `vec4<f32>` | all | The place in a picture, and the color of the thing times that of the corner |
 | `TIME` | `f32` | all | Seconds that the game has played. It stands still while the game is paused, and starts over after an hour. |
-| `MODEL_MATRIX`, `NODE_POSITION_WORLD` | `mat4x4<f32>`, `vec3<f32>` | `vertex` | Where the thing is |
+| `MODEL_MATRIX`, `NODE_POSITION_WORLD` | `mat4x4<f32>`, `vec3<f32>` | `vertex` | Where the thing is, or this one particle |
+| `INSTANCE_CUSTOM` | `vec4<f32>` | `vertex` | For particles. `x` is a number by chance from 0 to 1 that stays the same for each, `y` the part of its life that is over, from 0 to 1, `z` how many seconds it has been there, and `w` how many it lives. A `varying` brings them to `fragment()`. For everything else all are 0. |
 | `CAMERA_POSITION_WORLD` | `vec3<f32>` | all | Where the camera is, also while a shadow is drawn |
 | `VIEW` | `vec3<f32>` | `fragment`, `light` | The direction to the camera |
 | `FRAGCOORD`, `SCREEN_UV`, `FRONT_FACING` | `vec4<f32>`, `vec2<f32>`, `bool` | `fragment`, `light` | The pixel, where that is in the picture from 0 to 1, and whether it is the front |
@@ -456,12 +470,11 @@ What differs from Godot:
 - The language is WGSL: `let` can't be changed later, `var` can, and types come after names. `VERTEX.xz += ...` doesn't exist, only `VERTEX.x += ...` or a whole new `VERTEX`.
 - `fragment` and `light` work in the space of the world, not in that of the camera.
 - There is no `render_mode`. `unlit`, `glow`, `shadows` and `surface` are fields in the scene. On something `unlit` or with `glow`, `light()` isn't used.
-
-Particles, and meshes that a game [makes in code](#meshes-made-in-code), can't have a material of this kind yet.
+- Light doesn't fall on sprites, particles and words, unless their material has a `light()`. Then they also get shadows, but throw none.
 
 A file can have 3 textures, 61 other uniforms and 8 `varying`. `systole check` reports a mistake with its file and line, and `systole reload` reads the files again while the game goes on. If one of them has a mistake, everything keeps running as before. `systole shot` reads the files each time, and draws in pink what has a shader that can't be used.
 
-`demos/grove` has three of them: trees, grass and a pond in the wind.
+`demos/grove` has four of them: trees, grass, a pond, and leaves that the wind takes along, which are particles. `tests/materials` has one on everything that can have one.
 
 ## Meshes made in code
 
@@ -470,7 +483,7 @@ For everything whose shape isn't known before the game runs: the ground of a wor
 ```blood
 pub fn Draw.made(mut d: Draw, name: str, at: Place, look: Finish = Finish {}, make: (mut Shape) -> ())
 pub fn place_at(pos: Vec3) -> Place
-pub struct Finish { texture: str = "", color: str = "white", clear: bool = false, unlit: bool = false, glow: bool = false, fogless: bool = false, shadows: Shadows = .Full, surface: Surface = .Simple }
+pub struct Finish { texture: str = "", color: str = "white", clear: bool = false, unlit: bool = false, glow: bool = false, fogless: bool = false, shadows: Shadows = .Full, surface: Surface = .Simple, material: Option<Material> = .None }
 ```
 
 `d.made` belongs in a `draw` function. It draws the mesh called `name`, and `make` fills it with corners and triangles:

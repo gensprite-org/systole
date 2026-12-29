@@ -24,6 +24,14 @@ pub fn tick(mut w: systole.World<Parts>, input: systole.Input, mut cmd: systole.
     }
     let .Some(now) = strength else { return }
     for i in 0..w.entities.len() { if w.entities[i].has_tag("windy") { w.set_uniform(i, "strength", now) } }
+    // More wind takes more leaves, and carries them faster.
+    let .Some(leaves) = w.index_of("leaves") else { return }
+    if w.entities[leaves].particles is .Some(p) {
+        let more = p.clone()
+        more.rate = 8.0 * now
+        more.wind = systole.vec3(1.7, 0.0, 0.6).times(now)
+        w.entities[leaves].particles = .Some(more)
+    }
 }
 
 pub fn main() -> u8 needs { std.sys.Stdio } { systole.run<Parts>(tick) }

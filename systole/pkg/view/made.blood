@@ -85,7 +85,8 @@ test "a shape is let go of once it wasn't in a picture for a while" {
 }
 
 /// Draws the things of a group. Of those that a game has made, only what is in sight from where `rows` look: they can be large and many.
-fn Painter.draw_shape(p: Painter, mut pass: bgpu.RenderPass, x: Shape, drawing: Drawing, group: u64, rows: Vec<f32>) {
+/// Nobody knows that if a material `moves` their corners.
+fn Painter.draw_shape(p: Painter, mut pass: bgpu.RenderPass, x: Shape, drawing: Drawing, group: u64, rows: Vec<f32>, moves: bool) {
     let .Some(corners) = x.corners else { return }
     let start = drawing.starts[group]
     let number = (drawing.starts[group + 1] - start) / THING_SIZE
@@ -97,7 +98,7 @@ fn Painter.draw_shape(p: Painter, mut pass: bgpu.RenderPass, x: Shape, drawing: 
     // Those next to each other are drawn together.
     let first: u64 = 0
     for i in 0..number {
-        if is_in_sight(rows, ball_at(drawing.data, start + i * THING_SIZE, x.low, x.high)) { continue }
+        if moves || is_in_sight(rows, ball_at(drawing.data, start + i * THING_SIZE, x.low, x.high)) { continue }
         if i > first { pass.draw_indexed(0..x.count, 0, first..i) }
         first = i + 1
     }

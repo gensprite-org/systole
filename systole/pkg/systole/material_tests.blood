@@ -41,13 +41,102 @@ test "a tick sets uniforms of all materials that have them" {
 }
 
 test "materials that can't be used are drawn as something striking" {
-    let w = load<TParts>(scene("{\"id\":\"ball\",\"transform\":{},\"mesh\":{\"shape\":\"sphere\",\"material\":{\"shader\":\"wave.wgsl\"}}}"))?
-    let own = Material { shader: "wave.wgsl" }
+    let w = load<TParts>(scene("{\"id\":\"ball\",\"transform\":{},\"mesh\":{\"shape\":\"sphere\",\"material\":{\"shader\":\"wave.wgsl\"}}},$EYE"))?
     w.materials = [wavy()]
-    assert w.drawn_as(own).shader == "wave.wgsl"
+    assert (shown_material(w)?) == "wave.wgsl"
     w.materials[0].trouble = "line 3: no"
-    assert w.drawn_as(own).shader == BROKEN_MATERIAL
+    assert (shown_material(w)?) == BROKEN_MATERIAL
     let said = ""
     check_entity_materials(w, w.entities[0]) catch { Refusal { code, at, .. } => { said = "$code at $at" } }
     assert said == "bad_material at ball.mesh.material.shader"
+}
+
+/// The file of the only material in a picture.
+fn shown_material(w: World<TParts>) -> str fails { Refusal } {
+    let s = w.scenery(100, 100, [], { _w, mut _d => {} })?
+    for g in s.groups { if g.look.material is .Some(m) { return m.shader.clone() } }
+    ""
+}
+
+/// One of everything that can have a material, each with a file of its own.
+fn dressed() -> str {
+    scene("{\"id\":\"all\",\"transform\":{},\"mesh\":{\"shape\":\"cube\",\"material\":{\"shader\":\"mesh.wgsl\"}},\"sprite\":{\"image\":\"a.png\",\"material\":{\"shader\":\"sprite.wgsl\"}},\"model\":{\"file\":\"a.glb\",\"material\":{\"shader\":\"model.wgsl\"},\"materials\":[{\"of\":\"a\",\"shader\":\"part.wgsl\"}]},\"particles\":{\"rate\":60,\"material\":{\"shader\":\"particles.wgsl\"}},\"text\":{\"value\":\"A\",\"material\":{\"shader\":\"text.wgsl\"}}},$EYE")
+}
+
+fn inside_of(o: Outline) -> Vec<OutlineField> {
+    match o { .Maybe { inner } => inside_of(inner[0]), .Object { name: _, fields } => [f.clone() for f in fields], _ => [] }
+}
+
+test "everything that is drawn can have a material" {
+    // Whatever gets one in the future has to be in all of these.
+    let .Object { name: _, fields } = entity_outline<TParts>() else { assert false
+        return }
+    let takes: Vec<str> = []
+    for f in fields { for own in inside_of(f.outline) { if own.name == "material" && inside_of(own.outline).len() > 0 { takes.push(f.name.clone()) } } }
+    let known = [x.clone() for x in COMPONENTS_WITH_MATERIAL]
+    takes.sort()
+    known.sort()
+    assert std.text.join(takes, " ") == std.text.join(known, " ")
+
+    let w = load<TParts>(dressed())?
+    let files: Vec<str> = ["mesh.wgsl", "sprite.wgsl", "model.wgsl", "part.wgsl", "particles.wgsl", "text.wgsl"]
+    assert [m.shader.clone() for (_, m) in w.entities[0].materials()] == files
+    let .Some(.List { items }) = field(std.json.decode<std.json.Value>(dressed())?, "entities") else { assert false
+        return }
+    assert [file.clone() for (_, file, _) in materials_in(items[0])] == files
+    w.materials = [MaterialInfo { file: f.clone(), uniforms: [Uniform { name: "strength", kind: .Number }] } for f in files]
+    w.set_uniform(0, "strength", 2.0f64)
+    for (_, m) in w.entities[0].materials() { assert std.json.encode(m.uniforms) == "{\"strength\":2.0}" }
+    w.sprinkle()
+    let s = w.scenery(100, 100, [], { _w, mut _d => {} })?
+    let seen: Vec<str> = []
+    for g in s.groups { if g.look.material is .Some(m) { seen.push(m.shader.clone()) } }
+    for m in s.shown { seen.push(m.shader()) }
+    seen.sort()
+    assert seen == ["mesh.wgsl", "model.wgsl part.wgsl", "particles.wgsl", "sprite.wgsl", "text.wgsl"] && s.time is .Some(_)
+}
+
+fn ModelShown.shader(m: ModelShown) -> str { if m.material is .Some(x) { "${x.shader} ${m.materials[0].shader}" } else { "" } }
+
+test "light falls on pictures, particles and words only if the material says how" {
+    let w = load<TParts>(dressed())?
+    w.sprinkle()
+    let lit: fn(Scenery) -> u64 = { s => let n: u64 = 0
+        for g in s.groups { if g.look.lit { n += 1 } }
+        n }
+    // Only on the mesh.
+    assert lit(w.scenery(100, 100, [], { _w, mut _d => {} })?) == 1
+    w.materials = [MaterialInfo { file: f.clone(), lit: true } for f in ["mesh.wgsl", "sprite.wgsl", "particles.wgsl", "text.wgsl"]]
+    assert lit(w.scenery(100, 100, [], { _w, mut _d => {} })?) == 4
+}
+
+test "what is drawn in code has the same materials" {
+    let w = load<TParts>(scene(EYE))?
+    w.materials = [wavy(), MaterialInfo { file: "glass.wgsl", clear: true }]
+    let s = w.scenery(100, 100, [], { _w, mut d =>
+        d.made("pond", place_at(Vec3 {}), material: .Some(material("wave.wgsl").with("strength", 2.0f64).with("tint", "gold"))) { s => s.box(Vec3 {}, ONE) }
+        d.shape(.Sphere, place_at(Vec3 {}), ONE, "white", false, .Some(material("glass.wgsl")))
+        d.words("A", place_at(Vec3 {}), 1.0, "white", "sans", 400, .Some(material("wave.wgsl")))
+        d.words("B", place_at(Vec3 {}), 1.0, "white")
+    })?
+    let .Some(pond) = s.groups[0].look.material else { assert false
+        return }
+    assert pond.shader == "wave.wgsl" && std.json.encode(pond.uniforms) == "{\"strength\":2.0,\"tint\":\"gold\"}" && s.groups[0].layer is .Solid
+    assert s.groups[1].layer is .Clear && s.time is .Some(_)
+    // The words after those with a material have none.
+    assert std.text.join([if g.look.material is .Some(m) { m.shader.clone() } else { "none" } for g in s.groups], " ") == "wave.wgsl wave.wgsl none glass.wgsl"
+}
+
+/// Why a picture with this material on a mesh made in code isn't drawn.
+fn refused(m: Material) -> str fails { Refusal } {
+    let w = load<TParts>(scene(EYE))?
+    w.materials = [wavy(), MaterialInfo { file: "bad.wgsl", trouble: "line 3: no" }]
+    match try w.scenery(100, 100, [], { _w, mut d => d.made("pond", place_at(Vec3 {}), material: .Some(m.clone())) { s => s.box(Vec3 {}, ONE) } }) { .Ok(_) => "", .Err(r) => "${r.code} at ${r.at}: ${r.message} (${r.hint})" }
+}
+
+test "mistakes with materials in code are told" {
+    assert refused(material("wave.wgsl"))? == ""
+    assert refused(material("wafe.wgsl"))? == "no_material at material.shader: the game can't draw the mesh `pond`: there was no material `wafe.wgsl` when the game was started or reloaded (did you mean `wave.wgsl`?)"
+    assert refused(material("wave.wgsl").with("strenght", 1.0f64))? == "unknown_uniform at material.uniforms.strenght: the game can't draw the mesh `pond`: the material `wave.wgsl` has no uniform `strenght` (did you mean `strength`?)"
+    assert refused(material("bad.wgsl"))?.starts_with("bad_material at material.shader: ")
 }
