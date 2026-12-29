@@ -5,7 +5,7 @@ namespace systole
 pub service Outside {
     /// Tells it that a tick is about to run, so that it knows which one a crash was in.
     fn reached(tick: u64);
-    /// Reads one of the project's scene files.
+    /// Reads one of the project's scene files, or a file of `assets/` that `copies` name.
     fn read(path: str) -> str fails { Refusal };
     /// Reads a data file of the game that is being edited, which is this game unless it was started with --edit.
     fn open(path: str) -> str fails { Refusal };
@@ -23,6 +23,7 @@ pub struct LogLine { tick: u64, text: str }
 
 /// Runs one tick: what was done to the interface, your function, then what it asked for, then the clock.
 pub fn advance<G: std.Json + Part + std.Clone + std.Storable>(mut w: World<G>, mut log: Vec<LogLine>, width: u64, height: u64, tick: (mut World<G>, Input, mut Commands) -> ()) needs { Outside } fails { Refusal } {
+    w.read_copies()
     w.hear_key()
     let used = w.use_interface(width.to_f64(), height.to_f64())
     let pointer = w.pointer ?? Pointer {}
@@ -118,6 +119,7 @@ fn carry_out<G: std.Json + Part + std.Clone>(mut w: World<G>, mut log: Vec<LogLi
             next.models = w.models.clone()
             next.fonts = w.fonts.clone()
             next.sounds = w.sounds.clone()
+            next.copy_files = std.mem.take(mut w.copy_files)
             next.materials = w.materials.clone()
             next.canvas = w.canvas
             next.usual = w.usual

@@ -1,0 +1,187 @@
+/// Many copies of models that stand still, such as the plants of a forest. The world only has the name of a file with their places, so
+/// neither a tick nor the description of a picture takes longer with more of them.
+namespace systole
+
+/// What such a file says: which models there are, and where copies of them stand.
+@derive(std.Json, Part) @std.Json(deny_unknown_fields) struct CopyText { kinds: Vec<CopyKind>, places: Vec<Vec<f64>> }
+/// Copies that look alike. The first of the `models` is for those that are near.
+@derive(Eq, std.Json, Part) @std.Json(deny_unknown_fields) pub struct CopyKind { models: Vec<CopyModel> }
+/// A model from `assets/` for copies that are less than `until` meters away from the camera.
+@derive(Eq, std.Json, Part) @std.Json(deny_unknown_fields) pub struct CopyModel { file: str, until: f64 }
+
+/// Where one copy stands, seen from the entity that has the [[Copies]]. `kind` is the number of its kind in the file, counted from 0. It is
+/// turned as an entity is, in degrees.
+@derive(Copy, Eq) pub struct CopySpot { kind: u64, pos: Vec3, rot: Vec3, size: f64 }
+
+/// A file with places, once it has been read. If that wasn't possible, `problem` says why, and it has nothing else.
+pub struct CopyFile { file: str, kinds: Vec<CopyKind> = [], spots: Vec<CopySpot> = [], problem: str = "" }
+
+/// How many models a kind can have.
+const MAX_COPY_MODELS: u64 = 8
+/// After so many mistakes in a file, the others are only counted.
+const MANY_PROBLEMS: u64 = 20
+
+/// For this many meters before it is too far away for a model, a copy is shown partly as that and partly as the next one.
+const COPY_BLEND: f64 = 4.0
+
+/// The distances between which a copy goes over from the model before to the model `n` of its kind, and then those between which it goes
+/// over to the one after it. A model that is only for a short way takes half of that way.
+pub fn CopyKind.reach(k: CopyKind, n: u64) -> [f64; 4] {
+    // The first model is there from the beginning.
+    let (from, whole): (f64, f64) = if n == 0 { (-2.0, -1.0) } else { k.goes(n - 1) }
+    let (less, gone) = k.goes(n)
+    [from, whole, less, gone]
+}
+
+fn CopyKind.goes(k: CopyKind, n: u64) -> (f64, f64) {
+    let start = if n == 0 { 0.0 } else { k.models[n - 1].until }
+    let end = k.models[n].until
+    (end - std.f64.min(COPY_BLEND, (end - start) * 0.5), end)
+}
+
+/// Where the copy is and how it is turned and sized, seen from the entity.
+pub fn CopySpot.place(c: CopySpot) -> Place {
+    let t = turned(c.rot)
+    Place { at: c.pos, x: t.x.times(c.size), y: t.y.times(c.size), z: t.z.times(c.size) }
+}
+
+/// Reads the text of a file with places. A refusal lists what is wrong with it, by the path in the file: `places.17` is the 18th place.
+pub fn read_copies(text: str) -> CopyFile fails { Refusal } {
+    let problems: Vec<Problem> = []
+    match try std.json.decode<CopyText>(text) {
+        .Ok(t) => {
+            let out = CopyFile { file: "", kinds: t.kinds.clone(), spots: Vec.with_capacity(t.places.len()) }
+            check_kinds(t.kinds, mut problems)
+            let more: u64 = 0
+            for i in 0..t.places.len() {
+                let r = t.places[i]
+                if bad_place(r, t.kinds.len()) is .Some((message, hint)) { if problems.len() < MANY_PROBLEMS { problems.push(problem("wrong_place", "places.$i", message, hint)) } else { more += 1 }; continue }
+                out.spots.push(CopySpot { kind: r[0].to_u64(), pos: vec3(r[1], r[2], r[3]), rot: vec3(r[4], r[5], r[6]), size: r[7] })
+            }
+            if more > 0 { problems.push(problem("wrong_place", "places", "$more more places are wrong", "")) }
+            if problems.len() == 0 { return out }
+        }
+        // The same text once more, slowly, to find out what is wrong with it.
+        .Err(b) => match try std.json.decode<std.json.Value>(text) {
+            .Ok(v) => {
+                check_fields(CopyText.outline(), v, "", false, mut problems)
+                check_missing(CopyText.outline(), v, "", mut problems)
+                if problems.len() == 0 { problems.push(problem("wrong_value", b.path() ?? "", "a value doesn't fit its field: expected ${b.expected}", "")) }
+                if problems.len() > MANY_PROBLEMS { let more = problems.len() - MANY_PROBLEMS; problems.truncate(MANY_PROBLEMS); problems.push(problem("wrong_type", "", "there are $more more mistakes", "")) }
+            }
+            .Err(why) => {
+                let where = why.location(std.bytes.of_str(text))
+                problems.push(problem("not_json", "line ${where.line}, column ${where.column}", "this isn't valid JSON: expected ${why.expected}", "look for a missing or extra comma, quote or bracket just before it"))
+            }
+        }
+    }
+    fail Refusal.of_all("bad_copies", "the file", problems)
+}
+
+fn check_kinds(kinds: Vec<CopyKind>, mut out: Vec<Problem>) {
+    if kinds.len() == 0 { out.push(problem("wrong_value", "kinds", "there are no kinds, so there is nothing to make copies of", "add { \"models\": [{ \"file\": \"fern.glb\", \"until\": 30 }] }")) }
+    for i in 0..kinds.len() {
+        let models = kinds[i].models
+        if models.len() == 0 || models.len() > MAX_COPY_MODELS { out.push(problem("wrong_value", "kinds.$i.models", "a kind has 1 to $MAX_COPY_MODELS models, not ${models.len()}", "")) }
+        let before: f64 = 0.0
+        for n in 0..models.len() {
+            let until = models[n].until
+            if !(until > before) || !std.f64.is_finite(until) { out.push(problem("wrong_value", "kinds.$i.models.$n.until", if n == 0 { "`until` must be more than 0, not ${plain(until)}" } else { "`until` must be more than that of the model before it, which is ${plain(before)}, not ${plain(until)}" }, "the models of a kind go from near to far")) }
+            before = until
+        }
+    }
+}
+
+/// A number as people write it: 5, not 5.0.
+fn plain(x: f64) -> str { "$x".strip_suffix(".0") ?? "$x" }
+
+/// What is wrong with a row of the file, and what can be done about it.
+fn bad_place(r: Vec<f64>, kinds: u64) -> Option<(str, str)> {
+    if r.len() != 8 { return .Some(("a place has 8 numbers, not ${r.len()}", "they are the number of its kind, then x, y and z, then how it is turned around x, y and z in degrees, and its size")) }
+    for x in r { if !std.f64.is_finite(x) { return .Some(("one of its numbers is too large", "")) } }
+    if r[0] < 0.0 || r[0] >= kinds.to_f64() || r[0] != std.f64.floor(r[0]) { return .Some(("there is no kind ${plain(r[0])}", if kinds == 1 { "the only kind of this file is 0" } else { "the kinds of this file go from 0 to ${std.num.max(kinds, 1) - 1}" })) }
+    if !(r[7] > 0.0) { return .Some(("its size must be more than 0, not ${plain(r[7])}", "1 is the size of the model")) }
+    .None
+}
+
+/// Reads the files of all `copies` that aren't known yet.
+fn World.read_copies<G>(mut w: World<G>) needs { Outside } {
+    for i in 0..w.entities.len() {
+        let .Some(c) = w.entities[i].copies else { continue }
+        if w.copy_file(c.file) is .Some(_) { continue }
+        w.copy_files.push(match try Outside.read("assets/${c.file}") {
+            .Ok(text) => match try read_copies(text) {
+                .Ok(f) => CopyFile { file: c.file.clone(), kinds: f.kinds.clone(), spots: f.spots.clone() }
+                .Err(why) => CopyFile { file: c.file.clone(), problem: "`assets/${c.file}` can't be used: ${if why.at == "" { "" } else { "${why.at}: " }}${why.message}" }
+            }
+            .Err(_) => CopyFile { file: c.file.clone(), problem: "there is no file `assets/${c.file}`, or it can't be read" }
+        })
+    }
+}
+
+/// Where a file is in `w.copy_files`.
+fn World.copy_file<G>(w: World<G>, file: str) -> Option<u64> {
+    for i in 0..w.copy_files.len() { if w.copy_files[i].file == file { return .Some(i) } }
+    .None
+}
+
+/// One of the copies that an entity has: the number of its place in the file and that of its kind, both counted from 0, and where it is in
+/// the world.
+@derive(Copy) pub struct CopyFound { number: u64, kind: u64, place: Place }
+
+/// The copies of an entity, which is given by its place in `w.entities`: all of them, or only those that are at most `within` meters away
+/// from `near`. There are none if it has no `copies`, or if their file can't be used.
+pub fn World.copies<G>(w: World<G>, index: u64, near: Vec3 = Vec3 {}, within: f64 = std.f64.INFINITY) -> Vec<CopyFound> {
+    let out: Vec<CopyFound> = []
+    let .Some(c) = w.entities[index].copies else { return out }
+    let .Some(f) = w.copy_file(c.file) else { return out }
+    let outer = w.place(index)
+    for i in 0..w.copy_files[f].spots.len() {
+        let spot = w.copy_files[f].spots[i]
+        if outer.point(spot.pos).sub(near).length() <= within { out.push(CopyFound { number: i, kind: spot.kind, place: outer.around(spot.place()) }) }
+    }
+    out
+}
+
+/// Why some copies can't be shown, if there is a reason. `systole check` finds the same before a scene is loaded, but a game can change it.
+fn World.copy_problem<G>(w: World<G>, file: str) -> str {
+    let .Some(f) = w.copy_file(file) else { return "`assets/$file` wasn't read" }
+    for k in w.copy_files[f].kinds { for m in k.models {
+        let .Some(info) = w.model_info(m.file) else { return "there is no model `assets/${m.file}`, or it can't be read" }
+        if info.can_move { return "the model `${m.file}` has a skeleton or clips that move it, and copies stand still" }
+    } }
+    w.copy_files[f].problem.clone()
+}
+
+/// How many copies of one model can be seen, how far away the nearest is, and the part of the picture that they are in.
+struct CopiesInSight { file: str, count: u64, distance: f64, low: Vec3, top: Vec3 }
+
+/// The copies of an entity that can be seen, counted by the model that is shown for them.
+fn World.copies_in_sight<G>(w: World<G>, index: u64, f: CopyFile, sight: Sight) -> Vec<CopiesInSight> {
+    let out: Vec<CopiesInSight> = []
+    // The box of each model: its middle and half its size.
+    let boxes: Vec<Vec<(Vec3, Vec3)>> = []
+    for k in f.kinds { boxes.push([if w.model_info(m.file) is .Some(info) { (info.low.add(info.high).times(0.5), info.high.sub(info.low).times(0.5)) } else { (Vec3 {}, Vec3 {}) } for m in k.models]) }
+    let outer = w.place(index)
+    for spot in f.spots {
+        let away = outer.point(spot.pos).sub(sight.eye.at).length()
+        let models = f.kinds[spot.kind].models
+        let n: u64 = 0
+        while n < models.len() && away >= models[n].until { n += 1 }
+        if n == models.len() { continue }
+        let place = outer.around(spot.place())
+        place.at = place.point(boxes[spot.kind][n].0)
+        let .Some((low, top)) = sight.span(place, boxes[spot.kind][n].1) else { continue }
+        let known = false
+        for i in 0..out.len() {
+            if out[i].file != models[n].file { continue }
+            known = true
+            out[i].count += 1
+            out[i].distance = std.f64.min(out[i].distance, away)
+            out[i].low = vec3(std.f64.min(out[i].low.x, low.x), std.f64.min(out[i].low.y, low.y), 0.0)
+            out[i].top = vec3(std.f64.max(out[i].top.x, top.x), std.f64.max(out[i].top.y, top.y), 0.0)
+        }
+        if !known { out.push(CopiesInSight { file: models[n].file.clone(), count: 1, distance: away, low, top }) }
+    }
+    out
+}

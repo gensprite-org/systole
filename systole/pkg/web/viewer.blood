@@ -49,6 +49,7 @@ pub fn Viewer.wanted(v: Viewer) -> Vec<str> {
         for name in v.painter.wanted_data(s) { if !out.contains(name) { out.push(name.clone()) } }
         for name in v.painter.wanted_fonts(s) { if systole_view.theme_font(name) is .None { out.push(name.clone()) } }
         if v.painter.wanted_light(s) is .Some(name) { out.push(name.clone()) }
+        for name in v.painter.wanted_copies(s) { out.push(name.clone()) }
         for name in v.painter.wanted_models(s) { for file in v.missing_for(name) { if !out.contains(file) { out.push(file.clone()) } } }
     }
     out
@@ -71,8 +72,11 @@ pub fn Viewer.add_file(mut v: Viewer, d: bgpu.Device, name: str, data: [u8]) nee
     if is_picture { v.painter.add_picture(d, name, (try systole_view.read_png(data)).ok() ?? systole_view.missing_picture()) }
     else if is_font { v.painter.add_font(name, data.to_vec()) }
     else if is_light { v.painter.add_light(d, name, systole_view.light_of(data.to_vec())) }
+    let is_copies = if v.scene is .Some(s) { v.painter.wanted_copies(s).contains(name) } else { false }
+    // Now the models are wanted that it names.
+    if is_copies { v.painter.add_copies(name, systole_view.copies_of((try std.text.from_utf8_slice(data)).ok() ?? "")) }
     // A model may need the same picture, and nobody brings it twice.
-    if !is_font && !is_light { v.brought.insert(name.clone(), data.to_vec()) }
+    if !is_font && !is_light && !is_copies { v.brought.insert(name.clone(), data.to_vec()) }
     let models: Vec<str> = if v.scene is .Some(s) { v.painter.wanted_models(s) } else { [] }
     let left = false
     for model in models {

@@ -21,6 +21,9 @@ pub fn turned(rot: Vec3) -> Place {
     }
 }
 
+/// Three rows of four numbers, which take a point to where it is around this place.
+pub fn Place.rows(p: Place) -> Vec<f64> { [p.x.x, p.y.x, p.z.x, p.at.x, p.x.y, p.y.y, p.z.y, p.at.y, p.x.z, p.y.z, p.z.z, p.at.z] }
+
 /// A point given in this place's own coordinates, in the coordinates around it.
 pub fn Place.point(p: Place, v: Vec3) -> Vec3 { p.at.add(p.direction(v)) }
 pub fn Place.direction(p: Place, v: Vec3) -> Vec3 { p.x.times(v.x).add(p.y.times(v.y)).add(p.z.times(v.z)) }
@@ -68,7 +71,7 @@ pub fn Entity.is_flat<G>(e: Entity<G>) -> bool { e.transform_2d is .Some(_) }
 fn World.settle<G>(mut w: World<G>) {
     for i in 0..w.entities.len() {
         if w.entities[i].is_somewhere() { continue }
-        let needs_one = w.entities[i].mesh is .Some(_) || w.entities[i].model is .Some(_) || w.entities[i].sprite is .Some(_) || w.entities[i].particles is .Some(_) || w.entities[i].text is .Some(_) || w.entities[i].camera is .Some(_) || w.entities[i].light is .Some(_) || w.entities[i].collider is .Some(_) || w.entities[i].body is .Some(_) || w.entities[i].character is .Some(_)
+        let needs_one = w.entities[i].mesh is .Some(_) || w.entities[i].model is .Some(_) || w.entities[i].copies is .Some(_) || w.entities[i].sprite is .Some(_) || w.entities[i].particles is .Some(_) || w.entities[i].text is .Some(_) || w.entities[i].camera is .Some(_) || w.entities[i].light is .Some(_) || w.entities[i].collider is .Some(_) || w.entities[i].body is .Some(_) || w.entities[i].character is .Some(_)
         if needs_one { w.entities[i].transform = .Some(Transform {}) }
     }
 }
