@@ -268,6 +268,28 @@ async function main() {
     await systole(['stop'])
     await page.close()
 
+    await show(['start', 'tests/forest', '--web'])
+    // The edges of so many leaves differ between two drivers, but not in the same browser. So copies are compared with entities there. In
+    // between there is something else, or nobody could tell whether the second picture has come.
+    await systole(['load', 'scenes/as-entities.json'])
+    await looksRight('the tab shows some plants', 960, 540)
+    const entities = path.join(temporary, 'entities.png')
+    fs.writeFileSync(entities, await page.screenshot())
+    await systole(['load', 'scenes/between.json'])
+    const other = await until(() => differ(entities), n => n > 960 * 540 / 10, 30)
+    check('and other ones', other > 960 * 540 / 10, `${other} pixels differ`)
+    await systole(['load', 'scenes/as-copies.json'])
+    const same = await until(() => differ(entities), n => n < 960 * 540 / 10000, 30)
+    check('copies look the same as entities', same < 960 * 540 / 10000, `${same} pixels differ`)
+    // The game in its worker has read their file as well.
+    await systole(['load', 'scenes/few.json'])
+    await systole(['step'])
+    const near = await systole(['get', 'ranger.nearby.kinds'])
+    check('and the game knows where they are', String(near.data) === '2,3,16', near)
+    check('nothing went wrong in the tab with copies', page.said.length === 0, page.said)
+    await systole(['stop'])
+    await page.close()
+
     await show(['start', 'tests/looks', '--web'])
     const light = path.join(home, 'tests/looks/assets/lit-by-a-tab.light')
     try {

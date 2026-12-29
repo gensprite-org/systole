@@ -1,0 +1,16 @@
+/// A forest that stands still. Somebody in it knows how many plants of each kind are nearby.
+namespace forest
+
+@derive(std.Json, systole.Part) @std.Json(deny_unknown_fields) pub struct Nearby { within: f64, kinds: Vec<u64> = [] }
+@derive(std.Json, systole.Part) @std.Json(deny_unknown_fields) pub struct Parts { @std.Json(omit_empty) nearby: Option<Nearby> = .None }
+
+pub fn tick(mut w: systole.World<Parts>, input: systole.Input, mut cmd: systole.Commands) {
+    for i in 0..w.entities.len() {
+        let .Some(n) = w.entities[i].game.nearby else { continue }
+        let kinds: Vec<u64> = [0, 0, 0]
+        for c in w.copies(w.only("copies"), w.place(i).at, n.within) { kinds[c.kind] += 1 }
+        systole.change(mut w.entities[i].game.nearby) { n => n.kinds = kinds.clone() }
+    }
+}
+
+pub fn main() -> u8 needs { std.sys.Stdio } { systole.run<Parts>(tick) }

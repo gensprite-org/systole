@@ -92,6 +92,8 @@ pub struct Running<G> {
     fonts: Vec<FontInfo>
     sounds: Vec<SoundInfo>
     materials: Vec<MaterialInfo> = []
+    /// What was read from the files that `copies` name. The world only has it while a request is answered: see [[Running.answer]].
+    copy_files: Vec<CopyFile> = []
 }
 
 pub fn Running.new<G>() -> Running<G> { Running { world: .None, log: [], dropped: 0, actions: [], canvas: Canvas { width: 1280, height: 720 }, models: [], fonts: [], sounds: [] } }
@@ -132,6 +134,8 @@ pub fn Running.answer<G: std.Json + Part + std.Clone + std.Storable>(mut r: Runn
             if !r.stretch.varies() { w.canvas = .None }
             let n = w.entities.len()
             w.bring_early()
+            w.read_copies()
+            r.copy_files = std.mem.take(mut w.copy_files)
             r.world = .Some(w)
             return std.json.encode(CheckData { entities: n, warnings: e.warnings.clone(), pictures: e.pictures.clone(), dropped: d.dropped.clone() })
         }
@@ -150,7 +154,9 @@ pub fn Running.answer<G: std.Json + Part + std.Clone + std.Storable>(mut r: Runn
     let read = r.swap_solids(Solids {})
     let .Some(w) = r.world.clone() else { fail nothing_loaded() }
     w.solids.take_from(mut read)
+    w.copy_files = std.mem.take(mut r.copy_files)
     let result = try r.answer_in(mut w, request, tick, draw)
+    r.copy_files = std.mem.take(mut w.copy_files)
     if result is .Ok(got) { if got.1 {
         // The change may have brought something with a file that nobody has read yet.
         w.bring_early()
@@ -235,6 +241,8 @@ fn Running.answer_in<G: std.Json + Part + std.Clone + std.Storable>(mut r: Runni
         }
         other => { changed = false; look_only(w, other, on.width, on.height)? }
     }
+    // The change may have brought copies from a file that nobody has read yet.
+    if changed { w.read_copies() }
     (data, changed)
 }
 
@@ -249,9 +257,14 @@ fn Running.swap_solids<G: std.Storable>(mut r: Running<G>, move others: Solids) 
 }
 
 /// What the camera sees, for a viewer in the same program. [[Request.Picture]] is the same for one in another program.
-pub fn Running.picture<G: std.Json + Part + std.Clone + std.Storable>(r: Running<G>, known: Vec<str>, draw: (World<G>, mut Draw) -> ()) -> Scenery fails { Refusal } {
-    let .Some(w) = r.world else { fail nothing_loaded() }
-    r.seen(w, known, draw)?
+pub fn Running.picture<G: std.Json + Part + std.Clone + std.Storable>(mut r: Running<G>, known: Vec<str>, draw: (World<G>, mut Draw) -> ()) -> Scenery fails { Refusal } {
+    // The world is only taken out for a moment, because it can be large. `draw` may want to know where the copies are.
+    let .Some(w) = std.mem.replace(mut r.world, .None) else { fail nothing_loaded() }
+    w.copy_files = std.mem.take(mut r.copy_files)
+    let seen = try r.seen(w, known, draw)
+    r.copy_files = std.mem.take(mut w.copy_files)
+    r.world = .Some(w)
+    seen?
 }
 
 fn Running.seen<G: std.Json + Part + std.Clone + std.Storable>(r: Running<G>, w: World<G>, known: Vec<str>, draw: (World<G>, mut Draw) -> ()) -> Scenery fails { Refusal } {

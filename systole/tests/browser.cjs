@@ -2,7 +2,7 @@
 // Plays exported pages in a real browser: the coin game, one that is told what a player does, one that ends by itself, and one with
 // models, and one in which the player chooses the keys. Pictures are compared with those of the native build.
 // Needs bin/systole, `blood` on the PATH, and Playwright with its Chromium. Run from anywhere: node tests/browser.cjs
-// or only a part of it, which is `coins`, `trouble`, `exported`, `stretched`, `courtyard`, `materials` or `keys`: node tests/browser.cjs coins
+// or only a part of it, which is `coins`, `trouble`, `exported`, `stretched`, `courtyard`, `forest`, `materials` or `keys`: node tests/browser.cjs coins
 const { launch, holdsMouse, record, differences, print, settled } = require('./launch.cjs')
 const { spawn } = require('child_process')
 const fs = require('fs'), os = require('os'), path = require('path')
@@ -63,15 +63,15 @@ async function main() {
     return page
   }
   const pass = (page, n) => page.evaluate(n => pass(n), n)
-  // Whether the page shows the same as a picture of the native build, but for one pixel in a hundred. Ticks run while the picture is
+  // Whether the page shows the same as a picture of the native build, but for one pixel in a hundred, or so many. Ticks run while the picture is
   // small, because drawing without a graphics card is slow.
-  const looksLike = async (page, file, [width, height] = [1280, 720]) => {
+  const looksLike = async (page, file, [width, height] = [1280, 720], most = 1) => {
     await page.setViewportSize({ width, height })
     const drawn = await page.evaluate(() => picture())
     const saved = fs.readFileSync(path.join(home, file))
     const n = await page.evaluate(differences, [drawn, `data:image/png;base64,${saved.toString('base64')}`])
-    check(`the picture is like ${file}`, n * 100 <= width * height, `${n} pixels differ`)
-    if (n * 100 > width * height) await print(page, 'The page', drawn)
+    check(`the picture is like ${file}`, n * 100 <= width * height * most, `${n} pixels differ`)
+    if (n * 100 > width * height * most) await print(page, 'The page', drawn)
     await page.setViewportSize(SMALL)
   }
 
@@ -173,13 +173,15 @@ async function main() {
     check('the wheel scrolls', dragged.scrolled !== 0, dragged)
     await page.mouse.up()
 
+    // The browser takes a moment for both. While another part of this test draws without a graphics card, that can be more than 5 seconds.
+    const comes = what => page.waitForFunction(what, null, { polling: 50, timeout: 60000 }).then(() => true, () => false)
     const isHeld = () => page.evaluate(() => document.pointerLockElement !== null)
     const holds = await holdsMouse(browser)
     if (holds !== 'nothing') {
       await tap('l')
       check('nobody holds the mouse without a click', !await isHeld())
       await page.mouse.click(160, 90)
-      check('a game can hold the mouse', await page.waitForFunction(() => document.pointerLockElement !== null, null, { polling: 50, timeout: 5000 }).then(() => true, () => false))
+      check('a game can hold the mouse', await comes(() => document.pointerLockElement !== null))
       const turned = await settled(async () => (await run()).turned)
       if (holds === 'moves') { await page.mouse.move(190, 90); await page.waitForTimeout(100) }
       else {
@@ -201,7 +203,7 @@ async function main() {
 
     await tap('F11')
     // Without the game's wish, this key would be the browser's own, and it does nothing in a browser without a window.
-    check('a game can fill the screen', await page.waitForFunction(() => document.fullscreenElement !== null, null, { polling: 50, timeout: 5000 }).then(() => true, () => false))
+    check('a game can fill the screen', await comes(() => document.fullscreenElement !== null))
     await tap('q')
     check('a game can close its window', (await trouble(page)).includes('Load the page again') && !await isHeld(), await trouble(page))
 
@@ -285,6 +287,15 @@ async function main() {
     await pass(page, 1)
     await looksLike(page, 'demos/courtyard/checks/evening.png')
     check('nothing went wrong', page.said.length === 0 && await trouble(page) === '', [page.said, await trouble(page)])
+    await page.close()
+  }
+
+  // Ten thousand copies, whose places and models the page finds in a file. So many leaves have edges everywhere, which drivers smooth differently.
+  async function forest() {
+    const page = await open(await exported('tests/forest'))
+    await pass(page, 1)
+    await looksLike(page, 'tests/forest/checks/many.png', [960, 540], 4)
+    check('nothing went wrong in the forest', page.said.length === 0 && await trouble(page) === '', [page.said, await trouble(page)])
     await page.close()
   }
 
@@ -382,7 +393,7 @@ async function main() {
     check('nothing went wrong', again.said.length === 0 && await trouble(again) === '', [again.said, await trouble(again)])
   }
 
-  const parts = { coins, trouble: troubled, exported: twice, stretched, courtyard, materials, solid, tiles, keys }
+  const parts = { coins, trouble: troubled, exported: twice, stretched, courtyard, forest, materials, solid, tiles, keys }
   const wanted = process.argv.length > 2 ? process.argv.slice(2) : Object.keys(parts)
   // In twos, because each one builds its game first.
   const next = async () => { for (let name; (name = wanted.shift());) await parts[name]().catch(e => { wrong++; console.log(`WRONG: ${name} stopped:`, e) }) }
