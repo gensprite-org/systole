@@ -302,12 +302,14 @@ fn is_left_out(pixel: vec2<f32>, part: vec3<f32>) -> bool {
 }
 
 @vertex
-fn copy_in_world(c: CopyCorner) -> Point { return placed(of_copy(c)); }
+fn copy_in_world(c: CopyCorner) -> Point { return placed(moved(of_copy(c))); }
 
 @vertex
-fn copy_going_over(c: CopyCorner) -> Point {
+fn copy_going_over(c: CopyCorner) -> Point { return going_over(placed(moved(of_copy(c))), c); }
+
+fn going_over(p: Point, c: CopyCorner) -> Point {
     let part = coming(c);
-    var out = placed(of_copy(c));
+    var out = p;
     out.round_box = vec4<f32>(part, 0.0);
     if (is_gone(part)) { out.position = NOWHERE; }
     return out;
@@ -315,7 +317,7 @@ fn copy_going_over(c: CopyCorner) -> Point {
 
 @vertex
 fn copy_thrown(c: CopyCorner) -> @builtin(position) @invariant vec4<f32> {
-    let p = vec4<f32>(place(of_copy(c)), 1.0);
+    let p = vec4<f32>(place(moved(of_copy(c))), 1.0);
     return vec4<f32>(dot(looker[0], p), dot(looker[1], p), dot(looker[2], p), dot(looker[3], p));
 }
 
@@ -326,7 +328,7 @@ struct Thrown {
 
 @vertex
 fn copy_thrown_going_over(c: CopyCorner) -> Thrown {
-    let p = vec4<f32>(place(of_copy(c)), 1.0);
+    let p = vec4<f32>(place(moved(of_copy(c))), 1.0);
     var out: Thrown;
     out.part = coming(c);
     out.position = vec4<f32>(dot(looker[0], p), dot(looker[1], p), dot(looker[2], p), dot(looker[3], p));

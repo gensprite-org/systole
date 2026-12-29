@@ -60,7 +60,7 @@ fn shown_material(w: World<TParts>) -> str fails { Refusal } {
 
 /// One of everything that can have a material, each with a file of its own.
 fn dressed() -> str {
-    scene("{\"id\":\"all\",\"transform\":{},\"mesh\":{\"shape\":\"cube\",\"material\":{\"shader\":\"mesh.wgsl\"}},\"sprite\":{\"image\":\"a.png\",\"material\":{\"shader\":\"sprite.wgsl\"}},\"model\":{\"file\":\"a.glb\",\"material\":{\"shader\":\"model.wgsl\"},\"materials\":[{\"of\":\"a\",\"shader\":\"part.wgsl\"}]},\"particles\":{\"rate\":60,\"material\":{\"shader\":\"particles.wgsl\"}},\"text\":{\"value\":\"A\",\"material\":{\"shader\":\"text.wgsl\"}}},$EYE")
+    scene("{\"id\":\"all\",\"transform\":{},\"mesh\":{\"shape\":\"cube\",\"material\":{\"shader\":\"mesh.wgsl\"}},\"sprite\":{\"image\":\"a.png\",\"material\":{\"shader\":\"sprite.wgsl\"}},\"model\":{\"file\":\"a.glb\",\"material\":{\"shader\":\"model.wgsl\"},\"materials\":[{\"of\":\"a\",\"shader\":\"part.wgsl\"}]},\"particles\":{\"rate\":60,\"material\":{\"shader\":\"particles.wgsl\"}},\"text\":{\"value\":\"A\",\"material\":{\"shader\":\"text.wgsl\"}},\"copies\":{\"file\":\"a.json\",\"material\":{\"shader\":\"copies.wgsl\"},\"materials\":[{\"of\":\"b\",\"shader\":\"leaves.wgsl\"}]}},$EYE")
 }
 
 fn inside_of(o: Outline) -> Vec<OutlineField> {
@@ -79,7 +79,7 @@ test "everything that is drawn can have a material" {
     assert std.text.join(takes, " ") == std.text.join(known, " ")
 
     let w = load<TParts>(dressed())?
-    let files: Vec<str> = ["mesh.wgsl", "sprite.wgsl", "model.wgsl", "part.wgsl", "particles.wgsl", "text.wgsl"]
+    let files: Vec<str> = ["mesh.wgsl", "sprite.wgsl", "model.wgsl", "part.wgsl", "copies.wgsl", "leaves.wgsl", "particles.wgsl", "text.wgsl"]
     assert [m.shader.clone() for (_, m) in w.entities[0].materials()] == files
     let .Some(.List { items }) = field(std.json.decode<std.json.Value>(dressed())?, "entities") else { assert false
         return }
@@ -91,12 +91,13 @@ test "everything that is drawn can have a material" {
     let s = w.scenery(100, 100, [], { _w, mut _d => {} })?
     let seen: Vec<str> = []
     for g in s.groups { if g.look.material is .Some(m) { seen.push(m.shader.clone()) } }
-    for m in s.shown { seen.push(m.shader()) }
+    for m in s.shown { seen.push(shaders_of(m.material, m.materials)) }
+    for m in s.copies { seen.push(shaders_of(m.material, m.materials)) }
     seen.sort()
-    assert seen == ["mesh.wgsl", "model.wgsl part.wgsl", "particles.wgsl", "sprite.wgsl", "text.wgsl"] && s.time is .Some(_)
+    assert seen == ["copies.wgsl leaves.wgsl", "mesh.wgsl", "model.wgsl part.wgsl", "particles.wgsl", "sprite.wgsl", "text.wgsl"] && s.time is .Some(_)
 }
 
-fn ModelShown.shader(m: ModelShown) -> str { if m.material is .Some(x) { "${x.shader} ${m.materials[0].shader}" } else { "" } }
+fn shaders_of(whole: Option<Material>, single: Vec<ModelMaterial>) -> str { if whole is .Some(x) { "${x.shader} ${single[0].shader}" } else { "" } }
 
 test "light falls on pictures, particles and words only if the material says how" {
     let w = load<TParts>(dressed())?

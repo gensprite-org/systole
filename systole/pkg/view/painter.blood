@@ -62,6 +62,7 @@ struct Deep { count: u32, texture: bgpu.Texture, views: Vec<bgpu.TextureView>, a
 struct Kind { vertex: str, fragment: str, mix: Mix, hidden: Hidden = .Nothing, holes: bool = false, fogless: bool = false, for_: For = .Picture, light: Light = Light {}, tags: u64 = 0, full: bool = false, haze: bool = false, lamps: bool = false, held: bool = false, goes_over: bool = false, own: str = "" }
 /// What the lighting has to do. Everything else is left out of it, so it costs nothing.
 @derive(Copy) struct Light { shadows: bool = false, surface: bool = false, around: bool = false, curve: bool = false, soft: bool = false, bounced: bool = false }
+fn Kind.is_copy(k: Kind) -> bool { k.vertex.starts_with("copy") }
 fn Kind.name(k: Kind) -> str { "${k.vertex} ${k.fragment} ${match k.mix { .Solid => "solid", .Hide => "hide", .Through => "through", .Add => "add", .Over => "over" }}${match k.hidden { .Nothing => "", .Back => " no back", .Front => " no front" }}${if k.holes { " holes" } else { "" }}${if k.fogless { " fogless" } else { "" }}${match k.for_ { .Picture => "", .Map | .Sky => " map", .Lamp => " lamp", .Ahead => " ahead" }}${if k.light.shadows { " shadows" } else { "" }}${if k.light.surface { " surface" } else { "" }}${if k.light.around { " around" } else { "" }}${if k.light.curve { " curve" } else { "" }}${if k.tags > 0 { " tags ${k.tags}" } else { "" }}${if k.light.soft { " soft" } else { "" }}${if k.light.bounced { " bounced" } else { "" }}${if k.full { " full" } else { "" }}${if k.haze { " haze" } else { "" }}${if k.lamps { " lamps" } else { "" }}${if k.held { " held" } else { "" }}${if k.goes_over { " over" } else { "" }}${if k.own == "" { "" } else { "$OWN_MARK${k.own}" }}" }
 
 fn with_ours(all: Vec<bnaga.PipelineConstant>) -> Vec<bnaga.PipelineConstant> { [bnaga.PipelineConstant { key: "$OURS${x.key}", value: x.value } for x in all] }
@@ -205,7 +206,7 @@ fn Painter.pipeline(mut p: Painter, d: bgpu.Device, k: Kind) -> bgpu.RenderPipel
     let thing = bgpu.vertex_attributes([(4, .Float32x4), (5, .Float32x4), (6, .Float32x4), (7, .Float32x4), (8, .Float32x4)])
     let bones = bgpu.vertex_attributes([(9, .Uint8x4), (10, .Float32x4)])
     let has_bones = k.vertex.ends_with("bones")
-    let is_copy = k.vertex.starts_with("copy")
+    let is_copy = k.is_copy()
     let own_place = bgpu.vertex_attributes([(4, .Float32x4), (5, .Float32x4), (6, .Float32x4)])
     let has_tiles = k.vertex.ends_with("tiles")
     let tile = bgpu.vertex_attributes([(11, .Uint16x4), (12, .Uint16x2)])
@@ -245,7 +246,7 @@ fn Painter.pipeline(mut p: Painter, d: bgpu.Device, k: Kind) -> bgpu.RenderPipel
         d.create_render_pipeline(
             label: name.clone(), layout: .Some(if k.own != "" { p.layout_with_own(d, k) } else if has_tiles { p.map_tiles_layout } else if has_bones { p.map_bones_layout } else if is_copy { p.map_copy_layout } else { p.map_layout }),
             vertex: .{ module: module, entry_point: "$ours${k.vertex}", buffers: if has_bones || has_tiles { [.Some(.{ array_stride: CORNER_SIZE, attributes: corner }), .Some(.{ array_stride: THING_SIZE, step_mode: .Instance, attributes: thing }), .Some(.{ array_stride: own_size, attributes: own })] } else if is_copy { [.Some(.{ array_stride: CORNER_SIZE, attributes: corner }), .Some(.{ array_stride: COPY_SIZE, step_mode: .Instance, attributes: own_place })] } else { [.Some(.{ array_stride: CORNER_SIZE, attributes: corner }), .Some(.{ array_stride: THING_SIZE, step_mode: .Instance, attributes: thing })] } },
-            fragment: if k.fragment == "" { .None } else { .Some(.{ module: module, entry_point: "$ours${k.fragment}", constants: if k.fragment == "holes" { with_ours([switch_("HAS_HOLES", k.holes), switch_("HAS_TILES", has_tiles)]) } else { [] }, targets: [] }) }
+            fragment: if k.fragment == "" { .None } else { .Some(.{ module: module, entry_point: "$ours${k.fragment}", constants: if k.fragment == "holes" { with_ours([switch_("HAS_HOLES", k.holes), switch_("HAS_TILES", has_tiles), switch_("GOES_OVER", k.goes_over)]) } else { [] }, targets: [] }) }
             primitive: side
             depth_stencil: .Some(.{ format: if k.for_ is .Lamp { .Depth16Unorm } else { .Depth32Float }, depth_write_enabled: .Some(true), depth_compare: .Some(.LessEqual), bias: if is_ahead { bgpu_types.DepthBiasState {} } else { bgpu_types.DepthBiasState { constant: 2, slope_scale: 2.0 } } }),
             multisample: .{ count: if is_ahead { SAMPLES } else { 1 } }
@@ -667,7 +668,7 @@ fn Painter.paint_in(mut p: Painter, d: bgpu.Device, s: systole.Scenery, target: 
     let worn = p.wear(d, s, drawn)
     let balls = p.balls(s, data.view_of(), starts, stands, worn)
     let casters = p.casters(s, data.view_of(), starts, stands, balls, worn)
-    let groves = p.groves(d, s)
+    let groves = p.groves(d, s, worn)
     for g in groves { p.add_casters(mut casters, g) }
     let lookers: Vec<u8> = Vec.with_capacity((EYE_LOOKER + 1) * 256)
     for _ in 0..(EYE_LOOKER + 1) * 256 { lookers.push(0) }
@@ -962,7 +963,7 @@ fn Painter.box_of_group(p: Painter, s: systole.Scenery, i: u64) -> (bool, systol
 /// Whether a material that the game wrote moves the corners of any part of a model.
 fn Painter.is_moved(p: Painter, x: Stands, worn: Wardrobe) -> bool {
     if worn.all.len() == 0 { return false }
-    for m in p.models[x.built].file.materials { if worn.of(x.shown, m.name) is .Some(n) { if worn.all[n].moves { return true } } }
+    for m in p.models[x.built].file.materials { if worn.shown[x.shown].of(m.name) is .Some(n) { if worn.all[n].moves { return true } } }
     false
 }
 
@@ -1086,7 +1087,7 @@ fn Painter.draw_deep(mut p: Painter, d: bgpu.Device, mut pass: bgpu.RenderPass, 
         for piece in p.models[x.built].pieces.clone() {
             if piece.clear || (is_ahead && piece.holes) || p.is_hidden(s, x, piece) { continue }
             let hidden: Hidden = if is_ahead { hidden_side(piece, x) } else { .Nothing }
-            if drawing.worn.of(x.shown, p.models[x.built].file.materials[piece.material].name) is .Some(n) {
+            if drawing.worn.shown[x.shown].of(p.models[x.built].file.materials[piece.material].name) is .Some(n) {
                 let own = drawing.worn.all[n].clone()
                 if own.clear || (is_ahead && own.cuts) { continue }
                 pass.set_pipeline(p.pipeline(d, own.deep_kind(if piece.bones is .Some(_) { "_bones" } else { "" }, piece.holes, hidden, for_)))
@@ -1099,7 +1100,7 @@ fn Painter.draw_deep(mut p: Painter, d: bgpu.Device, mut pass: bgpu.RenderPass, 
             p.draw_piece(mut pass, piece, x, drawing.data, view_, copies, for_, false)
         }
     } }
-    for g in drawing.groves { p.draw_grove_deep(d, mut pass, g, for_, view_) }
+    for g in drawing.groves { p.draw_grove_deep(d, mut pass, g, drawing.worn, for_, view_) }
 }
 
 fn hidden_side(piece: Piece, x: Stands) -> Hidden { if piece.two_sided { .Nothing } else if x.mirrored { .Front } else { .Back } }
@@ -1109,6 +1110,12 @@ fn hidden_side(piece: Piece, x: Stands) -> Hidden { if piece.two_sided { .Nothin
 fn Worn.deep_kind(w: Worn, more: str, holes: bool, hidden: Hidden, for_: For) -> Kind {
     let has_holes = w.cuts || holes
     Kind { vertex: if has_holes { "holed$more" } else if more == "_bones" { "thrown_bones" } else { "thrown" }, fragment: if has_holes { "holes" } else { "" }, mix: .Hide, hidden, holes, for_, own: w.file.clone() }
+}
+
+/// The same for copies, which have none of those.
+fn Worn.deep_copy_kind(w: Worn, r: Row, holes: bool, hidden: Hidden, for_: For) -> Kind {
+    let has_holes = w.cuts || holes
+    Kind { vertex: "copy_${if has_holes { "holed" } else { "thrown" }}${if r.goes_over { "_going_over" } else { "" }}", fragment: if has_holes { "holes" } else if r.goes_over { "some_dots" } else { "" }, mix: .Hide, hidden, holes, for_, goes_over: r.goes_over, own: w.file.clone() }
 }
 
 /// Draws a piece of these `copies`, and of a large one only what can be seen in the view. Nobody knows that of one that `moves` its corners.
@@ -1140,7 +1147,7 @@ fn Painter.draw_models(mut p: Painter, mut pass: bgpu.RenderPass, d: bgpu.Device
     let (full, lamps) = (is_full(s), has_hazy_lamps(s))
     for clear in [false, true] {
         for n in 0..drawing.stands.len() { let x = drawing.stands[n]; for piece in p.models[x.built].pieces.clone() {
-            let worn = drawing.worn.of(x.shown, p.models[x.built].file.materials[piece.material].name)
+            let worn = drawing.worn.shown[x.shown].of(p.models[x.built].file.materials[piece.material].name)
             let own: Option<Worn> = if worn is .Some(n) { .Some(drawing.worn.all[n].clone()) } else { .None }
             let (own_file, own_surface, own_clear, own_moves) = if own is .Some(w) { (w.file.clone(), w.surface, w.clear, w.moves) } else { ("", false, false, false) }
             if (piece.clear || x.clear || own_clear) != clear || p.is_hidden(s, x, piece) { continue }
@@ -1154,7 +1161,7 @@ fn Painter.draw_models(mut p: Painter, mut pass: bgpu.RenderPass, d: bgpu.Device
             pass.set_bind_group(1, p.stuff_of(d, s, x, piece))
             p.draw_piece(mut pass, piece, x, drawing.data, view_, seen[n], .Picture, own_moves)
         } }
-        for g in drawing.groves { p.draw_grove(d, mut pass, s, g, light, view_, clear) }
+        for g in drawing.groves { p.draw_grove(d, mut pass, s, g, drawing.worn, light, view_, clear) }
         if !clear && s.look.len() == 16 && s.look[6] > 0.5 { pass.set_pipeline(p.pipeline(d, Kind { vertex: "whole_picture", fragment: "sky_behind", mix: .Solid, full, haze: has_haze(s), lamps })); pass.draw(0..3) }
         // A real sky has all of the haze before it.
         if !clear && lamps && s.full[4] < 0.5 { if p.behind_group is .Some(g) { pass.set_bind_group(1, g) }; pass.set_pipeline(p.pipeline(d, Kind { vertex: "whole_picture", fragment: "lamps_behind", mix: .Add, full, haze: true, lamps })); pass.draw(0..3) }

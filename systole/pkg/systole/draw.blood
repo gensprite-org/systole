@@ -18,8 +18,8 @@ namespace systole
 @derive(std.Json) pub struct ModelShown { file: str, place: Vec<f64>, color: Vec<f32>, lit: bool, shadows: Shadows, clip: str, time: f64, before: str, before_time: f64, mix: f64, glows: bool = false, fogless: bool = false, surface: Surface = .Simple, held: bool = false, @std.Json(omit_empty) hide: Vec<str> = [], @std.Json(omit_empty) paint: Vec<Paint> = [], @std.Json(omit_empty) turns: Vec<BoneTurn> = [], @std.Json(omit_empty) material: Option<Material> = .None, @std.Json(omit_empty) materials: Vec<ModelMaterial> = [], tags: u64 = 0 }
 
 /// Copies of models, as they are to be shown. `file` has their places, seen from `place`, and which models those are. Whoever draws them reads
-/// that, so there is nothing here that grows with the number of copies.
-@derive(std.Json) pub struct CopiesShown { file: str, place: Vec<f64>, color: Vec<f32>, shadows: Shadows, fogless: bool = false, surface: Surface = .Simple, held: bool = false, tags: u64 = 0 }
+/// that, so there is nothing here that grows with the number of copies. `material` and `materials` are those of the [[Copies]].
+@derive(std.Json) pub struct CopiesShown { file: str, place: Vec<f64>, color: Vec<f32>, shadows: Shadows, fogless: bool = false, surface: Surface = .Simple, held: bool = false, tags: u64 = 0, @std.Json(omit_empty) material: Option<Material> = .None, @std.Json(omit_empty) materials: Vec<ModelMaterial> = [] }
 
 /// Solid things are in front of each other as they are in the world. Clear ones let through what is behind them, so they come
 /// from far to near. Those over the picture hide everything before them.
@@ -351,11 +351,11 @@ fn Draw.world<G>(mut d: Draw, w: World<G>) {
             let c = color_of(m.color)
             let a = w.entities[i].animation.clone() ?? Animation { clip: "" }
             let mix = if a.fade > 0.0 { std.f64.clamp(a.fading / a.fade, 0.0, 1.0) } else { 0.0 }
-            d.shown.push(ModelShown { file: m.file.clone(), place: p.rows(), color: [c.r, c.g, c.b, c.a], lit: !m.unlit, shadows: m.shadows, clip: a.clip.clone(), time: a.time, before: a.before.clone(), before_time: a.before_time, mix, glows: m.glow, fogless: m.fogless, surface: m.surface, hide: m.hide.clone(), paint: m.paint.clone(), turns: m.turns.clone(), material: if m.material is .Some(x) { .Some(d.shown_as(x)) } else { .None }, materials: [ModelMaterial { of: x.of.clone(), shader: d.shown_as(Material { shader: x.shader.clone() }).shader, uniforms: x.uniforms.clone() } for x in m.materials], tags, held: d.held })
+            d.shown.push(ModelShown { file: m.file.clone(), place: p.rows(), color: [c.r, c.g, c.b, c.a], lit: !m.unlit, shadows: m.shadows, clip: a.clip.clone(), time: a.time, before: a.before.clone(), before_time: a.before_time, mix, glows: m.glow, fogless: m.fogless, surface: m.surface, hide: m.hide.clone(), paint: m.paint.clone(), turns: m.turns.clone(), material: if m.material is .Some(x) { .Some(d.shown_as(x)) } else { .None }, materials: d.each_shown_as(m.materials), tags, held: d.held })
         }
         if w.entities[i].copies is .Some(m) {
             let c = color_of(m.color)
-            d.copies.push(CopiesShown { file: m.file.clone(), place: p.rows(), color: [c.r, c.g, c.b, c.a], shadows: m.shadows, fogless: m.fogless, surface: m.surface, held: d.held, tags })
+            d.copies.push(CopiesShown { file: m.file.clone(), place: p.rows(), color: [c.r, c.g, c.b, c.a], shadows: m.shadows, fogless: m.fogless, surface: m.surface, held: d.held, tags, material: if m.material is .Some(x) { .Some(d.shown_as(x)) } else { .None }, materials: d.each_shown_as(m.materials) })
         }
         if w.entities[i].sprite is .Some(s) {
             let look = Look.board(s.image)
@@ -547,6 +547,7 @@ pub fn World.scenery<G: std.Json + Part>(w: World<G>, width: u64, height: u64, k
     let has_own = false
     for g in groups { if g.look.material is .Some(_) { has_own = true } }
     for m in d.shown { if m.material is .Some(_) || m.materials.len() > 0 { has_own = true } }
+    for m in d.copies { if m.material is .Some(_) || m.materials.len() > 0 { has_own = true } }
     Scenery {
         width, height, background: [b.r, b.g, b.b, 1.0], eye: d.sight.rows(), lights: w.lights(), surroundings: w.air(), look: w.effects(), full: w.full(), bounced: w.bounces(), effects: w.camera_effects(d.sight.camera)
         shown: d.shown, copies: d.copies, groups, models: d.models, fonts: [FontFiles { name: d.fonts[i].name.clone(), files: d.fonts[i].files.clone() } for i in d.used_fonts], sounds: w.heard()
