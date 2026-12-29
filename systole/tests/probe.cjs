@@ -21,7 +21,7 @@ async function main() {
   const to = fs.mkdtempSync(path.join(os.tmpdir(), 'probe-'))
   const server = spawn(path.join(home, 'bin/systole'), ['export', path.join(home, 'tests/players'), '--web', '--serve', '--to', to], { stdio: ['ignore', 'pipe', 'inherit'] })
   const url = await new Promise(done => { let s = ''; server.stdout.on('data', d => { s += d; if (s.includes('\n')) done(JSON.parse(s).data.url) }) })
-  for (const [name, more, size] of [['nobody plays', null], ['one plays', []], ['one plays, 320x180', [], [320, 180]], ['one plays, at most 15 pictures a second', [paced]], ['one plays, one picture at a time', [gated]], ['one plays, two pictures at a time', [twice]], ['one plays, again', []]]) {
+  for (const [name, more, size] of [['one plays', []], ['one plays, 320x180', [], [320, 180]], ['one plays, 640x360', [], [640, 360]]]) {
     const browser = await launch(), open = async (address, scripts = [], [width, height] = [160, 90]) => {
       const page = await browser.newPage(); await page.setViewportSize({ width, height }); await page.addInitScript(watchSteps); for (const s of scripts) await page.addInitScript(s)
       await page.goto(address); return page

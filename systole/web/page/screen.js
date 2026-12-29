@@ -21,12 +21,18 @@ export async function openScreen({ gpu, module, canvas, hint, imports = {}, soun
   return s
 }
 
+// How many pictures may wait for a graphics card that is too slow for them. With more, everything that is done is seen later, and other
+// pages of the browser may not get to draw at all: on macOS without a graphics card, new ones waited for it for as long as this one played.
+const MOST_WAITING = 2
+
 class Screen {
   sounds = []
   tried = new Set()
+  waiting = 0
 
   constructor(gpu, canvas) {
     this.canvas = canvas
+    this.queue = gpu.device.queue
     this.most = gpu.device.limits.maxTextureDimension2D
   }
 
@@ -75,8 +81,14 @@ class Screen {
     if (canvas.height !== height) canvas.height = height
   }
 
-  // Draws, if that changes what is there.
-  paint() { this.program.call('systole_paint', this.viewer, [], this.canvas.width, this.canvas.height) }
+  // Draws, if that changes what is there. If too many pictures still wait, this one is left out, and the next one shows what is new.
+  paint() {
+    if (this.waiting >= MOST_WAITING) return
+    if (this.program.call('systole_paint', this.viewer, [], this.canvas.width, this.canvas.height) === 0) return
+    this.waiting++
+    const done = () => { this.waiting-- }
+    this.queue.onSubmittedWorkDone().then(done, done)
+  }
 
   // What has been done since the last time, and how large the page is, in pixels of the screen. Browsers count others for the mouse.
   beat(more) {
