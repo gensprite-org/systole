@@ -303,6 +303,15 @@ want 0 '"different":0' shot "$T/steady.png" --compare
 # A small forest with a lamp and light from the sky. The game knows how many plants are near.
 want 0 '' load scenes/few.json
 want 0 '"met":true' shot tests/forest/checks/few.png --compare
+# From the sides all of them are there, also those that are too far away for the camera. The entity moves them, and they are in the middle then.
+want 0 '"pixels_per_meter":' shot "$T/sides.png" --view quad
+want 0 '"different":0' shot "$T/sides.png" --view quad --compare
+want 0 '"pixels_per_meter":' shot "$T/plants.png" --view top --around undergrowth
+want 0 '' patch undergrowth '{"transform":{"pos":{"x":500}}}'
+want 1 '"met":false' shot "$T/sides.png" --view quad --compare
+want 0 '"pixels_per_meter":' shot "$T/moved.png" --view top --around undergrowth
+want 0 '' patch undergrowth '{"transform":{"pos":{"x":0}}}'
+want 0 '"different":0' shot "$T/sides.png" --view quad --compare
 want 0 '"tick":1' step
 want 0 '"kinds":[2,3,16]' get ranger
 want 0 '' snapshot here
@@ -374,6 +383,7 @@ want 2 'did you mean `materials/ring.wgsl`' patch rings '{"particles":{"material
 want 2 'the material `materials/flame.wgsl` has no uniform `hot`' patch words '{"text":{"material":{"uniforms":{"hot":1}}}}'
 want 0 '' patch maker '{"drawn":{"wrong":"file"}}'
 want 2 'draw the mesh `mistake`: there was no material `materials/swoy.wgsl`' shot "$T/mistake.png"
+want 2 'materials/swoy.wgsl' shot "$T/s.png" --view top
 want 0 '' patch maker '{"drawn":{"wrong":"uniform"}}'
 want 2 'did you mean `strength`' shot "$T/mistake.png"
 want 0 '' stop
@@ -480,8 +490,30 @@ want 0 '' patch ball '{"mesh":{"color":"lime"}}'
 want 1 '"met":false' shot "$T/a.png" --compare
 want 0 '"different":0' shot "$T/a.png.new.png" --compare
 want 0 '' patch walker '{"sprite":{"frame":2}}'
+# The world from its sides. That changes nothing, and is the same every time. The ball is 1.4 meters high.
+HASH=$("$S" hash)
+want 0 '' patch ball '{"mesh":{"color":"purple"}}'
+want 0 '' patch walker '{"sprite":{"frame":0}}'
+MOST=1
+want 0 '"met":true' shot tests/looks/sides.png --view quad --compare
+MOST=0
+want 0 '"width":960,"height":540,"pixels_per_meter":' shot "$T/s.png" --view quad
+want 0 '"different":0' shot "$T/s.png" --view quad --compare
+want 1 '"met":false' shot "$T/s.png" --view quad --around ball --compare
+want 0 '"different":0' shot "$T/s.png.new.png" --around ball --compare
+want 0 '"width":308,"height":308,"pixels_per_meter":200.0' shot "$T/s.png" --view front --around ball --window 308x308
+want 0 '"different":0' shot "$T/s.png" --view=front --around=ball --window 308x308 --compare
+want 1 '"met":false' shot "$T/s.png" --view back --around ball --window 308x308 --compare
+for side in left right top bottom iso; do want 0 '"pixels_per_meter":' shot "$T/s.png" --view $side; done
+want 2 'did you mean `--view top`' shot "$T/s.png" --view tob
+want 2 'did you mean `ball`' shot "$T/s.png" --around bal
+want 2 'needs the ID of an entity' shot "$T/s.png" --around ""
+want 0 '' patch ball '{"mesh":{"color":"lime"}}'
+want 0 '' patch walker '{"sprite":{"frame":2}}'
+want 0 "$HASH" hash
 want 0 '' delete camera
 want 2 '"no_camera"' shot "$T/b.png"
+want 0 '"pixels_per_meter":' shot "$T/b.png" --view top
 want 0 '' stop
 want 0 '"entities":9' start demos/coins
 want 0 '"met":true' shot demos/coins/checks/start.png --compare
@@ -539,6 +571,14 @@ want 0 '' patch maker '{"meshes":{"wrong":"corner"}}'
 want 2 '"bad_mesh"' shot "$T/b.png"
 want 0 '' patch maker '{"meshes":{"blocks":6,"wrong":""}}'
 want 0 '"different":0' shot "$T/a.png" --compare
+# From above all of them are in the picture, and the mistakes are found there too.
+want 0 '"pixels_per_meter":' shot "$T/top.png" --view top
+want 0 '' patch maker '{"meshes":{"blocks":3}}'
+want 1 '"met":false' shot "$T/top.png" --view top --compare
+want 0 '' patch maker '{"meshes":{"wrong":"corner"}}'
+want 2 '"bad_mesh"' shot "$T/top.png" --view top
+want 0 '' patch maker '{"meshes":{"blocks":6,"wrong":""}}'
+want 0 '"different":0' shot "$T/top.png" --view top --compare
 # Light bounces off them too, and gets through their holes.
 want 0 '' patch maker '{"corners":{},"surroundings":{"sky_shadows":true},"tones":{"curve":"camera"},"bounced":{"file":"baked-by-a-test.light","size":{"x":12,"y":4,"z":12},"step":2}}'
 want 0 '' shot "$T/dark.png"
@@ -1079,6 +1119,7 @@ for late in 0 130; do
   want 0 '' stop
 done
 want 2 'this game has only one. Add `--players 2`' start tests/players --players 1 --lag 100
+want 2 'leave the camera out' shot "$T/side.png" --view top --player 2
 want 2 'a lag can be 1000 milliseconds at most' start tests/players --lag 1001
 want 2 'from 1 to 16 players' start tests/players --players 0
 want 2 'from 1 to 16 players' start tests/players --players 17
