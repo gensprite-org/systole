@@ -46,7 +46,7 @@ fn mix_all(folder: str, assets: str) needs { std.sys.Fs, std.sys.Stdio } fails {
     let n: u64 = 0
     while (try std.sys.Fs.read("$folder/$n.json")).ok() is .Some(file) {
         let s = std.json.decode<systole.Scenery>(std.text.from_utf8_lossy(file))?
-        let all = [systole_sound.Playing { id: x.id.clone(), file: x.file.clone(), volume: x.volume, pitch: x.pitch, loops: x.loops, time: x.time, low_pass: x.low_pass } for x in s.sounds]
+        let all = [systole_sound.Playing { id: x.id.clone(), file: x.file.clone(), volume: x.volume, pitch: x.pitch, loops: x.loops, time: x.time, low_pass: x.low_pass, left: x.left ?? 1.0, right: x.right ?? 1.0 } for x in s.sounds]
         mixer.hear(all)
         for name in mixer.wanted() {
             let data: Vec<u8> = std.sys.Fs.read(std.path.join(assets, name))?

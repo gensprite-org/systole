@@ -554,11 +554,12 @@ pub fn World.clip_ended<G>(w: World<G>, i: u64) -> bool
 pub fn World.clip_seconds<G>(w: World<G>, i: u64) -> f64
 ```
 
-`cmd.play_sound("hit.wav")` plays a file from `assets/` once. For music, and for sounds that come from somewhere, use the `sound` component.
+`cmd.play_sound("hit.wav")` plays a file from `assets/` once, as loud everywhere. `cmd.play_sound_at("hit.wav", w.entities[i].pos(), 25.0)` plays it at a place in the world: it is softer the farther that is from the camera, comes from the side on which it is, and can't be heard from 25 meters on. For music, and for sounds that move along with something, use the `sound` component. With a `range` it comes from where its entity is.
 
 `w.entities[i].play("Walk")` goes over to a clip of the entity's model, and calling it in every tick is fine. `play_once` stays at the end of the clip, and starts over if it is called again.
 
 ## Saving
+pub fn Commands.play_sound_at(mut c: Commands, file: str, pos: Vec3, range: f64, volume: f64 = 1.0, pitch: f64 = 1.0)
 
 ```blood
 pub fn Commands.remember(mut c: Commands, name: str, value: std.json.Value)

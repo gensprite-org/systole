@@ -189,8 +189,11 @@ pub struct Bounced { file: str, size: Vec3 = Vec3 { x: 40.0, y: 16.0, z: 40.0 },
 /// A sound from `assets/`: a WAV or an Ogg Vorbis file. It plays from `time`, in seconds, and stops at its end unless it
 /// `loops`. `pitch` 2 is twice as fast and as high. Of what vibrates faster than `low_pass` times a second little is left,
 /// as if it came through a wall; 0 leaves everything. With `once`, the whole entity goes when the sound is over.
+///
+/// Without a `range` it is as loud everywhere, like music. With one it comes from where the entity is: from the side of the camera on
+/// which that is, softer the farther away, and from `range` meters on not at all. It is as loud as it gets up to a tenth of that.
 @derive(std.Json, Part) @std.Json(deny_unknown_fields)
-pub struct Sound { file: str, volume: f64 = 1.0, pitch: f64 = 1.0, loops: bool = false, playing: bool = true, time: f64 = 0.0, low_pass: f64 = 0.0, once: bool = false }
+pub struct Sound { file: str, volume: f64 = 1.0, pitch: f64 = 1.0, loops: bool = false, playing: bool = true, time: f64 = 0.0, low_pass: f64 = 0.0, once: bool = false, @std.Json(omit_empty) range: Option<f64> = .None }
 /// Takes up space. A `capsule` stands along y: `size.x` is how wide it is, and `size.y` how high with its round ends. A `convex` one
 /// is wrapped tightly around `points`, which are multiplied with `size`: 4 to 32 of them, or 3 to 8 in a flat game. It is on all of
 /// its `layers`, or on `default` if it has none, and touches only what is on a layer in its `mask`, or everything without one. Two

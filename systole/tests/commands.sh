@@ -1051,6 +1051,15 @@ want 0 '"tick":30' step 30
 want 0 '45.0' get guard-1/arm.transform.rot.z
 want 0 '"data":0.0' get boss/arm.transform.rot.z
 # Each bell lifts the lamp of its own guard.
+# One that comes from a place: on the right of the camera, and then too far away.
+want 0 '' input knock
+want 0 '"tick":64' step 2
+want 0 '"pitch":3.0,"loops":false,"time":0.1,"low_pass":0.0,"left":0.2,"right":1.0' frame
+want 0 '' patch eye '{"transform":{"pos":{"x":3,"z":10}}}'
+want 0 '"left":0.556,"right":0.556' frame
+want 0 '' patch eye '{"transform":{"pos":{"x":3,"z":40}}}'
+want 0 '"items":[],"off_screen"' frame
+want 2 '"at":"music.sound.range"' patch music '{"sound":{"range":0}}'
 want 0 '' patch guard-2/bell '{"bell":null}'
 want 0 '' input ring --ticks 10
 want 0 '' step 10

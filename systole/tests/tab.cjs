@@ -337,7 +337,9 @@ async function main() {
     check('and then no more', !await until(hint, x => !x))
     await pause(1500)
     await page.keyboard.press('b')
-    await pause(1000)
+    await pause(600)
+    await page.keyboard.press('k')
+    await pause(700)
     await systole(['pause'])
     // The tab hears of it a little later, and on a busy computer that takes longer. The page itself looks at the last tenth of a
     // second: handing out all that was heard would keep it busy.
@@ -366,4 +368,6 @@ main().catch(e => { wrong++; console.log(e) }).finally(async () => {
   fs.rmSync(temporary, { recursive: true, force: true })
   console.log(`tab: ${checks} checks, ${wrong} wrong`)
   process.exit(wrong ? 1 : 0)
+    const knock = [strength(left, 3000), strength(right, 3000)], loud = knock[1].map((x, i) => x > 0.05 ? i : -1).filter(i => i >= 0)
+    check('what is on the right is heard there, and a little on the left', loud.length > 0 && loud.every(i => knock[0][i] < knock[1][i] * 0.35), knock)
 })

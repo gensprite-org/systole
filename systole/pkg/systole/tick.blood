@@ -67,7 +67,7 @@ fn carry_out<G: std.Json + Part + std.Clone>(mut w: World<G>, mut log: Vec<LogLi
     match order {
         .Spawn { prefab, pos } => { let _id = w.spawn(prefab, .Some(pos))? }
         .Delete { id } => { let _gone = w.delete(id) }
-        .PlaySound { file, volume, pitch } => w.play_sound(file, volume, pitch)?
+        .PlaySound { file, volume, pitch, at, range } => w.play_sound(file, volume, pitch, at, range)?
         .Log { text } => log.push(LogLine { tick: w.tick, text: text.clone() })
         .OpenFile { path } => {
             let result = try Outside.open(path)
@@ -189,6 +189,7 @@ fn check_places<G>(w: World<G>) fails { Refusal } {
             } }
         }
         if e.body is .Some(b) { if !b.vel.is_finite() { bad = "body.vel" } else if !b.spin.is_finite() { bad = "body.spin" } }
+        if e.sound is .Some(s) { if !std.f64.is_finite(s.volume + s.pitch + s.time + s.low_pass + (s.range ?? 0.0)) { bad = "sound" } }
         if bad != "" {
             fail Refusal { code: "broken_number", at: "${e.id}.$bad", message: "the game set `${e.id}.$bad` to something that isn't a normal number, at tick ${w.tick}", hint: "look for a division by zero in `tick`" }
         }

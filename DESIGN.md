@@ -251,7 +251,7 @@ An entity has one of these, or neither:
 - Positions, turns and sizes are relative to the parent. What is left out is 0, and 1 for `scale`.
 - Godot also has nodes without a transform, with a 2D one and with a 3D one. Bevy has one optional transform for both, and uses its z for the drawing order in 2D. Two kinds are clearer in a scene file, and a mistake such as tilting a 2D sprite around x can be reported.
 - Both kinds live in the same world, so a 2D label can hang in a 3D scene.
-- Something that has to be somewhere, which is a `mesh`, `model`, `sprite`, `particles`, `text`, `camera`, `light`, `collider` or `body`, gets a `transform` with the defaults if it has neither. That also holds for what a tick adds.
+- Something that has to be somewhere, which is a `mesh`, `model`, `sprite`, `particles`, `text`, `camera`, `light`, `collider`, `body` or a `sound` with a `range`, gets a `transform` with the defaults if it has neither. That also holds for what a tick adds.
 - A `parent` without a transform moves nothing; its children stay where they are. It can still hide and delete them.
 - `physics` moves things with a `transform`, and `physics_2d` those with a `transform_2d`. They don't feel each other.
 
@@ -553,7 +553,18 @@ Limits: a `body` can't have a parent, piles stay steady up to about 15 boxes, an
 
 `file` is a WAV or Ogg Vorbis file in `assets/`. `pitch` 2 is twice as fast and as high. `playing` and `time`, in seconds, can be read and changed like everything else. `low_pass` 500 leaves little of what vibrates more than 500 times a second, as if the sound came through a wall. A sound comes from both sides equally, wherever its entity is.
 
-Effects need no entity of their own: `cmd.play_sound("sfx/door.wav", 0.8)` plays a file once. A name that doesn't exist fails with a hint.
+With a `range` the sound comes from its entity. Without one, like music, it is as loud everywhere:
+
+```json
+{ "id": "stream", "transform": { "pos": { "x": 6 } }, "sound": { "file": "stream.ogg", "loops": true, "range": 25 } }
+```
+
+- **It is heard from the camera.** Up to a tenth of its `range`, here 2.5 meters, it is as loud as its `volume` says. Farther away it gets softer about as in the open, where twice as far is half as loud, and at the end of its `range` nothing is left.
+- **It comes from its side.** The ear on the other side still hears a fifth of it. With an `orthographic` camera, sides are those of the picture, and only what is seen counts, not how far the camera is in front of it.
+- **It is worked out for each picture,** so a tick, a snapshot and a fingerprint don't know of it. `systole frame` says for each such sound how much gets to the `left` and to the `right`, from 0 to 1, and leaves out what is too far away. So it can be checked without ears.
+- Walls don't stop it. A game can cast a [ray](API.md#rays) and set `low_pass` and `volume`.
+
+Effects need no entity of their own: `cmd.play_sound("sfx/door.wav", 0.8)` plays a file once, and `cmd.play_sound_at("sfx/door.wav", pos, 20.0)` does it at a place, with a range of 20 meters. A name that doesn't exist fails with a hint.
 
 The game only knows which sounds play and how far they are, so it stays repeatable, and `systole frame` lists them. The window mixes them and plays them. Set `SYSTOLE_SOUND` before `systole start` to `off` for silence, or to the name of a WAV file to write down what would be heard instead of playing it. With `--web` there is only `off`, and an exported page has no such setting.
 
@@ -693,7 +704,7 @@ The world also offers `index_of(id)`, `part(i, name)`, `only(component)`, `tagge
 
 1. Input for this tick is fixed. The world looks up which actions the keys are for. Controls write the values they stand for, and what was done to them is in `input.acts`.
 2. Your `tick` runs. Physics happens when you call `physics`, and it returns what touched.
-3. `cmd` requests are applied in the order they were made: `spawn`, `delete`, `load_scene`, `play_sound`, `log`, `open`, `save`, `remember`, `recall`, `close_window`, `toggle_full_screen`, `bind`, `reset_keys`, `listen`, `save_keys`, `load_keys`.
+3. `cmd` requests are applied in the order they were made: `spawn`, `delete`, `load_scene`, `play_sound`, `play_sound_at`, `log`, `open`, `save`, `remember`, `recall`, `close_window`, `toggle_full_screen`, `bind`, `reset_keys`, `listen`, `save_keys`, `load_keys`.
 4. The tick number goes up by one.
 
 If a tick fails, for example because it spawns a prefab that doesn't exist or a position stops being a number, the whole command is undone. Its log messages are kept, since they help to find the cause.
