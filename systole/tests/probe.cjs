@@ -14,12 +14,14 @@ function watchSteps() {
 const paced = () => { const raf = window.requestAnimationFrame.bind(window); let last = 0; const later = f => raf(t => { if (t - last < 66) return later(f); last = t; f(t) }); window.requestAnimationFrame = later }
 // Never a picture before the last one is done.
 const gated = () => { const raf = window.requestAnimationFrame.bind(window); window.requestAnimationFrame = f => { const q = window.queueOf; if (q) q.onSubmittedWorkDone().then(() => raf(f)); else raf(f) } }
+// Never more than two pictures that aren't done.
+const twice = () => { const raf = window.requestAnimationFrame.bind(window); let open = 0; const later = f => raf(t => { if (open >= 2) return later(f); f(t); if (window.queueOf) { open++; queueOf.onSubmittedWorkDone().then(() => open--) } }); window.requestAnimationFrame = later }
 
 async function main() {
   const to = fs.mkdtempSync(path.join(os.tmpdir(), 'probe-'))
   const server = spawn(path.join(home, 'bin/systole'), ['export', path.join(home, 'tests/players'), '--web', '--serve', '--to', to], { stdio: ['ignore', 'pipe', 'inherit'] })
   const url = await new Promise(done => { let s = ''; server.stdout.on('data', d => { s += d; if (s.includes('\n')) done(JSON.parse(s).data.url) }) })
-  for (const [name, more, size] of [['nobody plays', null], ['one plays', []], ['one plays, 320x180', [], [320, 180]], ['one plays, at most 15 pictures a second', [paced]], ['one plays, one picture at a time', [gated]], ['one plays, again', []]]) {
+  for (const [name, more, size] of [['nobody plays', null], ['one plays', []], ['one plays, 320x180', [], [320, 180]], ['one plays, at most 15 pictures a second', [paced]], ['one plays, one picture at a time', [gated]], ['one plays, two pictures at a time', [twice]], ['one plays, again', []]]) {
     const browser = await launch(), open = async (address, scripts = [], [width, height] = [160, 90]) => {
       const page = await browser.newPage(); await page.setViewportSize({ width, height }); await page.addInitScript(watchSteps); for (const s of scripts) await page.addInitScript(s)
       await page.goto(address); return page
