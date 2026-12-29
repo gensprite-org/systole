@@ -530,7 +530,7 @@ fn take_turn(work: str) -> std.os.Fd needs { std.sys.Fs } fails { systole.Refusa
 }
 
 /// Builds the game's code. `name` keeps programs of different sessions apart: see [[owner]]. Answers the program's path.
-pub fn Project.build(p: Project, name: str) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Env } fails { systole.Refusal } {
+pub fn Project.build(p: Project, name: str) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } fails { systole.Refusal } {
     let work = std.path.join(p.dir, ".systole")
     let turn = take_turn(work)?
     let built = try p.build_now(work, name)
@@ -538,7 +538,7 @@ pub fn Project.build(p: Project, name: str) -> str needs { std.sys.Fs, std.sys.P
     match built { .Ok(program) => program.clone(), .Err(why) => fail why.clone() }
 }
 
-fn Project.build_now(p: Project, work: str, name: str) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Env } fails { systole.Refusal } {
+fn Project.build_now(p: Project, work: str, name: str) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } fails { systole.Refusal } {
     let program = std.path.join(work, "game-$name$PROGRAM")
     // The compiler takes the old program away while it writes, and another command may be starting it. So it writes beside it.
     let fresh = std.path.join(work, "new-$name$PROGRAM")
@@ -552,7 +552,7 @@ fn Project.build_now(p: Project, work: str, name: str) -> str needs { std.sys.Fs
         out = run_blood(p.dir, words)?
     }
     if !(out.status is .Code(0)) { fail refuse("build_failed", p.dir, "${out.stdout}\n${out.stderr}".trim(), "fix the game's code and try again") }
-    if (try std.sys.Fs.rename(fresh, program)) is .Err(e) { fail refuse("build_failed", work, "can't put the built game in its place: ${io_words(e)}", "") }
+    if (try put_in_place(fresh, program)) is .Err(e) { fail refuse("build_failed", work, "can't put the built game in its place: ${io_words(e)}", "") }
     // On Windows the compiler also leaves a file for debuggers, and nobody would take it away.
     if std.os.target() is std.os.Os.Windows { let _gone = try std.sys.Fs.remove(std.path.join(work, "new-$name.pdb")) }
     program

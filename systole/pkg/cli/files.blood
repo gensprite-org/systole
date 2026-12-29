@@ -37,7 +37,36 @@ fn save_data(mut tab: Vec<Tab>, p: Project, path: str, text: str) needs { Hostin
     // Written next to it first, so that the old file is whole until the new one is.
     let half = "$full.saving"
     if (try std.sys.write_text(half, text)) is .Err(why) { fail refuse("no_file", path, "can't write `$path`: ${io_words(why)}", "") }
-    if (try std.sys.Fs.rename(half, full)) is .Err(why) { fail refuse("no_file", path, "can't write `$path`: ${io_words(why)}", "") }
+    if (try put_in_place(half, full)) is .Err(why) { fail refuse("no_file", path, "can't write `$path`: ${io_words(why)}", "") }
+}
+
+/// Gives a file or a folder that was just written its real name. Windows holds on to such files for a moment, for example because
+/// a virus scanner reads them, and Blood waits for less than a tenth of a second.
+fn put_in_place(from: str, to: str) needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    if !(std.os.target() is std.os.Os.Windows) { return std.sys.Fs.rename(from, to)? }
+    patiently() { try std.sys.Fs.rename(from, to) }?
+}
+
+/// Does something again for up to five seconds while it is refused.
+fn patiently(what: || -> Result<(), std.sys.IoError>) needs { std.sys.Clock } fails { std.sys.IoError } {
+    let until = std.sys.Clock.now() + 5000000000
+    loop {
+        let .Err(e) = what() else { return }
+        if !(e.kind is .Denied) || std.sys.Clock.now() >= until { fail e.clone() }
+        std.sys.Clock.sleep(std.time.millis(50))
+    }
+}
+
+test "something that is refused for a moment is done again, but nothing else, and not forever" {
+    provide { std.sys.Clock.Test } {
+        let n: u64 = 0
+        patiently() { n += 1; if n < 4 { .Err(std.sys.io(std.sys.IoKind.Denied, "a")) } else { .Ok(()) } }?
+        assert n == 4 && std.sys.Clock.now() == 150000000
+        n = 0
+        assert (try patiently() { n += 1; .Err(std.sys.io(std.sys.IoKind.NotFound, "a")) }).is_err() && n == 1
+        n = 0
+        assert (try patiently() { n += 1; .Err(std.sys.io(std.sys.IoKind.Denied, "a")) }).is_err() && n == 101
+    }
 }
 
 /// A file that a game asked for, and what it was told. Recordings keep these, so that a replay needs no files and changes none.
@@ -78,13 +107,13 @@ fn save_file(saves: str, name: str) -> str fails { systole.Refusal } {
     if saves == "" { "" } else { std.path.join(saves, "$name.json") }
 }
 
-fn remember(saves: str, name: str, text: str) needs { std.sys.Fs } fails { systole.Refusal } {
+fn remember(saves: str, name: str, text: str) needs { std.sys.Fs, std.sys.Clock } fails { systole.Refusal } {
     let full = save_file(saves, name)?
     if full == "" { return }
     let _made = try std.sys.Fs.make_dir_all(saves)
     let half = "$full.saving"
     if (try std.sys.write_text(half, text)) is .Err(why) { fail refuse("no_file", name, "can't write `$full`: ${io_words(why)}", "") }
-    if (try std.sys.Fs.rename(half, full)) is .Err(why) { fail refuse("no_file", name, "can't write `$full`: ${io_words(why)}", "") }
+    if (try put_in_place(half, full)) is .Err(why) { fail refuse("no_file", name, "can't write `$full`: ${io_words(why)}", "") }
 }
 
 fn recall(saves: str, name: str) -> str needs { std.sys.Fs } fails { systole.Refusal } {

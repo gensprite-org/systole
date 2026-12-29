@@ -249,7 +249,7 @@ fn export_game(a: Args) -> Exported needs { Hosting } fails { systole.Refusal } 
         .Err(why) => { let _left = try std.sys.Fs.remove_tree(half); fail why.clone() }
         .Ok(done) => {
             if std.sys.Fs.exists(folder) ?? false { if (try std.sys.Fs.remove_tree(folder)) is .Err(e) { let _left = try std.sys.Fs.remove_tree(half); fail refuse("no_file", folder, "can't replace `$folder`: ${io_words(e)}", "close the game if it is running") } }
-            if (try std.sys.Fs.rename(half, folder)) is .Err(e) { fail cant_write(folder, e) }
+            if (try put_in_place(half, folder)) is .Err(e) { fail cant_write(folder, e) }
             let (start, p) = done
             Exported { folder: folder.clone(), start: std.path.join(folder, start), system, files: p.files, bytes: p.bytes }
         }
