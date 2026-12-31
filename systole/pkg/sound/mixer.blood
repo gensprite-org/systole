@@ -13,7 +13,9 @@ pub const RATE: u64 = 48000
 fn Playing.loud(p: Playing) -> [f64; 2] { [p.volume * p.left, p.volume * p.right] }
 
 /// What the mixer remembers of a sound: where in the file it is, how loud it was a moment ago on both sides, and what the filter needs.
-struct Voice { id: str, file: str, at: f64, volume: [f64; 2], to: [f64; 2], pitch: f64, loops: bool, low_pass: f64, begun: bool, ended: bool, left: Filter, right: Filter }
+/// `said` is where the game thought it was when it last said so, `played` is how much was played since then, and `ahead` is how much
+/// more was played than the game knows of. All three are in seconds of the file.
+struct Voice { id: str, file: str, at: f64, said: f64, played: f64 = 0.0, ahead: f64 = 0.0, volume: [f64; 2], to: [f64; 2], pitch: f64, loops: bool, low_pass: f64, begun: bool, ended: bool, left: Filter, right: Filter }
 @derive(Copy) struct Filter { a: f64 = 0.0, b: f64 = 0.0 }
 
 pub struct Mixer { voices: Vec<Voice>, sounds: Map<str, Sound> }
@@ -35,15 +37,26 @@ pub fn Mixer.forget(mut m: Mixer) { m.sounds = Map.new() }
 
 /// How far a voice may be from where the game thinks it is, in seconds, before it jumps there.
 const APART: f64 = 0.2
+/// How old a sound may be, in seconds, to be heard from its start when the mixer first hears of it. One picture is for four ticks at
+/// most, so what began since the last one is not older than that. Without this, a slow computer would leave out how a hit begins.
+const FRESH: f64 = 4.5 / 60.0
+
+fn Playing.is_fresh(p: Playing) -> bool { p.time <= p.pitch * FRESH }
+/// Where in its file it should begin to be heard.
+fn Playing.start(p: Playing) -> f64 { if p.is_fresh() { 0.0 } else { p.time } }
 
 /// Says what should be heard from now on. Sounds that aren't in the list any more end softly.
+///
+/// A computer that is too slow for a game plays it slower, but sounds go on at their own speed. So a voice that is ahead only because
+/// the game fell behind isn't taken back, which would repeat a bit of it again and again. It jumps if the game itself went to another
+/// place in the file, or if the voice is late.
 pub fn Mixer.hear(mut m: Mixer, all: Vec<Playing>) {
     let had: Vec<bool> = [false for _ in m.voices]
     for p in all {
         let found: Option<u64> = .None
         for i in 0..had.len() { if !had[i] && m.voices[i].id == p.id && m.voices[i].file == p.file { found = .Some(i) } }
         let .Some(i) = found else {
-            m.voices.push(Voice { id: p.id.clone(), file: p.file.clone(), at: p.time, volume: if p.time < 0.05 { p.loud() } else { [0.0, 0.0] }, to: p.loud(), pitch: p.pitch, loops: p.loops, low_pass: p.low_pass, begun: false, ended: false, left: Filter {}, right: Filter {} })
+            m.voices.push(Voice { id: p.id.clone(), file: p.file.clone(), at: p.start(), said: p.time, ahead: p.start() - p.time, volume: if p.is_fresh() { p.loud() } else { [0.0, 0.0] }, to: p.loud(), pitch: p.pitch, loops: p.loops, low_pass: p.low_pass, begun: false, ended: false, left: Filter {}, right: Filter {} })
             continue
         }
         had[i] = true
@@ -52,20 +65,26 @@ pub fn Mixer.hear(mut m: Mixer, all: Vec<Playing>) {
         m.voices[i].loops = p.loops
         m.voices[i].low_pass = p.low_pass
         let off = (p.time - m.voices[i].at).abs()
-        if p.loops { let long = m.seconds(p.file); if long > 0.0 { off = std.f64.min(off, (off - long).abs()) } }
+        let went = p.time - m.voices[i].said
+        if p.loops { let long = m.seconds(p.file); if long > 0.0 { off = std.f64.min(off, (off - long).abs()); if went < 0.0 { went += long } } }
+        m.voices[i].ahead += m.voices[i].played - went
+        let is_elsewhere = went < 0.0 || went > m.voices[i].played + APART || m.voices[i].ahead < -APART
+        m.voices[i].said = p.time
+        m.voices[i].played = 0.0
         // Until its file is read it waits where it should be. After its end it stays silent until it starts over.
-        if !m.voices[i].begun || (off > APART && !(m.voices[i].ended && p.time > m.voices[i].at - APART)) { m.voices[i].at = p.time; m.voices[i].ended = false }
+        if !m.voices[i].begun || (off > APART && is_elsewhere && !(m.voices[i].ended && p.time > m.voices[i].at - APART)) { m.voices[i].at = p.start(); m.voices[i].ahead = p.start() - p.time; m.voices[i].ended = false }
     }
     for i in 0..had.len() { if !had[i] { m.voices[i].to = [0.0, 0.0] } }
 }
 
-fn Mixer.seconds(m: Mixer, file: str) -> f64 { if (try m.sounds.get_str(file)).ok() is .Some(s) { s.frames().to_f64() / s.rate.to_f64() } else { 0.0 } }
+fn Mixer.seconds(m: Mixer, file: str) -> f64 { if m.sounds.get_view_str(file) is .Some(s) { s.frames().to_f64() / s.rate.to_f64() } else { 0.0 } }
 
 /// The next moments, left and right in turn, from -1 to 1.
 pub fn Mixer.next(mut m: Mixer, frames: u64) -> Vec<f32> {
     let sum: Vec<f64> = Vec.filled(frames * 2, 0.0f64)
     for v in 0..m.voices.len() {
-        let .Some(s) = (try m.sounds.get_str(m.voices[v].file)).ok() else { continue }
+        // Only a look at it: a copy of a long song takes longer than playing what is needed of it.
+        let .Some(s) = m.sounds.get_view_str(m.voices[v].file) else { continue }
         let voice = m.voices[v].clone()
         let n = s.frames()
         if voice.ended || n < 2 { voice.ended = true; voice.volume = voice.to; m.voices[v] = voice; continue }
@@ -89,6 +108,7 @@ pub fn Mixer.next(mut m: Mixer, frames: u64) -> Vec<f32> {
             at += step
         }
         voice.at = at / rate
+        voice.played += frames.to_f64() * step / rate
         m.voices[v] = voice
     }
     m.voices.retain { v => v.to[0] > 0.0 || v.to[1] > 0.0 || v.volume[0] > 0.0001 || v.volume[1] > 0.0001 }

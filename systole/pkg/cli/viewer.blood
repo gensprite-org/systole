@@ -228,7 +228,7 @@ fn load_sounds(deck: std.sync.Mutex<Deck>, assets: Vec<str>) needs { std.sys.Fs,
         for file in wanted {
             let sound = systole_sound.Sound { rate: 48000, channels: 1, samples: [] }
             for folder in assets { let data: Vec<u8> = std.sys.Fs.read(std.path.join(folder, file)) ?? []; if (try systole_sound.read_sound(data)).ok() is .Some(s) { sound = s; break } }
-            deck.with { mut d => d.mixer.add(file, sound.clone()) }
+            deck.with { mut d => d.mixer.add(file, systole_sound.Sound { rate: sound.rate, channels: sound.channels, samples: std.mem.take(mut sound.samples) }) }
         }
         std.sys.Clock.sleep(std.time.millis(8))
     }

@@ -144,3 +144,83 @@ test "what is only on one side isn't taken for silence" {
     let _first = m.next(480)
     assert near(m.next(480)[101], 0.5)
 }
+
+/// How often a sound of 30 seconds goes back in its file in 10 seconds of a game with so many ticks in each picture of `ms` milliseconds.
+fn goes_back(ticks: u64, ms: u64, loops: bool) -> u64 {
+    let m = Mixer.new()
+    m.add("a.wav", flat(1000, 48000 * 30))
+    let p = playing("a", "a.wav", 1.0, 0.0)
+    p.loops = loops
+    let n: u64 = 0
+    for _ in 0..10000 / ms {
+        let was = if m.voices.len() > 0 { m.voices[0].at } else { 0.0 }
+        m.hear([p.clone()])
+        if m.voices[0].at < was { n += 1 }
+        let _part = m.next(ms * 48)
+        p.time += ticks.to_f64() / 60.0
+    }
+    // All of the time was heard, whatever became of the game's.
+    assert (m.voices[0].at - 10.0).abs() < 0.3
+    n
+}
+
+test "a game that is too slow doesn't repeat bits of its sounds" {
+    for loops in [false, true] { for ms in [70u64, 100, 125, 250] { assert goes_back(4, ms, loops) == 0 } }
+    assert goes_back(1, 20, true) == 0
+}
+
+test "a sound follows a game that goes to another place in it, also after the game was slow" {
+    for loops in [false, true] { for to in [0.5f64, 7.0] {
+        let m = Mixer.new()
+        m.add("a.wav", flat(1000, 48000 * 10))
+        let p = playing("a", "a.wav", 1.0, 2.0)
+        p.loops = loops
+        // In two seconds of sound the game plays only one.
+        for _ in 0..10 { m.hear([p.clone()]); let _part = m.next(9600); p.time += 0.1 }
+        assert (m.voices[0].at - 4.0).abs() < 0.001
+        p.time = to
+        m.hear([p])
+        assert m.voices[0].at == to
+    } }
+}
+
+test "a sound that is late catches up" {
+    let m = Mixer.new()
+    m.add("a.wav", flat(1000, 48000 * 10))
+    let p = playing("a", "a.wav", 1.0, 1.0)
+    // The speakers take only half of what they should.
+    for _ in 0..60 { m.hear([p.clone()]); let _part = m.next(2400); p.time += 0.1 }
+    assert p.time - m.voices[0].at < 0.4
+}
+
+test "a slow game goes around in a loop without a jump" {
+    let m = Mixer.new()
+    m.add("a.wav", steps(48000, 1))
+    let p = playing("a", "a.wav", 1.0, 0.0)
+    p.loops = true
+    let at: f64 = 0.0
+    for _ in 0..60 {
+        m.hear([p.clone()])
+        assert (m.voices[0].at - at).abs() < 0.0001 || (m.voices[0].at - at).abs() > 0.9999
+        let _part = m.next(6000)
+        at += 0.125
+        at -= std.f64.floor(at)
+        p.time += 4.0 / 60.0
+        p.time -= std.f64.floor(p.time)
+    }
+}
+
+test "what began since the last picture is heard from its start" {
+    // One tick, and as many as a slow computer has in one picture. Later than that, it goes on where it should be.
+    for ticks in [1u64, 4] {
+        let m = Mixer.new()
+        m.hear([playing("a", "a.wav", 1.0, ticks.to_f64() / 60.0)])
+        m.add("a.wav", steps(3000, 1))
+        let out = m.next(100)
+        assert near(out[0], 0.0) && near(out[180], 900.0 / 32768.0)
+    }
+    let m = Mixer.new()
+    m.add("a.wav", steps(3000, 1))
+    m.hear([playing("a", "a.wav", 1.0, 0.5)])
+    assert m.voices[0].at == 0.5
+}
