@@ -934,7 +934,7 @@ Godot's defaults are others: there `disabled` is the default mode, and its bars 
 
 The names of keys are
 
-- letters, digits and the signs `` , . / - = ; ' [ ] \ ` ``
+- letters, digits and the signs `` , . / - = ; ' [ ] \ ` ``. A key is what it writes, so `a` is somewhere else on a French keyboard. One that writes another alphabet, such as a Cyrillic one, is what an American keyboard has in its place: `w` is Ц.
 - `space`, `enter`, `escape`, `tab`, `backspace`, `shift`, `control`, `alt`
 - `left`, `right`, `up`, `down`, `home`, `end`, `page_up`, `page_down`, `insert`, `delete`
 - `f1` to `f12`. In a browser, those that no action has stay with the browser.
