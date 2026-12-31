@@ -55,7 +55,8 @@ pub fn Error.text(e: Error) -> str { e.message.clone() }
     Scrolled(f32),
 }
 
-/// A key, by what it means in the layout of the person, without Shift.
+/// A key, by what it means in the layout of the person, without Shift. One that writes a letter of another alphabet, as on a Cyrillic keyboard,
+/// is the one that an American keyboard has in its place.
 @derive(Copy, Eq) pub enum Key {
     Escape, Enter, Space, Tab, Backspace, Left, Right, Up, Down, Shift, Control, Alt,
     /// A digit, or a letter in capitals.
@@ -63,6 +64,20 @@ pub fn Error.text(e: Error) -> str { e.message.clone() }
     /// Any other, by the number the system gives it.
     Other(u32),
 }
+
+/// Added for Systole: whether this character of Unicode belongs to another alphabet than the Latin one. Latin letters with accents, signs, and
+/// the numbers that macOS gives keys such as the arrows don't.
+fn is_of_another_alphabet(letter: u32) -> bool {
+    letter >= 0x370 && !(letter >= 0x1E00 && letter <= 0x1EFF) && !(letter >= 0x2000 && letter <= 0x2BFF) && !(letter >= 0xE000 && letter <= 0xF8FF)
+}
+
+test "only letters of other alphabets are found by their place" {
+    // Cyrillic, Greek, Hebrew, Arabic, a digit of Persian, Thai, Korean and Japanese.
+    for letter in [0x446u32, 0x3C2, 0x5D3, 0x635, 0x6F1, 0xE44, 0x3142, 0x3066] { assert is_of_another_alphabet(letter) }
+    // `z`, `;`, German, Turkish and Vietnamese ones, a dash, the euro and an arrow key.
+    for letter in [0x7Au32, 0x3B, 0xF6, 0x131, 0x1EA1, 0x2014, 0x20AC, 0xF702, 0] { assert !is_of_another_alphabet(letter) }
+}
+
 /// A button of the mouse.
 @derive(Copy, Eq, Show) pub enum MouseButton { Left, Right, Middle }
 

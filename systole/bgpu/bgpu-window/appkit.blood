@@ -329,8 +329,15 @@ priv fn Sender.button_of(s: Sender, event: u64, pressed: bool) -> Option<Event> 
     }
 }
 
+/// Added for Systole: the letters and digits of an American keyboard by the numbers that macOS gives their places.
+priv const AMERICAN_PLACES: str = "asdfhgzxcv bqweryt123465 97 80 ou ip lj k    nm"
+
 /// `code` is the place of the key, and `letter` what it writes in the layout of the person, or zero.
 priv fn appkit_key(code: u16, letter: u16) -> Key {
+    if is_of_another_alphabet(letter.to_u32()) && code.to_u64() < AMERICAN_PLACES.len() {
+        let there = std.text.byte(AMERICAN_PLACES, code.to_u64())
+        if there != ' ' { return .Char(std.text.ascii_upper(there)) }
+    }
     if letter >= 0x61 && letter <= 0x7A { return .Char((letter - 0x20).to_u8()) }
     if letter >= 0x30 && letter <= 0x39 { return .Char(letter.to_u8()) }
     match code {
@@ -374,6 +381,18 @@ test "keys of macOS go by what they write, and else by where they are" {
     assert(appkit_key(18, 0x26) == .Other(18))
     assert(appkit_key(53, 0x1B) == .Escape)
     assert(appkit_key(123, 0xF702) == .Left)
+}
+
+test "keys of macOS that write another alphabet are those of an American keyboard" {
+    // W, A, S, D and E on a Russian one, and M.
+    for (code, letter, key) in [(13u16, 0x446u16, 0x57u8), (0, 0x444, 0x41), (1, 0x44B, 0x53), (2, 0x432, 0x44), (14, 0x443, 0x45), (46, 0x44C, 0x4D)] { assert(appkit_key(code, letter) == .Char(key)) }
+    // A digit of Persian.
+    assert(appkit_key(18, 0x6F1) == .Char(0x31))
+    // Signs are known by their place anyway: a Russian letter where a semicolon is, and one next to the left Shift.
+    assert(appkit_key(41, 0x436) == .Other(41))
+    assert(appkit_key(50, 0x451) == .Other(50))
+    // Accents are Latin: the key of 2 on a French one.
+    assert(appkit_key(19, 0xE9) == .Other(19))
 }
 
 test "a modifier is up when only the other of its two keys is down" {

@@ -88,7 +88,11 @@ fn X11.next_event(mut x: X11, display: u64, id: u64, width: u32, height: u32) ->
     // Messages, such as that of who closes it, are of no group of events: `ClientMessage`.
     while Unix.next(x.next, display, id, X11_EVENTS, mut e) != 0 || Unix.next_typed(x.next_typed, display, id, 33, mut e) != 0 {
         let found: Option<Event> = match e[0] {
-            2 | 3 => .Some(.Key { key: x11_key(Unix.keysym(x.keysym, mut e, 0).to_u32()), pressed: e[0] == 2 }),
+            2 | 3 => {
+                // The numbers of X11 are 8 more than those of Linux.
+                let place = if e[21] >= 8 { e[21] - 8 } else { 0 }
+                .Some(.Key { key: x11_key(latin_sym(Unix.keysym(x.keysym, mut e, 0).to_u32(), place)), pressed: e[0] == 2 })
+            },
             4 | 5 => match e[21] {
                 1 => .Some(.MouseButton { button: .Left, pressed: e[0] == 4 }),
                 2 => .Some(.MouseButton { button: .Middle, pressed: e[0] == 4 }),
@@ -144,6 +148,35 @@ priv fn X11.turned(mut x: X11, display: u64, id: u64, at: [i32; 2]) -> Option<Ev
     let (far_x, far_y) = (at[0] - x.middle[0], at[1] - x.middle[1])
     if !x.is_sent_back && far_x * far_x + far_y * far_y > 100 * 100 { x.send_back(display, id) }
     .Some(.MouseTurned { x: by[0].to_f32(), y: by[1].to_f32() })
+}
+
+/// Added for Systole: what an American keyboard writes, by the numbers that Linux gives the places of keys, from that of 1 on.
+const AMERICAN_KEYS: str = "1234567890-=  qwertyuiop[]  asdfghjkl;'` \\zxcvbnm,./"
+
+/// Added for Systole: what a key says, or if that is of another alphabet, what an American keyboard has in its place. X11 has older numbers for some
+/// alphabets, in groups of 256, and for all others those of Unicode.
+fn latin_sym(sym: u32, place: u32) -> u32 {
+    let is_foreign = match sym >> 8 {
+        // Japanese, Arabic, Cyrillic, Greek, Hebrew, Thai, Korean, Armenian and Georgian.
+        0x04 | 0x05 | 0x06 | 0x07 | 0x0C | 0x0D | 0x0E | 0x14 | 0x15 => true,
+        _ => sym >= 0x100_0000 && is_of_another_alphabet(sym - 0x100_0000),
+    }
+    if !is_foreign || place < 2 || (place - 2).to_u64() >= AMERICAN_KEYS.len() { return sym }
+    let there = std.text.byte(AMERICAN_KEYS, (place - 2).to_u64())
+    if there == ' ' { sym } else { there.to_u32() }
+}
+
+test "keys of Linux that write another alphabet are those of an American keyboard" {
+    // W, A, S, D and E on a Russian one, and the key of the semicolon.
+    for (place, sym, key) in [(17u32, 0x6C3u32, 0x57u8), (30, 0x6C6, 0x41), (31, 0x6D9, 0x53), (32, 0x6D7, 0x44), (18, 0x6D5, 0x45)] { assert(x11_key(latin_sym(sym, place)) == .Char(key)) }
+    assert(x11_key(latin_sym(0x6D6, 39)) == .Other(0x3B))
+    // The same by Unicode, as a Kazakh letter has it, and a digit of Persian.
+    assert(x11_key(latin_sym(0x100_04D9, 3)) == .Char(0x32))
+    assert(x11_key(latin_sym(0x100_06F1, 2)) == .Char(0x31))
+    // Others stay as they are, wherever they are: A on a French one, a letter with an accent, and Enter.
+    assert(x11_key(latin_sym(0x61, 16)) == .Char(0x41))
+    assert(x11_key(latin_sym(0xE9, 3)) == .Other(0xE9))
+    assert(x11_key(latin_sym(0xFF0D, 28)) == .Enter)
 }
 
 fn x11_key(sym: u32) -> Key {
