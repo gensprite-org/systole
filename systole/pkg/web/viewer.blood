@@ -5,6 +5,9 @@ namespace systole_web
 pub struct Viewer {
     painter: systole_view.Painter
     scene: Option<systole.Scenery> = .None
+    /// The same with the picture before it, and which moment between them is to be drawn: see [[systole_view.Reel.at]].
+    reel: systole_view.Reel = systole_view.Reel {}
+    by: f64 = 1.0
     /// Whether it has been drawn already.
     is_old: bool = false
     /// How large it was then.
@@ -22,7 +25,10 @@ pub fn Viewer.new(d: bgpu.Device, canvas: (bgpu.Device) -> bgpu.Texture) -> View
 }
 
 /// Takes the next picture.
-pub fn Viewer.show(mut v: Viewer, move s: systole.Scenery) { v.scene = .Some(s); v.is_old = false }
+pub fn Viewer.show(mut v: Viewer, move s: systole.Scenery) { v.reel.take(s.clone()); v.scene = .Some(s); v.is_old = false }
+
+/// The number of this picture, to hear how the next one follows it.
+pub fn Viewer.number(v: Viewer) -> u64 { if v.scene is .Some(s) { s.number ?? 0 } else { 0 } }
 
 /// Takes it as JSON. One that makes no sense changes nothing.
 pub fn Viewer.take(mut v: Viewer, picture: str) { if (try std.json.decode<systole.Scenery>(picture)) is .Ok(s) { v.show(s) } }
@@ -99,19 +105,21 @@ pub fn Viewer.add_file(mut v: Viewer, d: bgpu.Device, name: str, data: [u8]) nee
 }
 
 /// Forgets all files and shapes, because they may have changed.
-pub fn Viewer.forget(mut v: Viewer, d: bgpu.Device) needs { systole_view.Gpu } { v.painter.forget(d); v.brought.clear() }
+pub fn Viewer.forget(mut v: Viewer, d: bgpu.Device) needs { systole_view.Gpu } { v.painter.forget(d); v.brought.clear(); v.reel = systole_view.Reel {} }
 
 /// Draws, if that changes what is on the canvas, and says whether it did. `canvas` gives what to draw on, which has this size.
 pub fn Viewer.paint(mut v: Viewer, d: bgpu.Device, size: (u32, u32), canvas: (bgpu.Device) -> bgpu.Texture) -> bool needs { systole_view.Gpu } {
     let .Some(s) = v.scene else { return false }
-    if v.is_old && !v.painter.is_settling() && size == v.size { return false }
+    let again = v.reel.is_drawn(v.by)
+    if v.is_old && again && !v.painter.is_settling() && size == v.size { return false }
+    let .Some(m) = v.reel.at(v.by) else { return false }
     for name in v.painter.wanted_fonts(s) { if systole_view.theme_font(name) is .Some(data) { v.painter.add_font(name, data) } }
     let target = canvas(d)
     let format = target.format()
     let on = d.create_view(target, format: .Some(format.add_srgb_suffix()))
     let flat = d.create_view(target, format: .Some(format))
-    if v.is_old { v.painter.repeat() }
-    v.painter.paint(d, s, on, flat, size.0, size.1)
+    if v.is_old && again { v.painter.repeat() }
+    v.painter.paint_moment(d, move m, on, flat, size.0, size.1)
     d.drop(on)
     d.drop(flat)
     d.drop(target)

@@ -137,9 +137,10 @@ pub struct Particles {
 /// normal and 700 for bold letters, if the font has several.
 @derive(std.Json, Part) @std.Json(deny_unknown_fields)
 pub struct Text { value: str, size: f64 = 0.5, color: str = "white", font: str = "sans", weight: u64 = 400, @std.Json(omit_empty) material: Option<Material> = .None }
-/// What is seen, and how.
+/// What is seen, and how. With a `resolution` below 1 the world is drawn in so much fewer pixels each way and made larger then, which spares the
+/// graphics card work. The interface always has all pixels.
 @derive(std.Json, Part) @std.Json(deny_unknown_fields)
-pub struct Camera { kind: CameraKind = .Perspective, fov: f64 = 60.0, height: f64 = 10.0, near: f64 = 0.1, far: f64 = 1000.0, look_at: str = "", background: str = "#a9c1d6" }
+pub struct Camera { kind: CameraKind = .Perspective, fov: f64 = 60.0, height: f64 = 10.0, near: f64 = 0.1, far: f64 = 1000.0, look_at: str = "", background: str = "#a9c1d6", @std.Json(omit_empty) resolution: Option<f64> = .None }
 /// A light. A sun shines everywhere along its -z axis, a point shines to all sides, and a spot shines along its -z axis in a
 /// cone that is `angle` degrees wide, of which the part `edge` (0 to 1) is soft. Point and spot reach `range` meters. With
 /// `falloff` 0 they fade evenly on the way; 1 to 2 weakens them with the distance, as real lamps do. Each kind can

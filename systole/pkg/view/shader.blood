@@ -80,6 +80,8 @@ struct Scene {
     bounced_count: vec4<f32>,
     // How many mirrors there are along the box each way.
     mirrors: vec4<f32>,
+    // The part of the target that the finished picture fills. It is larger than `frame` if the world is drawn in fewer pixels.
+    onto: vec4<f32>,
 };
 @group(0) @binding(0) var<uniform> scene: Scene;
 // Four rows each: place or direction and kind; color and reach; the way it shines and the cosine of half its angle;
@@ -975,6 +977,32 @@ fn enlarge(@builtin(position) at: vec4<f32>) -> @location(0) vec4<f32> {
     let dot_ = floor((at.xy - step_.how.xy) / step_.how.zw * size);
     return vec4<f32>(textureLoad(before, vec2<i32>(clamp(dot_, vec2<f32>(0.0), size - 1.0)), 0).rgb, 1.0);
 }
+
+// A place between the dots of a smaller picture, looked up so that edges stay as sharp as they can: with the curve of Catmull and Rom, and never
+// brighter or darker than the dots around it. The place of the large one is in `how`.
+fn enlarged(from_: texture_2d<f32>, uv: vec2<f32>) -> vec4<f32> {
+    let size = vec2<f32>(textureDimensions(from_));
+    let at = uv * size;
+    let middle = floor(at - 0.5) + 0.5;
+    let f = at - middle;
+    let w0 = f * (-0.5 + f * (1.0 - 0.5 * f));
+    let w1 = 1.0 + f * f * (-2.5 + 1.5 * f);
+    let w2 = f * (0.5 + f * (2.0 - 1.5 * f));
+    let w3 = f * f * (-0.5 + 0.5 * f);
+    let x = array<f32, 4>(w0.x, w1.x, w2.x, w3.x);
+    let y = array<f32, 4>(w0.y, w1.y, w2.y, w3.y);
+    var sum = vec4<f32>(0.0);
+    var least = vec4<f32>(1000000.0);
+    var most = vec4<f32>(-1000000.0);
+    for (var j = 0; j < 4; j += 1) { for (var i = 0; i < 4; i += 1) {
+        let c = textureLoad(from_, clamp(vec2<i32>(middle) + vec2<i32>(i, j) - 1, vec2<i32>(0), vec2<i32>(size) - 1), 0);
+        sum += c * x[i] * y[j];
+        if (i > 0 && i < 3 && j > 0 && j < 3) { least = min(least, c); most = max(most, c); }
+    } }
+    return clamp(sum, least, most);
+}
+@fragment
+fn enlarge_smoothly(@builtin(position) at: vec4<f32>) -> @location(0) vec4<f32> { return vec4<f32>(enlarged(before, (at.xy - step_.how.xy) / step_.how.zw).rgb, 1.0); }
 
 // What is seen of the sky in this direction.
 fn sky_color(way: vec3<f32>) -> vec3<f32> {

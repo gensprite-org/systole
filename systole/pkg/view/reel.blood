@@ -108,7 +108,7 @@ fn Reel.time_at(r: Reel, by: f64) -> f64 { r.clock - (1.0 - by) * r.ticks().to_f
 pub fn Reel.is_drawn(r: Reel, by: f64) -> bool { std.f64.abs(r.time_at(by) - r.drawn) < 0.0001 }
 
 /// What there is to draw: with 1 the newer picture as it is, with 0 where everything in it was in the older one, and else what is between.
-/// It has to be drawn.
+/// It has to be drawn, and what it needs has to be here already: see [[Painter.bring]].
 pub fn Reel.at(mut r: Reel, by: f64) -> Option<Moment> {
     let last = r.frames.len()
     if last == 0 { return .None }
@@ -229,11 +229,17 @@ fn Moment.go_back(mut m: Moment, old: Moment, x: Links, by: f64, ticks: u64) {
             m.s.groups[g].spray = .Some(s.earlier(ago, p, here.stand.at, here.stand.x, here.stand.y, here.stand.z.times(-1.0)))
             continue
         }
+        let (over, words) = (m.s.groups[g].layer is .Over, m.s.groups[g].look.picture.starts_with(systole.FONT_PICTURE))
         for i in m.starts[g] / THING_SIZE..m.starts[g + 1] / THING_SIZE {
             let .Some(k) = same_in(x.things, i, count) else { continue }
             let (at, from) = (i * THING_SIZE, k * THING_SIZE)
             if is_same_place(m.rows, at, old.rows, from) && !held { continue }
-            put_place(mut m.rows, at, v.between(place_in(old.rows, from), place_in(m.rows, at), by, held))
+            let (a, b) = (place_in(old.rows, from), place_in(m.rows, at))
+            // On the screen there are no turns, only numbers.
+            let p = if over { systole.Place { at: toward(a.at, b.at, by), x: toward(a.x, b.x, by), y: toward(a.y, b.y, by), z: toward(a.z, b.z, by) } } else { v.between(a, b, by, held) }
+            // The third direction of a letter says which one it is.
+            if words { if a.z != b.z { continue }; p.z = b.z }
+            put_place(mut m.rows, at, p)
         }
     }
     for i in 0..m.s.shown.len() {

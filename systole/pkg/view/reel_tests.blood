@@ -1,0 +1,120 @@
+/// Tests of what is between two pictures.
+namespace systole_view
+
+/// The numbers of a place, a color and a part, as a group has them.
+fn row_at(p: systole.Place) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for v in p.rows() { out.push_u32_le(v.to_f32().to_bits()) }
+    for _ in 0..8u64 { out.push_u32_le(1.0f32.to_bits()) }
+    out
+}
+fn at_x(x: f64) -> systole.Place { systole.place_at(systole.vec3(x, 0.0, 0.0)) }
+
+/// The eye of a camera that sees 90 degrees each way.
+fn eye_at(at: systole.Vec3, turn: f64) -> Vec<f32> {
+    let p = systole.turned(systole.vec3(0.0, turn, 0.0))
+    Lens { stand: systole.Place { at, x: p.x, y: p.y, z: p.z }, wide: 1.0, high: 1.0, deep: 1.001, more: -0.1, flat: false }.rows()
+}
+
+fn group_of(look: systole.Look, layer: systole.Layer, places: Vec<systole.Place>) -> systole.Group {
+    let data: Vec<u8> = []
+    for p in places { data.append_move(row_at(p)) }
+    systole.Group { layer, look: look.clone(), count: places.len(), data: std.enc.base64_str(data, .Standard) }
+}
+fn cubes() -> systole.Look { systole.Look { shape: "cube", picture: "" } }
+
+fn seen_as(number: u64, groups: Vec<systole.Group>, eye: Vec<f32>, ticks: u64, things: str = "") -> systole.Scenery {
+    systole.Scenery {
+        width: 100, height: 100, background: [0.0, 0.0, 0.0, 1.0], eye: eye.clone(), lights: [], surroundings: [], look: [], shown: [], groups: groups.clone(), models: [], fonts: []
+        number: .Some(number), follows: if number > 1 { .Some(systole.Follows { after: number - 1, ticks, things: things.clone() }) } else { .None }
+    }
+}
+
+fn x_of(m: Moment, i: u64) -> f64 { place_in(m.rows, i * THING_SIZE).at.x }
+fn is_near(a: f64, b: f64) -> bool { std.f64.abs(a - b) < 0.0001 }
+const STAND: systole.Vec3 = systole.Vec3 { x: 0.0, y: 0.0, z: 10.0 }
+
+test "a camera is the same after its numbers were taken apart" {
+    for flat in [false, true] {
+        let l = Lens { stand: systole.Place { at: systole.vec3(3.0, 4.0, -5.0), ..systole.turned(systole.vec3(20.0, 130.0, 5.0)) }, wide: 1.7, high: 0.6, deep: 1.0001, more: -0.1, flat }
+        let rows = l.rows()
+        let .Some(again) = lens_of(rows) else { assert false; return }
+        let back = again.rows()
+        for i in 0..20u64 { assert std.f32.abs(back[i] - rows[i]) < 0.00001f32 }
+    }
+    assert lens_of([1.0f32]) is .None
+}
+
+test "what is between two pictures is on the way from one to the other" {
+    let r = Reel {}
+    assert r.at(1.0) is .None
+    r.take(seen_as(1, [group_of(cubes(), .Solid, [at_x(0.0), at_x(5.0)])], eye_at(STAND, 0.0), 0))
+    assert r.ticks() == 0 && r.at(0.3) is .Some(m) && x_of(m, 0) == 0.0
+    r.take(seen_as(2, [group_of(cubes(), .Solid, [at_x(1.0), at_x(5.0)])], eye_at(STAND, 0.0), 1))
+    assert r.ticks() == 1
+    for by in [0.0f64, 0.25, 1.0] { assert r.at(by) is .Some(m) && is_near(x_of(m, 0), by) && x_of(m, 1) == 5.0 && r.is_drawn(by) }
+    assert !r.is_drawn(0.5)
+    // Two ticks passed, but nothing says that this one follows the last.
+    r.take(seen_as(9, [group_of(cubes(), .Solid, [at_x(3.0), at_x(5.0)])], eye_at(STAND, 0.0), 1))
+    assert r.ticks() == 0 && r.at(0.5) is .Some(m) && x_of(m, 0) == 3.0
+}
+
+test "how many ticks passed since the last picture that was drawn" {
+    let r = Reel {}
+    let passed: Vec<f64> = []
+    for n in 1..5u64 {
+        r.take(seen_as(n, [], eye_at(STAND, 0.0), if n == 4 { 2 } else { 1 }))
+        for by in [0.5f64, 1.0] { if r.at(by) is .Some(m) { passed.push(m.passed) } }
+    }
+    // The first one has nothing before it. The last two are two ticks apart.
+    for i in 2..6u64 { assert is_near(passed[i], 0.5) }
+    assert is_near(passed[6], 1.0) && is_near(passed[7], 1.0)
+}
+
+test "the same tick described again still comes after the one before it" {
+    let r = Reel {}
+    r.take(seen_as(1, [group_of(cubes(), .Solid, [at_x(0.0), at_x(10.0)])], eye_at(STAND, 0.0), 0))
+    // They swap their places in the list, twice.
+    r.take(seen_as(2, [group_of(cubes(), .Solid, [at_x(12.0), at_x(1.0)])], eye_at(STAND, 0.0), 1, swapped()))
+    r.take(seen_as(3, [group_of(cubes(), .Solid, [at_x(1.0), at_x(12.0)])], eye_at(STAND, 0.0), 0, swapped()))
+    assert r.ticks() == 1 && r.at(0.5) is .Some(m) && is_near(x_of(m, 0), 0.5) && is_near(x_of(m, 1), 11.0)
+    // The painter may have drawn either of them.
+    assert r.at(0.5) is .Some(m) && m.link_to(2) is .Some(_) && m.link_to(1) is .Some(_) && m.link_to(7) is .None
+}
+fn swapped() -> str { std.enc.base64_str(bgpu.bytes_of([1u32, 0]), .Standard) }
+
+test "turns keep the size of things, and what is flipped is flipped at once" {
+    let half = place_between(systole.turned(systole.Vec3 {}), systole.turned(systole.vec3(0.0, 0.0, 40.0)), 0.5)
+    let right = systole.turned(systole.vec3(0.0, 0.0, 20.0))
+    assert half.x.sub(right.x).length() < 0.0001 && half.y.sub(right.y).length() < 0.0001
+    let flipped = place_between(systole.place_at(systole.Vec3 {}), systole.Place { at: systole.vec3(1.0, 0.0, 0.0), x: systole.vec3(-1.0, 0.0, 0.0), y: systole.vec3(0.0, 1.0, 0.0), z: systole.vec3(0.0, 0.0, -1.0) }, 0.5)
+    assert flipped.at.x == 0.5 && flipped.x.x == -1.0
+}
+
+test "what the camera holds stays in front of it in each turn" {
+    let look = cubes()
+    look.held = true
+    let own = systole.vec3(0.4, -0.3, -1.0)
+    let held = [systole.Place { at: STAND.add(systole.turned(systole.vec3(0.0, y, 0.0)).direction(own)), ..systole.turned(systole.vec3(0.0, y, 0.0)) } for y in [0.0f64, 24.0]]
+    let r = Reel {}
+    for n in 0..2u64 { r.take(seen_as(n + 1, [group_of(look, .Solid, [held[n]])], eye_at(STAND, [0.0f64, 24.0][n]), 1)) }
+    let .Some(m) = r.at(0.5) else { assert false; return }
+    let .Some(eye) = lens_of(m.s.eye) else { assert false; return }
+    assert in_eyes_of(eye.stand, place_in(m.rows, 0)).at.sub(own).length() < 0.0001
+}
+
+test "a letter that moves stays that letter" {
+    let look = systole.Look { shape: "quad", picture: "${systole.FONT_PICTURE}sans|400|" }
+    for layer in [systole.Layer.Clear, .Over] {
+        // Its code is where others have a direction.
+        for code in [65.0f64, 8364.0, 128512.0] {
+            let r = Reel {}
+            for n in 0..2u64 { let p = at_x(n.to_f64() * 3.0); p.z = systole.vec3(0.1, code, 0.0); r.take(seen_as(n + 1, [group_of(look, layer, [p])], eye_at(STAND, 0.0), 1)) }
+            assert r.at(0.3) is .Some(m) && place_in(m.rows, 0).z.y == code && is_near(x_of(m, 0), 0.9)
+        }
+        // Another one is there at once.
+        let r = Reel {}
+        for n in 0..2u64 { let p = at_x(n.to_f64()); p.z = systole.vec3(0.0, 65.0 + n.to_f64(), 0.0); r.take(seen_as(n + 1, [group_of(look, layer, [p])], eye_at(STAND, 0.0), 1)) }
+        assert r.at(0.5) is .Some(m) && place_in(m.rows, 0).z.y == 66.0 && x_of(m, 0) == 1.0
+    }
+}

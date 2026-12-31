@@ -684,7 +684,12 @@ fn film(c: vec3<f32>) -> vec3<f32> {
 
 @fragment
 fn develop(p: Spot) -> @location(0) vec4<f32> {
-    let pixel = vec2<i32>(p.position.xy);
+    let is_enlarged = scene.onto.z != scene.frame.z || scene.onto.w != scene.frame.w;
+    let part = (p.position.xy - scene.onto.xy) / scene.onto.zw;
+    // The pixel of the world that is seen here. If that has fewer, it is the one whose middle is the nearest.
+    let spot = scene.frame.xy + part * scene.frame.zw;
+    let pixel = vec2<i32>(select(p.position.xy, spot, is_enlarged));
+    let uv = select(p.uv, spot / vec2<f32>(textureDimensions(now)), is_enlarged);
     let low = vec2<i32>(scene.frame.xy);
     let top = low + vec2<i32>(scene.frame.zw) - 1;
     let by = textureLoad(exposed, vec2<i32>(0, 0), 0).r * scene.develop.x;
@@ -695,10 +700,13 @@ fn develop(p: Spot) -> @location(0) vec4<f32> {
     let r = textureLoad(now, min(pixel + vec2<i32>(1, 0), top), 0).rgb * by;
     let u = textureLoad(now, max(pixel - vec2<i32>(0, 1), low), 0).rgb * by;
     let d = textureLoad(now, min(pixel + vec2<i32>(0, 1), top), 0).rgb * by;
-    if (scene.turn.w >= 0.5) { c = clamp(c + (c - (l + r + u + d) * 0.25) * 0.55, min(c, min(min(l, r), min(u, d))), max(c, max(max(l, r), max(u, d)))); }
-    if (scene.glare.x > 0.0) { c += widened(spread_light, p.uv) * scene.glare.x; }
+    if (is_enlarged) {
+        let at = enlarged(now, uv).rgb * by;
+        c = clamp(at + (at - (l + r + u + d) * 0.25) * 0.35, min(c, min(min(l, r), min(u, d))), max(c, max(max(l, r), max(u, d))));
+    } else if (scene.turn.w >= 0.5) { c = clamp(c + (c - (l + r + u + d) * 0.25) * 0.55, min(c, min(min(l, r), min(u, d))), max(c, max(max(l, r), max(u, d)))); }
+    if (scene.glare.x > 0.0) { c += widened(spread_light, uv) * scene.glare.x; }
 
-    let at = (p.position.xy - scene.frame.xy) / scene.frame.zw * 2.0 - 1.0;
+    let at = part * 2.0 - 1.0;
     let round_ = dot(at, at) * 0.5;
     c *= 1.0 - scene.finish.y * smoothstep(0.15, 1.15, round_) * 0.6;
     let warm = scene.finish.x;

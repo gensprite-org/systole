@@ -308,7 +308,7 @@ fn shifted(eye: Vec<f32>, by: (f64, f64), size: (f64, f64)) -> Vec<f32> {
 
 /// The numbers at the end of the shader's `Scene`.
 /// `lamps` is how many of them show in haze.
-fn Painter.full_numbers(p: Painter, s: systole.Scenery, shift: (f64, f64), lamps: u64, has_motion: bool, mut out: Vec<f32>) {
+fn Painter.full_numbers(p: Painter, s: systole.Scenery, shift: (f64, f64), lamps: u64, has_motion: bool, onto: (f64, f64, f64, f64), mut out: Vec<f32>) {
     let f = s.full
     for i in 0..16u64 { out.push(p.before.was[i]) }
     for i in 0..16u64 { out.push(p.before.came[i]) }
@@ -327,9 +327,10 @@ fn Painter.full_numbers(p: Painter, s: systole.Scenery, shift: (f64, f64), lamps
     // Eyes take as long to get used to another light however many pictures a tick has.
     let used_to = if p.before.again { ADAPTS } else { 1.0 - std.f64.pow(1.0 - ADAPTS, std.f64.clamp(p.before.span, 0.0, 8.0)) }
     for x in [words_for(lamps).to_f32(), if has_motion { 1.0 } else { 0.0 }, if p.before.again { 1.0 } else { 0.0 }, used_to.to_f32()] { out.push(x) }
-    if p.has_bounced(s) { if p.boxes is .Some(b) {
+    if p.has_bounced(s) && p.boxes is .Some(b) {
         for x in [b.low.x, b.low.y, b.low.z, 1.0 / b.step, b.count.0.to_f64(), b.count.1.to_f64(), b.count.2.to_f64(), 1.0, b.mirrors.0.to_f64(), b.mirrors.1.to_f64(), 0.0, 0.0] { out.push(x.to_f32()) }
-    } }
+    } else { for _ in 0..12u64 { out.push(0.0) } }
+    for x in [onto.0, onto.1, onto.2, onto.3] { out.push(x.to_f32()) }
 }
 
 /// The way to the first sun, its place among the lights or -1, and its light as the shader counts it.
@@ -381,8 +382,9 @@ fn Painter.prepare_full(mut p: Painter, d: bgpu.Device, mut encoder: bgpu.Comman
     pass.end(mut encoder)
 }
 
-/// Everything from the samples of the world to a picture that a screen can show, which goes to `p.samples` like those of other scenes.
-fn Painter.finish_full(mut p: Painter, d: bgpu.Device, mut encoder: bgpu.CommandEncoder, s: systole.Scenery, frame: (f64, f64, f64, f64), background: Vec<f32>, target: Option<bgpu.TextureView>) needs { Gpu } {
+/// Everything from the samples of the world, which fill its `frame`, to a picture that a screen can show. That goes to the part `onto` of
+/// `p.samples`, like those of other scenes.
+fn Painter.finish_full(mut p: Painter, d: bgpu.Device, mut encoder: bgpu.CommandEncoder, s: systole.Scenery, frame: (f64, f64, f64, f64), onto: (f64, f64, f64, f64), background: Vec<f32>, target: Option<bgpu.TextureView>) needs { Gpu } {
     let .Some(f) = p.full else { return }
     let n = 1 - p.before.which
     p.step(d, mut encoder, "gather", f.gather, f.world, .Solid, .Some(frame))
@@ -400,7 +402,7 @@ fn Painter.finish_full(mut p: Painter, d: bgpu.Device, mut encoder: bgpu.Command
     }
     let b = background
     let pass = encoder.begin_render_pass(color_attachments: [.Some(.{ view: p.samples, resolve_target: target, ops: .{ load: .Clear(.{ r: b[0].to_f64(), g: b[1].to_f64(), b: b[2].to_f64(), a: 1.0 }), store: if target is .Some(_) { .Discard } else { .Store } } })])
-    pass.set_scissor_rect(frame.0.to_u32(), frame.1.to_u32(), frame.2.to_u32(), frame.3.to_u32())
+    pass.set_scissor_rect(onto.0.to_u32(), onto.1.to_u32(), onto.2.to_u32(), onto.3.to_u32())
     pass.set_pipeline(p.pipeline(d, Kind { vertex: "whole_uv", fragment: "develop", mix: .Solid, full: true }))
     pass.set_bind_group(0, f.develop)
     pass.draw(0..3)

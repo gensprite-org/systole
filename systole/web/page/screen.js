@@ -105,7 +105,7 @@ class Screen {
     const { canvas } = this, did = this.input.take()
     const across = canvas.width / (canvas.clientWidth || 1), down = canvas.height / (canvas.clientHeight || 1)
     if (did.point) for (const [name, by] of [['x', across], ['y', down], ['dx', across], ['dy', down]]) did.point[name] *= by
-    return { ...did, ...more, window: { width: canvas.width, height: canvas.height } }
+    return { ...did, ...more, took: this.took, window: { width: canvas.width, height: canvas.height } }
   }
 
   // Fills the whole screen, or stops that. Browsers allow it only just after a click or a key.

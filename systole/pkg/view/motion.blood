@@ -72,7 +72,8 @@ fn Painter.note_motion(mut p: Painter, d: bgpu.Device, s: systole.Scenery, m: Mo
         let any = false
         for i in 0..rows.len() / THING_SIZE { if same_in(x.things, own + i, old) is .Some(k) { if !is_same_place(rows, i * THING_SIZE, p.last.rows, k * THING_SIZE) {
             any = true
-            for n in 0..12u64 { std.bytes.store_u32_le_slice(mut rows, i * THING_SIZE + n * 4, std.bytes.load_u32_le(p.last.rows, k * THING_SIZE + n * 4)) }
+            // The third direction of a letter says which one it is.
+            for n in 0..12u64 { if !(is_words && n % 4 == 2) { std.bytes.store_u32_le_slice(mut rows, i * THING_SIZE + n * 4, std.bytes.load_u32_le(p.last.rows, k * THING_SIZE + n * 4)) } }
         } } }
         if any && is_words { rows = p.letters(d, s, s.groups[g], rows, scale, high) ?? [] }
         let fits = any && rows.len() == (end - first) * THING_SIZE

@@ -77,6 +77,8 @@ namespace systole
     @std.Json(omit_empty) function_keys: Vec<str> = []
     /// How it fits a window, unless that is as usual.
     @std.Json(omit_empty) stretch: Option<Stretch> = .None
+    /// In how many of the pixels that there are each way the world is drawn, if not in all.
+    @std.Json(omit_empty) resolution: Option<f64> = .None
     /// The number of this picture, and how it follows the one before it, for viewers that want to know: see [[Follows]].
     @std.Json(omit_empty) number: Option<u64> = .None
     @std.Json(omit_empty) follows: Option<Follows> = .None
@@ -597,6 +599,7 @@ fn World.described<G: std.Json + Part>(w: World<G>, move d: Draw, width: u64, he
     for g in d.sorted_glass(mut marks) { groups.push(g.clone()) }
     for p in d.over { groups.push(p.sealed(.Over)); for m in p.marks { marks.push(m) } }
     let notes = d.notes
+    let resolution = w.resolution_of(d.sight.camera)
     notes.things = marks
     let has_own = false
     for g in groups { if g.look.material is .Some(_) { has_own = true } }
@@ -607,9 +610,17 @@ fn World.described<G: std.Json + Part>(w: World<G>, move d: Draw, width: u64, he
         shown: d.shown, copies: d.copies, groups, models: d.models, fonts: [FontFiles { name: d.fonts[i].name.clone(), files: d.fonts[i].files.clone() } for i in d.used_fonts], sounds: w.heard(.Some(d.sight))
         holds_mouse: if w.players[d.player - 1].pointer is .Some(p) { p.held is .Some(_) } else { false }
         time: if has_own { .Some((w.tick % (TICKS_PER_SECOND * 3600)).to_f64() / TICKS_PER_SECOND.to_f64()) } else { .None }
-        function_keys: w.function_keys()
+        function_keys: w.function_keys(), resolution
     }
     (s, notes)
+}
+
+/// The fewest pixels that a camera can have each way, as a part of all.
+const LEAST_RESOLUTION: f64 = 0.1
+/// How finely the camera with this ID sees, if not as finely as possible.
+fn World.resolution_of<G>(w: World<G>, camera: str) -> Option<f64> {
+    if w.index_of(camera) is .Some(i) { if w.entities[i].camera is .Some(c) { if c.resolution is .Some(by) { if by < 1.0 { return .Some(std.f64.max(by, LEAST_RESOLUTION)) } } } }
+    .None
 }
 
 /// A picture of nothing but a message, for when there is no other.

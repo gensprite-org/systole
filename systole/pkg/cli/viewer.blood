@@ -354,7 +354,7 @@ fn show_pictures(mut behind: Behind, project: Project, proof: str, deck: std.syn
         if a.failed && behind.here.len() > 0 && g.down.contains("escape") { put_back(move room, surface, d); break }
         match a.wish { "close" => { put_back(move room, surface, d); break }, "full-screen" => window.toggle_full_screen(), _ => {} }
         let fresh = a.picture is .Some(_)
-        if a.picture is .Some(s) { holds = s.holds_mouse; sounds = heard_in(s); number = s.number ?? 0; reel.take(s.clone()) }
+        if a.picture is .Some(s) { holds = s.holds_mouse; sounds = heard_in(s); number = s.number ?? 0; painter.bring(d, s, assets); reel.take(s.clone()) }
         seen = a.stamp
         // A game that stands still needs no mouse, and nobody should have to look for theirs.
         window.hold_mouse(a.playing && holds)
@@ -375,7 +375,6 @@ fn show_pictures(mut behind: Behind, project: Project, proof: str, deck: std.syn
         g.resized = false
         let again = reel.is_drawn(by)
         let .Some(m) = reel.at(by) else { frame.discard(surface, d); continue }
-        painter.bring(d, m.s, assets)
         let on = d.create_view(frame.texture(), .{ format: .Some(format) })
         let flat = d.create_view(frame.texture(), .{ format: .Some(format.remove_srgb_suffix()) })
         if again && !fresh { painter.repeat() }
@@ -389,7 +388,7 @@ fn show_pictures(mut behind: Behind, project: Project, proof: str, deck: std.syn
         pictures += 1
         if goes_on && drawn != 0 { pace.drew(done - drawn) }
         drawn = if goes_on { done } else { 0 }
-        given = if d.on_submitted_work_done() is .Some(work) { .Some((work, now)) } else { .None }
+        given = if d.on_submitted_work_done() is .Some(work) { .Some((work, done)) } else { .None }
         if !said_ready { said_ready = true; if behind.here.len() == 0 { print_line("{\"ok\":true,\"tick\":0,\"data\":{\"window\":true}}") } }
     }
     pads.close()
