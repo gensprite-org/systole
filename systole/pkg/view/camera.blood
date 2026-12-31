@@ -14,8 +14,11 @@ const SKY_PICTURE_WITHOUT_GPU: u32 = 512
 const SKY_STRIPS: u32 = 16
 /// How many pictures have to be put together until edges are as smooth as they get.
 const STEADY_TURNS: u64 = 16
-/// If the camera is so many meters away from where it was, it is a new place, and pictures from before are of no use.
+/// If the camera is so many meters away from where it was, and the game doesn't say how it got there, it is a new place, and pictures from
+/// before are of no use.
 const JUMP: f64 = 8.0
+/// How much of the way to a new exposure is gone in a tick.
+const ADAPTS: f64 = 0.045
 /// How far apart the maps of a sun with a size are: each shows what the camera sees up to there.
 const SUN_REACHES: [f64; 4] = [13.0, 42.0, 130.0, 420.0]
 
@@ -38,6 +41,13 @@ struct Full {
     smeared: bgpu.TextureView
     halves: Vec<bgpu.TextureView>
     exposed: bgpu.TextureView
+    /// Whether there is room to note how things move by themselves: see motion.blood. Then where that is, and the longest traces in each part of the
+    /// picture, first in that part alone, and then also in those next to it.
+    moves: bool
+    motion: bgpu.TextureView
+    parts: (bgpu.TextureView, bgpu.TextureView)
+    most_in_part: Vec<bgpu.BindGroup>
+    most_near: bgpu.BindGroup
     gather: bgpu.BindGroup
     /// One for each of the two that take turns.
     steady: Vec<bgpu.BindGroup>
@@ -75,13 +85,17 @@ struct Before {
     /// The eye of the last picture, and the one that the camera had before it moved there.
     was: Vec<f32>
     came: Vec<f32>
+    /// The number that the game gave the last picture.
+    number: u64
+    /// How many ticks lie between it and the one before it.
+    span: f64
 }
 
 /// How many dots wide and high the picture of the sky is on this computer.
 fn sky_size(d: bgpu.Device) -> u32 { if d.adapter_info().device_type is .Cpu { SKY_PICTURE_WITHOUT_GPU } else { SKY_PICTURE } }
 
-fn target_view(d: bgpu.Device, width: u32, height: u32) -> bgpu.TextureView needs { Gpu } {
-    d.create_view(d.create_texture(size: .{ width: width, height: height }, format: FULL_FORMAT, usage: bgpu_types.TextureUsages.RENDER_ATTACHMENT | bgpu_types.TextureUsages.TEXTURE_BINDING))
+fn target_view(d: bgpu.Device, width: u32, height: u32, format: bgpu_types.TextureFormat = .Rgba16Float) -> bgpu.TextureView needs { Gpu } {
+    d.create_view(d.create_texture(size: .{ width: width, height: height }, format: format, usage: bgpu_types.TextureUsages.RENDER_ATTACHMENT | bgpu_types.TextureUsages.TEXTURE_BINDING))
 }
 
 fn full_layout(d: bgpu.Device) -> bgpu.BindGroupLayout needs { Gpu } {
@@ -96,6 +110,8 @@ fn full_layout(d: bgpu.Device) -> bgpu.BindGroupLayout needs { Gpu } {
         .{ binding: 17, visibility: fragment, ty: picture }
         .{ binding: 18, visibility: fragment, ty: picture }
         .{ binding: 19, visibility: fragment, ty: picture }
+        .{ binding: 29, visibility: fragment, ty: picture }
+        .{ binding: 30, visibility: fragment, ty: picture }
     ])
 }
 
@@ -118,15 +134,16 @@ fn box_texture(d: bgpu.Device, width: u32, height: u32, deep_: u32, usage: u32) 
     d.create_view(d.create_texture(size: .{ width: width, height: height, depth_or_array_layers: deep_ }, dimension: .D3, format: FULL_FORMAT, usage: usage | bgpu_types.TextureUsages.TEXTURE_BINDING))
 }
 
-fn Painter.full_group(p: Painter, d: bgpu.Device, many: bgpu.TextureView, now: bgpu.TextureView, past: bgpu.TextureView, exposed: bgpu.TextureView, light: bgpu.TextureView) -> bgpu.BindGroup needs { Gpu } {
+fn Painter.full_group(p: Painter, d: bgpu.Device, many: bgpu.TextureView, now: bgpu.TextureView, past: bgpu.TextureView, exposed: bgpu.TextureView, light: bgpu.TextureView, motion: bgpu.TextureView, most: bgpu.TextureView) -> bgpu.BindGroup needs { Gpu } {
     d.create_bind_group(layout: p.full_layout, entries: [
         .{ binding: 0, resource: p.scene.as_entire_binding() }, .{ binding: 7, resource: .TextureView(p.depth) }, .{ binding: 10, resource: .Sampler(p.soft) }, .{ binding: 15, resource: .TextureView(many) }
         .{ binding: 16, resource: .TextureView(now) }, .{ binding: 17, resource: .TextureView(past) }, .{ binding: 18, resource: .TextureView(exposed) }, .{ binding: 19, resource: .TextureView(light) }
+        .{ binding: 29, resource: .TextureView(motion) }, .{ binding: 30, resource: .TextureView(most) }
     ])
 }
 
 /// Makes the textures for pictures of this size.
-fn Painter.make_full(p: Painter, d: bgpu.Device, width: u32, height: u32) -> Full needs { Gpu } {
+fn Painter.make_full(p: Painter, d: bgpu.Device, width: u32, height: u32, moves: bool) -> Full needs { Gpu } {
     let usage = bgpu_types.TextureUsages.RENDER_ATTACHMENT | bgpu_types.TextureUsages.TEXTURE_BINDING
     let samples = d.create_view(d.create_texture(size: .{ width: width, height: height }, format: FULL_FORMAT, usage: usage, sample_count: SAMPLES))
     let world = target_view(d, width, height)
@@ -140,16 +157,20 @@ fn Painter.make_full(p: Painter, d: bgpu.Device, width: u32, height: u32) -> Ful
     d.write_texture(.{ texture: one }, [0u8, 60, 0, 60, 0, 60, 0, 60], .{ bytes_per_row: .Some(8) }, .{ width: 1, height: 1 })
     let exposed = d.create_view(one)
     let none = p.white
+    let motion = if moves { target_view(d, width, height, MOTION_FORMAT) } else { none }
+    let parts = if moves { (target_view(d, PARTS_WIDE, PARTS_HIGH), target_view(d, PARTS_WIDE, PARTS_HIGH)) } else { (none, none) }
     Full {
-        size: (width, height), samples, world, past, smeared, halves, exposed
-        gather: p.full_group(d, samples, none, none, exposed, none)
-        steady: [p.full_group(d, samples, world, past[1 - i], exposed, none) for i in 0..2u64]
-        measure: [p.full_group(d, samples, past[i], none, none, none) for i in 0..2u64]
-        smear: [p.full_group(d, samples, past[i], none, exposed, none) for i in 0..2u64]
-        first: p.full_group(d, samples, smeared, none, exposed, none)
-        down: [p.full_group(d, samples, halves[i], none, exposed, none) for i in 0..halves.len() - 1]
-        up: [p.full_group(d, samples, halves[i + 1], none, exposed, none) for i in 0..halves.len() - 1]
-        develop: p.full_group(d, samples, smeared, none, exposed, halves[0])
+        size: (width, height), samples, world, past, smeared, halves, exposed, moves, motion, parts
+        gather: p.full_group(d, samples, none, none, exposed, none, none, none)
+        steady: [p.full_group(d, samples, world, past[1 - i], exposed, none, motion, none) for i in 0..2u64]
+        measure: [p.full_group(d, samples, past[i], none, none, none, none, none) for i in 0..2u64]
+        smear: [p.full_group(d, samples, past[i], none, exposed, none, motion, parts.1) for i in 0..2u64]
+        most_in_part: [p.full_group(d, samples, past[i], none, none, none, motion, none) for i in 0..2u64]
+        most_near: p.full_group(d, samples, parts.0, none, none, none, none, none)
+        first: p.full_group(d, samples, smeared, none, exposed, none, none, none)
+        down: [p.full_group(d, samples, halves[i], none, exposed, none, none, none) for i in 0..halves.len() - 1]
+        up: [p.full_group(d, samples, halves[i + 1], none, exposed, none, none, none) for i in 0..halves.len() - 1]
+        develop: p.full_group(d, samples, smeared, none, exposed, halves[0], none, none)
     }
 }
 
@@ -158,6 +179,7 @@ fn Full.release(f: Full, d: bgpu.Device) needs { Gpu } {
     d.drop(f.world)
     d.drop(f.smeared)
     d.drop(f.exposed)
+    if f.moves { d.drop(f.motion); d.drop(f.parts.0); d.drop(f.parts.1) }
     for v in f.past { d.drop(v) }
     for v in f.halves { d.drop(v) }
 }
@@ -250,7 +272,7 @@ pub fn Painter.repeat(mut p: Painter) { p.before.again = true }
 /// The next picture has nothing to do with the last one, and is drawn as if there had been none.
 fn Painter.start_over(mut p: Painter) { p.before = nothing_before(); p.sky_key = [] }
 
-fn nothing_before() -> Before { Before { turn: 0, count: 0, which: 0, again: false, was: [], came: [] } }
+fn nothing_before() -> Before { Before { turn: 0, count: 0, which: 0, again: false, was: [], came: [], number: 0, span: 1.0 } }
 
 /// Numbers from 0 to 1 that fill the space between them evenly, however many there are.
 fn even_part(n: u64, base: u64) -> f64 {
@@ -261,13 +283,14 @@ fn even_part(n: u64, base: u64) -> f64 {
 }
 
 /// Looks at where the camera was, and says how far this picture is shifted, in parts of a pixel.
-fn Painter.look_back(mut p: Painter, s: systole.Scenery) -> (f64, f64) {
-    if p.before.was.len() != 20 { p.before.was = s.eye.clone(); p.before.came = s.eye.clone(); p.before.count = 0 }
-    let far = systole.vec3((p.before.was[16] - s.eye[16]).to_f64(), (p.before.was[17] - s.eye[17]).to_f64(), (p.before.was[18] - s.eye[18]).to_f64()).length()
-    if far > JUMP { p.before.was = s.eye.clone(); p.before.count = 0 }
-    if !p.before.again { p.before.came = p.before.was.clone() }
+fn Painter.look_back(mut p: Painter, m: Moment) -> (f64, f64) {
+    if p.before.was.len() != 20 { p.before.was = m.s.eye.clone(); p.before.came = m.s.eye.clone(); p.before.count = 0 }
+    let far = systole.vec3((p.before.was[16] - m.s.eye[16]).to_f64(), (p.before.was[17] - m.s.eye[17]).to_f64(), (p.before.was[18] - m.s.eye[18]).to_f64()).length()
+    // The game knows it better than a distance can tell. The pictures that are between two others are all behind its cut.
+    if m.cut ?? (far > JUMP) { if !(m.cut is .Some(_) && p.before.number == m.number) { p.before.was = m.s.eye.clone(); p.before.count = 0 } }
+    if !p.before.again { p.before.came = p.before.was.clone(); p.before.span = m.passed }
     p.before.turn += 1
-    if !is_steady(s) { p.before.count = 0; return (0.0, 0.0) }
+    if !is_steady(m.s) { p.before.count = 0; return (0.0, 0.0) }
     let n = p.before.turn % STEADY_TURNS + 1
     (even_part(n, 2) - 0.5, even_part(n, 3) - 0.5)
 }
@@ -285,7 +308,7 @@ fn shifted(eye: Vec<f32>, by: (f64, f64), size: (f64, f64)) -> Vec<f32> {
 
 /// The numbers at the end of the shader's `Scene`.
 /// `lamps` is how many of them show in haze.
-fn Painter.full_numbers(p: Painter, s: systole.Scenery, shift: (f64, f64), lamps: u64, mut out: Vec<f32>) {
+fn Painter.full_numbers(p: Painter, s: systole.Scenery, shift: (f64, f64), lamps: u64, has_motion: bool, mut out: Vec<f32>) {
     let f = s.full
     for i in 0..16u64 { out.push(p.before.was[i]) }
     for i in 0..16u64 { out.push(p.before.came[i]) }
@@ -297,11 +320,13 @@ fn Painter.full_numbers(p: Painter, s: systole.Scenery, shift: (f64, f64), lamps
     let sun = first_sun(s)
     for x in sun { out.push(x) }
     out.push(f[4])
-    for x in [s.look[0], f[0], f[1], f[2], f[3], strength_of(s, .Vignette), strength_of(s, .Grain), strength_of(s, .MotionBlur)] { out.push(x) }
+    for x in [s.look[0], f[0], f[1], f[2], f[3], strength_of(s, .Vignette), strength_of(s, .Grain), (strength_of(s, .MotionBlur).to_f64() / std.f64.max(p.before.span, 0.1)).to_f32()] { out.push(x) }
     let (glare, from, reach) = (0.0f32, 1.0f32, 0.6f32)
     for e in s.effects { if e.kind is .Bloom { glare = std.f64.max(e.strength, 0.0).to_f32(); from = std.f64.max(e.from, 0.0).to_f32(); reach = std.f64.clamp(e.reach, 0.0, 1.0).to_f32(); break } }
     for x in [glare, from, reach, f[5]] { out.push(x) }
-    for x in [words_for(lamps).to_f32(), 0.0, 0.0, 0.0] { out.push(x) }
+    // Eyes take as long to get used to another light however many pictures a tick has.
+    let used_to = if p.before.again { ADAPTS } else { 1.0 - std.f64.pow(1.0 - ADAPTS, std.f64.clamp(p.before.span, 0.0, 8.0)) }
+    for x in [words_for(lamps).to_f32(), if has_motion { 1.0 } else { 0.0 }, if p.before.again { 1.0 } else { 0.0 }, used_to.to_f32()] { out.push(x) }
     if p.has_bounced(s) { if p.boxes is .Some(b) {
         for x in [b.low.x, b.low.y, b.low.z, 1.0 / b.step, b.count.0.to_f64(), b.count.1.to_f64(), b.count.2.to_f64(), 1.0, b.mirrors.0.to_f64(), b.mirrors.1.to_f64(), 0.0, 0.0] { out.push(x.to_f32()) }
     } }
@@ -363,6 +388,10 @@ fn Painter.finish_full(mut p: Painter, d: bgpu.Device, mut encoder: bgpu.Command
     p.step(d, mut encoder, "gather", f.gather, f.world, .Solid, .Some(frame))
     p.step(d, mut encoder, "steady", f.steady[n], f.past[n], .Solid, .Some(frame))
     p.step(d, mut encoder, "measure", f.measure[n], f.exposed, .Through, .None)
+    if strength_of(s, .MotionBlur) > 0.0 {
+        p.step(d, mut encoder, "most_in_part", f.most_in_part[n], f.parts.0, .Solid, .None)
+        p.step(d, mut encoder, "most_near", f.most_near, f.parts.1, .Solid, .None)
+    }
     p.step(d, mut encoder, "smear", f.smear[n], f.smeared, .Solid, .Some(frame))
     if strength_of(s, .Bloom) > 0.0 {
         p.step(d, mut encoder, "glare_first", f.first, f.halves[0], .Solid, .None)

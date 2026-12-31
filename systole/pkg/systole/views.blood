@@ -96,7 +96,7 @@ fn Draw.boxes<G>(d: Draw, w: World<G>) -> Vec<Extent> {
         let own = [w.model_info(k.models[0].file) for k in w.copy_files[f].kinds]
         for spot in w.copy_files[f].spots { if own[spot.kind] is .Some(info) { out.push(outer.around(spot.place()).room(info.low, info.high)) } }
     }
-    for (_, g) in d.sprays { if g.spray is .Some(s) { for f in s.flecks() { out.push(Place { at: f.at, x: f.x, y: f.y, z: Vec3 {} }.room(vec3(-0.5, -0.5, 0.0), vec3(0.5, 0.5, 0.0))) } } }
+    for (_, g, _) in d.sprays { if g.spray is .Some(s) { for f in s.flecks() { out.push(Place { at: f.at, x: f.x, y: f.y, z: Vec3 {} }.room(vec3(-0.5, -0.5, 0.0), vec3(0.5, 0.5, 0.0))) } } }
     out
 }
 
@@ -198,7 +198,7 @@ pub fn World.views<G: std.Json + Part>(w: World<G>, sides: Vec<ViewSide>, around
         d.over = []
         d.used_fonts = []
         d.title(side.title())
-        let s = w.described(move d, width, height)
+        let (s, _notes) = w.described(move d, width, height)
         // At night one should see something too.
         let missing = std.f64.max(LEAST_LIGHT - std.f64.max(std.f64.max(s.surroundings[0].to_f64(), s.surroundings[1].to_f64()), s.surroundings[2].to_f64()), 0.0).to_f32()
         for i in 0..6u64 { s.surroundings[i] += if i < 3 { missing } else { missing * 0.5 } }

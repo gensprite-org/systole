@@ -17,6 +17,11 @@ const FULL_SHADER: str = "
 // See `lamp_haze`.
 @group(0) @binding(28) var lamp_haze_out: texture_storage_3d<rgba16float, write>;
 
+// How far what moves by itself came on the screen since the last picture, or less than -8 where nothing does, see `own_motion`.
+@group(0) @binding(29) var own_motions: texture_2d<f32>;
+// The longest trace near each part of the picture.
+@group(0) @binding(30) var most_moved: texture_2d<f32>;
+
 struct Spot { @builtin(position) position: vec4<f32>, @location(0) uv: vec2<f32> };
 @vertex
 fn whole_uv(@builtin(vertex_index) n: u32) -> Spot {
@@ -438,6 +443,9 @@ fn earlier(pixel: vec2<f32>, away: f32, a: vec4<f32>, b: vec4<f32>, d: vec4<f32>
     return (scene.frame.xy + vec2<f32>(at.x * 0.5 + 0.5, 0.5 - at.y * 0.5) * scene.frame.zw) / vec2<f32>(textureDimensions(now));
 }
 
+// Whether something is seen there that has moved by itself.
+fn moves_itself(pixel: vec2<i32>) -> bool { return scene.lamps.y > 0.5 && textureLoad(own_motions, pixel, 0).x > -8.0; }
+
 // Brightness and two differences of color, squeezed so that nothing is much brighter than anything else.
 fn squeezed(c: vec3<f32>, by: f32) -> vec3<f32> {
     let s = c * by / (1.0 + max(c.r, max(c.g, c.b)) * by);
@@ -487,17 +495,20 @@ fn steady(p: Spot) -> @location(0) vec4<f32> {
     var most_ = vec3<f32>(0.0);
     // What is in front moves the edge, so its place counts.
     var away = 1000000.0;
+    var front = pixel;
     for (var y = -1; y <= 1; y += 1) { for (var x = -1; x <= 1; x += 1) {
         let at = clamp(pixel + vec2<i32>(x, y), low, top);
         let c = squeezed(textureLoad(now, at, 0).rgb, by);
         sum += c;
         squares += c * c;
         if (x != 0 || y != 0) { least = min(least, c); most_ = max(most_, c); }
-        away = min(away, away_at(at));
+        let far = away_at(at);
+        if (far < away) { away = far; front = at; }
     } }
     var was = p.uv;
     // What the camera holds is close and hardly ever still, so noise has no time to go away. There no dot may differ from all around it.
     if (is_held(here.a)) { here = vec4<f32>(unsqueezed(clamp(squeezed(here.rgb, by), least, most_), by), here.a); }
+    else if (moves_itself(front)) { if (scene.lamps.z < 0.5) { was = p.uv - textureLoad(own_motions, front, 0).xy; } }
     else { was = earlier(p.position.xy, away, scene.was[0], scene.was[1], scene.was[3]); }
     let spot = was * vec2<f32>(textureDimensions(now));
     if (any(spot < scene.frame.xy) || any(spot > scene.frame.xy + scene.frame.zw)) { return here; }
@@ -527,32 +538,104 @@ fn measure() -> @location(0) vec4<f32> {
     } }
     let by = exp2((log2(0.2) - sum / max(share, 0.001)) * scene.develop.y);
     // Eyes and cameras need a moment to get used to another light.
-    return vec4<f32>(vec3<f32>(clamp(by, 0.1, 10.0)), select(0.045, 1.0, scene.turn.w < 0.5));
+    return vec4<f32>(vec3<f32>(clamp(by, 0.1, 10.0)), select(scene.lamps.w, 1.0, scene.turn.w < 0.5));
 }
 
-// What moves past the camera while its shutter is open leaves a trace.
+// How long a trace gets, as a part of the target, and into how many parts the picture is cut to look for long ones: none reaches farther than to
+// the next part.
+const LONGEST: f32 = 0.05;
+const PARTS: vec2<f32> = vec2<f32>(40.0, 22.0);
+// The trace that a pixel leaves while the shutter is open.
+fn trace_at(pixel: vec2<i32>) -> vec2<f32> {
+    let size = vec2<f32>(textureDimensions(now));
+    let at = vec2<f32>(pixel) + 0.5;
+    var by = vec2<f32>(0.0);
+    if (moves_itself(pixel)) { by = textureLoad(own_motions, pixel, 0).xy; }
+    else {
+        let was = earlier(at, away_at(pixel), scene.came[0], scene.came[1], scene.came[3]);
+        if (was.x > -8.0) { by = at / size - was; }
+    }
+    by *= scene.finish.w;
+    return by * min(1.0, size.x * LONGEST / max(length(by * size), 0.0001));
+}
+
+// The longest trace in each part of the picture, of which there are as many as this target has dots, and how long the shortest one is there, in
+// pixels. It is enough to look at every fourth pixel each way.
+@fragment
+fn most_in_part(@builtin(position) at: vec4<f32>) -> @location(0) vec4<f32> {
+    let part = scene.frame.zw / PARTS;
+    let low = scene.frame.xy + floor(at.xy) * part;
+    let size = vec2<f32>(textureDimensions(now));
+    let last = scene.frame.xy + scene.frame.zw - 1.0;
+    var most = vec2<f32>(0.0);
+    var long = 0.0;
+    var least = 100000000.0;
+    for (var y = 1.0; y < part.y; y += 4.0) { for (var x = 1.0; x < part.x; x += 4.0) {
+        let pixel = vec2<i32>(min(low + vec2<f32>(x, y), last));
+        if (is_held(textureLoad(now, pixel, 0).a)) { continue; }
+        let by = trace_at(pixel);
+        let own = dot(by * size, by * size);
+        if (own > long) { long = own; most = by; }
+        least = min(least, own);
+    } }
+    return vec4<f32>(most, min(sqrt(least), 10000.0), 1.0);
+}
+// And in the parts next to it, because a trace can be as long as a part.
+@fragment
+fn most_near(@builtin(position) at: vec4<f32>) -> @location(0) vec4<f32> {
+    let last = vec2<i32>(PARTS) - 1;
+    var most = vec2<f32>(0.0);
+    var long = 0.0;
+    var least = 10000.0;
+    for (var y = -1; y <= 1; y += 1) { for (var x = -1; x <= 1; x += 1) {
+        let part = textureLoad(now, clamp(vec2<i32>(at.xy) + vec2<i32>(x, y), vec2<i32>(0), last), 0).xyz;
+        let own = dot(part.xy * scene.frame.zw, part.xy * scene.frame.zw);
+        if (own > long) { long = own; most = part.xy; }
+        least = min(least, part.z);
+    } }
+    return vec4<f32>(most, least, 1.0);
+}
+
+// What moves past the camera while its shutter is open leaves a trace. A pixel gets light from everything that passed over it meanwhile: from what
+// is behind it only as far as it moves itself, and from what is in front as far as that does. So something that moves leaves its trace on a world
+// that stands still, and somebody whom the camera follows leaves none on a world that rushes by.
 @fragment
 fn smear(p: Spot) -> @location(0) vec4<f32> {
     let pixel = vec2<i32>(p.position.xy);
     let here = textureLoad(now, pixel, 0);
     if (scene.finish.w <= 0.0 || is_held(here.a)) { return here; }
-    let was = earlier(p.position.xy, away_at(pixel), scene.came[0], scene.came[1], scene.came[3]);
-    if (was.x < -8.0) { return here; }
-    var moved = (p.uv - was) * scene.finish.w;
     let size = vec2<f32>(textureDimensions(now));
-    let long = length(moved * size);
+    let part = clamp(vec2<i32>((p.position.xy - scene.frame.xy) / scene.frame.zw * PARTS), vec2<i32>(0), vec2<i32>(PARTS) - 1);
+    let most = textureLoad(most_moved, part, 0);
+    let long = length(most.xy * size);
     if (long < 0.75) { return here; }
-    moved *= min(1.0, size.x * 0.05 / long);
+    let own = trace_at(pixel);
+    let own_long = length(own * size);
+    // Where everything goes the same way, as when somebody looks around, nothing has to be asked about anything else.
+    let is_simple = most.z > long * 0.75;
+    let away = away_at(pixel);
     let turned = speckle(p.position.xy);
+    let low = scene.frame.xy + 0.5;
+    let top = scene.frame.xy + scene.frame.zw - 0.5;
     var sum = here.rgb;
     var count = 1.0;
-    let low = (scene.frame.xy + 0.5) / size;
-    let top = (scene.frame.xy + scene.frame.zw - 0.5) / size;
     for (var i = 0u; i < 14u; i += 1u) {
-        let c = textureSampleLevel(now, soft, clamp(p.uv + moved * ((f32(i) + turned) / 14.0 - 0.5), low, top), 0.0);
+        // Every second look goes along its own way, if it has one, and the others along that of the fastest thing nearby.
+        let way = select(most.xy, own, is_simple || ((i & 1u) == 1u && own_long >= 0.75));
+        let by = way * size * ((f32(i) + turned) / 14.0 - 0.5);
+        let at = clamp(p.position.xy + by, low, top);
+        let c = textureSampleLevel(now, soft, at / size, 0.0);
         // What the camera holds leaves no trace on the world. Behind its glass only what is seen through it too is mixed, so its edges stay.
         if (abs(c.a - here.a) > 0.04) { continue; }
-        sum += c.rgb;
+        if (is_simple) { sum += c.rgb; count += 1.0; continue; }
+        let there = vec2<i32>(at);
+        // Twice as far, because the trace goes as far to both sides.
+        let far = length(by) * 2.0;
+        if (away_at(there) < away * 0.98 - 0.02) {
+            // What is in front and doesn't get here hides what is behind it, and nobody knows what that is.
+            if (far > length(trace_at(there) * size) + 1.0) { continue; }
+            sum += c.rgb;
+        } else { sum += select(here.rgb, c.rgb, far <= own_long + 1.0); }
         count += 1.0;
     }
     return vec4<f32>(sum / count, here.a);

@@ -214,13 +214,13 @@ fn Running.answer_late<G: std.Json + Part + std.Clone + std.Storable>(mut r: Run
             .Some(std.json.encode(StepData { steps: ticks, logs }))
         }
         // What a window shows is only what this player can know.
-        .Picture { known, canvas, player } => {
+        .Picture { known, canvas, player, after } => {
             let .Some(now) = r.world.clone() else { return .None }
             let w = r.ready(now)
             w.check_player(player ?? 1)?
             if canvas is .Some(_) { w.players[(player ?? 1) - 1].canvas = canvas }
             r.lend(mut w)
-            let seen = try r.seen(w, known, draw, player ?? 1)
+            let seen = try r.seen(w, known, draw, player ?? 1, after)
             r.take_back(mut w)
             .Some(std.json.encode(seen?))
         }

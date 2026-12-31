@@ -42,7 +42,8 @@ pub enum Request {
     List { filter: Filter = Filter {} }
     Frame { limit: u64 = 50, @std.Json(omit_empty) player: Option<u64> = .None }
     /// Describes what the camera of a player sees for a viewer that already has these shapes. With a `canvas`, only this picture has that size.
-    Picture { known: Vec<str>, @std.Json(omit_empty) canvas: Option<Canvas> = .None, @std.Json(omit_empty) player: Option<u64> = .None }
+    /// With `after`, which is the number of the last picture that the viewer got this way, or 0, it also hears how this one follows it.
+    Picture { known: Vec<str>, @std.Json(omit_empty) canvas: Option<Canvas> = .None, @std.Json(omit_empty) player: Option<u64> = .None, @std.Json(omit_empty) after: Option<u64> = .None }
     /// Describes the world from each of these sides, all in pictures of this size: see [[World.views]].
     Views { sides: Vec<ViewSide>, @std.Json(omit_empty) around: str = "", width: u64, height: u64 }
     Log
@@ -124,6 +125,9 @@ pub struct Running<G> {
     copy_files: Vec<CopyFile> = []
     /// The same for the meshes of colliders and the files that `tiles` name.
     solids: Solids = Solids {}
+    /// How many pictures were numbered for a viewer, and the last one of them.
+    pictures: u64 = 0
+    noted: Option<Noted> = .None
 }
 
 pub fn Running.new<G>() -> Running<G> { Running { world: .None, log: [], dropped: 0, actions: [], canvas: Canvas { width: 1280, height: 720 }, models: [], fonts: [], sounds: [] } }
@@ -176,6 +180,7 @@ pub fn Running.answer<G: std.Json + Part + std.Clone + std.Storable>(mut r: Runn
             w.read_copies()
             r.take_back(mut w)
             r.world = .Some(w)
+            r.noted = .None
             r.guess = Guess { lag: r.guess.lag }
             return std.json.encode(CheckData { entities: n, warnings: e.warnings.clone(), pictures: e.pictures.clone(), dropped: d.dropped.clone() })
         }
@@ -242,12 +247,12 @@ fn Running.answer_in<G: std.Json + Part + std.Clone + std.Storable>(mut r: Runni
         }
         .Deeds { done } => { for d in done { let _nothing = try w.obey(d, r.canvas) }; "{}" }
         .Would { deed } => { changed = false; w.obey(deed, r.canvas)? }
-        .Picture { known, canvas, player } => {
+        .Picture { known, canvas, player, after } => {
             changed = false
             let who = player ?? 1
             w.check_player(who)?
             if canvas is .Some(_) { w.players[who - 1].canvas = canvas }
-            std.json.encode(r.seen(w, known, draw, who)?)
+            std.json.encode(r.seen(w, known, draw, who, after)?)
         }
         .Views { sides, around, width, height } => {
             changed = false
@@ -277,20 +282,27 @@ fn Running.take_back<G>(mut r: Running<G>, mut w: World<G>) {
 }
 
 /// What the camera of a player sees, for a viewer in the same program. [[Request.Picture]] is the same for one in another program.
-pub fn Running.picture<G: std.Json + Part + std.Clone + std.Storable>(mut r: Running<G>, known: Vec<str>, draw: (World<G>, mut Draw) -> (), player: u64 = 1) -> Scenery fails { Refusal } {
+pub fn Running.picture<G: std.Json + Part + std.Clone + std.Storable>(mut r: Running<G>, known: Vec<str>, draw: (World<G>, mut Draw) -> (), player: u64 = 1, after: Option<u64> = .None) -> Scenery fails { Refusal } {
     // The world is only taken out for a moment, because it can be large. `draw` may want to know where the copies are.
     let .Some(w) = std.mem.replace(mut r.world, .None) else { fail nothing_loaded() }
     r.lend(mut w)
-    let seen = try r.seen(w, known, draw, player)
+    let seen = try r.seen(w, known, draw, player, after)
     r.take_back(mut w)
     r.world = .Some(w)
     seen?
 }
 
-fn Running.seen<G: std.Json + Part + std.Clone + std.Storable>(r: Running<G>, w: World<G>, known: Vec<str>, draw: (World<G>, mut Draw) -> (), player: u64) -> Scenery fails { Refusal } {
+fn Running.seen<G: std.Json + Part + std.Clone + std.Storable>(mut r: Running<G>, w: World<G>, known: Vec<str>, draw: (World<G>, mut Draw) -> (), player: u64, after: Option<u64>) -> Scenery fails { Refusal } {
     w.check_player(player)?
     let on = w.players[player - 1].canvas ?? r.canvas
-    let s = w.scenery(on.width, on.height, known, draw, player)?
+    let s = if after is .Some(n) {
+        let (s, now) = w.noted_scenery(on.width, on.height, known, draw, player, r.pictures + 1)?
+        r.pictures += 1
+        // Somebody else may have asked for a picture in between.
+        if std.mem.replace(mut r.noted, .None) is .Some(before) { if before.number == n { s.follows = now.after(before) } }
+        r.noted = .Some(now)
+        s
+    } else { w.scenery(on.width, on.height, known, draw, player)? }
     if !r.stretch.is_usual() { s.stretch = .Some(r.stretch) }
     s
 }

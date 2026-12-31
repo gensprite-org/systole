@@ -1,0 +1,188 @@
+/// How a picture follows the one before it: which of its things were which ones there. A viewer that knows this can draw what is between
+/// two ticks, and how each thing moves.
+///
+/// Only the game can tell. It knows things by their IDs, and what has just come, was put somewhere else, or belongs to another scene. So it
+/// remembers what was in the last picture, and says for each thing in the next one where it was in the lists of that one. The viewer has
+/// both pictures, so no place has to be sent twice.
+namespace systole
+
+/// Which things of a picture were which ones in the picture before. Each list has a number of 32 bits for each thing, in base64: where it was
+/// in the same list of that picture, or [[NEW]]. A list is empty if everything is where it was.
+@derive(std.Json) pub struct Follows {
+    /// The number of the picture before, and how many ticks later this one is. That can be none, if only the interface has changed.
+    after: u64
+    ticks: u64
+    /// Whether the camera is another one, or somewhere else at once. Then it doesn't glide there.
+    @std.Json(omit_empty) cut: Option<bool> = .None
+    /// All things in all groups, one group after the other. Particles aren't counted, because where they are at any time follows from the
+    /// time. Only what they come from is listed, in `sprays`.
+    @std.Json(omit_empty) things: str = ""
+    @std.Json(omit_empty) sprays: str = ""
+    @std.Json(omit_empty) shown: str = ""
+    @std.Json(omit_empty) copies: str = ""
+    @std.Json(omit_empty) lights: str = ""
+}
+
+/// In such a list: it wasn't there before, or it was put somewhere else at once.
+pub const NEW: u32 = 4294967295
+
+/// What something may always move in a tick, in meters: 30 a second. Nobody can see that a step this short was none.
+const STEP: f64 = 0.5
+/// The same for a flat camera, as a part of the picture's height, because the games that have one measure in all kinds of units, and for what
+/// `draw` puts on the screen, as a part of its width.
+const FLAT_STEP: f64 = 0.03
+const SCREEN_STEP: f64 = 0.1
+/// Whatever is faster than that may get so many times faster from one tick to the next.
+const FASTER: f64 = 3.0
+/// The cosines of how far a camera may always turn in a tick, and how far at most if it was turning already: 25 and 45 degrees.
+const TURN_STEP: f64 = 0.9063077870366499
+const MOST_TURN: f64 = 0.7071067811865476
+/// Pictures that are more ticks apart have nothing to do with each other.
+const MOST_APART: u64 = 8
+
+/// Something that things in a picture belong to: an entity, or a single thing that `draw` has added. `who` is a number for its ID, or for what
+/// it looks like and how many of those came before it. `way` is how far it came in the last tick, and `fast` how far its `vel` takes it in one.
+/// `look` is only for what `draw` has added.
+@derive(Copy) struct Owner { who: u64, at: Vec3, step: f64, fast: f64 = 0.0, look: u64 = 0, way: f64 = 0.0 }
+
+/// Whom the things belong to that are being drawn.
+@derive(Copy, Eq) enum Whose { Entity, Draw, Interface }
+
+/// What is noted of the things in a picture while it is described. A mark says for a thing which owner it has, in the upper half, and which
+/// one of its things it is.
+struct Notes {
+    /// Whether anybody wants to know.
+    on: bool = false
+    whose: Whose = .Interface
+    /// How many things of the last owner there are so far.
+    nth: u64 = 0
+    owners: Vec<Owner> = []
+    /// How many things `draw` has added that look like this, by a number for the look.
+    alike: Map<u64, u64> = Map.new()
+    /// The marks of everything in the picture, in the lists of a [[Follows]].
+    things: Vec<u64> = []
+    sprays: Vec<u64> = []
+    shown: Vec<u64> = []
+    copies: Vec<u64> = []
+    lights: Vec<u64> = []
+}
+
+/// The mark of what belongs to nobody, such as the interface.
+const NOBODY: u64 = 18446744073709551615
+
+/// What is remembered of a picture until the next one.
+struct Noted {
+    number: u64, tick: u64, loads: u64, player: u64
+    camera: str, flat: bool, eye: Eye
+    /// How far the camera came in the last tick, and the cosine of how far it turned.
+    way: f64 = 0.0, turn: f64 = 1.0
+    notes: Notes
+}
+
+/// From here on, things belong to this entity.
+fn Draw.belong_to<G>(mut d: Draw, w: World<G>, i: u64, at: Vec3) {
+    if !d.notes.on { return }
+    d.notes.whose = .Entity
+    d.notes.nth = 0
+    let speed = w.entities[i].vel().length() / TICKS_PER_SECOND.to_f64()
+    d.notes.owners.push(Owner { who: std.hash.xxh64(std.bytes.of_str(w.entities[i].id), 0), at, step: d.sight.short_step(), fast: speed })
+}
+
+/// How far something may always move in a tick when it is seen like this.
+fn Sight.short_step(s: Sight) -> f64 { if s.flat { s.half_high * 2.0 * FLAT_STEP } else { STEP } }
+
+/// The mark of the next thing, which looks like this and is there. On the screen, places are in pixels.
+fn Draw.mark(mut d: Draw, look: Look, at: Vec3, on_screen: bool) -> u64 {
+    if !d.notes.on || d.notes.whose is .Interface { return NOBODY }
+    if d.notes.whose is .Draw {
+        // Nobody has a name for these, so the first one that looks like this is the first one again.
+        let kind = std.hash.xxh64(std.bytes.of_str(look.picture), std.hash.xxh64(std.bytes.of_str(look.shape), if on_screen { 2 } else { 1 }))
+        let n = d.notes.alike.lookup(kind) ?? 0
+        d.notes.alike.insert(kind, n + 1)
+        d.notes.owners.push(Owner { who: std.hash.xxh64(std.bytes.of_str("$n"), kind), at, step: if on_screen { d.width * SCREEN_STEP } else { d.sight.short_step() }, look: kind })
+        return (d.notes.owners.len() - 1) << 32
+    }
+    let out = (d.notes.owners.len() - 1) << 32 | d.notes.nth
+    d.notes.nth += 1
+    out
+}
+
+/// Notes the lights, in the order of [[World.lights]].
+fn World.light_marks<G>(w: World<G>, mut d: Draw) {
+    for i in 0..w.entities.len() {
+        if w.entities[i].light is .None || !w.is_shown(i) { continue }
+        d.belong_to(w, i, w.place(i).at)
+        // An entity can have a mesh and a light, and is then listed twice.
+        d.notes.owners[d.notes.owners.len() - 1].who ^= LIGHT_MARK
+        d.notes.lights.push((d.notes.owners.len() - 1) << 32)
+    }
+}
+const LIGHT_MARK: u64 = 0x5bd1e9955bd1e995
+
+/// Whether something that has come this far in a tick can only have been put there.
+fn has_jumped(way: f64, step: f64, before: f64, fast: f64) -> bool { way > std.f64.max(step, std.f64.max(before * FASTER, fast * 2.0)) }
+
+/// For each owner now, which one it was before, or [[NEW]]. It also learns how far it has come.
+fn Noted.same_owners(mut now: Noted, before: Noted, ticks: f64) -> Vec<u32> {
+    let out: Vec<u32> = Vec.with_capacity(now.notes.owners.len())
+    // Mostly they are the same ones in the same order.
+    let places: Map<u64, u32> = Map.new()
+    for i in 0..now.notes.owners.len() {
+        let own = now.notes.owners[i]
+        let old = NEW
+        if i < before.notes.owners.len() && before.notes.owners[i].who == own.who { old = i.to_u32() } else {
+            if places.len() == 0 { for k in 0..before.notes.owners.len() { places.insert(before.notes.owners[k].who, k.to_u32()) } }
+            old = places.lookup(own.who) ?? NEW
+        }
+        // If there are more or fewer that look alike than before, nobody knows which one is gone.
+        if old != NEW && own.look != 0 && now.notes.alike.lookup(own.look) != before.notes.alike.lookup(own.look) { old = NEW }
+        if old != NEW {
+            let was = before.notes.owners[old.to_u64()]
+            let way = own.at.sub(was.at).length() / ticks
+            now.notes.owners[i].way = way
+            if has_jumped(way, own.step, was.way, std.f64.max(own.fast, was.fast)) { old = NEW }
+        }
+        out.push(old)
+    }
+    out
+}
+
+/// One of the lists of a [[Follows]].
+fn same_things(now: Vec<u64>, before: Vec<u64>, owners: Vec<u32>) -> str {
+    let out: Vec<u8> = Vec.with_capacity(now.len() * 4)
+    let places: Map<u64, u32> = Map.new()
+    let is_same = now.len() == before.len()
+    for i in 0..now.len() {
+        let old = NEW
+        if now[i] != NOBODY {
+            let owner = owners[now[i] >> 32]
+            if owner != NEW {
+                let mark = owner.to_u64() << 32 | (now[i] & 4294967295)
+                if i < before.len() && before[i] == mark { old = i.to_u32() } else {
+                    if places.len() == 0 { for k in 0..before.len() { if before[k] != NOBODY { places.insert(before[k], k.to_u32()) } } }
+                    old = places.lookup(mark) ?? NEW
+                }
+            }
+        }
+        if old.to_u64() != i { is_same = false }
+        out.push_u32_le(old)
+    }
+    if is_same { "" } else { packed(out) }
+}
+
+/// How this picture follows another one, or nothing if they have nothing to do with each other.
+fn Noted.after(mut now: Noted, before: Noted) -> Option<Follows> {
+    if now.player != before.player || now.loads != before.loads || now.tick < before.tick || now.tick - before.tick > MOST_APART { return .None }
+    let ticks = std.num.max(now.tick - before.tick, 1).to_f64()
+    let owners = now.same_owners(before, ticks)
+    now.way = now.eye.at.sub(before.eye.at).length() / ticks
+    now.turn = std.f64.min(now.eye.forward.dot(before.eye.forward), now.eye.up.dot(before.eye.up))
+    // Three times the angle, from its cosine.
+    let least = std.f64.max(std.f64.min(before.turn * (4.0 * before.turn * before.turn - 3.0), TURN_STEP), MOST_TURN)
+    let cut = now.camera != before.camera || now.flat != before.flat || now.turn < least || has_jumped(now.way, STEP, before.way, 0.0)
+    .Some(Follows {
+        after: before.number, ticks: now.tick - before.tick, cut: if cut { .Some(true) } else { .None }
+        things: same_things(now.notes.things, before.notes.things, owners), sprays: same_things(now.notes.sprays, before.notes.sprays, owners), shown: same_things(now.notes.shown, before.notes.shown, owners)
+        copies: same_things(now.notes.copies, before.notes.copies, owners), lights: same_things(now.notes.lights, before.notes.lights, owners)
+    })
+}
