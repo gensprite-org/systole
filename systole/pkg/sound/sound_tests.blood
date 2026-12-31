@@ -93,6 +93,24 @@ test "a loop goes on from its start, and pitch makes it faster" {
     assert near(quick[2 * 20], 400.0 / 32768.0) && near(quick[2 * 60], 0.0)
 }
 
+test "a loop that the game has started over goes on without a jump" {
+    let m = Mixer.new()
+    // One second long.
+    m.add("a.wav", Sound { rate: 1000, channels: 1, samples: [(i * 10).to_i16() for i in 0..1000u64] })
+    let p = playing("a", "a.wav", 1.0, 0.0)
+    p.loops = true
+    m.hear([p.clone()])
+    let _first = m.next(46080)
+    // The mixer is 0.96 seconds into it, and the game is 0.06 ahead of that, past the end.
+    p.time = 0.02
+    m.hear([p.clone()])
+    assert near(m.next(1)[0], 9600.0 / 32768.0)
+    // Further apart than that, it goes where the game is.
+    p.time = 0.5
+    m.hear([p])
+    assert near(m.next(1)[0], 5000.0 / 32768.0)
+}
+
 test "very loud sounds are bent, not cut" {
     let m = Mixer.new()
     m.add("a.wav", flat(32000, 480))
