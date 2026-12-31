@@ -59,13 +59,14 @@ pub fn Mixer.hear(mut m: Mixer, all: Vec<Playing>) {
     for i in 0..had.len() { if !had[i] { m.voices[i].to = [0.0, 0.0] } }
 }
 
-fn Mixer.seconds(m: Mixer, file: str) -> f64 { if (try m.sounds.get_str(file)).ok() is .Some(s) { s.frames().to_f64() / s.rate.to_f64() } else { 0.0 } }
+// A view, here and in [[Mixer.next]]: `get_str` would copy the whole sound, many megabytes for a piece of music.
+fn Mixer.seconds(m: Mixer, file: str) -> f64 { if m.sounds.get_view_str(file) is .Some(s) { s.frames().to_f64() / s.rate.to_f64() } else { 0.0 } }
 
 /// The next moments, left and right in turn, from -1 to 1.
 pub fn Mixer.next(mut m: Mixer, frames: u64) -> Vec<f32> {
     let sum: Vec<f64> = Vec.filled(frames * 2, 0.0f64)
     for v in 0..m.voices.len() {
-        let .Some(s) = (try m.sounds.get_str(m.voices[v].file)).ok() else { continue }
+        let .Some(s) = m.sounds.get_view_str(m.voices[v].file) else { continue }
         let voice = m.voices[v].clone()
         let n = s.frames()
         if voice.ended || n < 2 { voice.ended = true; voice.volume = voice.to; m.voices[v] = voice; continue }
