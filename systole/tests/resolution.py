@@ -22,6 +22,9 @@ def picture(resolution, more=[], effects=[], hud=True, size=(WIDE, HIGH), **env)
     camera = {"background": "#405060", **({"resolution": resolution} if resolution else {})}
     g = Game([{"id": "eye", "transform": {"pos": at(0, 1.4, 5)}, "camera": camera, "effects": effects}, *WORLD, *more, *([HUD] if hud else [])]); g.look(False)
     return drawn(g.end(), size=size, STILLS="1", **env)[0]
+def coarse(p):
+    """As if it had been drawn with half of the pixels each way."""
+    return [p[(y // 2 * 2 * WIDE + x // 2 * 2) * 4 + k] for y in range(HIGH) for x in range(WIDE) for k in range(4)]
 def mean_off(a, b): return sum(abs(a[i] - b[i]) for i in range(len(a)) if i % 4 != 3) / (len(a) * .75)
 
 with tempfile.TemporaryDirectory() as tmp:
@@ -35,9 +38,11 @@ with tempfile.TemporaryDirectory() as tmp:
         # Its edges are a little softer, which can move the middle of a thing, but not that of all of them.
         places = [(column(bare_full, color), column(bare_half, color)) for color in ("red", "green", "blue")]
         check(f"{name}: everything is where it was", all(a and b and abs(a - b) < 1 for a, b in places) and abs(sum(a - b for a, b in places)) < 1, places)
-        # The words are over the background, which looks the same either way.
-        left = lambda p: [p[(y * WIDE + x) * 4:(y * WIDE + x) * 4 + 3] for y in range(12, 50) for x in range(12, 130)]
-        check(f"{name}: the interface has all its pixels", left(full) == left(half) != left(bare_full), sum(a != b for a, b in zip(left(full), left(half))))
+        # The glow of bloom gets to the background behind the words, and is rounded a little differently there. So with the interface, no dot may differ
+        # by more than it does without.
+        corner = [(y * WIDE + x) * 4 + k for y in range(12, 50) for x in range(12, 130) for k in range(3)]
+        beyond = lambda p: sum(abs(full[i] - p[i]) > abs(bare_full[i] - bare_half[i]) for i in corner)
+        check(f"{name}: the interface has all its pixels", beyond(half) == 0 and beyond(bare_full) > 500 and beyond(coarse(full)) > 500, (beyond(half), beyond(bare_full), beyond(coarse(full))))
     # A window of another shape has bars beside the picture.
     tall = (WIDE, HIGH * 2); a, b = picture(None, size=tall), picture(.5, size=tall)
     bars = lambda p: p[:WIDE * 4 * (HIGH // 2 - 2)]
