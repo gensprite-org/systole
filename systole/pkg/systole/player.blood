@@ -6,8 +6,10 @@ namespace systole
 /// there already, and `gone` says that the window is being closed. An exported page needs none of these three. `window` is
 /// how large the window is. With it the mouse is in pixels of the window, until [[Beat.fitted]] has found out what that is in the
 /// picture, and `canvas`, which is how large the picture has to be for it, if that depends on the window. `pads` are the gamepads, as they
-/// are held right now, or nothing if there are none and were none.
-@derive(std.Json) pub struct Beat { seen: u64 = 0, known: Vec<str> = [], pressed: Vec<str> = [], released: Vec<str> = [], point: Option<Moved> = .None, typed: Vec<str> = [], gone: bool = false, @std.Json(omit_empty) window: Option<WindowSize> = .None, @std.Json(omit_empty) canvas: Option<Canvas> = .None, @std.Json(omit_empty) pads: Option<Vec<Pad>> = .None }
+/// are held right now, or nothing if there are none and were none. A viewer that draws what is between ticks says how many pictures it draws
+/// for `each` of them, see [[Pace]], and the number of the last one that it got, or 0, to hear how the next one `follows` it. `drawn` is how
+/// many it has drawn since it was opened, and `took` how many milliseconds the graphics card needed for the last one, which only a page tells.
+@derive(std.Json) pub struct Beat { seen: u64 = 0, known: Vec<str> = [], pressed: Vec<str> = [], released: Vec<str> = [], point: Option<Moved> = .None, typed: Vec<str> = [], gone: bool = false, @std.Json(omit_empty) window: Option<WindowSize> = .None, @std.Json(omit_empty) canvas: Option<Canvas> = .None, @std.Json(omit_empty) pads: Option<Vec<Pad>> = .None, @std.Json(omit_empty) each: Option<u64> = .None, @std.Json(omit_empty) follows: Option<u64> = .None, @std.Json(omit_empty) drawn: Option<u64> = .None, @std.Json(omit_empty) took: Option<f64> = .None }
 
 @derive(Copy, std.Json) pub struct WindowSize { width: f64, height: f64 }
 
@@ -44,6 +46,8 @@ pub struct Hands {
     tired: Vec<str> = []
     /// In nanoseconds. It is a little less than nothing after a tick that came a moment early.
     owed: i64 = 0
+    /// How much of the next tick has passed, from 0 to 1.
+    part: f64 = 0.0
     /// The size of the picture that the game knows of.
     canvas: Option<Canvas> = .None
 }
@@ -70,12 +74,24 @@ fn Hands.note(mut h: Hands, key: str, is_down: bool) {
     if is_down { h.keys.push(key.clone()) }
 }
 
-/// How many ticks are due when so many nanoseconds have `passed`.
-pub fn Hands.due(mut h: Hands, passed: u64) -> u64 {
+/// How many ticks are due when so many nanoseconds have `passed`. If each of them has a whole number of pictures, `each`, and this is asked
+/// for every picture, then a tick comes with exactly every so-many-th one, and what clocks and computers are early or late doesn't count.
+pub fn Hands.due(mut h: Hands, passed: u64, each: u64 = 1) -> u64 {
     h.owed = std.num.min(h.owed + std.num.min(passed, (MOST_DUE * TICK_TIME).to_u64()).to_i64(), MOST_DUE * TICK_TIME)
+    if each > 1 {
+        let step = TICK_TIME.to_f64() / each.to_f64()
+        let count = std.f64.max(std.f64.round(h.owed.to_f64() / step), 0.0)
+        // A screen isn't exactly as fast as it says either. So time follows it little by little.
+        h.owed += ((count * step - h.owed.to_f64()) / 8.0).to_i64()
+        let due = count.to_u64() / each
+        h.owed -= due.to_i64() * TICK_TIME
+        h.part = (count.to_u64() % each).to_f64() / each.to_f64()
+        return due
+    }
     // Clocks aren't exact, and a screen with 60 pictures a second should get a tick for each.
     let due = std.num.max(h.owed + TICK_TIME / 100, 0) / TICK_TIME
     h.owed -= due * TICK_TIME
+    h.part = std.f64.clamp(h.owed.to_f64() / TICK_TIME.to_f64(), 0.0, 1.0)
     due.to_u64()
 }
 

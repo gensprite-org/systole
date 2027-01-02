@@ -27,6 +27,33 @@ fn Painter.ready_small(mut p: Painter, d: bgpu.Device, width: u32, height: u32) 
     new
 }
 
+/// Where the world is drawn if a camera has fewer pixels than the target, and what makes that larger. Scenes with the `camera` curve don't need
+/// it, because there the last step makes the picture larger, too.
+@derive(Copy) struct Fewer { samples: bgpu.TextureView, view: bgpu.TextureView, group: bgpu.BindGroup, place: bgpu.Buffer }
+
+fn Painter.fewer_of(p: Painter, d: bgpu.Device, samples: bgpu.TextureView, width: u32, height: u32) -> Fewer needs { Gpu } {
+    let texture = d.create_texture(size: .{ width: width, height: height }, format: p.format, usage: bgpu_types.TextureUsages.RENDER_ATTACHMENT | bgpu_types.TextureUsages.TEXTURE_BINDING)
+    let on = d.create_view(texture)
+    d.drop(texture)
+    let place = d.create_buffer(size: 256, usage: bgpu_types.BufferUsages.UNIFORM | bgpu_types.BufferUsages.COPY_DST)
+    Fewer { samples, view: on, group: d.create_bind_group(layout: p.effect_layout, entries: [.{ binding: 9, resource: .TextureView(on) }, .{ binding: 10, resource: .Sampler(p.soft) }, .{ binding: 11, resource: .Buffer(.{ buffer: place, size: .Some(STEP_SIZE) }) }]), place }
+}
+
+fn Fewer.release(f: Fewer, d: bgpu.Device) needs { Gpu } { d.drop(f.samples); d.drop(f.view); d.drop(f.place) }
+
+/// Draws it in the part `onto` of `p.samples`, and the background around it. `target` gets the result, unless an interface still has to be
+/// drawn on it.
+fn Painter.enlarge_world(mut p: Painter, d: bgpu.Device, mut encoder: bgpu.CommandEncoder, f: Fewer, onto: (f64, f64, f64, f64), background: Vec<f32>, target: Option<bgpu.TextureView>) needs { Gpu } {
+    d.write_buffer(f.place, 0, bgpu.bytes_of([onto.0.to_f32(), onto.1.to_f32(), onto.2.to_f32(), onto.3.to_f32(), 0.0f32, 0.0, 0.0, 0.0]))
+    let b = background
+    let pass = encoder.begin_render_pass(color_attachments: [.Some(.{ view: p.samples, resolve_target: target, ops: .{ load: .Clear(.{ r: b[0].to_f64(), g: b[1].to_f64(), b: b[2].to_f64(), a: 1.0 }), store: if target is .Some(_) { .Discard } else { .Store } } })])
+    pass.set_scissor_rect(onto.0.to_u32(), onto.1.to_u32(), onto.2.to_u32(), onto.3.to_u32())
+    pass.set_pipeline(p.pipeline(d, Kind { vertex: "whole_picture", fragment: "enlarge_smoothly", mix: .Solid }))
+    pass.set_bind_group(0, f.group, [0u32])
+    pass.draw(0..3)
+    pass.end(mut encoder)
+}
+
 /// Draws the small picture in this part of the target, and the background around it.
 fn Painter.enlarge(mut p: Painter, d: bgpu.Device, small: Small, target: bgpu.TextureView, frame: (f64, f64, f64, f64), background: Vec<f32>) needs { Gpu } {
     d.write_buffer(small.place, 0, bgpu.bytes_of([frame.0.to_f32(), frame.1.to_f32(), frame.2.to_f32(), frame.3.to_f32(), 0.0f32, 0.0, 0.0, 0.0]))

@@ -1,0 +1,274 @@
+/// What is between two pictures of a game. The game says which things in a picture were which ones in the picture before, see
+/// [[systole.Follows]], and here everything is put where it was at a moment between them.
+namespace systole_view
+
+/// Which things of a picture were which ones in the picture with this `number`. Without a list, each has the same place in both.
+struct Links { number: u64, things: Option<Vec<u32>> = .None, sprays: Option<Vec<u32>> = .None, shown: Option<Vec<u32>> = .None, copies: Option<Vec<u32>> = .None, lights: Option<Vec<u32>> = .None }
+
+fn list_of(text: str) -> Option<Vec<u32>> {
+    if text == "" { return .None }
+    let data = unpacked(text)
+    .Some([std.bytes.load_u32_le(data, i * 4) for i in 0..data.len() / 4])
+}
+
+fn Links.of(f: systole.Follows) -> Links { Links { number: f.after, things: list_of(f.things), sprays: list_of(f.sprays), shown: list_of(f.shown), copies: list_of(f.copies), lights: list_of(f.lights) } }
+
+/// The place in the other picture of what has the place `i` in this one. That one has `count` things.
+fn same_in(list: Option<Vec<u32>>, i: u64, count: u64) -> Option<u64> {
+    let n = if list is .Some(all) { if i < all.len() { all[i] } else { systole.NEW } } else { i.to_u32() }
+    if n == systole.NEW || n.to_u64() >= count { .None } else { .Some(n.to_u64()) }
+}
+
+/// One step after the other.
+fn chained(a: Option<Vec<u32>>, b: Option<Vec<u32>>) -> Option<Vec<u32>> {
+    let .Some(first) = a else { return b.clone() }
+    let .Some(second) = b else { return a.clone() }
+    .Some([if n == systole.NEW || n.to_u64() >= second.len() { systole.NEW } else { second[n.to_u64()] } for n in first])
+}
+
+fn Links.then(a: Links, b: Links) -> Links { Links { number: b.number, things: chained(a.things, b.things), sprays: chained(a.sprays, b.sprays), shown: chained(a.shown, b.shown), copies: chained(a.copies, b.copies), lights: chained(a.lights, b.lights) } }
+
+/// A picture as it is drawn: a description whose groups have no `data`, and beside it the rows of all of them, one group after the other.
+/// `starts` says where those of each group begin. `links` lead to pictures before it, by their numbers.
+pub struct Moment {
+    s: systole.Scenery
+    rows: Vec<u8>
+    starts: Vec<u64>
+    number: u64 = 0
+    links: Vec<Links> = []
+    /// Whether the camera has jumped here, if that is known.
+    cut: Option<bool> = .None
+    /// How many ticks have passed since the last picture that was drawn.
+    passed: f64 = 1.0
+}
+
+/// A picture as the game has described it.
+pub fn Moment.of(move s: systole.Scenery) -> Moment {
+    let rows: Vec<u8> = []
+    let starts: Vec<u64> = []
+    for i in 0..s.groups.len() {
+        starts.push(rows.len())
+        if s.groups[i].spray is .Some(_) { continue }
+        let own = unpacked(s.groups[i].data)
+        s.groups[i].data = ""
+        // A group that doesn't hold what it says is left out.
+        if own.len() == s.groups[i].count * THING_SIZE { rows.append_move(move own) }
+    }
+    starts.push(rows.len())
+    let number = s.number ?? 0
+    let m = Moment { s, rows, starts, number }
+    if m.s.follows is .Some(f) { m.links = [Links.of(f)]; m.cut = .Some(f.cut == .Some(true)) }
+    m
+}
+
+fn Moment.link_to(m: Moment, number: u64) -> Option<Links> {
+    if number != 0 { for x in m.links { if x.number == number { return .Some(x.clone()) } } }
+    .None
+}
+
+/// The last two pictures of a game, and which moment was drawn last.
+pub struct Reel {
+    /// The older one first, if they follow each other.
+    frames: Vec<Moment> = []
+    /// How many ticks lie between them.
+    ticks: u64 = 0
+    /// The time of the newer one and of what was drawn last, in ticks since the beginning.
+    clock: f64 = 0.0
+    drawn: f64 = 0.0
+}
+
+/// Takes the next picture.
+pub fn Reel.take(mut r: Reel, move s: systole.Scenery) {
+    let ticks: u64 = if s.follows is .Some(f) { f.ticks } else { 1 }
+    let m = Moment.of(move s)
+    let last = r.frames.len()
+    r.clock += ticks.to_f64()
+    if last == 0 || m.links.len() == 0 { r.frames = [m]; r.ticks = 0; return }
+    if m.links[0].number != r.frames[last - 1].number { r.frames = [m]; r.ticks = 0; return }
+    // Shapes that nobody has drawn yet are still needed.
+    if r.frames[last - 1].s.models.len() > 0 { let more = std.mem.replace(mut r.frames[last - 1].s.models, []); more.append_cloned(m.s.models); m.s.models = more }
+    if ticks == 0 {
+        // The same tick once more, for example because the mouse has moved. It still comes after the one before it.
+        if last > 1 { if r.frames[1].link_to(r.frames[0].number) is .Some(x) { m.links.push(m.links[0].then(x)) } }
+        if r.frames[last - 1].cut == .Some(true) { m.cut = .Some(true) }
+        r.frames[last - 1] = m
+        return
+    }
+    if last > 1 { let _old = try r.frames.remove(0) }
+    r.frames.push(m)
+    r.ticks = ticks
+}
+
+/// How many ticks lie between the last two pictures, or 0 if there is nothing between them.
+pub fn Reel.ticks(r: Reel) -> u64 { if r.frames.len() < 2 { 0 } else { r.ticks } }
+
+fn Reel.time_at(r: Reel, by: f64) -> f64 { r.clock - (1.0 - by) * r.ticks().to_f64() }
+
+/// Whether this is the moment that was drawn last.
+pub fn Reel.is_drawn(r: Reel, by: f64) -> bool { std.f64.abs(r.time_at(by) - r.drawn) < 0.0001 }
+
+/// What there is to draw: with 1 the newer picture as it is, with 0 where everything in it was in the older one, and else what is between.
+/// It has to be drawn, and what it needs has to be here already: see [[Painter.bring]].
+pub fn Reel.at(mut r: Reel, by: f64) -> Option<Moment> {
+    let last = r.frames.len()
+    if last == 0 { return .None }
+    let part = if last < 2 { 1.0 } else { std.f64.clamp(by, 0.0, 1.0) }
+    let time = r.time_at(part)
+    // The painter keeps the shapes that a game has made.
+    let models = std.mem.replace(mut r.frames[last - 1].s.models, [])
+    let now = r.frames[last - 1].clone()
+    now.s.models = models
+    now.passed = time - r.drawn
+    r.drawn = time
+    if part < 1.0 { if now.link_to(r.frames[0].number) is .Some(x) { now.go_back(r.frames[0], x, part, r.ticks) } }
+    .Some(now)
+}
+
+// ---- Between two places ----
+
+/// The place in the first 12 of the numbers of a row.
+fn place_in(rows: [u8], at: u64) -> systole.Place {
+    let n = [std.f32.from_bits(std.bytes.load_u32_le(rows, at + k * 4)).to_f64() for k in 0..12u64]
+    systole.Place { at: systole.vec3(n[3], n[7], n[11]), x: systole.vec3(n[0], n[4], n[8]), y: systole.vec3(n[1], n[5], n[9]), z: systole.vec3(n[2], n[6], n[10]) }
+}
+fn put_place(mut rows: Vec<u8>, at: u64, p: systole.Place) {
+    let n: [f64; 12] = [p.x.x, p.y.x, p.z.x, p.at.x, p.x.y, p.y.y, p.z.y, p.at.y, p.x.z, p.y.z, p.z.z, p.at.z]
+    for k in 0..12u64 { std.bytes.store_u32_le_slice(mut rows, at + k * 4, n[k].to_f32().to_bits()) }
+}
+fn is_same_place(a: [u8], i: u64, b: [u8], k: u64) -> bool {
+    for n in 0..6u64 { if std.bytes.load_u64_le(a, i + n * 8) != std.bytes.load_u64_le(b, k + n * 8) { return false } }
+    true
+}
+
+fn toward(a: systole.Vec3, b: systole.Vec3, by: f64) -> systole.Vec3 { a.add(b.sub(a).times(by)) }
+fn part_of(a: f64, b: f64, by: f64) -> f64 { a + (b - a) * by }
+
+/// A direction between two others that keeps its length on the way. There is none if they are so far apart that nobody can tell which way it
+/// went, as when a picture is flipped.
+fn way_between(a: systole.Vec3, b: systole.Vec3, by: f64) -> Option<systole.Vec3> {
+    let (long, far) = (a.length(), b.length())
+    if long == 0.0 || far == 0.0 { return .Some(toward(a, b, by)) }
+    if a.dot(b) < long * far * 0.2 { return .None }
+    .Some(toward(a.times(1.0 / long), b.times(1.0 / far), by).unit().times(part_of(long, far, by)))
+}
+
+fn place_between(a: systole.Place, b: systole.Place, by: f64) -> systole.Place {
+    let at = toward(a.at, b.at, by)
+    if way_between(a.x, b.x, by) is .Some(x) { if way_between(a.y, b.y, by) is .Some(y) { if way_between(a.z, b.z, by) is .Some(z) { return systole.Place { at, x, y, z } } } }
+    systole.Place { at, x: b.x, y: b.y, z: b.z }
+}
+
+/// A camera, as the numbers of [[systole.Scenery]] tell of it: where it stands and its directions, half of what it sees to the side and up, one
+/// meter away or, if it is `flat`, anywhere, and how its depths are counted.
+@derive(Copy) struct Lens { stand: systole.Place, wide: f64, high: f64, deep: f64, more: f64, flat: bool }
+
+fn lens_of(eye: Vec<f32>) -> Option<Lens> {
+    if eye.len() != 20 { return .None }
+    let row = [systole.vec3(eye[i * 4].to_f64(), eye[i * 4 + 1].to_f64(), eye[i * 4 + 2].to_f64()) for i in 0..4u64]
+    let at = systole.vec3(eye[16].to_f64(), eye[17].to_f64(), eye[18].to_f64())
+    for i in 0..3u64 { if row[i].length() == 0.0 { return .None } }
+    .Some(Lens { stand: systole.Place { at, x: row[0].unit(), y: row[1].unit(), z: row[2].unit().times(-1.0) }, wide: 1.0 / row[0].length(), high: 1.0 / row[1].length(), deep: row[2].length(), more: eye[11].to_f64() + row[2].dot(at), flat: eye[19] > 0.5f32 })
+}
+
+/// The other way around.
+fn Lens.rows(l: Lens) -> Vec<f32> {
+    let (at, ahead) = (l.stand.at, l.stand.z.times(-1.0))
+    let rows: [(systole.Vec3, f64); 4] = [(l.stand.x.times(1.0 / l.wide), 0.0), (l.stand.y.times(1.0 / l.high), 0.0), (ahead.times(l.deep), l.more), if l.flat { (systole.Vec3 {}, 1.0) } else { (ahead, 0.0) }]
+    let out: Vec<f32> = []
+    for (v, more) in rows { for x in [v.x, v.y, v.z, more - v.dot(at)] { out.push(x.to_f32()) } }
+    for x in [at.x, at.y, at.z, if l.flat { 1.0 } else { 0.0 }] { out.push(x.to_f32()) }
+    out
+}
+
+fn lens_between(a: Lens, b: Lens, by: f64) -> Lens {
+    let p = place_between(a.stand, b.stand, by)
+    // Its directions stay at right angles to each other.
+    let z = p.z.unit()
+    let x = p.y.cross(z).unit()
+    Lens { stand: systole.Place { at: p.at, x, y: z.cross(x), z }, wide: part_of(a.wide, b.wide, by), high: part_of(a.high, b.high, by), deep: part_of(a.deep, b.deep, by), more: part_of(a.more, b.more, by), flat: b.flat }
+}
+
+/// How a camera sees a place, whose directions have length 1 and right angles.
+fn in_eyes_of(camera: systole.Place, p: systole.Place) -> systole.Place {
+    let v = [systole.vec3(v.dot(camera.x), v.dot(camera.y), v.dot(camera.z)) for v in [p.at.sub(camera.at), p.x, p.y, p.z]]
+    systole.Place { at: v[0], x: v[1], y: v[2], z: v[3] }
+}
+
+/// The three cameras that count between two pictures: the older one, the newer one, and the one that is drawn.
+@derive(Copy) struct Views { before: systole.Place, now: systole.Place, here: systole.Place }
+
+/// What the camera holds moves with it, so it is only looked at how it moves in front of it. Otherwise it would come closer in each turn.
+fn Views.between(v: Views, a: systole.Place, b: systole.Place, by: f64, held: bool) -> systole.Place {
+    if !held { return place_between(a, b, by) }
+    v.here.around(place_between(in_eyes_of(v.before, a), in_eyes_of(v.now, b), by))
+}
+
+fn numbers_between(a: Vec<f64>, b: Vec<f64>, by: f64, v: Views, held: bool) -> Vec<f64> { if a.len() != 12 || b.len() != 12 || (a == b && !held) { b.clone() } else { v.between(as_place(a), as_place(b), by, held).rows() } }
+
+/// The time in a clip between two others. One that has started over or was changed by the game stays as it is.
+fn time_between(a: f64, b: f64, by: f64) -> f64 { if std.f64.abs(b - a) < 0.5 { part_of(a, b, by) } else { b } }
+
+/// Puts everything in this picture where it was `by` of the way from the one before it, which is `ticks` older.
+fn Moment.go_back(mut m: Moment, old: Moment, x: Links, by: f64, ticks: u64) {
+    let .Some(now) = lens_of(m.s.eye) else { return }
+    let .Some(was) = lens_of(old.s.eye) else { return }
+    let ago = (1.0 - by) * ticks.to_f64() / systole.TICKS_PER_SECOND.to_f64()
+    let here = if m.cut == .Some(true) || was.flat != now.flat { now } else { lens_between(was, now, by) }
+    if m.s.eye != old.s.eye { m.s.eye = here.rows() }
+    let v = Views { before: was.stand, now: now.stand, here: here.stand }
+
+    let count = old.rows.len() / THING_SIZE
+    let sprays: u64 = 0
+    let old_sprays = [g.spray.clone() for g in old.s.groups if g.spray is .Some(_)]
+    for g in 0..m.s.groups.len() {
+        let held = m.s.groups[g].look.held
+        if m.s.groups[g].spray is .Some(s) {
+            let p = systole.Place { at: s.at, x: s.x, y: s.y, z: s.z }
+            if same_in(x.sprays, sprays, old_sprays.len()) is .Some(k) { if old_sprays[k] is .Some(o) { p = v.between(systole.Place { at: o.at, x: o.x, y: o.y, z: o.z }, p, by, held) } }
+            sprays += 1
+            m.s.groups[g].spray = .Some(s.earlier(ago, p, here.stand.at, here.stand.x, here.stand.y, here.stand.z.times(-1.0)))
+            continue
+        }
+        let (over, words) = (m.s.groups[g].layer is .Over, m.s.groups[g].look.picture.starts_with(systole.FONT_PICTURE))
+        for i in m.starts[g] / THING_SIZE..m.starts[g + 1] / THING_SIZE {
+            let .Some(k) = same_in(x.things, i, count) else { continue }
+            let (at, from) = (i * THING_SIZE, k * THING_SIZE)
+            if is_same_place(m.rows, at, old.rows, from) && !held { continue }
+            let (a, b) = (place_in(old.rows, from), place_in(m.rows, at))
+            // On the screen there are no turns, only numbers.
+            let p = if over { systole.Place { at: toward(a.at, b.at, by), x: toward(a.x, b.x, by), y: toward(a.y, b.y, by), z: toward(a.z, b.z, by) } } else { v.between(a, b, by, held) }
+            // The third direction of a letter says which one it is.
+            if words { if a.z != b.z { continue }; p.z = b.z }
+            put_place(mut m.rows, at, p)
+        }
+    }
+    for i in 0..m.s.shown.len() {
+        let .Some(k) = same_in(x.shown, i, old.s.shown.len()) else { continue }
+        m.s.shown[i].place = numbers_between(old.s.shown[k].place, m.s.shown[i].place, by, v, m.s.shown[i].held)
+        if m.s.shown[i].clip == old.s.shown[k].clip { m.s.shown[i].time = time_between(old.s.shown[k].time, m.s.shown[i].time, by) }
+        if m.s.shown[i].before == old.s.shown[k].before {
+            m.s.shown[i].before_time = time_between(old.s.shown[k].before_time, m.s.shown[i].before_time, by)
+            if m.s.shown[i].clip == old.s.shown[k].clip { m.s.shown[i].mix = part_of(old.s.shown[k].mix, m.s.shown[i].mix, by) }
+        }
+        if m.s.shown[i].turns.len() == old.s.shown[k].turns.len() { for n in 0..m.s.shown[i].turns.len() {
+            let (a, b) = (old.s.shown[k].turns[n].clone(), m.s.shown[i].turns[n].clone())
+            if a.bone == b.bone && b.rot.sub(a.rot).length() < 60.0 { m.s.shown[i].turns[n].rot = toward(a.rot, b.rot, by) }
+        } }
+    }
+    for i in 0..m.s.copies.len() { if same_in(x.copies, i, old.s.copies.len()) is .Some(k) { m.s.copies[i].place = numbers_between(old.s.copies[k].place, m.s.copies[i].place, by, v, m.s.copies[i].held) } }
+    for i in 0..m.s.lights.len() / LIGHT_NUMBERS {
+        let .Some(k) = same_in(x.lights, i, old.s.lights.len() / LIGHT_NUMBERS) else { continue }
+        let (at, from) = (i * LIGHT_NUMBERS, k * LIGHT_NUMBERS)
+        // Its kind and its tags are one number, and whether it throws shadows is another. Those are no amounts.
+        if m.s.lights[at + 3] != old.s.lights[from + 3] || m.s.lights[at + 14] != old.s.lights[from + 14] { continue }
+        for n in 0..LIGHT_NUMBERS { if m.s.lights[at + n] != old.s.lights[from + n] { m.s.lights[at + n] = part_of(old.s.lights[from + n].to_f64(), m.s.lights[at + n].to_f64(), by).to_f32() } }
+        // Directions keep their length.
+        for n in [0u64, 8] {
+            // The place of a lamp is none.
+            if n == 0 && m.s.lights[at + 3].to_u32() % 4 != 0 { continue }
+            let way = systole.vec3(m.s.lights[at + n].to_f64(), m.s.lights[at + n + 1].to_f64(), m.s.lights[at + n + 2].to_f64()).unit()
+            if way != (systole.Vec3 {}) { m.s.lights[at + n] = way.x.to_f32(); m.s.lights[at + n + 1] = way.y.to_f32(); m.s.lights[at + n + 2] = way.z.to_f32() }
+        }
+    }
+    if m.s.time is .Some(t) { if t >= ago { m.s.time = .Some(t - ago) } }
+}

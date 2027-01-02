@@ -1,0 +1,214 @@
+/// How things move by themselves. `steady` and `motion_blur` know where a dot was in the last picture as long as only the camera has moved. What has
+/// moved in the world, too, is drawn once more after it, to note for each of its dots how far that came on the screen. A picture in which
+/// nothing has costs nothing.
+namespace systole_view
+
+/// What a thing takes in the buffer of where it was: three rows.
+const WAS_SIZE: u64 = 48
+/// The parts of a picture in which the longest trace is looked for, see `PARTS` in the shader.
+const PARTS_WIDE: u32 = 40
+const PARTS_HIGH: u32 = 22
+const MOTION_FORMAT: bgpu_types.TextureFormat = .Rg16Float
+
+/// Where everything was in the last picture: the rows of all groups, the places of models with their joints, and what particles came from.
+struct Last { number: u64 = 0, rows: Vec<u8> = [], places: Vec<Vec<f64>> = [], poses: Vec<u8> = [], pose_at: Vec<Option<u64>> = [], sprays: Vec<systole.Place> = [] }
+
+/// The same on the GPU, in the order of the things that are drawn now, and which of them have moved.
+struct Trail { was: bgpu.Buffer, room: u64, poses: bgpu.Buffer, pose_room: u64, moved: Vec<bool> = [] }
+
+fn trail_of(d: bgpu.Device, room: u64, pose_room: u64) -> Trail needs { Gpu } {
+    Trail { was: d.create_buffer(size: room, usage: bgpu_types.BufferUsages.VERTEX | bgpu_types.BufferUsages.COPY_DST), room, poses: d.create_buffer(size: pose_room, usage: bgpu_types.BufferUsages.UNIFORM | bgpu_types.BufferUsages.COPY_DST), pose_room }
+}
+
+fn motion_layout(d: bgpu.Device) -> bgpu.BindGroupLayout needs { Gpu } {
+    d.create_bind_group_layout(entries: [
+        uniform(0, bgpu_types.ShaderStages.VERTEX | bgpu_types.ShaderStages.FRAGMENT, SCENE_SIZE, false)
+        .{ binding: 7, visibility: bgpu_types.ShaderStages.FRAGMENT, ty: .Texture { sample_type: .Depth, view_dimension: .D2, multisampled: true } }
+    ])
+}
+/// For the joints now and before.
+fn both_poses_layout(d: bgpu.Device) -> bgpu.BindGroupLayout needs { Gpu } { d.create_bind_group_layout(entries: [uniform(0, bgpu_types.ShaderStages.VERTEX, POSE_SIZE, true), uniform(2, bgpu_types.ShaderStages.VERTEX, POSE_SIZE, true)]) }
+
+/// Whether a scene has anything that wants to know how things move.
+fn wants_motion(s: systole.Scenery) -> bool { is_full(s) && (is_steady(s) || strength_of(s, .MotionBlur) > 0.0) }
+
+/// Which things of the last picture that was drawn are in this one. An empty number is that of a picture whose game says nothing about it.
+fn Painter.links_from_last(p: Painter, m: Moment) -> Option<Links> {
+    if m.number == 0 || p.last.number == 0 { return .None }
+    if p.last.number == m.number { .Some(Links { number: m.number }) } else { m.link_to(p.last.number) }
+}
+
+fn push_rows(mut out: Vec<u8>, rows: [u8], at: u64) { for k in 0..12u64 { out.push_u32_le(std.bytes.load_u32_le(rows, at + k * 4)) } }
+
+/// Notes where everything in `data` was in the last picture. `shown` says for each row after those of the groups which model it is, and `sprays` has the
+/// rows of particles as they were, one group after the other.
+fn Painter.note_motion(mut p: Painter, d: bgpu.Device, s: systole.Scenery, m: Moment, data: [u8], starts: Vec<u64>, stands: Vec<Stands>, shown: Vec<u64>, poses: [u8], sprays: Vec<Vec<u8>>, scale: f64, high: f64) needs { Gpu } {
+    let count = data.len() / THING_SIZE
+    let links = p.links_from_last(m)
+    if links is .None { p.trail.moved = []; return }
+    let x = links ?? Links { number: 0 }
+    let was: Vec<u8> = Vec.with_capacity(count * WAS_SIZE)
+    let moved: Vec<bool> = Vec.with_capacity(count)
+    let old = p.last.rows.len() / THING_SIZE
+    let spray: u64 = 0
+    for g in 0..s.groups.len() {
+        let look = s.groups[g].look.clone()
+        let (first, end) = (starts[g] / THING_SIZE, starts[g + 1] / THING_SIZE)
+        if s.groups[g].spray is .Some(_) {
+            let own = sprays[spray].clone()
+            spray += 1
+            let fits = own.len() == (end - first) * WAS_SIZE && !look.held && look.material is .None
+            for i in first..end { if fits { push_rows(mut was, own, (i - first) * WAS_SIZE) } else { push_rows(mut was, data, i * THING_SIZE) }; moved.push(fits && !is_same_place(was, i * WAS_SIZE, data, i * THING_SIZE)) }
+            continue
+        }
+        let own = m.starts[g] / THING_SIZE
+        let is_words = look.picture.starts_with(systole.FONT_PICTURE)
+        if look.held || s.groups[g].layer is .Over || (!is_words && m.starts[g + 1] / THING_SIZE - own != end - first) {
+            for i in first..end { push_rows(mut was, data, i * THING_SIZE); moved.push(false) }
+            continue
+        }
+        // A letter becomes a part of a picture in the same way as now.
+        let rows = m.rows.slice(m.starts[g], m.starts[g + 1])
+        let any = false
+        for i in 0..rows.len() / THING_SIZE { if same_in(x.things, own + i, old) is .Some(k) { if !is_same_place(rows, i * THING_SIZE, p.last.rows, k * THING_SIZE) {
+            any = true
+            // The third direction of a letter says which one it is.
+            for n in 0..12u64 { if !(is_words && n % 4 == 2) { std.bytes.store_u32_le_slice(mut rows, i * THING_SIZE + n * 4, std.bytes.load_u32_le(p.last.rows, k * THING_SIZE + n * 4)) } }
+        } } }
+        if any && is_words { rows = p.letters(d, s, s.groups[g], rows, scale, high) ?? [] }
+        let fits = any && rows.len() == (end - first) * THING_SIZE
+        for i in first..end { if fits { push_rows(mut was, rows, (i - first) * THING_SIZE) } else { push_rows(mut was, data, i * THING_SIZE) }; moved.push(fits && !is_same_place(was, i * WAS_SIZE, data, i * THING_SIZE)) }
+    }
+    let after = starts[s.groups.len()] / THING_SIZE
+    for i in after..count {
+        let n = shown[i - after]
+        let k = if s.shown[n].held { Option<u64>.None } else { same_in(x.shown, n, p.last.places.len()) }
+        if k is .Some(n) { if p.last.places[n].len() == 12 { for v in p.last.places[n] { was.push_u32_le(v.to_f32().to_bits()) }; moved.push(!is_same_place(was, i * WAS_SIZE, data, i * THING_SIZE)); continue } }
+        push_rows(mut was, data, i * THING_SIZE)
+        moved.push(false)
+    }
+    // Joints can move while the model stays where it is.
+    let bent: Vec<u8> = poses.to_vec()
+    for x_ in stands {
+        let size = p.models[x_.built].file.joints.len() * WAS_SIZE
+        if size == 0 || x_.held { continue }
+        let .Some(k) = same_in(x.shown, x_.shown, p.last.pose_at.len()) else { continue }
+        let .Some(from) = p.last.pose_at[k] else { continue }
+        if from + size > p.last.poses.len() { continue }
+        let differs = false
+        for n in 0..size / 4 {
+            let v = std.bytes.load_u32_le(p.last.poses, from + n * 4)
+            if v != std.bytes.load_u32_le(bent, x_.pose + n * 4) { differs = true; std.bytes.store_u32_le_slice(mut bent, x_.pose + n * 4, v) }
+        }
+        if differs { moved[x_.thing / THING_SIZE] = true }
+    }
+    if !moved.contains(true) { p.trail.moved = []; return }
+    if was.len() > p.trail.room || p.trail.pose_room != p.pose_room {
+        d.drop(p.trail.was)
+        d.drop(p.trail.poses)
+        let room = p.trail.room
+        while room < was.len() { room *= 2 }
+        p.trail = trail_of(d, room, p.pose_room)
+        p.both_poses = p.both_poses_group(d)
+    }
+    p.trail.moved = moved
+    d.write_buffer(p.trail.was, 0, was)
+    if bent.len() > 0 { d.write_buffer(p.trail.poses, 0, bent) }
+}
+
+fn Painter.both_poses_group(p: Painter, d: bgpu.Device) -> bgpu.BindGroup needs { Gpu } {
+    d.create_bind_group(layout: p.both_poses_layout, entries: [.{ binding: 0, resource: .Buffer(.{ buffer: p.poses, size: .Some(POSE_SIZE) }) }, .{ binding: 2, resource: .Buffer(.{ buffer: p.trail.poses, size: .Some(POSE_SIZE) }) }])
+}
+
+/// Remembers where everything is in this picture.
+fn Painter.remember(mut p: Painter, s: systole.Scenery, m: Moment, stands: Vec<Stands>, poses: [u8]) {
+    let pose_at: Vec<Option<u64>> = [.None for _ in s.shown]
+    for x in stands { if p.models[x.built].file.joints.len() > 0 { pose_at[x.shown] = .Some(x.pose) } }
+    let sprays: Vec<systole.Place> = []
+    for g in s.groups { if g.spray is .Some(x) { sprays.push(systole.Place { at: x.at, x: x.x, y: x.y, z: x.z }) } }
+    p.last = Last { number: m.number, rows: m.rows.clone(), places: [x.place.clone() for x in s.shown], poses: poses.to_vec(), pose_at, sprays }
+}
+
+/// The parts of some ranges in which things have moved. They are counted from `first`.
+fn Trail.moved_in(t: Trail, ranges: Vec<(u64, u64)>, first: u64) -> Vec<(u64, u64)> {
+    let out: Vec<(u64, u64)> = []
+    for (a, b) in ranges { for i in a..b {
+        if !t.moved[first + i] { continue }
+        let n = out.len()
+        if n > 0 && out[n - 1].1 == i { out[n - 1] = (out[n - 1].0, i + 1) } else { out.push((i, i + 1)) }
+    } }
+    out
+}
+
+/// Draws what has moved by itself, to note how.
+fn Painter.draw_motion(mut p: Painter, d: bgpu.Device, mut encoder: bgpu.CommandEncoder, s: systole.Scenery, drawing: Drawing, view_: Edges, frame: (f64, f64, f64, f64)) needs { Gpu } {
+    let .Some(group) = p.motion_group else { return }
+    let onto = if p.full is .Some(f) { f.motion } else { return }
+    let pass = encoder.begin_render_pass(color_attachments: [.Some(.{ view: onto, ops: .{ load: .Clear(.{ r: -9.0, g: -9.0, b: 0.0, a: 1.0 }) } })])
+    pass.set_viewport(frame.0.to_f32(), frame.1.to_f32(), frame.2.to_f32(), frame.3.to_f32(), 0.0, 1.0)
+    pass.set_scissor_rect(frame.0.to_u32(), frame.1.to_u32(), frame.2.to_u32(), frame.3.to_u32())
+    pass.set_bind_group(0, group)
+    for i in 0..s.groups.len() {
+        if s.groups[i].layer is .Over { break }
+        let g = s.groups[i].look.clone()
+        let .Some(shape) = (try p.shapes.get_str(g.shape)).ok() else { continue }
+        let .Some(corners) = shape.corners else { continue }
+        let .Some(picture) = (try p.pictures.get_str(if g.picture.starts_with(systole.FONT_PICTURE) { systole.FONT_PICTURE } else { g.picture })).ok() else { continue }
+        let first = drawing.starts[i] / THING_SIZE
+        let ranges = p.trail.moved_in(p.ranges_in(s, drawing, i, shape, view_), first)
+        if ranges.len() == 0 { continue }
+        let own: Option<Worn> = if drawing.worn.groups[i] is .Some(n) { .Some(drawing.worn.all[n].clone()) } else { .None }
+        // What is clear isn't in the depths. Neither is it known where the holes of a mesh are that the game has made, but that one is.
+        pass.set_pipeline(p.pipeline(d, Kind { vertex: "in_motion", fragment: "own_motion", mix: .Solid, holes: s.groups[i].layer is .Clear, own: if own is .Some(w) { w.file.clone() } else { "" } }))
+        pass.set_bind_group(1, if shape.is_made() { p.plain_picture() } else if g.repeats { picture.repeated } else { picture.once })
+        if own is .Some(w) { pass.set_bind_group(3, w.group, [w.at]) }
+        pass.set_vertex_buffer(0, corners)
+        pass.set_vertex_buffer(1, p.things, first * THING_SIZE)
+        pass.set_vertex_buffer(2, p.trail.was, first * WAS_SIZE)
+        if shape.order is .Some(order) { pass.set_index_buffer(order, .Uint32) }
+        for (a, b) in ranges { if shape.order is .Some(_) { pass.draw_indexed(0..shape.count, 0, a..b) } else { pass.draw(0..shape.count, a..b) } }
+    }
+    for x in drawing.stands {
+        let first = x.thing / THING_SIZE
+        let ranges = p.trail.moved_in(p.copies_in(drawing, x, view_), first)
+        if ranges.len() == 0 { continue }
+        for piece in p.models[x.built].pieces.clone() {
+            if p.is_hidden(s, x, piece) { continue }
+            let own: Option<Worn> = if drawing.worn.shown[x.shown].of(p.models[x.built].file.materials[piece.material].name) is .Some(n) { .Some(drawing.worn.all[n].clone()) } else { .None }
+            let (own_file, own_clear) = if own is .Some(w) { (w.file.clone(), w.clear) } else { ("", false) }
+            let has_bones = piece.bones is .Some(_)
+            pass.set_pipeline(p.pipeline(d, Kind { vertex: if has_bones { "in_motion_bones" } else { "in_motion" }, fragment: "own_motion", mix: .Solid, hidden: hidden_side(piece, x), holes: piece.clear || x.clear || own_clear, own: own_file }))
+            pass.set_bind_group(1, p.stuff_of(d, s, x, piece))
+            if own is .Some(w) { pass.set_bind_group(3, w.group, [w.at]) }
+            pass.set_vertex_buffer(0, piece.corners)
+            pass.set_vertex_buffer(1, p.things, x.thing)
+            if piece.bones is .Some(b) { pass.set_vertex_buffer(2, b); pass.set_bind_group(2, p.both_poses, [x.pose.to_u32(), x.pose.to_u32()]) }
+            pass.set_vertex_buffer(if has_bones { 3 } else { 2 }, p.trail.was, first * WAS_SIZE)
+            pass.set_index_buffer(piece.order, .Uint32)
+            for (a, b) in ranges { pass.draw_indexed(0..piece.count, 0, a..b) }
+        }
+    }
+    pass.end(mut encoder)
+}
+
+/// A white dot, for what has no picture that counts.
+fn Painter.plain_picture(p: Painter) -> bgpu.BindGroup { if (try p.pictures.get_str("")).ok() is .Some(x) { x.once } else { p.no_picture } }
+
+/// The pipeline for that. `k.holes` is for something clear.
+fn Painter.motion_pipeline(p: Painter, d: bgpu.Device, k: Kind, name: str, module: bgpu.ShaderModule, ours: str) -> bgpu.RenderPipeline needs { Gpu } {
+    let corner = bgpu.vertex_attributes([(0, .Float32x3), (1, .Float32x3), (2, .Float32x2), (3, .Float32x4)])
+    let thing = bgpu.vertex_attributes([(4, .Float32x4), (5, .Float32x4), (6, .Float32x4), (7, .Float32x4), (8, .Float32x4)])
+    let bones = bgpu.vertex_attributes([(9, .Uint8x4), (10, .Float32x4)])
+    let was = bgpu.vertex_attributes([(13, .Float32x4), (14, .Float32x4), (15, .Float32x4)])
+    let has_bones = k.vertex.ends_with("bones")
+    let groups: Vec<Option<bgpu.BindGroupLayout>> = [.Some(p.motion_layout), .Some(p.picture_layout)]
+    if has_bones || k.own != "" { groups.push(.Some(if has_bones { p.both_poses_layout } else { p.nothing })) }
+    if k.own != "" { groups.push(.Some(p.own_layout)) }
+    let see: Vec<bnaga.PipelineConstant> = [switch_("SEES_THROUGH", k.holes)]
+    d.create_render_pipeline(
+        label: name.clone(), layout: .Some(d.create_pipeline_layout(bind_group_layouts: groups))
+        vertex: .{ module: module, entry_point: "$ours${k.vertex}", buffers: if has_bones { [.Some(.{ array_stride: CORNER_SIZE, attributes: corner }), .Some(.{ array_stride: THING_SIZE, step_mode: .Instance, attributes: thing }), .Some(.{ array_stride: BONES_SIZE, attributes: bones }), .Some(.{ array_stride: WAS_SIZE, step_mode: .Instance, attributes: was })] } else { [.Some(.{ array_stride: CORNER_SIZE, attributes: corner }), .Some(.{ array_stride: THING_SIZE, step_mode: .Instance, attributes: thing }), .Some(.{ array_stride: WAS_SIZE, step_mode: .Instance, attributes: was })] } }
+        fragment: .Some(.{ module: module, entry_point: "${ours}own_motion", constants: if k.own == "" { see } else { with_ours(see) }, targets: [.Some(.{ format: MOTION_FORMAT })] })
+        primitive: .{ cull_mode: match k.hidden { .Nothing => .None, .Back => .Some(.Back), .Front => .Some(.Front) } }
+    )
+}

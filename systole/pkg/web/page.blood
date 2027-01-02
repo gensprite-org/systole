@@ -28,6 +28,8 @@ pub struct Page<G> {
     game: systole.Running<G>
     about: systole.InPage
     hands: systole.Hands = systole.Hands {}
+    /// How many pictures are drawn of what is between two ticks.
+    pace: systole.Pace = systole.Pace {}
     /// One, if the game is played in a room, and why it isn't there right now.
     guest: Vec<systole.Guest> = []
     why: str = "Looking for the room"
@@ -139,7 +141,7 @@ fn Page.play_in_room<G: std.Json + systole.Part + std.Clone + std.Storable>(mut 
         let _ = p.ask(.Load { scene: world }, tick, draw)?
         p.hands.drop()
     }
-    if !p.guest[0].plays() { p.send(); v.show(systole.message_picture(p.why, p.about.width, p.about.height)); return true }
+    if !p.guest[0].plays() { p.send(); v.show(systole.message_picture(p.why, p.about.width, p.about.height)); v.by = 1.0; return true }
     let me = p.guest[0].player
     for r in p.hands.before(b) { p.guest[0].does(r.deeds_by(me)) }
     if p.guest[0].roll((std.f64.max(passed, 0.0) * 1e9).to_u64()) is .Some(request) {
@@ -152,8 +154,15 @@ fn Page.play_in_room<G: std.Json + systole.Part + std.Clone + std.Storable>(mut 
     let _noted = p.guest[0].take_certain()
     p.send()
     p.pass_log(tick, draw)?
-    v.show(p.game.picture(v.known(), draw, me)?)
+    v.show(p.game.picture(v.known(), draw, me, .Some(v.number()))?)
+    v.by = p.pace.mix(std.f64.clamp(p.guest[0].owed.to_f64() * TICKS / 1e9, 0.0, 1.0), v.reel.ticks(), false)
     true
+}
+const TICKS: f64 = 60.0
+
+/// Notes how long it is since the last time that the browser asked for a picture, and how long the graphics card took for one, in milliseconds.
+fn Page.keep_pace<G>(mut p: Page<G>, passed: u64, took: Option<f64>) {
+    if p.pace.goes_on() { p.pace.drew(passed) } else { p.pace.rested(passed, if took is .Some(ms) { .Some((std.f64.max(ms, 0.0) * 1e6).to_u64()) } else { .None }) }
 }
 
 /// Shows the messages of the game to whoever made it.
@@ -167,21 +176,25 @@ fn Page.pass_log<G: std.Json + systole.Part + std.Clone + std.Storable>(mut p: P
 /// too: what the player did, and how large the page is. Answers whether `v` has a new picture to draw.
 pub fn Page.play<G: std.Json + systole.Part + std.Clone + std.Storable>(mut p: Page<G>, mut v: Viewer, did: str, passed: f64, tick: (mut systole.World<G>, systole.Input, mut systole.Commands) -> (), draw: (systole.World<G>, mut systole.Draw) -> ()) -> bool needs { Keeper } fails { systole.Refusal } {
     let resized = false
+    let gone_by = (std.f64.max(passed, 0.0) * 1e9).to_u64()
     if (try std.json.decode<systole.Beat>(did)) is .Ok(beat) {
         let b = beat.fitted(p.about.stretch ?? systole.Stretch {}, p.about.width, p.about.height)
+        if gone_by > 0 { p.keep_pace(gone_by, beat.took) }
         if p.guest.len() > 0 { return p.play_in_room(mut v, b, passed, tick, draw)? }
         for r in p.hands.before(b) { if r is .Canvas { .. } { resized = true }; let _ = p.ask(r, tick, draw)? }
     }
-    let due = p.hands.due((std.f64.max(passed, 0.0) * 1e9).to_u64())
+    let due = p.hands.due(gone_by, p.pace.each)
     if due > 0 {
         let result = try p.ask(.Step { ticks: due }, tick, draw)
         // These may say why it failed.
         p.pass_log(tick, draw)?
         if result is .Err(why) { fail why.clone() }
     }
-    if due == 0 && !resized && v.scene is .Some(_) { return false }
-    v.show(p.game.picture(v.known(), draw)?)
-    true
+    let is_new = due > 0 || resized || v.scene is .None
+    if is_new { v.show(p.game.picture(v.known(), draw, 1, .Some(v.number()))?) }
+    // The page draws after each time, which shows what is new only if this has changed.
+    v.by = p.pace.mix(p.hands.part, v.reel.ticks(), p.pace.each > 1)
+    is_new
 }
 
 /// Why the game was refused, for people, with every mistake on a line of its own.

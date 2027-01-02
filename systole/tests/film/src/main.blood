@@ -1,9 +1,10 @@
 /// Draws the pictures 0.json, 1.json and so on of a folder, and writes their dots to standard output, for a program that makes a film. With `STILLS` in the environment
-/// they needn't follow each other. With `TIMES` it writes no dots, but says how long the pictures took. With `SOUND` it
+/// they needn't follow each other. With `BETWEEN` it draws so many pictures for each tick, as a window on a faster screen does: the last one of them
+/// is the tick as it is. With `TIMES` it writes no dots, but says how long the pictures took. With `SOUND` it
 /// writes what is heard meanwhile: 48000 times a second a left and a right number of 32 bits.
 namespace film
 
-fn draw_all(folder: str, assets: Vec<str>, width: u32, height: u32, stills: bool, only_times: bool) needs { systole_view.Painting, std.sys.Stdio } fails { bgpu.Error, std.json.Bad, std.sys.IoError } {
+fn draw_all(folder: str, assets: Vec<str>, width: u32, height: u32, stills: bool, only_times: bool, between: u64) needs { systole_view.Painting, std.sys.Stdio } fails { bgpu.Error, std.json.Bad, std.sys.IoError } {
     let instance = bgpu.Instance.from_env()
     defer instance.close()
     let adapter = instance.request_adapter()?
@@ -15,19 +16,25 @@ fn draw_all(folder: str, assets: Vec<str>, width: u32, height: u32, stills: bool
     let target = d.create_texture(size: .{ width: width, height: height }, format: format, usage: bgpu_types.TextureUsages.RENDER_ATTACHMENT | bgpu_types.TextureUsages.COPY_SRC, view_formats: [format.remove_srgb_suffix()])
     let view = d.create_view(target)
     let flat = d.create_view(target, format: .Some(format.remove_srgb_suffix()))
-    let n: u64 = 0
+    let (n, tick) = (0u64, 0u64)
+    let reel = systole_view.Reel {}
     let times: Vec<u64> = []
-    while (try std.sys.Fs.read("$folder/$n.json")).ok() is .Some(file) {
+    while (try std.sys.Fs.read("$folder/$tick.json")).ok() is .Some(file) {
+        tick += 1
         let s = std.json.decode<systole.Scenery>(std.text.from_utf8_lossy(file))?
         p.bring(d, s, assets)
-        let begin = std.perf.now_ns()
-        p.paint(d, s, view, flat, width, height)
-        if only_times { let _ = try d.poll(); times.push(std.perf.now_ns() - begin); n += 1; continue }
-        // Pictures that don't follow each other have to be as good as `systole shot` makes them.
-        if stills { for _ in 1..systole_view.turns(s) { p.repeat(); p.paint(d, s, view, flat, width, height) } }
-        let image = systole_view.read_back(d, target, width.to_u64(), height.to_u64())?
-        std.sys.Stdio.write_out(image.pixels.view_of())?
-        n += 1
+        reel.take(s.clone())
+        for k in 1..between + 1 {
+            let begin = std.perf.now_ns()
+            let .Some(m) = reel.at(k.to_f64() / between.to_f64()) else { continue }
+            p.paint_moment(d, move m, view, flat, width, height)
+            if only_times { let _ = try d.poll(); times.push(std.perf.now_ns() - begin); n += 1; continue }
+            // Pictures that don't follow each other have to be as good as `systole shot` makes them.
+            if stills { for _ in 1..systole_view.turns(s) { p.repeat(); p.paint(d, s, view, flat, width, height) } }
+            let image = systole_view.read_back(d, target, width.to_u64(), height.to_u64())?
+            std.sys.Stdio.write_out(image.pixels.view_of())?
+            n += 1
+        }
     }
     std.sys.Stdio.eprintln("$n pictures")
     if times.len() < 200 { return }
@@ -68,5 +75,5 @@ fn start() -> u8 needs { systole_view.Painting, std.sys.Stdio, std.sys.Env } {
     let n = args.len()
     let (width, height) = (std.num.parse_u32(args[n - 2]) ?? 1280, std.num.parse_u32(args[n - 1]) ?? 720)
     if std.sys.Env.var("SOUND") is .Some(_) { return try { mix_all(args[n - 4], args[n - 3])?; 0 } catch { _ => { std.sys.Stdio.eprintln("can't mix"); 1 } } }
-    try { draw_all(args[n - 4], [args[n - 3].clone()], width, height, std.sys.Env.var("STILLS") is .Some(_), std.sys.Env.var("TIMES") is .Some(_))?; 0 } catch { _ => { std.sys.Stdio.eprintln("can't draw"); 1 } }
+    try { draw_all(args[n - 4], [args[n - 3].clone()], width, height, std.sys.Env.var("STILLS") is .Some(_), std.sys.Env.var("TIMES") is .Some(_), std.num.max(std.num.parse_u64(std.sys.Env.var("BETWEEN") ?? "") ?? 1, 1))?; 0 } catch { _ => { std.sys.Stdio.eprintln("can't draw"); 1 } }
 }

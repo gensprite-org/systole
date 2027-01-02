@@ -72,13 +72,16 @@ struct Scene {
     develop: vec4<f32>,
     finish: vec4<f32>,
     glare: vec4<f32>,
-    // How many numbers each block has for the lamps that show in haze.
+    // How many numbers each block has for the lamps that show in haze. Then something else: 1 if anything moves by itself, 1 if this is the last
+    // picture again, and how much of the way to a new exposure is gone in this picture.
     lamps: vec4<f32>,
     // The first dot of the box of light that bounces, and how many steps there are in a meter; then how many dots it has each way.
     bounced_low: vec4<f32>,
     bounced_count: vec4<f32>,
     // How many mirrors there are along the box each way.
     mirrors: vec4<f32>,
+    // The part of the target that the finished picture fills. It is larger than `frame` if the world is drawn in fewer pixels.
+    onto: vec4<f32>,
 };
 @group(0) @binding(0) var<uniform> scene: Scene;
 // Four rows each: place or direction and kind; color and reach; the way it shines and the cosine of half its angle;
@@ -137,8 +140,9 @@ struct Stuff {
 // The bumps, how rough it is, and how much of a metal.
 @group(1) @binding(4) var relief: texture_2d<f32>;
 
-// Three rows for each joint of a model.
+// Three rows for each joint of a model, and where they were in the last picture, see `in_motion_bones`.
 @group(2) @binding(0) var<uniform> joints: array<vec4<f32>, 768>;
+@group(2) @binding(2) var<uniform> joints_was: array<vec4<f32>, 768>;
 
 // What copies of the same model have in common: their color; where the camera is that they are looked at from, and the number of the
 // picture; and the distances between which they come and go, see `coming`.
@@ -201,6 +205,18 @@ fn bent(c: Corner, b: Bones) -> Corner {
     var out = c;
     out.position = vec3<f32>(dot(x, p), dot(y, p), dot(z, p));
     out.normal = facing(vec3<f32>(x.x, y.x, z.x), vec3<f32>(x.y, y.y, z.y), vec3<f32>(x.z, y.z, z.z), c.normal);
+    return out;
+}
+
+// The same corner in the last picture.
+fn bent_was(c: Corner, b: Bones) -> Corner {
+    let j = b.which * 3u;
+    let x = joints_was[j.x] * b.share.x + joints_was[j.y] * b.share.y + joints_was[j.z] * b.share.z + joints_was[j.w] * b.share.w;
+    let y = joints_was[j.x + 1u] * b.share.x + joints_was[j.y + 1u] * b.share.y + joints_was[j.z + 1u] * b.share.z + joints_was[j.w + 1u] * b.share.w;
+    let z = joints_was[j.x + 2u] * b.share.x + joints_was[j.y + 2u] * b.share.y + joints_was[j.z + 2u] * b.share.z + joints_was[j.w + 2u] * b.share.w;
+    let p = vec4<f32>(c.position, 1.0);
+    var out = c;
+    out.position = vec3<f32>(dot(x, p), dot(y, p), dot(z, p));
     return out;
 }
 
@@ -776,6 +792,66 @@ fn away_at(pixel: vec2<i32>) -> f32 {
     return meters(d);
 }
 
+// ---- What moves by itself ----
+
+// After the world is drawn, what has moved in it is drawn once more, to note how far each of its dots came on the screen since the last
+// picture. Where nothing is noted, only the camera has moved.
+struct Was {
+    @location(13) row_x: vec4<f32>,
+    @location(14) row_y: vec4<f32>,
+    @location(15) row_z: vec4<f32>,
+};
+struct Moving {
+    @builtin(position) position: vec4<f32>,
+    // Where it is and where it was on the screen, both without the small shift that makes edges smooth. The third number is how far away.
+    @location(0) now: vec3<f32>,
+    @location(1) was: vec3<f32>,
+    @location(2) uv: vec2<f32>,
+    @location(3) cover: f32,
+};
+fn moving(c: Corner, old: Corner) -> Moving {
+    var out: Moving;
+    let p = vec4<f32>(place(c), 1.0);
+    let q = vec4<f32>(place(old), 1.0);
+    out.position = vec4<f32>(dot(scene.eye[0], p), dot(scene.eye[1], p), dot(scene.eye[2], p), dot(scene.eye[3], p));
+    out.now = vec3<f32>(dot(scene.still[0], p), dot(scene.still[1], p), dot(scene.still[3], p));
+    out.was = vec3<f32>(dot(scene.came[0], q), dot(scene.came[1], q), dot(scene.came[3], q));
+    out.uv = mix(c.part.xy, c.part.zw, c.uv);
+    out.cover = c.color.a * c.tint.a;
+    return out;
+}
+fn as_it_was(c: Corner, w: Was) -> Corner {
+    var out = c;
+    out.row_x = w.row_x;
+    out.row_y = w.row_y;
+    out.row_z = w.row_z;
+    return out;
+}
+@vertex
+fn in_motion(c: Corner, w: Was) -> Moving { return moving(moved(c), moved(as_it_was(c, w))); }
+@vertex
+fn in_motion_bones(c: Corner, b: Bones, w: Was) -> Moving { return moving(moved(bent(c, b)), moved(as_it_was(bent_was(c, b), w))); }
+
+// Whether it is something clear, which isn't in the depths. Then it counts where it covers at least half of what is behind it.
+override SEES_THROUGH: bool = false;
+@fragment
+fn own_motion(p: Moving) -> @location(0) vec4<f32> {
+    let pixel = vec2<i32>(p.position.xy);
+    // The depths were noted at other places in the pixel.
+    let near = fwidth(p.position.z) * 1.5 + 0.000001;
+    var is_seen = false;
+    for (var i = 0; i < 4; i += 1) {
+        let away = textureLoad(deep, pixel, i) - p.position.z;
+        if (away >= -near && (SEES_THROUGH || away <= near)) { is_seen = true; }
+    }
+    if (SEES_THROUGH && p.cover * textureSampleLevel(picture, picture_sampler, p.uv, 0.0).a < 0.5) { is_seen = false; }
+    if (!is_seen) { discard; }
+    // It may have been behind the camera. Then nobody can tell where it came from.
+    if (p.was.z <= 0.0001) { return vec4<f32>(0.0); }
+    let by = p.now.xy / p.now.z - p.was.xy / p.was.z;
+    return vec4<f32>(clamp(vec2<f32>(by.x, -by.y) * 0.5 * scene.frame.zw / vec2<f32>(textureDimensions(deep)), vec2<f32>(-4.0), vec2<f32>(4.0)), 0.0, 1.0);
+}
+
 // A different number from 0 to 1 for each of 16 pixels that are next to each other.
 fn grain(pixel: vec2<i32>) -> f32 {
     let x = u32(pixel.x) & 3u;
@@ -901,6 +977,32 @@ fn enlarge(@builtin(position) at: vec4<f32>) -> @location(0) vec4<f32> {
     let dot_ = floor((at.xy - step_.how.xy) / step_.how.zw * size);
     return vec4<f32>(textureLoad(before, vec2<i32>(clamp(dot_, vec2<f32>(0.0), size - 1.0)), 0).rgb, 1.0);
 }
+
+// A place between the dots of a smaller picture, looked up so that edges stay as sharp as they can: with the curve of Catmull and Rom, and never
+// brighter or darker than the dots around it. The place of the large one is in `how`.
+fn enlarged(from_: texture_2d<f32>, uv: vec2<f32>) -> vec4<f32> {
+    let size = vec2<f32>(textureDimensions(from_));
+    let at = uv * size;
+    let middle = floor(at - 0.5) + 0.5;
+    let f = at - middle;
+    let w0 = f * (-0.5 + f * (1.0 - 0.5 * f));
+    let w1 = 1.0 + f * f * (-2.5 + 1.5 * f);
+    let w2 = f * (0.5 + f * (2.0 - 1.5 * f));
+    let w3 = f * f * (-0.5 + 0.5 * f);
+    let x = array<f32, 4>(w0.x, w1.x, w2.x, w3.x);
+    let y = array<f32, 4>(w0.y, w1.y, w2.y, w3.y);
+    var sum = vec4<f32>(0.0);
+    var least = vec4<f32>(1000000.0);
+    var most = vec4<f32>(-1000000.0);
+    for (var j = 0; j < 4; j += 1) { for (var i = 0; i < 4; i += 1) {
+        let c = textureLoad(from_, clamp(vec2<i32>(middle) + vec2<i32>(i, j) - 1, vec2<i32>(0), vec2<i32>(size) - 1), 0);
+        sum += c * x[i] * y[j];
+        if (i > 0 && i < 3 && j > 0 && j < 3) { least = min(least, c); most = max(most, c); }
+    } }
+    return clamp(sum, least, most);
+}
+@fragment
+fn enlarge_smoothly(@builtin(position) at: vec4<f32>) -> @location(0) vec4<f32> { return vec4<f32>(enlarged(before, (at.xy - step_.how.xy) / step_.how.zw).rgb, 1.0); }
 
 // What is seen of the sky in this direction.
 fn sky_color(way: vec3<f32>) -> vec3<f32> {

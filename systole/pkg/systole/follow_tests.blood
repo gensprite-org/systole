@@ -1,0 +1,172 @@
+/// Tests of what a viewer hears about how one picture follows another.
+namespace systole
+
+/// Where each thing of a list was, as [[Follows]] says it. `count` is how many things there are now.
+fn places_of(list: str, count: u64) -> Vec<i64> {
+    if list == "" { return [i.to_i64() for i in 0..count] }
+    let data: Vec<u8> = std.enc.base64_decode_vec(std.bytes.of_str(list), .Standard) ?? []
+    [if std.bytes.load_u32_le(data, i * 4) == NEW { -1 } else { std.bytes.load_u32_le(data, i * 4).to_i64() } for i in 0..data.len() / 4]
+}
+
+/// What a tick does here: everything with a `body` moves by its speed, and the rest is up to the test.
+fn drift(mut w: World<TParts>, input: Input, mut cmd: Commands) {
+    for i in 0..w.entities.len() { if w.entities[i].body is .Some(_) { w.entities[i].set_pos(w.entities[i].pos().add(w.entities[i].vel().times(1.0 / 60.0))) } }
+}
+
+fn nothing_more(_w: World<TParts>, mut _d: Draw) {}
+
+/// The next picture for a viewer, after `ticks` more of them.
+fn next_drawn(mut r: Running<TParts>, ticks: u64, after: u64, draw: (World<TParts>, mut Draw) -> ()) -> Scenery needs { Outside } fails { Refusal } {
+    if ticks > 0 { let _ = r.answer(.Step { ticks }, drift, draw)? }
+    let text = r.answer(.Picture { known: [], after: .Some(after) }, drift, draw)?
+    match try std.json.decode<Scenery>(text) { .Ok(s) => s, .Err(b) => fail Refusal { code: "bad_reply", message: b.format() } }
+}
+
+fn next_picture(mut r: Running<TParts>, ticks: u64, after: u64) -> Scenery needs { Outside } fails { Refusal } { next_drawn(mut r, ticks, after, nothing_more)? }
+
+fn running(entities: str) -> Running<TParts> needs { Outside } fails { Refusal } {
+    let r = Running.new<TParts>()
+    let _ = r.answer(.Open { actions: [], width: 100, height: 100 }, drift, nothing_more)?
+    let _ = r.answer(.Load { scene: scene("{\"id\":\"eye\",\"transform\":{\"pos\":{\"z\":10}},\"camera\":{}},$entities") }, drift, nothing_more)?
+    r
+}
+
+fn change_it(mut r: Running<TParts>, id: str, change: str) needs { Outside } fails { Refusal } {
+    let _ = r.answer(.Patch { id: id.clone(), change: std.json.decode<std.json.Value>(change) ?? .Null }, drift, nothing_more)?
+}
+
+const THREE: str = "{\"id\":\"a\",\"mesh\":{\"shape\":\"cube\"},\"transform\":{},\"body\":{\"vel\":{\"x\":6},\"gravity\":0}},{\"id\":\"b\",\"mesh\":{\"shape\":\"cube\"}},{\"id\":\"c\",\"mesh\":{\"shape\":\"cube\"}}"
+
+test "a picture says which one it follows, and only if somebody asks" {
+    provide { Outside.None } {
+        let r = running(THREE)?
+        let plain = r.answer(.Picture { known: [] }, drift, nothing_more)?
+        assert !plain.contains("\"number\"") && !plain.contains("\"follows\"")
+        let first = next_picture(mut r, 0, 0)?
+        assert first.number == .Some(1) && first.follows is .None
+        let second = next_picture(mut r, 1, 1)?
+        let .Some(f) = second.follows else { assert false; return }
+        assert f.after == 1 && f.ticks == 1 && f.cut is .None && f.things == "" && f.lights == ""
+        // Other commands may look at the game in between.
+        let _ = r.answer(.Picture { known: [] }, drift, nothing_more)?
+        assert next_picture(mut r, 2, 2)?.follows is .Some(g) && g.ticks == 2
+        // Whoever has another picture hears nothing, and neither does somebody who was away for long.
+        assert next_picture(mut r, 1, 1)?.follows is .None
+        assert next_picture(mut r, 1, 4)?.follows is .Some(_)
+        assert next_picture(mut r, 60, 5)?.follows is .None
+    }
+}
+
+test "things are found again when others come and go" {
+    provide { Outside.None } {
+        let r = running(THREE)?
+        let _ = next_picture(mut r, 0, 0)?
+        let _ = r.answer(.Delete { id: "b" }, drift, nothing_more)?
+        let s = next_picture(mut r, 1, 1)?
+        let .Some(f) = s.follows else { assert false; return }
+        assert places_of(f.things, 2) == [0, 2]
+        change_it(mut r, "a", "{\"visible\":false}")?
+        assert next_picture(mut r, 1, 2)?.follows is .Some(g) && places_of(g.things, 1) == [1]
+        change_it(mut r, "a", "{\"visible\":true}")?
+        assert next_picture(mut r, 1, 3)?.follows is .Some(h) && places_of(h.things, 2) == [-1, 0]
+    }
+}
+
+test "what was put somewhere else at once doesn't glide there, but what is fast does" {
+    provide { Outside.None } {
+        let r = running(THREE)?
+        let _ = next_picture(mut r, 0, 0)?
+        // A tenth of a meter a tick is a step, and so is what a speed of 240 meters per second makes of it.
+        assert next_picture(mut r, 1, 1)?.follows is .Some(a) && a.things == ""
+        change_it(mut r, "a", "{\"body\":{\"vel\":{\"x\":240}}}")?
+        assert next_picture(mut r, 1, 2)?.follows is .Some(b) && b.things == ""
+        change_it(mut r, "b", "{\"transform\":{\"pos\":{\"y\":0.4}}}")?
+        change_it(mut r, "c", "{\"transform\":{\"pos\":{\"y\":3}}}")?
+        assert next_picture(mut r, 1, 3)?.follows is .Some(c) && places_of(c.things, 3) == [0, 1, -1]
+        // It stays where it is after that.
+        assert next_picture(mut r, 1, 4)?.follows is .Some(d) && d.things == ""
+    }
+}
+
+test "something that gets faster on its own is only taken for a jump once" {
+    provide { Outside.None } {
+        let r = running(THREE)?
+        let _ = next_picture(mut r, 0, 0)?
+        let found: Vec<i64> = []
+        let y: f64 = 0.0
+        for i in 1..6u64 {
+            y += 1.2
+            change_it(mut r, "b", "{\"transform\":{\"pos\":{\"y\":$y}}}")?
+            if next_picture(mut r, 1, i)?.follows is .Some(f) { found.push(places_of(f.things, 3)[1]) }
+        }
+        assert found == [-1, 1, 1, 1, 1]
+    }
+}
+
+test "a camera that is cut to another place or replaced doesn't glide" {
+    provide { Outside.None } {
+        let r = running("$THREE,{\"id\":\"eye-2\",\"transform\":{\"pos\":{\"z\":10}},\"camera\":{}}")?
+        let _ = next_picture(mut r, 0, 0)?
+        let n: u64 = 1
+        let cuts: Vec<bool> = []
+        // A step, a turn as fast as a mouse makes it, a jump, a look back, nothing, and another camera at the same place.
+        for (id, change) in [("eye", "{\"transform\":{\"pos\":{\"x\":0.3}}}"), ("eye", "{\"transform\":{\"rot\":{\"y\":12}}}"), ("eye", "{\"transform\":{\"pos\":{\"x\":9}}}"), ("eye", "{\"transform\":{\"rot\":{\"y\":190}}}"), ("a", "{\"tags\":[]}"), ("eye", "{\"visible\":false}")] {
+            change_it(mut r, id, change)?
+            if next_picture(mut r, 1, n)?.follows is .Some(f) { cuts.push(f.cut == .Some(true)) }
+            n += 1
+        }
+        assert cuts == [false, false, true, true, false, true]
+    }
+}
+
+test "models, copies and lights are found again too" {
+    provide { Outside.None } {
+        let lamps = "{\"id\":\"l1\",\"transform\":{},\"light\":{\"kind\":\"point\"}},{\"id\":\"l2\",\"transform\":{},\"light\":{\"kind\":\"point\"}},{\"id\":\"l3\",\"transform\":{},\"light\":{\"kind\":\"point\"},\"mesh\":{\"shape\":\"cube\"}}"
+        let r = running(lamps)?
+        let _ = next_picture(mut r, 0, 0)?
+        let _ = r.answer(.Delete { id: "l1" }, drift, nothing_more)?
+        change_it(mut r, "l3", "{\"transform\":{\"pos\":{\"x\":50}}}")?
+        let .Some(f) = next_picture(mut r, 1, 1)?.follows else { assert false; return }
+        assert places_of(f.lights, 2) == [1, -1] && places_of(f.things, 1) == [-1]
+    }
+}
+
+fn rocks(w: World<TParts>, mut d: Draw) {
+    for i in 0..w.entities[1].tags.len() { d.shape(.Cube, place_at(vec3(i.to_f64() * 2.0 + w.tick.to_f64() * 0.1, 0.0, 0.0)), ONE, "red") }
+    d.box(w.tick.to_f64(), 1.0, 5.0, 5.0, "red")
+}
+
+test "what draw adds is told apart by its order, as long as none is missing" {
+    provide { Outside.None } {
+        let r = running("{\"id\":\"a\",\"tags\":[\"1\",\"2\",\"3\"]}")?
+        let _ = next_drawn(mut r, 0, 0, rocks)?
+        assert next_drawn(mut r, 1, 1, rocks)?.follows is .Some(f) && f.things == ""
+        change_it(mut r, "a", "{\"tags\":[\"1\",\"2\"]}")?
+        // Nobody knows which one is gone. The box on the screen is still the same.
+        assert next_drawn(mut r, 1, 2, rocks)?.follows is .Some(g) && places_of(g.things, 3) == [-1, -1, 3]
+        assert next_drawn(mut r, 1, 3, rocks)?.follows is .Some(h) && h.things == ""
+    }
+}
+
+fn next_level(mut w: World<TParts>, input: Input, mut cmd: Commands) { cmd.load_scene("scenes/same.json") }
+layer Outside.Same: Outside { fn solid(file: str) -> str fails { Refusal } { fail Refusal { code: "no_model", message: "no models here" } } fn open(path: str) -> str fails { Refusal } { "{}" } fn save(path: str, text: str) fails { Refusal } {} fn remember(name: str, text: str) fails { Refusal } {} fn recall(name: str) -> str fails { Refusal } { "null" } fn peek(name: str) -> str fails { Refusal } { "null" } fn wish(what: str) {} fn reached(tick: u64) {} fn read(path: str) -> str fails { Refusal } { scene("{\"id\":\"eye\",\"transform\":{\"pos\":{\"z\":10}},\"camera\":{}},$THREE") } }
+
+test "nothing glides into another scene, even if it is called the same" {
+    provide { Outside.Same } {
+        let r = running(THREE)?
+        let _ = next_picture(mut r, 0, 0)?
+        let _ = r.answer(.Step { ticks: 1 }, next_level, nothing_more)?
+        let s = next_picture(mut r, 0, 1)?
+        assert s.number == .Some(2) && s.follows is .None
+        assert next_picture(mut r, 1, 2)?.follows is .Some(_)
+    }
+}
+
+test "a scene that is loaded by hand has nothing to do with the last one" {
+    provide { Outside.None } {
+        let r = running(THREE)?
+        let _ = next_picture(mut r, 0, 0)?
+        let _ = r.answer(.Load { scene: scene("{\"id\":\"eye\",\"camera\":{}},$THREE") }, drift, nothing_more)?
+        assert next_picture(mut r, 0, 1)?.follows is .None
+    }
+}

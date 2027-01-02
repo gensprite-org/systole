@@ -1,0 +1,112 @@
+/// How a viewer spreads its pictures over the ticks of a game that plays.
+///
+/// A game has 60 ticks in a second, but screens show 60, 120 or 144 pictures, and a slow graphics card fewer. So a viewer can draw what is
+/// between the last two ticks: see [[Follows]]. What it shows is then a little older than the newest tick, and how much depends on the screen:
+///
+/// - With 60 pictures a second, each tick is one picture. It is shown as it is, and nothing is later than it has to be.
+/// - With 120 or 240, each tick has a whole number of pictures. The last one of them shows the tick as it is, and those before it lead there.
+/// - With any other number, pictures are up to one tick old, and each of them shows the moment that is as far from the last one as it is itself.
+/// - A graphics card that can't draw two pictures in the time of a tick, but one, draws one for each. More of them would come at uneven times.
+///
+/// Nobody tells a viewer how fast its screen is. So it draws some pictures one right after the other, and sees how long they take.
+namespace systole
+
+/// How many pictures are timed before something is decided, and how many before that don't count, because they still get ready what the others use.
+const TIMED: u64 = 16
+const NOT_TIMED: u64 = 10
+/// If a tick has one picture, it is tried again now and then whether more would fit: after so many nanoseconds at first, and later up to so many.
+const SOON: u64 = 2000000000
+const LATE: u64 = 64000000000
+/// The part of a tick in which the graphics card has to be done with a picture for that.
+const QUICK: f64 = 0.42
+/// By how much of a tick the moment that is shown moves away from the clock in one picture, when that changes. Nobody sees it.
+const BEND_STEP: f64 = 0.02
+/// Screens that are faster than ticks, but not twice as fast: how many pictures they show in a second. If pictures take as long as on one of
+/// these, it is the screen that they wait for, and otherwise the graphics card.
+const SCREENS: [f64; 8] = [72.0, 75.0, 80.0, 85.0, 90.0, 96.0, 100.0, 110.0]
+/// The most pictures that a tick can have.
+const MOST_EACH: u64 = 16
+
+pub struct Pace {
+    /// How many pictures each tick has, or 0 if that is no whole number.
+    each: u64 = 1
+    /// Whether it is being tried how fast pictures can be.
+    trying: bool = true
+    /// How many ticks what is shown is behind the clock.
+    behind: f64 = 0.0
+    /// How long the last pictures took, each from the one before it, and how many come before those that count.
+    took: Vec<u64> = []
+    skip: u64 = NOT_TIMED
+    /// How long the graphics card took for some of the last ones.
+    drawn: Vec<u64> = []
+    /// How long until it is tried again, and how long after that.
+    rest: u64 = 0
+    wait: u64 = SOON
+    /// Whether it turned out that two pictures have to be on their way at once, or the graphics card doesn't keep up.
+    deep: bool = false
+}
+
+/// Whether pictures are to be drawn one right after the other, and not only when there is another tick.
+pub fn Pace.goes_on(p: Pace) -> bool { p.trying || p.each != 1 }
+
+/// How many pictures may wait to be shown. More than one of them would show late what a player does, but a slow graphics card needs that.
+pub fn Pace.waiting(p: Pace) -> u32 { if p.each > 1 && !p.deep { 1 } else { 2 } }
+
+/// A picture came so many nanoseconds after the last one, with nothing but drawing in between.
+pub fn Pace.drew(mut p: Pace, passed: u64) {
+    if !p.goes_on() { return }
+    if p.skip > 0 { p.skip -= 1; return }
+    p.took.push(passed)
+    if p.took.len() < TIMED { return }
+    let next = pictures_for(p.took)
+    p.took = []
+    if p.trying || next != p.each {
+        // Two at once may do what one after the other can't.
+        if p.each > 1 && next == 1 && !p.trying { if !p.deep { p.deep = true } }
+        p.wait = if next == 1 && p.trying { std.num.min(p.wait * 2, LATE) } else { SOON }
+        p.rest = p.wait
+        p.drawn = []
+        p.skip = 2
+    }
+    p.trying = false
+    p.each = next
+}
+
+/// While each tick has one picture: so much time has passed, and the graphics card took `drawn` for a picture, if that is known.
+pub fn Pace.rested(mut p: Pace, passed: u64, drawn: Option<u64>) {
+    if p.goes_on() { return }
+    if drawn is .Some(t) { p.drawn.push(t); if p.drawn.len() > TIMED { p.drawn = p.drawn.slice(1, p.drawn.len()) } }
+    p.rest -= std.num.min(p.rest, passed)
+    if p.rest > 0 || p.drawn.len() < TIMED / 2 { return }
+    let sorted = p.drawn.clone()
+    sorted.sort()
+    if sorted[sorted.len() / 2].to_f64() < TICK_TIME.to_f64() * QUICK { p.trying = true; p.took = []; p.skip = 2 }
+}
+
+/// The game stands still, or the window has another size. So what was found out may not be true any more.
+pub fn Pace.start_over(mut p: Pace) { p.trying = true; p.took = []; p.drawn = []; p.skip = NOT_TIMED; p.wait = SOON; p.deep = false }
+
+/// How many pictures a tick gets if they come after such times.
+fn pictures_for(took: Vec<u64>) -> u64 {
+    let sorted = took.clone()
+    sorted.sort()
+    let usual = std.f64.max(sorted[sorted.len() / 2].to_f64(), 1.0)
+    // Now and then a picture misses its turn and takes two or more of them.
+    let (all, turns): (f64, f64) = (0.0, 0.0)
+    for t in took { all += t.to_f64(); turns += std.f64.max(std.f64.round(t.to_f64() / usual), 1.0) }
+    let one = (if turns > took.len().to_f64() * 1.25 { all / took.len().to_f64() } else { all / turns }) / TICK_TIME.to_f64()
+    if one > 1.02 { return 0 }
+    let n = std.f64.round(1.0 / std.f64.max(one, 0.01))
+    if std.f64.abs(one * n - 1.0) < 0.02 { return if n > MOST_EACH.to_f64() { 0 } else { n.to_u64() } }
+    if one < 0.5 { return 0 }
+    for s in SCREENS { if std.f64.abs(one * s / TICKS_PER_SECOND.to_f64() - 1.0) < 0.01 { return 0 } }
+    1
+}
+
+/// What the next picture shows: 1 is the newest tick, 0 the one that was in the picture before it, and `ticks` is how many lie between them.
+/// `part` is how much of the next tick has passed. That one is only `even` if ticks come exactly with every so-many-th picture: see [[Hands.due]].
+pub fn Pace.mix(mut p: Pace, part: f64, ticks: u64, even: bool) -> f64 {
+    let goal: f64 = if p.each == 1 { 0.0 } else if p.each == 0 || !even { 1.0 } else { 1.0 - 1.0 / p.each.to_f64() }
+    p.behind += std.f64.clamp(goal - p.behind, 0.0 - BEND_STEP, BEND_STEP)
+    std.f64.clamp(1.0 + (part - p.behind) / std.num.max(ticks, 1).to_f64(), 0.0, 1.0)
+}

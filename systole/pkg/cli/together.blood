@@ -241,6 +241,7 @@ fn Host.run_room(mut h: Host, now: u64, passed: u64) needs { Hosting } fails { s
     let d = std.json.decode<systole.RollData>(h.data(.Roll { turns: turns.clone(), sure: to, to })?) ?? systole.RollData { tick: to, logs: 0 }
     h.with[0].room[0].compare_with(d.prints)
     h.live.stamp += 1
+    h.live.ticked = now
     if d.logs > 0 { h.pull_log() }
     h.note(turns, to)?
 }
@@ -310,6 +311,7 @@ fn Host.run_guest(mut h: Host, now: u64, passed: u64) needs { Hosting } fails { 
     }
     let .Some(request) = h.with[0].guest[0].roll(passed) else { return }
     let d = std.json.decode<systole.RollData>(h.data(request)?) ?? systole.RollData { tick: 0, logs: 0 }
+    if d.tick > h.with[0].guest[0].at { h.live.ticked = now }
     h.with[0].guest[0].rolled(d)
     let (turns, sure) = h.with[0].guest[0].take_certain()
     h.live.stamp += 1
@@ -355,6 +357,7 @@ fn Host.beat_in_room(mut h: Host, b: systole.Beat) -> BeatData needs { Hosting }
     // An exported game has nobody else to let time pass.
     if h.for_player { h.play_together(0) }
     h.live.watched = std.sys.Clock.now()
+    h.live.count(h.live.watched, b)
     if h.for_player && h.game.len() == 0 { fail h.live.trouble.clone() ?? refuse("crashed", "", "the game isn't running", "") }
     let me = h.at_home() ?? 0
     let plays = if h.is_room() { !h.with[0].stopped } else { h.with[0].guest[0].plays() }
@@ -366,9 +369,10 @@ fn Host.beat_in_room(mut h: Host, b: systole.Beat) -> BeatData needs { Hosting }
         let p = systole.message_picture("${if h.with[0].stopped { "This game can't join the room" } else { "Looking for the room" }}\n${h.with[0].why}", h.project.width, h.project.height)
         return BeatData { playing: false, code: h.code, stamp: h.live.stamp, picture: std.json.encode(p), wish: "" }
     }
-    let picture = if b.seen == h.live.stamp || b.gone { "null" } else { h.data(.Picture { known: b.known.clone(), canvas: b.canvas, player: .Some(std.num.max(me, 1)) })? }
+    let picture = if b.seen == h.live.stamp || b.gone { "null" } else { h.picture(b, .Some(std.num.max(me, 1)))? }
     let wish = if h.game.len() > 0 { h.game[0].take_wish() } else { "" }
-    BeatData { playing: plays, code: h.code, stamp: h.live.stamp, picture, wish }
+    let part = (h.live.watched - std.num.min(h.live.ticked, h.live.watched)).to_f64() / TICK_NS.to_f64()
+    BeatData { playing: plays, code: h.code, stamp: h.live.stamp, picture, wish, part: std.f64.min(part, 1.0) }
 }
 
 /// Waits a moment for messages, a tab or a command, and lets time pass. Answers a command if there is one.

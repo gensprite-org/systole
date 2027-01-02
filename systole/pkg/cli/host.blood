@@ -25,7 +25,8 @@ pub enum Ask {
 }
 
 /// `picture` is null if the window has it already. `wish` is what the game wants of the window, see `Commands`. `code` changes when shapes and pictures have to be loaded again.
-@derive(std.Json) struct BeatData { playing: bool, code: u64, stamp: u64, @std.Json(raw) picture: str, wish: str }
+/// `part` is how much of the time until the next tick has passed, and `even` says that ticks come exactly with every so-many-th picture: see [[systole.Pace]].
+@derive(std.Json) struct BeatData { playing: bool, code: u64, stamp: u64, @std.Json(raw) picture: str, wish: str, part: f64 = 0.0, even: bool = false }
 
 /// One command that was carried out, and the fingerprint of the world after it. While a game plays, there is one only about
 /// every second.
@@ -105,6 +106,26 @@ struct Live {
     hands: systole.Hands = systole.Hands {}
     /// The size of the last picture, if that depends on the window.
     shown: Option<systole.Canvas> = .None
+    /// When the last tick ran, in a room.
+    ticked: u64 = 0
+    /// Whether the game was built with an engine that can't say how pictures follow each other.
+    is_old: bool = false
+    /// How many pictures the window had drawn at a time, how many it draws in a second since then, and for each tick.
+    counted: u64 = 0
+    counted_at: u64 = 0
+    rate: Option<f64> = .None
+    each: u64 = 1
+}
+
+/// Notes how many pictures a window has drawn by now, about once a second.
+fn Live.count(mut l: Live, now: u64, b: systole.Beat) {
+    let .Some(n) = b.drawn else { return }
+    l.each = b.each ?? 1
+    let goes_on = l.counted_at != 0 && n >= l.counted
+    if goes_on && now - l.counted_at < 1000000000 { return }
+    l.rate = if goes_on { .Some(std.f64.round((n - l.counted).to_f64() * 10000000000.0 / (now - l.counted_at).to_f64()) / 10.0) } else { .None }
+    l.counted = n
+    l.counted_at = now
 }
 
 /// Whether a request belongs in a recording: it changes the world, or it checks it.
@@ -158,6 +179,7 @@ fn Host.end_game(mut h: Host) needs { Hosting } {
 
 /// Makes a program that has started the one that this session runs. What the game remembers is kept for this session alone.
 fn Host.take_in(mut h: Host, move g: Game) {
+    h.live.is_old = false
     g.saves = h.saves.clone()
     h.live.hands.canvas = .None
     h.game.push(move g)
@@ -267,7 +289,7 @@ fn Host.pause(mut h: Host) needs { Hosting } fails { systole.Refusal } {
 /// Runs the ticks that are due.
 fn Host.catch_up(mut h: Host, b: systole.Beat, passed: u64) needs { Hosting } fails { systole.Refusal } {
     for r in h.live.hands.before(b) { h.quick(r)? }
-    let due = h.live.hands.due(passed)
+    let due = h.live.hands.due(passed, b.each ?? 1)
     if due == 0 { return }
     h.quick(.Step { ticks: due, live: if h.way.lag > 0 { .Some(true) } else { .None } })?
     if h.loose >= systole.TICKS_PER_SECOND { h.settle()? }
@@ -283,6 +305,7 @@ fn Host.beat(mut h: Host, from_: systole.Beat) -> BeatData needs { Hosting } fai
     // An exported game plays from its first picture on.
     if h.for_player && h.live.watched == 0 && h.live.trouble is .None { h.live.playing = true }
     h.live.watched = now
+    if h.live.playing { h.live.count(now, b) } else { h.live.counted_at = 0 }
     if b.gone { h.pause()?; h.live.watched = 0 }
     if h.live.playing {
         if (try h.catch_up(b, passed)) is .Err(why) {
@@ -295,13 +318,27 @@ fn Host.beat(mut h: Host, from_: systole.Beat) -> BeatData needs { Hosting } fai
     }
     if h.for_player { if h.live.trouble is .Some(why) { fail why.clone() } }
     let picture = if b.seen == h.live.stamp || b.gone { "null" } else {
-        match try h.data(.Picture { known: b.known.clone(), canvas: b.canvas }) {
+        match try h.picture(b, .None) {
             .Ok(p) => p.clone()
             .Err(why) => { if h.for_player { h.live.playing = false; h.live.trouble = .Some(why.clone()) }; fail why.clone() }
         }
     }
     let wish = if h.game.len() > 0 { h.game[0].take_wish() } else { "" }
-    BeatData { playing: h.live.playing, code: h.code, stamp: h.live.stamp, picture, wish }
+    BeatData { playing: h.live.playing, code: h.code, stamp: h.live.stamp, picture, wish, part: h.live.hands.part, even: (b.each ?? 1) > 1 }
+}
+
+/// Describes what a window has to show next.
+fn Host.picture(mut h: Host, b: systole.Beat, player: Option<u64>) -> str needs { Hosting } fails { systole.Refusal } {
+    let request = systole.Request.Picture { known: b.known.clone(), canvas: b.canvas, player, after: if h.live.is_old { .None } else { b.follows } }
+    match try h.data(request) {
+        .Ok(p) => p.clone()
+        .Err(why) => {
+            // A game is built with the engine that its `package.blood` names, and that may be older than this program.
+            if h.live.is_old || b.follows is .None || !why.message.contains("the game didn't understand") { fail why.clone() }
+            h.live.is_old = true
+            h.data(.Picture { known: b.known.clone(), canvas: b.canvas, player })?
+        }
+    }
 }
 
 /// Takes over the game's new messages, so that a crash or a reload can't lose them.
@@ -571,6 +608,7 @@ fn Host.answer(mut h: Host, ask: Ask) -> str needs { Hosting } fails { systole.R
             v = systole.with_field(v, "scene", systole.text_value(h.scene))
             v = systole.with_field(v, "state", systole.text_value(if h.game.len() == 0 && !h.is_waiting() { "crashed" } else if h.live.playing { "playing" } else { "paused" }))
             v = systole.with_field(v, "window", .Bool { value: h.is_watched() })
+            if h.live.playing && h.is_watched() { if h.live.rate is .Some(n) { v = systole.with_field(systole.with_field(v, "pictures_per_second", systole.to_value(n)), "pictures_per_tick", systole.to_value(h.live.each)) } }
             if h.tab.len() > 0 { v = systole.with_field(systole.with_field(v, "tab", .Bool { value: h.tab[0].is_there() }), "url", systole.text_value(h.tab[0].url)) }
             if h.live.trouble is .Some(why) { v = systole.with_field(v, "stopped_playing", systole.text_value("${why.message}. ${why.hint}")) }
             if h.game.len() > 0 { v = systole.merge(v, std.json.decode<std.json.Value>(h.data(.Status)?) ?? .Null) }

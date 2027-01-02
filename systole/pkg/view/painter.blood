@@ -13,7 +13,7 @@ const BONES_SIZE: u64 = 20
 /// sky, what the camera sees, the frame, and four rows for each way into the sky.
 const SCENE_SIZE: u64 = 64 + 32 + 64 + 32 + MAX_MAPS * 64 + 10 * 16 + 24 * 64 + FULL_SIZE
 /// What of it is only for the `camera` curve.
-const FULL_SIZE: u64 = 3 * 64 + 12 * 16
+const FULL_SIZE: u64 = 3 * 64 + 13 * 16
 const SAMPLES: u32 = 4
 /// How many times a picture is looked up where it is seen from the side, so that floors stay sharp far away.
 const SHARPNESS: u16 = 8
@@ -145,6 +145,9 @@ pub struct Painter {
     pose_group: bgpu.BindGroup
     pose_room: u64
     size: (u32, u32)
+    /// The size of what the world is drawn on. It is smaller if a camera has a `resolution`, and then there may be something of its own for that.
+    world_size: (u32, u32)
+    fewer: Option<Fewer>
     /// Whether it is found out what is around each pixel, for corners and the shadows of the sky.
     has_around: bool
     /// Both show the same dots. Through the first one colors mix like light, and through the second one as in a browser.
@@ -181,6 +184,14 @@ pub struct Painter {
     exact: bgpu.Sampler
     /// What the last picture was made of.
     work: Work
+    /// Where everything was in it, see motion.blood.
+    last: Last
+    trail: Trail
+    motion_layout: bgpu.BindGroupLayout
+    motion_group: Option<bgpu.BindGroup>
+    both_poses_layout: bgpu.BindGroupLayout
+    both_poses: bgpu.BindGroup
+    no_picture: bgpu.BindGroup
 }
 
 /// What the GPU got to draw for the last picture.
@@ -217,7 +228,7 @@ fn Painter.pipeline(mut p: Painter, d: bgpu.Device, k: Kind) -> bgpu.RenderPipel
     // In a material, the names of the engine have something in front of them.
     let (module, ours) = if p.owns.get_view(k.own) is .Some(o) { (o.module, OURS) } else { (p.module, "") }
     let onto: bgpu_types.TextureFormat = if k.full { FULL_FORMAT } else { p.format }
-    let made = if k.vertex == "whole_uv" {
+    let made = if k.fragment == "own_motion" { p.motion_pipeline(d, k, name, module, ours) } else if k.vertex == "whole_uv" {
         let module = p.full_module ?? p.module
         let is_last = k.fragment == "develop"
         d.create_render_pipeline(
@@ -234,6 +245,9 @@ fn Painter.pipeline(mut p: Painter, d: bgpu.Device, k: Kind) -> bgpu.RenderPipel
         ) } else if k.fragment == "enlarge" { d.create_render_pipeline(
             label: name.clone(), layout: .Some(d.create_pipeline_layout(bind_group_layouts: [.Some(p.effect_layout)])), vertex: .{ module: p.module, entry_point: "whole_picture", buffers: [] }
             fragment: .Some(.{ module: p.module, entry_point: "enlarge", targets: [.Some(.{ format: p.format })] })
+        ) } else if k.fragment == "enlarge_smoothly" { d.create_render_pipeline(
+            label: name.clone(), layout: .Some(d.create_pipeline_layout(bind_group_layouts: [.Some(p.effect_layout)])), vertex: .{ module: p.module, entry_point: "whole_picture", buffers: [] }
+            fragment: .Some(.{ module: p.module, entry_point: "enlarge_smoothly", targets: [.Some(.{ format: p.format })] }), multisample: .{ count: SAMPLES }
         ) } else if k.fragment.starts_with("bloom") { d.create_render_pipeline(
             label: name.clone(), layout: .Some(d.create_pipeline_layout(bind_group_layouts: [.Some(p.effect_layout)])), vertex: .{ module: p.module, entry_point: "whole_picture", buffers: [] }
             fragment: .Some(.{ module: p.module, entry_point: k.fragment.clone(), targets: [.Some(.{ format: if k.mix is .Add { p.format } else { .Rgba16Float }, blend: match k.mix { .Through => .Some(blend(.SrcAlpha, .OneMinusSrcAlpha)), .Add => .Some(blend(.SrcAlpha, .One)), _ => .None } })] })
@@ -334,6 +348,9 @@ pub fn Painter.new(d: bgpu.Device, format: bgpu_types.TextureFormat) -> Painter 
     let soft = d.create_sampler(mag_filter: .Linear, min_filter: .Linear, address_mode_u: .ClampToEdge, address_mode_v: .ClampToEdge)
     let no_mirror = d.create_view(d.create_texture(size: .{ width: 1, height: 1 }, format: .Rgb9e5Ufloat, usage: bgpu_types.TextureUsages.TEXTURE_BINDING | bgpu_types.TextureUsages.COPY_DST), dimension: .Some(.D2Array))
     let empty_box = box_texture(d, 1, 1, 1, bgpu_types.TextureUsages.COPY_DST)
+    let (both_layout, trail) = (both_poses_layout(d), trail_of(d, room / THING_SIZE * WAS_SIZE, POSE_SIZE))
+    let (once, even) = (d.create_sampler(mag_filter: .Linear, min_filter: .Linear, mipmap_filter: .Linear, anisotropy_clamp: SHARPNESS, address_mode_u: .ClampToEdge, address_mode_v: .ClampToEdge), texture_with(d, [Image { width: 1, height: 1, pixels: [128, 128, 255, 255] }], .Rgba8Unorm))
+    let no_glow = d.create_buffer_init(contents: bgpu.bytes_of([0.0f32, 0.0, 0.0, 0.0, 0.0, PLAIN_ROUGHNESS.to_f32(), 0.0, 0.0]), usage: bgpu_types.BufferUsages.UNIFORM)
     let p = Painter {
         format, module, pipelines: Map.new()
         layout: d.create_pipeline_layout(bind_group_layouts: [.Some(scene_layout), .Some(picture_layout)])
@@ -344,21 +361,24 @@ pub fn Painter.new(d: bgpu.Device, format: bgpu_types.TextureFormat) -> Painter 
         copy_layout: d.create_pipeline_layout(bind_group_layouts: [.Some(scene_layout), .Some(picture_layout), .Some(common_layout)])
         map_copy_layout: d.create_pipeline_layout(bind_group_layouts: [.Some(looker_layout), .Some(nothing), .Some(common_layout)])
         scene_layout, behind_layout, behind_group: .None, picture_layout, looker_layout, pose_layout, common_layout, look_layout, smooth_layout, effect_layout
-        once: d.create_sampler(mag_filter: .Linear, min_filter: .Linear, mipmap_filter: .Linear, anisotropy_clamp: SHARPNESS, address_mode_u: .ClampToEdge, address_mode_v: .ClampToEdge)
+        once
         repeated: d.create_sampler(mag_filter: .Linear, min_filter: .Linear, mipmap_filter: .Linear, anisotropy_clamp: SHARPNESS, address_mode_u: .Repeat, address_mode_v: .Repeat)
         soft, shadow_sampler, white, empty_box, no_mirror
-        even: texture_with(d, [Image { width: 1, height: 1, pixels: [128, 128, 255, 255] }], .Rgba8Unorm)
-        no_glow: d.create_buffer_init(contents: bgpu.bytes_of([0.0f32, 0.0, 0.0, 0.0, 0.0, PLAIN_ROUGHNESS.to_f32(), 0.0, 0.0]), usage: bgpu_types.BufferUsages.UNIFORM)
+        even, no_glow
         group: scene_group(d, scene_layout, scene, lists, shadow_sampler, maps, skies, lamps, white, empty_box, soft, white, [empty_box, empty_box, empty_box], no_mirror), scene, lists, maps, skies, lamps
         looker_group: d.create_bind_group(layout: looker_layout, entries: [.{ binding: 3, resource: .Buffer(.{ buffer: lookers, size: .Some(64) }) }]), lookers
         lamp_keys: [], sky_key: [], sky_old: [], sky_ways: [], sky_rows: []
         shapes: Map.new(), idle: Map.new(), pictures: Map.new(), painted: Map.new(), models: [], copy_files: [], laid: [], laid_count: 0, common: common_of(d, common_layout, 1), font_names: [], fonts: [], sheet: new_sheet(d)
         things: things_buffer(d, room), room
         poses, pose_group: pose_group(d, pose_layout, poses), pose_room: POSE_SIZE
-        size: (1, 1), has_around: false, samples, flat_samples, depth, nearby: (white, white), look_group: .None, smooth_group: .None, effects: .None, small: .None
+        size: (1, 1), world_size: (1, 1), fewer: .None, has_around: false, samples, flat_samples, depth, nearby: (white, white), look_group: .None, smooth_group: .None, effects: .None, small: .None
         full_layout: full_layout(d), full_module: .None, fill_haze: .None, fill_haze_lamps: .None, full: .None, lasting: .None, boxes: .None, before: nothing_before(), work: Work {}
         owns: Map.new(), data: Map.new(), own_values: own_buffer(d, OWN_SIZE), own_room: OWN_SIZE, own_groups: Map.new(), own_layout: own_layout(d), nothing
         exact: d.create_sampler(address_mode_u: .Repeat, address_mode_v: .Repeat)
+        last: Last {}, motion_layout: motion_layout(d), motion_group: .None, both_poses_layout: both_layout
+        both_poses: d.create_bind_group(layout: both_layout, entries: [.{ binding: 0, resource: .Buffer(.{ buffer: poses, size: .Some(POSE_SIZE) }) }, .{ binding: 2, resource: .Buffer(.{ buffer: trail.poses, size: .Some(POSE_SIZE) }) }])
+        no_picture: d.create_bind_group(layout: picture_layout, entries: [.{ binding: 0, resource: .TextureView(white) }, .{ binding: 1, resource: .Sampler(once) }, .{ binding: 2, resource: .TextureView(white) }, .{ binding: 3, resource: no_glow.as_entire_binding() }, .{ binding: 4, resource: .TextureView(even) }])
+        trail
     }
     for name in BUILT_IN { p.add_shape(d, name, bgpu.bytes_of(corners_of(name)), [], []) }
     p.add_picture(d, "", Image { width: 1, height: 1, pixels: [255, 255, 255, 255] })
@@ -570,6 +590,7 @@ pub fn Painter.forget(mut p: Painter, d: bgpu.Device) needs { Gpu } {
     // Files may have changed without their names.
     p.lamp_keys = []
     p.sky_key = []
+    p.last = Last {}
 }
 
 /// Whether maps of the sky still show where things were before, so that another picture of the same would be better.
@@ -585,40 +606,63 @@ fn has_lit(s: systole.Scenery) -> bool {
 }
 
 /// Draws the picture on `target`, which has this size in pixels. `flat_target` is the same one, for colors as they are stored.
-pub fn Painter.paint(mut p: Painter, d: bgpu.Device, s: systole.Scenery, target: bgpu.TextureView, flat_target: bgpu.TextureView, width: u32, height: u32) needs { Gpu } {
-    let frame = s.frame((width.to_f64(), height.to_f64()))
-    if !s.is_coarse() || s.width > MOST_SMALL || s.height > MOST_SMALL || (s.width == width.to_u64() && s.height == height.to_u64()) { p.paint_in(d, s, target, flat_target, width, height, frame); return }
-    let (w, h) = (s.width.to_u32(), s.height.to_u32())
+pub fn Painter.paint(mut p: Painter, d: bgpu.Device, s: systole.Scenery, target: bgpu.TextureView, flat_target: bgpu.TextureView, width: u32, height: u32) needs { Gpu } { p.paint_moment(d, Moment.of(s.clone()), target, flat_target, width, height) }
+
+/// The same for what a [[Reel]] gives.
+pub fn Painter.paint_moment(mut p: Painter, d: bgpu.Device, move m: Moment, target: bgpu.TextureView, flat_target: bgpu.TextureView, width: u32, height: u32) needs { Gpu } {
+    let frame = m.s.frame((width.to_f64(), height.to_f64()))
+    if !m.s.is_coarse() || m.s.width > MOST_SMALL || m.s.height > MOST_SMALL || (m.s.width == width.to_u64() && m.s.height == height.to_u64()) { p.paint_in(d, m.s, m, target, flat_target, width, height, frame); return }
+    let (w, h) = (m.s.width.to_u32(), m.s.height.to_u32())
     let small = p.ready_small(d, w, h)
-    p.paint_in(d, s, small.view, small.flat, w, h, (0.0, 0.0, s.width.to_f64(), s.height.to_f64()))
-    p.enlarge(d, small, target, frame, s.background)
+    p.paint_in(d, m.s, m, small.view, small.flat, w, h, (0.0, 0.0, w.to_f64(), h.to_f64()))
+    p.enlarge(d, small, target, frame, m.s.background)
 }
 
-/// Draws the picture in the `drawn` part of the target. The rest gets the color of the background.
-fn Painter.paint_in(mut p: Painter, d: bgpu.Device, s: systole.Scenery, target: bgpu.TextureView, flat_target: bgpu.TextureView, width: u32, height: u32, drawn: (f64, f64, f64, f64)) needs { Gpu } {
+/// Draws the picture in the `onto` part of the target. The rest gets the color of the background. `s` is what `m` describes.
+fn Painter.paint_in(mut p: Painter, d: bgpu.Device, s: systole.Scenery, m: Moment, target: bgpu.TextureView, flat_target: bgpu.TextureView, width: u32, height: u32, onto: (f64, f64, f64, f64)) needs { Gpu } {
+    // The world may get fewer pixels. Then what it is drawn on has room for nothing else.
+    let finely = s.resolution ?? 1.0
+    let is_fewer = finely < 1.0
+    let drawn: (f64, f64, f64, f64) = if is_fewer { (0.0, 0.0, std.f64.max(std.f64.round(onto.2 * finely), 1.0), std.f64.max(std.f64.round(onto.3 * finely), 1.0)) } else { onto }
+    let world_size = if is_fewer { (drawn.2.to_u32(), drawn.3.to_u32()) } else { (width, height) }
     // What the scene has added to its look. Where light falls on nothing, as in flat games, nobody would notice corners.
     let has_effects = s.look.len() == 16 && s.surroundings.len() == 12
     let sky_shadows = has_effects && s.look[3] > 0.5 && has_lit(s)
     let has_around = sky_shadows || (has_effects && s.look[4] > 0.0 && s.look[5] > 0.0 && has_lit(s))
     let full = is_full(s)
-    if p.size.0 != width || p.size.1 != height || p.has_around != has_around || p.full is .Some(_) != full { p.resize(d, width, height, has_around, full) }
-    let shift: (f64, f64) = if full { p.look_back(s) } else { (0.0, 0.0) }
-    for m in s.models { p.add_shape(d, m.key, unpacked(m.data), unpacked(m.order), unpacked(m.tiles)) }
+    let moving = wants_motion(s)
+    let is_ready = if p.full is .Some(f) { full && (f.moves || !moving) } else { !full }
+    if p.size != (width, height) || p.world_size != world_size || p.has_around != has_around || !is_ready { p.resize(d, (width, height), world_size, has_around, full, moving) }
+    let shift: (f64, f64) = if full { p.look_back(m) } else { (0.0, 0.0) }
+    for x in s.models { p.add_shape(d, x.key, unpacked(x.data), unpacked(x.order), unpacked(x.tiles)) }
 
     // One row for each thing, first those of the groups and then the models.
     let data = std.bytes.Bytes.new()
     let starts: Vec<u64> = []
+    // The rows of particles as they were in the last picture.
+    let sprays: Vec<Vec<u8>> = []
+    let links: Option<Links> = if moving && !p.before.again { p.links_from_last(m) } else { .None }
+    let ago = std.f64.max(m.passed, 0.0) / systole.TICKS_PER_SECOND.to_f64()
     // If there is no room for more letters, all of them are drawn anew.
     for turn in 0..2u64 {
         let full = false
-        for g in s.groups {
+        sprays = []
+        for i in 0..s.groups.len() {
+            let g = s.groups[i]
             starts.push(data.len())
-            if g.spray is .Some(x) { data.push_bytes(x.rows(if g.look.material is .Some(m) { p.owns.contains(m.shader) } else { false })); continue }
-            let own = unpacked(g.data)
-            // A group that doesn't hold what it says is left out.
-            if own.len() != g.count * THING_SIZE { continue }
-            if !g.look.picture.starts_with(systole.FONT_PICTURE) { data.push_bytes(own); continue }
-            if p.letters(d, s, g, own, drawn.2 / s.width.to_f64(), drawn.3) is .Some(rows) { data.push_bytes(rows) } else { full = true }
+            if g.spray is .Some(x) {
+                let for_material = if g.look.material is .Some(m) { p.owns.contains(m.shader) } else { false }
+                if links is .Some(l) {
+                    let was: Option<systole.Place> = if same_in(l.sprays, sprays.len(), p.last.sprays.len()) is .Some(k) { .Some(p.last.sprays[k]) } else { .None }
+                    let (now, before) = x.rows_and_before(for_material, ago, was)
+                    data.push_bytes(now)
+                    sprays.push(before)
+                } else { data.push_bytes(x.rows(for_material)) }
+                continue
+            }
+            if m.starts[i] == m.starts[i + 1] { continue }
+            if !g.look.picture.starts_with(systole.FONT_PICTURE) { data.push_bytes(m.rows[m.starts[i]..m.starts[i + 1]]); continue }
+            if p.letters(d, s, g, m.rows.slice(m.starts[i], m.starts[i + 1]), onto.2 / s.width.to_f64(), drawn.3) is .Some(rows) { data.push_bytes(rows) } else { full = true }
         }
         if !full || turn == 1 { break }
         p.sheet.empty()
@@ -627,6 +671,7 @@ fn Painter.paint_in(mut p: Painter, d: bgpu.Device, s: systole.Scenery, target: 
     }
     starts.push(data.len())
     let stands: Vec<Stands> = []
+    let rows_shown: Vec<u64> = []
     let poses = std.bytes.Bytes.new()
     // Those from the same file come one after the other, so that they can be drawn in one go.
     let turns = [i for i in 0..s.shown.len()]
@@ -636,6 +681,7 @@ fn Painter.paint_in(mut p: Painter, d: bgpu.Device, s: systole.Scenery, target: 
         let .Some(built) = p.built(m.file) else { continue }
         if m.place.len() != 12 || m.color.len() != 4 { continue }
         let x = Stands { shown: turn, built, thing: data.len(), many: 1, pose: poses.len(), lit: m.lit, glows: m.glows, fogless: m.fogless, shadows: if m.glows { .Off } else { m.shadows }, surface: m.surface, clear: m.color[3] < 1.0 || m.glows, mirrored: is_mirrored(m.place), tags: if m.lit && !m.glows { m.tags } else { 0 }, held: m.held && full }
+        rows_shown.push(turn)
         for v in m.place { data.push_u32_le(v.to_f32().to_bits()) }
         for v in m.color { data.push_u32_le(v.to_bits()) }
         for v in [0.0f32, 0.0, 1.0, 1.0] { data.push_u32_le(v.to_bits()) }
@@ -663,6 +709,9 @@ fn Painter.paint_in(mut p: Painter, d: bgpu.Device, s: systole.Scenery, target: 
         }
         d.write_buffer(p.poses, 0, poses.view_of())
     }
+    if moving && !p.before.again { p.note_motion(d, s, m, data.view_of(), starts, stands, rows_shown, poses.view_of(), sprays, onto.2 / s.width.to_f64(), drawn.3); p.remember(s, m, stands, poses.view_of()) }
+    if !moving { p.last = Last {}; p.trail.moved = [] }
+    let has_motion = moving && p.trail.moved.contains(true)
 
     // What throws shadows. The lights, and what those with shadows see.
     let worn = p.wear(d, s, drawn)
@@ -805,7 +854,7 @@ fn Painter.paint_in(mut p: Painter, d: bgpu.Device, s: systole.Scenery, target: 
     if !has_effects { globals.push(1.0) }
     if full {
         while globals.len() < (SCENE_SIZE - FULL_SIZE) / 4 { globals.push(0.0) }
-        p.full_numbers(s, shift, hazy_count, mut globals)
+        p.full_numbers(s, shift, hazy_count, has_motion, onto, mut globals)
     }
     while globals.len() < SCENE_SIZE / 4 { globals.push(0.0) }
     d.write_buffer(p.scene, 0, bgpu.bytes_of(globals))
@@ -853,14 +902,15 @@ fn Painter.paint_in(mut p: Painter, d: bgpu.Device, s: systole.Scenery, target: 
     for i in 0..s.groups.len() { if s.groups[i].layer is .Over { first = i; break } }
     let has_over = first < s.groups.len()
     let has_steps = !full && has_bloom(s.effects)
-    if has_steps { p.ready_effects(d, width, height) }
+    if has_steps { p.ready_effects(d, world_size.0, world_size.1) }
     let world: Option<bgpu.TextureView> = if !has_steps { .None } else if p.effects is .Some(x) { .Some(x.world.view) } else { .None }
     let goes_on = has_over || world is .Some(_)
     let b = s.background
     if full { p.prepare_full(d, mut encoder, s, hazy_count) }
-    let onto = if p.full is .Some(f) { f.samples } else { p.samples }
+    let samples = if p.full is .Some(f) { f.samples } else if p.fewer is .Some(f) { f.samples } else { p.samples }
+    let made: Option<bgpu.TextureView> = if p.fewer is .Some(f) { .Some(f.view) } else if has_over { .None } else { .Some(target) }
     let pass = encoder.begin_render_pass(
-        color_attachments: [.Some(.{ view: onto, resolve_target: if full { .None } else if world is .Some(_) { world } else if has_over { .None } else { .Some(target) }, ops: .{ load: .Clear(.{ r: b[0].to_f64(), g: b[1].to_f64(), b: b[2].to_f64(), a: 1.0 }), store: if goes_on || full { .Store } else { .Discard } } })],
+        color_attachments: [.Some(.{ view: samples, resolve_target: if full { .None } else if world is .Some(_) { world } else { made }, ops: .{ load: .Clear(.{ r: b[0].to_f64(), g: b[1].to_f64(), b: b[2].to_f64(), a: 1.0 }), store: if goes_on || full { .Store } else { .Discard } } })],
         depth_stencil_attachment: .Some(.{ view: p.depth, depth_ops: .Some(.{ load: if has_around { .Load } else { .Clear(1.0) }, store: if full { .Store } else { .Discard } }) }),
     )
     pass.set_viewport(left.to_f32(), top.to_f32(), wide.to_f32(), high.to_f32(), 0.0, 1.0)
@@ -894,12 +944,14 @@ fn Painter.paint_in(mut p: Painter, d: bgpu.Device, s: systole.Scenery, target: 
     }
     if !shown { p.draw_models(mut pass, d, s, drawing, light, view_) }
     pass.end(mut encoder)
-    if full { p.finish_full(d, mut encoder, s, drawn, s.background, if has_over { .None } else { .Some(target) }) }
-    if world is .Some(_) { p.draw_effects(d, mut encoder, s.effects, drawn, if has_over { .None } else { .Some(target) }) }
+    if has_motion { p.draw_motion(d, mut encoder, s, drawing, view_, drawn) }
+    if full { p.finish_full(d, mut encoder, s, drawn, onto, s.background, if has_over { .None } else { .Some(target) }) }
+    if world is .Some(_) { p.draw_effects(d, mut encoder, samples, s.effects, drawn, made) }
+    if p.fewer is .Some(f) { p.enlarge_world(d, mut encoder, f, onto, s.background, if has_over { .None } else { .Some(target) }) }
     if has_over {
         let over = encoder.begin_render_pass(color_attachments: [.Some(.{ view: p.flat_samples, resolve_target: .Some(flat_target), ops: .{ load: .Load, store: .Discard } })])
-        over.set_viewport(left.to_f32(), top.to_f32(), wide.to_f32(), high.to_f32(), 0.0, 1.0)
-        over.set_scissor_rect(left.to_u32(), top.to_u32(), wide.to_u32(), high.to_u32())
+        over.set_viewport(onto.0.to_f32(), onto.1.to_f32(), onto.2.to_f32(), onto.3.to_f32(), 0.0, 1.0)
+        over.set_scissor_rect(onto.0.to_u32(), onto.1.to_u32(), onto.2.to_u32(), onto.3.to_u32())
         over.set_bind_group(0, p.group)
         over.set_pipeline(p.pipeline(d, Kind { vertex: "on_screen", fragment: "flat_thing", mix: .Over }))
         for i in first..s.groups.len() {
@@ -916,7 +968,7 @@ fn Painter.paint_in(mut p: Painter, d: bgpu.Device, s: systole.Scenery, target: 
     let _ = d.submit([encoder.finish()])
     if !p.before.again { p.tidy(d, s) }
     p.before.again = false
-    if full { p.before.was = s.eye.clone() }
+    if full { p.before.was = s.eye.clone(); p.before.number = m.number }
 }
 
 /// A model in the picture, or `many` of the same: which one, where its row and its joints are in their buffers, and how it is drawn.
@@ -997,16 +1049,27 @@ fn Painter.copies_in(p: Painter, drawing: Drawing, x: Stands, view_: Edges) -> V
     [(a - first, b - first) for (a, b) in view_.ranges(drawing.balls, first, first + x.many, gap_for(p.models[x.built].triangles))]
 }
 
-/// Makes what depends on the size of the target.
-fn Painter.resize(mut p: Painter, d: bgpu.Device, width: u32, height: u32, has_around: bool, full: bool) needs { Gpu } {
+/// Makes what depends on the size of the target, and on that of the world, which may have fewer pixels.
+fn Painter.resize(mut p: Painter, d: bgpu.Device, size: (u32, u32), world: (u32, u32), has_around: bool, full: bool, moves: bool) needs { Gpu } {
     d.drop(p.samples)
     d.drop(p.flat_samples)
     d.drop(p.depth)
-    let (samples, flat_samples, depth) = canvases(d, p.format, width, height, has_around || full)
+    if p.fewer is .Some(old) { old.release(d) }
+    p.fewer = .None
+    let (samples, flat_samples, depth) = canvases(d, p.format, size.0, size.1, has_around || full)
     p.samples = samples
     p.flat_samples = flat_samples
     p.depth = depth
-    p.size = (width, height)
+    p.size = size
+    p.world_size = world
+    let (width, height) = world
+    if world != size {
+        d.drop(p.depth)
+        let (samples, flat, depth) = canvases(d, p.format, width, height, has_around || full)
+        d.drop(flat)
+        p.depth = depth
+        if full { d.drop(samples) } else { p.fewer = .Some(p.fewer_of(d, samples, width, height)) }
+    }
     if p.has_around { d.drop(p.nearby.0); d.drop(p.nearby.1) }
     p.has_around = has_around
     p.nearby = if has_around { (nearby_texture(d, width, height), nearby_texture(d, width, height)) } else { (p.white, p.white) }
@@ -1015,7 +1078,7 @@ fn Painter.resize(mut p: Painter, d: bgpu.Device, width: u32, height: u32, has_a
     if full {
         let all = "$SHADER$FULL_SHADER"
         if p.full_module is .None { p.full_module = .Some(d.create_shader_module(source: .Wgsl(all))) }
-        p.full = .Some(p.make_full(d, width, height))
+        p.full = .Some(p.make_full(d, width, height, moves))
         p.before.count = 0
     }
     p.join(d)
@@ -1029,6 +1092,7 @@ fn Painter.join(mut p: Painter, d: bgpu.Device) needs { Gpu } {
     p.behind_group = if p.lasting is .Some(x) { .Some(d.create_bind_group(layout: p.behind_layout, entries: [.{ binding: 27, resource: .TextureView(x.lamp_haze) }])) } else { .None }
     p.group = scene_group(d, p.scene_layout, p.scene, p.lists, p.shadow_sampler, p.maps, p.skies, p.lamps, p.nearby.1, haze, p.soft, sky, p.bounced_boxes(), if p.boxes is .Some(b) { b.mirror } else { p.no_mirror })
     p.look_group = if !p.has_around { .None } else { .Some(d.create_bind_group(layout: p.look_layout, entries: [.{ binding: 0, resource: p.scene.as_entire_binding() }, .{ binding: 2, resource: .Sampler(p.shadow_sampler) }, .{ binding: 4, resource: .TextureView(p.skies.all) }, .{ binding: 7, resource: .TextureView(p.depth) }])) }
+    p.motion_group = if p.full is .Some(_) { .Some(d.create_bind_group(layout: p.motion_layout, entries: [.{ binding: 0, resource: p.scene.as_entire_binding() }, .{ binding: 7, resource: .TextureView(p.depth) }])) } else { .None }
     p.smooth_group = if !p.has_around { .None } else { .Some(d.create_bind_group(layout: p.smooth_layout, entries: [.{ binding: 8, resource: .TextureView(p.nearby.0) }])) }
 }
 

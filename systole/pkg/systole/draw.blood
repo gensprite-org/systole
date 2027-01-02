@@ -77,6 +77,11 @@ namespace systole
     @std.Json(omit_empty) function_keys: Vec<str> = []
     /// How it fits a window, unless that is as usual.
     @std.Json(omit_empty) stretch: Option<Stretch> = .None
+    /// In how many of the pixels that there are each way the world is drawn, if not in all.
+    @std.Json(omit_empty) resolution: Option<f64> = .None
+    /// The number of this picture, and how it follows the one before it, for viewers that want to know: see [[Follows]].
+    @std.Json(omit_empty) number: Option<u64> = .None
+    @std.Json(omit_empty) follows: Option<Follows> = .None
 }
 
 /// The picture that holds the letters.
@@ -84,7 +89,8 @@ pub const LETTER_PICTURE: str = "*letters"
 /// A line of letters on that picture has one more row than the letters, so that they can't touch.
 pub const LETTER_STEP: u64 = 10
 
-struct Pile { look: Look, count: u64, data: Vec<u8> }
+/// `marks` are there only while somebody wants to know how pictures follow each other: see [[Notes]].
+struct Pile { look: Look, count: u64, data: Vec<u8>, marks: Vec<u64> = [] }
 
 fn Pile.of(look: Look) -> Pile { Pile { look: look.clone(), count: 0, data: [] } }
 fn Pile.sealed(p: Pile, layer: Layer) -> Group { Group { layer, look: p.look.clone(), count: p.count, data: packed(p.data) } }
@@ -109,7 +115,7 @@ fn Pile.add(mut p: Pile, at: Place, c: Rgba, part: Part4) {
     p.count += 1
 }
 
-struct Glass { distance: f64, look: Look, at: Place, color: Rgba, part: Part4 }
+struct Glass { distance: f64, look: Look, at: Place, color: Rgba, part: Part4, mark: u64 = NOBODY }
 
 /// What `draw` functions draw on. Places on the screen are in pixels of the project's width and height, from the top left.
 pub struct Draw {
@@ -118,8 +124,8 @@ pub struct Draw {
     sight: Sight
     solid: Vec<Pile>
     clear: Vec<Glass>
-    /// Particles, and how far away what they come from is.
-    sprays: Vec<(f64, Group)>
+    /// Particles, how far away what they come from is, and the mark of that.
+    sprays: Vec<(f64, Group, u64)>
     over: Vec<Pile>
     shown: Vec<ModelShown>
     copies: Vec<CopiesShown>
@@ -147,6 +153,7 @@ pub struct Draw {
     used_fonts: Vec<u64>
     /// The player who gets to see this.
     player: u64 = 1
+    notes: Notes = Notes {}
 }
 
 pub fn Draw.on(move sight: Sight, width: u64, height: u64, known: Vec<str>, fonts: Vec<FontInfo> = []) -> Draw {
@@ -163,13 +170,15 @@ fn Draw.put(mut d: Draw, look: Look, at: Place, color: Rgba, part: Part4, see_th
         d.put(own, at, color, part, see_through)
         return
     }
+    let mark = d.mark(look, at.at, false)
     if see_through || color.a < 1.0 {
-        d.clear.push(Glass { distance: d.sight.away(at.at), look: look.clone(), at, color, part })
+        d.clear.push(Glass { distance: d.sight.away(at.at), look: look.clone(), at, color, part, mark })
         return
     }
-    for i in 0..d.solid.len() { if d.solid[i].look == look { d.solid[i].add(at, color, part); return } }
+    for i in 0..d.solid.len() { if d.solid[i].look == look { d.solid[i].add(at, color, part); if d.notes.on { d.solid[i].marks.push(mark) }; return } }
     let p = Pile.of(look)
     p.add(at, color, part)
+    if d.notes.on { p.marks.push(mark) }
     d.solid.push(p)
 }
 
@@ -240,6 +249,7 @@ fn Draw.put_over(mut d: Draw, picture: str, at: Place, color: Rgba, part: Part4)
     let look = Look.board(picture)
     if last == 0 || d.over[last - 1].look != look { d.over.push(Pile.of(look)); last += 1 }
     d.over[last - 1].add(at, color, part)
+    if d.notes.on { let mark = d.mark(look, at.at, true); d.over[last - 1].marks.push(mark) }
 }
 
 /// A rectangle of `picture`, cut to what may be drawn on.
@@ -315,8 +325,9 @@ pub fn Draw.world_line(mut d: Draw, from_: Vec3, to: Vec3, thick: f64, color: st
 /// Where a place in the world is on the screen, unless it is behind the camera. `z` is how far away it is.
 pub fn Draw.on_screen(d: Draw, p: Vec3) -> Option<Vec3> { d.sight.point(p) }
 
-/// The see-through things from far to near, with neighbors that match put together. All particles of an entity come where it is.
-fn Draw.sorted_glass(mut d: Draw) -> Vec<Group> {
+/// The see-through things from far to near, with neighbors that match put together. All particles of an entity come where it is. The marks of
+/// the things go to `marks`.
+fn Draw.sorted_glass(mut d: Draw, mut marks: Vec<u64>) -> Vec<Group> {
     d.sprays.sort_by { a, b => if a.0 > b.0 { .Less } else if a.0 < b.0 { .Greater } else { .Equal } }
     d.clear.sort_by { a, b => if a.distance > b.distance { .Less } else if a.distance < b.distance { .Greater } else { .Equal } }
     let out: Vec<Group> = []
@@ -326,15 +337,17 @@ fn Draw.sorted_glass(mut d: Draw) -> Vec<Group> {
         while next < d.sprays.len() && d.sprays[next].0 > g.distance {
             if pile is .Some(p) { out.push(p.sealed(.Clear)); pile = .None }
             out.push(d.sprays[next].1.clone())
+            if d.notes.on { d.notes.sprays.push(d.sprays[next].2) }
             next += 1
         }
         if pile is .Some(p) { if p.look != g.look { out.push(p.sealed(.Clear)); pile = .None } }
         let p = std.mem.take(mut pile) ?? Pile.of(g.look)
         p.add(g.at, g.color, g.part)
+        if d.notes.on { marks.push(g.mark) }
         pile = .Some(move p)
     }
     if pile is .Some(p) { out.push(p.sealed(.Clear)) }
-    for k in next..d.sprays.len() { out.push(d.sprays[k].1.clone()) }
+    for k in next..d.sprays.len() { out.push(d.sprays[k].1.clone()); if d.notes.on { d.notes.sprays.push(d.sprays[k].2) } }
     out
 }
 
@@ -348,6 +361,7 @@ fn Draw.world<G>(mut d: Draw, w: World<G>, only: str = "") {
         let p = w.place(i)
         let tags = tag_bits(asked, w.entities[i].tags)
         d.held = w.is_held(i, d.sight.camera)
+        d.belong_to(w, i, p.at)
         if w.entities[i].mesh is .Some(m) {
             let look = Look { shape: wire_name(m.shape), picture: m.texture.clone(), repeats: m.tiles != Vec2 { x: 1.0, y: 1.0 }, lit: !m.unlit && !m.glow, glows: m.glow, fogless: m.fogless, shadows: if m.glow { .Off } else { m.shadows }, surface: m.surface, tags }
             let see_through = d.dress(mut look, m.material)
@@ -356,11 +370,13 @@ fn Draw.world<G>(mut d: Draw, w: World<G>, only: str = "") {
         if w.entities[i].model is .Some(m) {
             let c = color_of(m.color)
             let a = w.entities[i].animation.clone() ?? Animation { clip: "" }
+            if d.notes.on { d.notes.shown.push(d.mark(Look.board(""), p.at, false)) }
             let mix = if a.fade > 0.0 { std.f64.clamp(a.fading / a.fade, 0.0, 1.0) } else { 0.0 }
             d.shown.push(ModelShown { file: m.file.clone(), place: p.rows(), color: [c.r, c.g, c.b, c.a], lit: !m.unlit, shadows: m.shadows, clip: a.clip.clone(), time: a.time, before: a.before.clone(), before_time: a.before_time, mix, glows: m.glow, fogless: m.fogless, surface: m.surface, hide: m.hide.clone(), paint: m.paint.clone(), turns: m.turns.clone(), material: if m.material is .Some(x) { .Some(d.shown_as(x)) } else { .None }, materials: d.each_shown_as(m.materials), tags, held: d.held })
         }
         if w.entities[i].copies is .Some(m) {
             let c = color_of(m.color)
+            if d.notes.on { d.notes.copies.push(d.mark(Look.board(""), p.at, false)) }
             d.copies.push(CopiesShown { file: m.file.clone(), place: p.rows(), color: [c.r, c.g, c.b, c.a], shadows: m.shadows, fogless: m.fogless, surface: m.surface, held: d.held, tags, material: if m.material is .Some(x) { .Some(d.shown_as(x)) } else { .None }, materials: d.each_shown_as(m.materials) })
         }
         if w.entities[i].sprite is .Some(s) {
@@ -387,11 +403,13 @@ fn Draw.world<G>(mut d: Draw, w: World<G>, only: str = "") {
                 look.held = d.held && x.attached
                 let _see_through = d.dress(mut look, x.material)
                 if look.lit { look.tags = tags }
-                d.sprays.push((d.sight.away(p.at), Group { layer: .Clear, look, count: 0, data: "", spray: .Some(w.spray(i, x, d.sight)) }))
+                let mark = d.mark(look, p.at, false)
+                d.sprays.push((d.sight.away(p.at), Group { layer: .Clear, look, count: 0, data: "", spray: .Some(w.spray(i, x, d.sight)) }, mark))
             }
         }
     }
     d.held = false
+    d.notes.whose = .Interface
 }
 
 fn sprite_part(s: Sprite) -> Part4 {
@@ -543,37 +561,66 @@ fn World.air<G>(w: World<G>) -> Vec<f32> {
 pub fn World.scenery<G: std.Json + Part>(w: World<G>, width: u64, height: u64, known: Vec<str>, draw: (World<G>, mut Draw) -> (), player: u64 = 1) -> Scenery fails { Refusal } {
     let d = w.drawn(w.sight(width, height, player)?, width, height, known, draw, player)?
     d.interface(w, w.interface(d.width, d.height, player))
-    w.described(move d, width, height)
+    let (s, _notes) = w.described(move d, width, height)
+    s
+}
+
+/// The same, with what it takes to say how the next picture follows this one.
+fn World.noted_scenery<G: std.Json + Part>(w: World<G>, width: u64, height: u64, known: Vec<str>, draw: (World<G>, mut Draw) -> (), player: u64, number: u64) -> (Scenery, Noted) fails { Refusal } {
+    let d = w.drawn(w.sight(width, height, player)?, width, height, known, draw, player, true)?
+    d.interface(w, w.interface(d.width, d.height, player))
+    w.light_marks(mut d)
+    let (camera, flat, eye) = (d.sight.camera.clone(), d.sight.flat, d.sight.eye)
+    let (s, notes) = w.described(move d, width, height)
+    s.number = .Some(number)
+    (s, Noted { number, tick: w.tick, loads: w.loads, player, camera, flat, eye, notes })
 }
 
 /// The world as it is seen from there, with what `draw` adds, and without the interface.
-fn World.drawn<G>(w: World<G>, move sight: Sight, width: u64, height: u64, known: Vec<str>, draw: (World<G>, mut Draw) -> (), player: u64 = 1) -> Draw fails { Refusal } {
+fn World.drawn<G>(w: World<G>, move sight: Sight, width: u64, height: u64, known: Vec<str>, draw: (World<G>, mut Draw) -> (), player: u64 = 1, noting: bool = false) -> Draw fails { Refusal } {
     let d = Draw.on(sight, width, height, known, w.fonts)
+    d.notes.on = noting
     d.player = player
     d.materials = w.materials.clone()
     d.world(w)
+    d.notes.whose = .Draw
     draw(w, mut d)
+    d.notes.whose = .Interface
     if d.trouble is .Some(why) { fail why.clone() }
     d
 }
 
 /// The description of what is drawn on `d`, with the light of the world and everything else that a picture needs.
-fn World.described<G: std.Json + Part>(w: World<G>, move d: Draw, width: u64, height: u64) -> Scenery {
+fn World.described<G: std.Json + Part>(w: World<G>, move d: Draw, width: u64, height: u64) -> (Scenery, Notes) {
     let b = color_of(d.sight.background)
     let groups = [p.sealed(.Solid) for p in d.solid]
-    for g in d.sorted_glass() { groups.push(g.clone()) }
-    for p in d.over { groups.push(p.sealed(.Over)) }
+    let marks: Vec<u64> = []
+    for p in d.solid { for m in p.marks { marks.push(m) } }
+    for g in d.sorted_glass(mut marks) { groups.push(g.clone()) }
+    for p in d.over { groups.push(p.sealed(.Over)); for m in p.marks { marks.push(m) } }
+    let notes = d.notes
+    let resolution = w.resolution_of(d.sight.camera)
+    notes.things = marks
     let has_own = false
     for g in groups { if g.look.material is .Some(_) { has_own = true } }
     for m in d.shown { if m.material is .Some(_) || m.materials.len() > 0 { has_own = true } }
     for m in d.copies { if m.material is .Some(_) || m.materials.len() > 0 { has_own = true } }
-    Scenery {
+    let s = Scenery {
         width, height, background: [b.r, b.g, b.b, 1.0], eye: d.sight.rows(), lights: w.lights(), surroundings: w.air(), look: w.effects(), full: w.full(), bounced: w.bounces(), effects: w.camera_effects(d.sight.camera)
         shown: d.shown, copies: d.copies, groups, models: d.models, fonts: [FontFiles { name: d.fonts[i].name.clone(), files: d.fonts[i].files.clone() } for i in d.used_fonts], sounds: w.heard(.Some(d.sight))
         holds_mouse: if w.players[d.player - 1].pointer is .Some(p) { p.held is .Some(_) } else { false }
         time: if has_own { .Some((w.tick % (TICKS_PER_SECOND * 3600)).to_f64() / TICKS_PER_SECOND.to_f64()) } else { .None }
-        function_keys: w.function_keys()
+        function_keys: w.function_keys(), resolution
     }
+    (s, notes)
+}
+
+/// The fewest pixels that a camera can have each way, as a part of all.
+const LEAST_RESOLUTION: f64 = 0.1
+/// How finely the camera with this ID sees, if not as finely as possible.
+fn World.resolution_of<G>(w: World<G>, camera: str) -> Option<f64> {
+    if w.index_of(camera) is .Some(i) { if w.entities[i].camera is .Some(c) { if c.resolution is .Some(by) { if by < 1.0 { return .Some(std.f64.max(by, LEAST_RESOLUTION)) } } } }
+    .None
 }
 
 /// A picture of nothing but a message, for when there is no other.

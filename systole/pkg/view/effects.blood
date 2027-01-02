@@ -67,9 +67,9 @@ fn bloom_steps(x: Effects, e: systole.Effect, mut out: Vec<Step>) {
 /// The other effects need the `camera` curve, see camera.blood.
 fn has_bloom(effects: Vec<systole.Effect>) -> bool { for i in 0..std.num.min(effects.len(), MAX_EFFECTS) { if effects[i].kind is .Bloom { return true } }; false }
 
-/// Draws the effects on the picture of the world, which is in `p.samples` and in the texture for it. `target` gets the result,
+/// Draws the effects on the picture of the world, which is in `samples` and in the texture for it. `target` gets the result,
 /// unless an interface still has to be drawn on it.
-fn Painter.draw_effects(mut p: Painter, d: bgpu.Device, mut encoder: bgpu.CommandEncoder, effects: Vec<systole.Effect>, frame: (f64, f64, f64, f64), target: Option<bgpu.TextureView>) needs { Gpu } {
+fn Painter.draw_effects(mut p: Painter, d: bgpu.Device, mut encoder: bgpu.CommandEncoder, samples: bgpu.TextureView, effects: Vec<systole.Effect>, frame: (f64, f64, f64, f64), target: Option<bgpu.TextureView>) needs { Gpu } {
     let .Some(x) = p.effects else { return }
     let steps: Vec<Step> = []
     let count = std.num.min(effects.len(), MAX_EFFECTS)
@@ -85,7 +85,7 @@ fn Painter.draw_effects(mut p: Painter, d: bgpu.Device, mut encoder: bgpu.Comman
         } else {
             // The next effect starts from what this one has made.
             let is_last = ends[count - 1] == i + 1
-            encoder.begin_render_pass(color_attachments: [.Some(.{ view: p.samples, resolve_target: if is_last { target } else { .Some(x.world.view) }, ops: .{ load: .Load, store: if is_last && target is .Some(_) { .Discard } else { .Store } } })])
+            encoder.begin_render_pass(color_attachments: [.Some(.{ view: samples, resolve_target: if is_last { target } else { .Some(x.world.view) }, ops: .{ load: .Load, store: if is_last && target is .Some(_) { .Discard } else { .Store } } })])
         }
         if s.onto is .None { pass.set_scissor_rect(frame.0.to_u32(), frame.1.to_u32(), frame.2.to_u32(), frame.3.to_u32()) }
         pass.set_pipeline(p.pipeline(d, Kind { vertex: "whole_picture", fragment: s.fragment.clone(), mix: match s.fragment { "bloom_up" => .Through, "bloom_add" => .Add, _ => .Solid } }))

@@ -157,6 +157,12 @@ fn ferns(w: systole.World<Parts>, i: u64) -> u64 {
 - Each call looks at every place once. Among 10,000 of them that takes about 0.1 milliseconds, so ask once in a tick and not once for every enemy.
 - The places aren't in the world, but in a file, like the lengths of clips. If the file changes, a recording can end differently.
 
+### What glides
+
+A window can show more pictures than there are ticks, and draws everything on its way from one tick to the next. A game does nothing for that. If something goes farther in a tick than it could have come by itself, it was put there, and is there at once: more than half a meter, more than 3 times as far as in the tick before, and more than twice as far as its `vel` says. So teleports and cuts need no special call either. A shorter jump glides, which takes one tick. [Between two ticks](DESIGN.md#between-two-ticks) in the design has all rules.
+
+What `draw` adds is told apart by its look and its order. So draw things in the same order each time, and what doesn't have to move with the world last.
+
 ### Vectors
 
 ```blood
@@ -733,6 +739,16 @@ pub fn Commands.toggle_full_screen(mut c: Commands, player: u64 = 1)
 ```
 
 `cmd.hold_mouse` is described [above](#the-mouse). `cmd.close_window()` closes it and pauses the game, for a Quit button, for example. In an exported game, closing the window ends the game. `cmd.toggle_full_screen()` fills the screen or goes back, everywhere but in X11 windows on Linux. Without a window, both only leave a message in the log.
+
+### A lower resolution
+
+In a large window, a graphics card may be too slow for the world, though not for the interface. The `camera` has a `resolution` for that, as a part of all pixels each way. It can change from one tick to the next, so a menu can offer it: a slider with `"value": "menu.settings.detail"`, and then
+
+```blood
+for i in 0..w.entities.len() { systole.change(mut w.entities[i].camera) { c => c.resolution = .Some(detail) } }
+```
+
+0.7 takes about half of the work for all pixels of the world, and the interface stays as sharp as it is. What doesn't depend on pixels, such as shadow maps and thousands of things, takes as long as before.
 
 ## Messages
 

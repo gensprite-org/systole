@@ -1,0 +1,138 @@
+/// Tests of when pictures are drawn and what they show, with screens and graphics cards that are made up.
+namespace systole
+
+/// A picture that was shown: when, in nanoseconds, and which moment of the game, in ticks.
+@derive(Copy) struct Seen { when: u64, moment: f64 }
+
+/// A window on a screen that shows a picture every `screen` nanoseconds. The graphics card takes `gpu` for one, and the program `cpu`.
+struct Made { screen: u64, gpu: u64, cpu: u64 = 1000000, pace: Pace = Pace {}, hands: Hands = Hands {}, now: u64 = 5000000, watched: u64 = 0, free: u64 = 0, tick: u64 = 0, seen: Vec<Seen> = [], last: u64 = 0, luck: u64 = 7 }
+
+fn Made.after(m: Made, t: u64) -> u64 { (t + m.screen - 1) / m.screen * m.screen }
+
+/// Clocks and programs are never exact.
+@overflow(wrap)
+fn Made.jitter(mut m: Made) -> u64 { m.luck = m.luck * 6364136223846793005 + 1442695040888963407; (m.luck >> 33) % 700000 }
+
+/// Plays until so many pictures were shown, as the loop of a window does.
+fn Made.play(mut m: Made, pictures: u64) {
+    let end = m.seen.len() + pictures
+    while m.seen.len() < end {
+        let goes_on = m.pace.goes_on()
+        let room = m.pace.waiting().to_u64()
+        // With so many on their way, the next one has to wait until the first of them is shown.
+        if goes_on && m.seen.len() >= room { m.now = std.num.max(m.now, m.seen[m.seen.len() - room].when) }
+        m.now += m.jitter()
+        let passed = if m.watched == 0 { 0 } else { m.now - m.watched }
+        m.watched = m.now
+        let due = m.hands.due(passed, m.pace.each)
+        m.tick += due
+        if !goes_on {
+            m.pace.rested(passed, if m.seen.len() > 0 && m.free < m.now { .Some(m.gpu) } else { .None })
+            if due == 0 { m.now += 2000000; continue }
+            if m.seen.len() >= room { m.now = std.num.max(m.now, m.seen[m.seen.len() - room].when) }
+        }
+        let by = m.pace.mix(m.hands.part, std.num.max(due, 1), true)
+        // What lies two ticks back can be on a straight line between the two that are there.
+        let moment = m.tick.to_f64() - (1.0 - by) * std.num.max(due, 1).to_f64()
+        m.now += m.cpu
+        m.free = std.num.max(m.free, m.now) + m.gpu
+        let last = if m.seen.len() > 0 { m.seen[m.seen.len() - 1].when + m.screen } else { 0 }
+        m.seen.push(Seen { when: std.num.max(m.after(m.free), last), moment })
+        if goes_on && m.last != 0 { m.pace.drew(m.now - m.last) }
+        m.last = m.now
+    }
+}
+
+/// The steps between the last pictures in ticks, smallest and largest, and the same for how long each was seen.
+fn Made.steps(m: Made, count: u64) -> (f64, f64, f64, f64) {
+    let (a, b, c, d): (f64, f64, f64, f64) = (1000.0, -1000.0, 1000.0, -1000.0)
+    for i in m.seen.len() - count..m.seen.len() {
+        let (step, time) = (m.seen[i].moment - m.seen[i - 1].moment, (m.seen[i].when - m.seen[i - 1].when).to_f64() / TICK_TIME.to_f64())
+        a = std.f64.min(a, step); b = std.f64.max(b, step); c = std.f64.min(c, time); d = std.f64.max(d, time)
+    }
+    (a, b, c, d)
+}
+
+fn hertz(n: f64) -> u64 { (1000000000.0 / n).to_u64() }
+fn near(a: f64, b: f64, by: f64) -> bool { std.f64.abs(a - b) <= by }
+
+test "on a screen with 60 pictures a second each tick is one, without waiting" {
+    for rate in [59.94f64, 60.0] {
+        let m = Made { screen: hertz(rate), gpu: 4000000 }
+        m.play(1200)
+        assert m.pace.each == 1 && m.pace.behind == 0.0
+        let (a, b, _, _) = m.steps(500)
+        // Now and then the screen's clock and ours are a tick apart.
+        assert a >= 0.0 && b <= 2.0
+        for i in 700..1200u64 { assert std.f64.floor(m.seen[i].moment) == m.seen[i].moment }
+    }
+}
+
+test "on faster screens each picture is as far from the last one as all others" {
+    for (rate, each) in [(120.0f64, 2u64), (119.88, 2), (180.0, 3), (240.0, 4)] {
+        let m = Made { screen: hertz(rate), gpu: 2000000, cpu: 500000 }
+        m.play(2000)
+        assert m.pace.each == each && m.pace.waiting() == 1
+        let (a, b, c, d) = m.steps(1000)
+        assert near(a, 1.0 / each.to_f64(), 0.000001) && near(b, a, 0.000001) && near(c, d, 0.01)
+        // The last picture of a tick shows it as it is.
+        let whole: u64 = 0
+        for i in 1000..2000u64 { if near(m.seen[i].moment, std.f64.round(m.seen[i].moment), 0.000001) { whole += 1 } }
+        assert whole == 1000 / each || whole == 1000 / each + 1
+    }
+}
+
+test "screens whose pictures don't fit into ticks show each moment when it is" {
+    for rate in [75.0f64, 90.0, 100.0, 144.0, 165.0] {
+        let m = Made { screen: hertz(rate), gpu: 2000000, cpu: 500000 }
+        m.play(3000)
+        assert m.pace.each == 0
+        let (a, b, _, _) = m.steps(1000)
+        // The program is up to 0.7 milliseconds late each time, which is 0.042 ticks.
+        assert near(a, 60.0 / rate, 0.09) && near(b, 60.0 / rate, 0.09)
+    }
+}
+
+test "a graphics card that is too slow for two pictures in a tick draws one, as evenly as the screen allows" {
+    for gpu in [10000000u64, 14400000] {
+        let m = Made { screen: hertz(120.0), gpu }
+        m.play(3000)
+        assert m.pace.each == 1
+        let (a, b, _, _) = m.steps(1000)
+        assert near(a, 1.0, 0.000001) && near(b, 1.0, 0.000001)
+    }
+}
+
+test "pictures that take longer than a tick still show even steps" {
+    let m = Made { screen: hertz(120.0), gpu: 25600000 }
+    m.play(1000)
+    assert m.pace.each == 0
+    // Without anything in between, each step would be one tick or two.
+    let (sum, worst): (f64, f64) = (0.0, 0.0)
+    for i in 500..1000u64 { let step = m.seen[i].moment - m.seen[i - 1].moment; sum += step; worst = std.f64.max(worst, step) }
+    assert near(sum / 500.0, 1.536, 0.03) && worst < 2.1
+}
+
+test "it notices when pictures get slower and faster" {
+    let m = Made { screen: hertz(120.0), gpu: 3000000 }
+    m.play(500)
+    assert m.pace.each == 2
+    m.gpu = 14400000
+    m.play(200)
+    assert m.pace.each == 1
+    m.gpu = 3000000
+    m.play(400)
+    assert m.pace.each == 2
+    m.gpu = 30000000
+    m.play(200)
+    assert m.pace.each == 0
+    m.gpu = 3000000
+    m.play(200)
+    assert m.pace.each == 2
+}
+
+test "the moment that is shown never goes back" {
+    let m = Made { screen: hertz(120.0), gpu: 3000000 }
+    for gpu in [3000000u64, 14400000, 3000000, 26000000, 12000000, 3000000] { m.gpu = gpu; m.play(400) }
+    for i in 1..m.seen.len() { assert m.seen[i].moment >= m.seen[i - 1].moment - 0.021 }
+}

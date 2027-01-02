@@ -474,8 +474,11 @@ Sparks, smoke, fire, rain, a trail. One entity holds all of its particles:
 | `near`, `far` | 0.1, 1000 | Closest and farthest distance drawn |
 | `look_at` | none | An entity to face. Overrides `rot`. |
 | `background` | `#a9c1d6` | The color behind everything, unless there is a `sky` |
+| `resolution` | 1 | In how many of the pixels that there are, each way, the world is drawn: 0.7 draws half as many pixels, and makes the picture larger then. At least 0.1. The interface always has all of them. |
 
 The first visible camera in the list is used.
+
+A lower `resolution` is for a graphics card that is too slow for a large window. Game code can change it at any time, such as from a menu: see [API.md](API.md#a-lower-resolution).
 
 **`effects`: what a camera does to its picture.** A list next to the `camera`, done in this order after the world is drawn. Interfaces are drawn afterwards, so they stay as they are.
 
@@ -492,7 +495,9 @@ The first visible camera in the list is used.
 
 `from` and `reach` are for `bloom`. With the `camera` curve the order in the list doesn't matter: they are done in the order in which they happen in a camera.
 
-For `motion_blur`, `strength` is the part of the time between two pictures for which the shutter is open: 0.5 is like film, and with 1 it never closes. **What is attached to the camera stays sharp,** such as a tool in the player's hand. For that its `parent` is the camera, or something whose parent is, and so on. What only has the same parent as the camera gets blurred. The world behind held glass is blurred too, unless the glass covers more than half of it.
+For `motion_blur`, `strength` is the part of the time between two ticks for which the shutter is open: 0.5 is like film, and with 1 it never closes. So a trace is as long on a screen with 120 pictures a second as on one with 60. **Everything leaves the trace of its own way over the screen.** Somebody whom the camera follows stays sharp in front of a world that rushes by, and something that passes a camera that stands still is blurred in front of a sharp one. [Between two ticks](#between-two-ticks) says how that is known, and when it isn't.
+
+**What is attached to the camera always stays sharp,** such as a tool in the player's hand, however it moves there. For that its `parent` is the camera, or something whose parent is, and so on. The world behind glass is blurred as the world is, unless the glass covers more than half of it.
 
 **`light`**
 
@@ -1124,7 +1129,7 @@ Use `--session NAME` when more than one game is running. `systole help COMMAND` 
 | `systole host [DIR]` | Opens a [room](#rooms) in which others play this game, too. `--port N` names its port, 4000 by default. `--lan` opens it for other computers, `--players N` says how many can play, and with `--stay` the command only ends with the room. |
 | `systole join ADDRESS [DIR]` | Joins a room. `--window` and `--web` show it, as for `start`. |
 | `systole window` | Shows the session in a window, or in its tab, still paused |
-| `systole status` | Scene, tick, entity count, and whether it is running |
+| `systole status` | Scene, tick, entity count, and whether it is running. While it plays in a window, also [how many pictures](#between-two-ticks) that draws. |
 | `systole stop` | Ends the session |
 | `systole load SCENE` | Replaces the world with a scene |
 | `systole step [N]` | Runs N ticks, 1 by default, as fast as it can. `systole step --to TICK` runs as many as are left until the game is at that tick. |
@@ -1289,7 +1294,7 @@ There are two ways into a browser. `systole start --web` is for whoever makes th
 - **One program.** The game and what draws it are one WebAssembly file, because a page can't start a second program and wait for it. Its world is a `systole.Running`, as in a session, but gets its requests as values and not as text. The page calls the program once for each picture that the browser shows, and in between the program keeps its state.
 - **The same painter.** `web/bgpu` is a package with the name of bgpu and the functions of it that `pkg/view` uses. The page carries them out with WebGPU, in `web/page/gpu.js`. What the GPU is to make goes there as JSON. What it is to draw goes there as one list of numbers for each command encoder, so a picture takes few calls.
 - **Slow pictures don't pile up.** The page measures how long a picture takes the graphics card. Above 17 milliseconds, no more than two wait for it, and above 50 only one. Pictures in between are left out, and the ticks go on. Browsers let up to five wait by themselves, so everything that a player did was seen late. On GitHub's Macs, which have no graphics card, other pages of the browser even waited for theirs as long as a game played: 7 of 55 new pages did, for more than 25 seconds.
-- **What a window does,** `pkg/web` does here. What passes on keys, and what decides which ticks are due, is the same code: `systole.Hands`. So here, too, a game catches up on four ticks at most, and a slow computer plays slower.
+- **What a window does,** `pkg/web` does here. What passes on keys, what decides which ticks are due, and what draws between them, is the same code: `systole.Hands`, `systole.Pace` and `systole_view.Reel`. So here, too, a game catches up on four ticks at most, and a slow computer plays slower.
 - **All files come first.** `game.json` lists what belongs to the game: its size on the screen, its actions with their keys, and each file with its length. The page brings all of it before the game begins and shows how far it is, because a tick that opens a file can't wait for it. The program finds files by their names in the page.
 - **Mouse, sound and typing** go through the same scripts as in the tab of a session. The sounds are mixed by the game's own program there too, in a worker.
 - **What a game keeps** is in the `localStorage` of the browser, under the title of the game. What `cmd.save` writes belongs to one build of the game and hides the file that came with it. What `cmd.remember` keeps is for all builds. If a browser keeps nothing, in a private window for example, it is kept until the page is closed.
@@ -1321,7 +1326,7 @@ A light with shadows first draws what it sees into a map of 2,048 by 2,048 dots.
 | Shadows of a lamp | `shadows` in its `light` | A `point` has six small maps, one for each side. They are kept until something within its reach moves. |
 | Exposure and film-like tones | `tones` | Light brighter than the screen can show gets closer and closer to white and keeps its color for longer. Up to 0.8 of the brightest, colors stay as they are. |
 | A sky | `sky` | Drawn where nothing else is |
-| A picture as from a camera | `"curve": "camera"` in `tones` | The world is drawn with all its brightness. Then come, as far as the scene asks for them: smooth edges from the last pictures, exposure, motion blur, bloom, darker edges, colors, the film's curve and grain. The interface is drawn on top as always. |
+| A picture as from a camera | `"curve": "camera"` in `tones` | The world is drawn with all its brightness. Then come, as far as the scene asks for them: smooth edges from the last pictures, exposure, motion blur for everything by its own way, bloom, darker edges, colors, the film's curve and grain. The interface is drawn on top as always. |
 | Soft shadows of the sun | `size` in its `light`, with the `camera` curve | Four maps, for 13, 42, 130 and 420 meters. Each pixel first looks how far away what throws the shadow is, then how much of the sun it hides. |
 | A real sky | `real` in `sky` | Light is followed through the air and through clouds once, into a picture of the whole sky. It is made again when the sun or the clouds change. |
 | Beams of light in the air | `haze` | The space before the camera is a box of 160 by 90 by 64 cells, up to 220 meters deep. Each learns how much light of the sun gets there, and of the lamps with `in_haze` whose light gets to its block, as described below. A cell is longer than most beams are wide, so it is worked out where the way through it is inside of a beam. In front of the camera's `background`, or of a `sky` that isn't `real`, only the light of lamps can be seen, not the haze itself. |
@@ -1336,6 +1341,49 @@ A light with shadows first draws what it sees into a map of 2,048 by 2,048 dots.
   "corners": { "strength": 0.8, "reach": 0.6 },
   "tones": { "exposure": 1.2, "curve": "film" } }
 ```
+
+### Between two ticks
+
+A game has 60 ticks in a second, but many screens show 120 pictures or more. A window draws what is between the last two ticks, so that things and the camera move in as many steps as the screen has. Nothing has to be turned on for that, and the world doesn't know of it: `systole shot`, commands and recordings only see ticks.
+
+**The game says which thing is which.** With each picture it tells for every mesh, model, sprite, letter, tile block and light where that was in the list of the picture before: see `pkg/systole/follow.blood`. Only the game can know this, because it has the IDs. The viewer keeps the last two pictures and puts everything on the way from one to the other: places, turns, sizes, the camera, lights, the time of clips, the bones that `turns` turns, particles, and the `TIME` of materials. Colors, frames of a sprite, fog and the like change with the tick. So does the interface, `ui` as well as what `draw` puts on the screen, except that the latter moves along with the world: a mark that `draw` puts around a ship stays on it.
+
+**Some things must not glide.** They are where they are at once:
+
+- what has just come, or was hidden before
+- everything after `cmd.load_scene`, `systole load` and `restore`, also what is called the same in both scenes
+- what was put somewhere else: it came more than half a meter in one tick, more than 3 times as far as in the tick before, and more than twice as far as its `vel` says. With a flat camera it is 3 hundredths of the picture's height instead of half a meter.
+- a camera that is another one now, that has jumped in the same way, or that has turned by more than 25 degrees and 3 times as far as in the tick before, or by more than 45 at all
+- something that is turned or flipped by more than about 80 degrees in a tick: its place glides, but it is turned at once
+
+So something that starts very fast from standing still doesn't glide in its first tick, which nobody sees. A jump of less than half a meter does glide, for one picture.
+
+What `draw` adds has no ID. It is told apart by its look and its order: the third red cube is the third red cube again, as long as there are as many red cubes as before. If there aren't, none of them glides in that tick.
+
+**How late that is.** To show what is between two ticks, a window has to wait for the second one. `pkg/systole/pace.blood` keeps that as short as it can be. It finds out how fast the screen is by drawing a few pictures one right after the other, and then:
+
+| Pictures in a second | What is shown | Later than a picture for each tick, on average |
+|---|---|---|
+| 60 | Each tick, as it is | 0 |
+| 120 | Half of the way, and then the tick as it is | 4 milliseconds |
+| 180 or 240 | The same in 3 or 4 steps, the last one being the tick | 6 |
+| Any other number, such as 75, 90 or 144 | The moment one tick ago | 8 |
+| Fewer than 60, because the graphics card is slow | The same, so that steps are as long as the time between two pictures | 8 |
+
+This also holds for looking around with the mouse. Nothing is ever later than the latest that it could be before, because a picture that was shown for a whole tick was a tick old at its end. On the other side, the window now waits for room on the screen before it asks what the player has done, and not after that, so a full queue can't make it later.
+
+If a graphics card can draw one picture for each tick but not two, it draws one, because more of them would come at uneven times. While a game plays in a window, `systole status` says how many `pictures_per_second` it draws, and `pictures_per_tick`, where 0 stands for no whole number.
+
+**`steady` and `motion_blur` need to know where a dot was in the last picture.** For the world that follows from its depth and from the camera. What has moved in the world is drawn once more, only to note for each of its dots how far it came on the screen: `pkg/view/motion.blood`. That takes joints and the shaders of a game into account. If nothing has moved, there is no such step. For the blur, the picture is cut into 40 by 22 parts, and it is looked up how long the longest trace near each of them is. Then each pixel gets light from what passed over it: from what is in front of it as far as that moves, and from what is behind it only as far as it moves itself.
+
+What isn't built:
+
+- `copies` that are moved by their entity glide, but leave the trace of the world, not their own. Moving them takes work for each picture, because all their places are written again.
+- What is clear counts for this only where it covers at least half of what is behind it. So smoke has the trace of the world behind it.
+- A shader that moves corners with the time, such as wind, leaves no trace of that.
+- In the tab of `systole start --web`, each tick is one picture, as in a game that was built with an engine before this one. An exported page draws between ticks as a window does.
+
+**Fewer pixels for the world.** With a `resolution` below 1, everything up to the finished picture of the world is drawn smaller: its depth, shadows on it, haze, and all effects. The last step makes it larger, with the curve of Catmull and Rom between the dots, and a little sharper, but never brighter or darker than the dots around. With the `camera` curve this is the step that develops the picture, and in other scenes one more. Grain, and the interface after that, have all pixels. Shadow maps stay as large as they are.
 
 **Many lights.** A scene can have 256 lights; the first ones in it are used if there are more. What the camera sees is cut into 16 by 9 by 24 blocks, and before each picture it is worked out which lights may get to which block. Each pixel looks only at those of its own block, so a lamp costs time only where it shines. This is called clustered forward rendering, or Forward+. Few lights with a short `range` in the same place are fast; many large ones that overlap are not. The haze has blocks of its own with only the lamps that have `in_haze`, so the others cost it nothing.
 
@@ -1409,7 +1457,7 @@ Much of what makes those sample scenes impressive is their detailed models and s
 ] }
 ```
 
-- Built in: bloom, smooth edges, motion blur, vignette and grain, which exist, and depth of field, which doesn't yet. Colors are graded in `tones`. Without the `camera` curve, bloom works on the finished picture, so it doesn't know how much brighter than white something was. Motion blur only knows how the camera moves, not how things do. So it leaves out what is attached to the camera, but blurs somebody whom the camera follows. `corners` and `tones` stay components, because they are part of how light is calculated.
+- Built in: bloom, smooth edges, motion blur, vignette and grain, which exist, and depth of field, which doesn't yet. Colors are graded in `tones`. Without the `camera` curve, bloom works on the finished picture, so it doesn't know how much brighter than white something was. `corners` and `tones` stay components, because they are part of how light is calculated.
 - Your own effect is one WGSL file in `effects/`. It gets the picture, the depth, the time and its `uniforms`, written as for a [material](#shaders-of-a-game). It is checked with the scene, and a mistake is reported with its line. `systole reload` reads it again.
 - Interfaces are drawn after the effects, so text stays sharp.
 
@@ -1517,7 +1565,7 @@ Animation and generated shapes used to be a step here. They were taken out on 24
 With Blood 0.0.22 on an M2 Pro:
 
 - The player of the coin game falls, lands, walks and reaches a score of 3 at tick 113, using commands only. Replaying it, and going back to a snapshot and playing on, both give the same fingerprint. The recording is `systole/demos/coins/checks/three-coins.json`.
-- 399 tests of the libraries, without those of bbox3d, cover several players, guessing and going back, rooms, meshes made in code, copies, the world from its sides, fonts, also damaged ones, sound files, mixing, sounds in the world and from which side they come, gamepads, colliders in the shape of a model, levels made of tiles, glTF files, clips, shadow maps, surfaces, shaders of a game, what can be seen from where, which lamps show in haze, scenes, transforms in 2D and 3D, data that exists once and is kept, messages about the old form, checking, saving, random numbers, the camera math, physics, characters, pictures, Tailwind classes, layout, controls, particles, undo and editing scenes.
+- 424 tests of the libraries, without those of bbox3d, cover several players, guessing and going back, rooms, meshes made in code, copies, the world from its sides, fonts, also damaged ones, sound files, mixing, sounds in the world and from which side they come, gamepads, colliders in the shape of a model, levels made of tiles, glTF files, clips, shadow maps, surfaces, shaders of a game, what can be seen from where, which lamps show in haze, scenes, transforms in 2D and 3D, data that exists once and is kept, messages about the old form, checking, saving, random numbers, the camera math, physics, characters, pictures, Tailwind classes, layout, controls, particles, undo and editing scenes.
 - 38 physics scenes have to go exactly as recorded, to the last bit after every one of 600 to 900 ticks: 24 flat ones and 14 in 3D. They fall, tip, slide over tiles, roll, bounce, stand as a tower and a pyramid, pass triggers, hit thin walls with up to 3,000 meters per second, touch 70 to 80 others at once, and pile up in heaps of 150 mixed things. The flat ones gave the same numbers in the C code of Box2D before it was taken out. 16 of them have new numbers since then: things turned in 2D are now found where they really are, and balls no longer catch on the edges between tiles. For the same reason and because fast things in 3D are now stopped where they really are, 4 of those in 3D have new numbers too.
 - `systole/tests/commands.sh` runs 1,487 commands through the real program, in parts that run at the same time: playing in 3D and flat, a character who climbs a course from the floor to the ball, two and three players, with and without a lag, scenes as prefabs, digging and building in a world of blocks, walking over a hill and over tiles, comparing pictures with saved ones, looking at the world from its sides, meshes made in code and mistakes in them, misspellings, broken scenes, code that doesn't compile, crashes, endless loops, changing code while the game runs, an interface, a player who chooses other keys or takes a gamepad, models with their clips and shadows, copies, each effect alone and all together, lamps that shine through haze past a pillar, particles, shaders that a game wrote, also changed or broken while it runs, and the level editor.
 - `systole/tests/forest` has what is tested about `copies`: plants that an entity moves, turns and colors look the same as entities whose parent does that; so do they in a scene that is used as a prefab, and in haze with a beam of light in front of them; plants in the middle of going over from one model to another match a saved picture, and the same ones leave out the same dots every time; shaders of the game do the same to copies as to entities, with wind, holes and shadows, also between two models; every mistake in a file is told with its row; a changed file counts after `systole reload`; light bounces off copies; and the game code finds them. 14 tests of the libraries check that the world and the description of a picture are as large with 5,000 copies as with three, that every copy is in one cell, that no dot is missing or drawn twice between two models, when a shadow map is still good, and how far out of the picture copies are drawn that a material moves.
@@ -1536,6 +1584,10 @@ With Blood 0.0.22 on an M2 Pro:
 - `systole/tests/tab.cjs` does in Chromium what a player does with the tab of `systole start --web`, in 83 checks: keys, typing, the mouse and holding it, a tab of another shape, a browser that fails to send, a game that hangs, loading the page again, and closing the tab while the game plays. It also compares pictures with models, particles, meshes made in code, baked light and shaders that are changed meanwhile with those of `systole shot`, and copies with entities, and listens to what the page plays.
 - `systole/tests/in-tabs.cjs` runs another test with its games in tabs. All parts of `tests/commands.sh` pass that way, and so does `tests/busy.sh`.
 - `systole/tests/blurring.py` turns a camera and compares pictures with and without motion blur, in 55 checks: the world and what the player carries get a trace, and a mesh, a model, glass, sprites, particles, words and things with shaders of a game get none if they are attached to the camera.
+- `systole/tests/trails.py` moves things and does the same, in 22 checks: whom the camera follows stays sharp and gets nothing of the world, which leaves its trace behind them; a mesh, a model, a sprite, words, things with shaders of a game, something that only turns and a model that bends each leave a trace where they pass a camera that stands still, and a teleport leaves none.
+- `systole/tests/moving.py` looks at what a window shows between two ticks, in 32 checks. A picture half of the way has to be that of a world in which everything is half of the way, dot by dot, for a mesh, a model, a sprite, words, the camera, a lamp with its shadows, and a clip. Teleports, cuts, other cameras, other scenes and what has just come must have nothing in between.
+- `systole/tests/resolution.py` draws worlds with fewer pixels, in 23 checks: they look nearly the same, everything stays where it was, and the interface is the same to the last dot.
+- 7 tests of the libraries play on screens that are made up, with 60 to 240 pictures a second and graphics cards from fast to far too slow, and check that each picture is as far from the last one as all others. 9 check what a picture says about the one before it, and 7 what is between two of them.
 - `systole/tests/hearing.py` opens a window for three seconds and listens to a recording of what it plays: a loop, a different tone on each side, and a short beep. Reading Ogg Vorbis was compared with ffmpeg on 12 pieces of music, and no number was off by more than 2 of 32,768. `hum.ogg` was made with `oggenc`: ffmpeg's own Vorbis encoder lets tones falter, and its fast decoder can differ from the format's description, which `-cpuflags 0` avoids.
 - The font of the tests is our own: `systole/tests/make-font.py` makes it.
 
@@ -1639,6 +1691,17 @@ If a material moves all 10,000 in the wind, 993 of them are in the picture inste
 
 With only 100 plants, copies are no better in this: whole cells are drawn, so 21,054 triangles are in the picture, and 11,138 with entities. `python3 systole/tests/frames.py systole/tests/forest 2560 1440` repeats the measurement. After `python3 systole/tests/forest/make_forest.py entities` it can do the same for `scenes/many-entities.json`, which is named at the end of that command.
 
+**What drawing between two ticks costs, and what fewer pixels save.** `systole/tests/filmed.py FOLDER WIDTH HEIGHT` plays a game, draws each of its ticks as a window does, and says how long the pictures take. `FILMS` names `tests/film` of an older engine to compare with. This was only measured on a Linux computer with 4 processors and without a graphics card, so the numbers say which way it goes, not how fast it is on a Mac. `demos/courtyard` with the `camera` curve, `steady` and `motion_blur`, while the player walks, in milliseconds for a picture:
+
+| | 480 by 270 | 640 by 360 |
+|---|---|---|
+| The engine before this | 71 and 76, measured twice | 111 |
+| Now | 71 | 117 |
+| With a `resolution` of 0.75 | 52 | 80 |
+| With a `resolution` of 0.5 | 41 | 58 |
+
+So things' own traces cost less than what such a measurement can tell apart. `demos/meteors`, a flat game without effects, takes 1.5 before and 1.7 now. A `resolution` below 1 makes it slower, 4.9, because making the picture larger costs more than drawing so little: it is for worlds that are heavy to draw. If 5,000 cubes move at the same time, the description of a picture is 47 bytes longer than before, and mixing two of them takes 0.9 to 1.6 milliseconds for each picture. On a screen with 120 pictures a second the graphics card draws twice as many of them as before.
+
 Flat physics with 1,000 bodies, for one tick, by `systole/tests/speed`:
 
 | What | Box2D in C | In Blood, `--release` | In Blood, `--dev --opt 1` | In Blood, `--dev` |
@@ -1672,9 +1735,9 @@ Typical time for one tick with 1,000 bodies, in milliseconds. At 60 ticks per se
 
 **In a browser**, `tests/browser.cjs` plays the coin game in Chromium without a graphics card, with a clock that it holds itself. At ticks 0 and 113 the picture differs from the saved one, made on a Mac, in 488 and 1,069 of its 921,600 pixels. The courtyard, with models and followed light, looks the same as its saved picture too.
 
-Not tested: how fast copies are drawn, browsers with a graphics card, Firefox and Safari, and Windows with a graphics card or speakers. The workflow `test` on GitHub runs all tests on macOS, Linux and Windows for every pull request. On Windows, `playing.py` hung once and `hearing.py` once got no recording from its window. Neither happened again in more than 100 repetitions each, and we don't know why they did. Both tests now say more if it happens again. The saved pictures of `models` were made on a Mac. On Linux, 1 pixel in 100 may differ from them instead of 1 in 1,000, because drivers there smooth textures a little differently. Those of `forest` were made on Linux, so for them the same holds on the other systems.
+Not tested: drawing between two ticks on a real screen with 120 pictures a second or more, how long moving things and a lower `resolution` take on a graphics card, how fast copies are drawn, browsers with a graphics card, Firefox and Safari, and Windows with a graphics card or speakers. The workflow `test` on GitHub runs all tests on macOS, Linux and Windows for every pull request. On Windows, `playing.py` hung once and `hearing.py` once got no recording from its window. Neither happened again in more than 100 repetitions each, and we don't know why they did. Both tests now say more if it happens again. The saved pictures of `models` were made on a Mac. On Linux, 1 pixel in 100 may differ from them instead of 1 in 1,000, because drivers there smooth textures a little differently. Those of `forest` were made on Linux, so for them the same holds on the other systems.
 
-To run the tests, with `blood` on the PATH and from the `systole/` folder: `tests/commands.sh`, then `blood test pkg/box pkg/bbox3d pkg/systole pkg/view pkg/type pkg/sound pkg/pad pkg/web pkg/printed`, `python3 tests/playing.py`, `python3 tests/rooms.py`, `python3 tests/hearing.py`, `python3 tests/blurring.py`, `python3 tests/exporting.py`, `python3 tests/pages.py`, `python3 tests/api.py` and `tests/installing.sh`. Together they take about two minutes, building included. `node tests/browser.cjs`, `node tests/tab.cjs` and `node tests/in-tabs.cjs tests/commands.sh coins` need Playwright with its Chromium.
+To run the tests, with `blood` on the PATH and from the `systole/` folder: `tests/commands.sh`, then `blood test pkg/box pkg/bbox3d pkg/systole pkg/view pkg/type pkg/sound pkg/pad pkg/web pkg/printed`, `python3 tests/playing.py`, `python3 tests/rooms.py`, `python3 tests/hearing.py`, `python3 tests/blurring.py`, `python3 tests/trails.py`, `python3 tests/moving.py`, `python3 tests/resolution.py`, `python3 tests/exporting.py`, `python3 tests/pages.py`, `python3 tests/api.py` and `tests/installing.sh`. Together they take about two minutes, building included. `node tests/browser.cjs`, `node tests/tab.cjs` and `node tests/in-tabs.cjs tests/commands.sh coins` need Playwright with its Chromium.
 
 **Making a release.** Set `VERSION` in `systole/pkg/cli/new.blood` and get that into `main`. Then start the workflow `release` on GitHub, under Actions. It runs `tools/release.sh` on macOS, Linux and Windows, which builds `systole` from that commit and packs it with all licenses and with the code that pages are built from. What comes out is collected in a draft under Releases, and nobody else sees it until you publish it there. `tools/release.sh` also works by hand, for the system that it runs on. The tag has to be `v` and the version, because `systole new` writes it into the `package.blood` of new games, and into the links to the documentation in their `AGENTS.md`. A new version of Blood has to be set in `workspace.blood`, `new.blood`, `install.sh` and `install.ps1`; the script refuses if they differ.
 
